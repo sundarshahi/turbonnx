@@ -133,8 +133,16 @@ pub(crate) fn shape(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
         let v = if v < 0 { v.saturating_add(rank) } else { v };
         v.clamp(0, rank)
     };
-    let start = clamp(node.attr_i("start").unwrap_or(0));
-    let end = clamp(node.attr_i("end").unwrap_or(rank));
+    // `start`/`end` are opset 15 additions (`shape_op.h`); below that they
+    // don't exist on the node and must be ignored, like Squeeze/Unsqueeze/
+    // Split's own explicit opset gates on their newer attributes/inputs.
+    let (start_attr, end_attr) = if node.opset >= 15 {
+        (node.attr_i("start"), node.attr_i("end"))
+    } else {
+        (None, None)
+    };
+    let start = clamp(start_attr.unwrap_or(0));
+    let end = clamp(end_attr.unwrap_or(rank));
     let len = (end - start).max(0) as usize;
     let dims: Vec<i64> = x.shape()[start as usize..start as usize + len]
         .iter()
@@ -246,7 +254,10 @@ fn resolve_reshape(
 pub(crate) fn reshape(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     let requested = Node::input(inputs, 1)?.as_i64_vec()?;
-    let allow_zero = node.attr_i("allowzero").unwrap_or(0) != 0;
+    // `allowzero` is an opset 14 addition (`reshape_helper.h`); below that
+    // it doesn't exist on the node and must behave as 0, like Squeeze/
+    // Unsqueeze/Split's own explicit opset gates on their newer attributes.
+    let allow_zero = node.opset >= 14 && node.attr_i("allowzero").unwrap_or(0) != 0;
     let shape = resolve_reshape(x.shape(), &requested, allow_zero)?;
     let out = dispatch!(x, |a| reshape_to(a, &shape)?);
     Ok(vec![out])

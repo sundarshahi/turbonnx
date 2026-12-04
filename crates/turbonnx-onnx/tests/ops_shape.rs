@@ -148,6 +148,51 @@ fn reshape_zero_and_allowzero() {
 }
 
 #[test]
+fn reshape_allowzero_ignored_below_opset14() {
+    // ORT gates `allowzero` to opset >= 14 (like Squeeze/Unsqueeze/Split's
+    // own explicit opset gates); below that it must behave as allowzero=0,
+    // so a 0 dim copies the input dim instead of literally sizing to zero.
+    let x = t_f32(&[2, 3], vec![1., 2., 3., 4., 5., 6.]);
+    let shape = t_i64(&[2], vec![0, 3]);
+    let outputs = run_node(
+        "Reshape",
+        13,
+        vec![attr_i("allowzero", 1)],
+        vec![x, shape],
+        1,
+    )
+    .expect("Reshape at opset 13 ignores allowzero");
+    assert_eq!(outputs[0].shape(), &[2, 3]);
+}
+
+#[test]
+fn shape_start_end_ignored_below_opset15() {
+    // ORT gates Shape's `start`/`end` attributes to opset >= 15; below that
+    // they must be ignored (the identity slice over the whole rank), like
+    // the already-gated Squeeze/Unsqueeze/Split attributes.
+    let x = t_f32(&[2, 3, 4], vec![0.; 24]);
+    let outputs = run_node("Shape", 13, vec![attr_i("start", 1)], vec![x.clone()], 1)
+        .expect("Shape at opset 13 ignores start/end");
+    assert_close(
+        "shape_start_ignored_opset13",
+        &outputs[0],
+        &t_i64(&[3], vec![2, 3, 4]),
+        0.0,
+        0.0,
+    );
+
+    let outputs = run_node("Shape", 15, vec![attr_i("start", 1)], vec![x], 1)
+        .expect("Shape at opset 15 honors start");
+    assert_close(
+        "shape_start_honored_opset15",
+        &outputs[0],
+        &t_i64(&[2], vec![3, 4]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
 fn gather_negative_index() {
     let x = t_f32(&[3], vec![10., 20., 30.]);
     let indices = t_i64(&[1], vec![-1]);
