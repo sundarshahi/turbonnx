@@ -3,8 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ndarray::{ArrayD, IxDyn};
+
 use crate::error::{Result, TurbonnxError};
-use crate::onnx::{GraphProto, ModelProto, OperatorSetIdProto};
+use crate::onnx::{GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto};
 use crate::ops::{self, Node};
 use crate::tensor::Tensor;
 
@@ -29,27 +31,170 @@ pub struct Session {
     drop_at: Vec<Vec<String>>,
 }
 
-fn is_onnx_domain(domain: &str) -> bool {
-    domain.is_empty() || domain == "ai.onnx"
+/// The `opset_import` version for `domain`, treating an empty domain and
+/// `"ai.onnx"` as the same domain. A domain with no matching `opset_import`
+/// entry at all is only tolerated for a non-ONNX domain (M1 never executes
+/// those; the reported version is purely diagnostic for the `Unsupported`
+/// error). The ONNX domain itself always needs a real entry: with none,
+/// the model never declared what opset its built-in ops run against, which
+/// is an invalid model, not something to silently default.
+fn resolve_opset(imports: &[OperatorSetIdProto], domain: &str) -> Result<i64> {
+    for imp in imports {
+        if imp.domain == domain || (ops::is_onnx_domain(domain) && ops::is_onnx_domain(&imp.domain))
+        {
+            return Ok(imp.version);
+        }
+    }
+    if ops::is_onnx_domain(domain) {
+        return Err(TurbonnxError::Model(format!(
+            "no opset_import entry for domain '{domain}'"
+        )));
+    }
+    Ok(1)
 }
 
-/// The `opset_import` version for `domain`, treating an empty domain and
-/// `"ai.onnx"` as the same domain. Unlisted domains default to 1, matching
-/// ONNX's "absent opset_import entry" convention.
-fn resolve_opset(imports: &[OperatorSetIdProto], domain: &str) -> i64 {
-    for imp in imports {
-        if imp.domain == domain {
-            return imp.version;
-        }
+// Ported from onnxruntime v1.32.0
+// onnxruntime/core/framework/tensorprotoutils.cc (SparseTensorProtoToDenseTensorProto).
+// Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+//
+/// Densifies one `sparse_initializer` entry into a (name, dense `Tensor`)
+/// pair, the way ORT does: `indices` is either `[NNZ]` (linear indices into
+/// the dense tensor) or `[NNZ, rank]` (per-dimension coordinates), and
+/// `dims` gives the dense shape. An index outside the dense tensor's bounds
+/// is `Err(Model)` -- a malformed model, not a panic.
+fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Tensor)> {
+    let values_proto = sparse
+        .values
+        .as_ref()
+        .ok_or_else(|| TurbonnxError::Model("sparse_initializer has no 'values'".to_string()))?;
+    let indices_proto = sparse
+        .indices
+        .as_ref()
+        .ok_or_else(|| TurbonnxError::Model("sparse_initializer has no 'indices'".to_string()))?;
+    let name = values_proto.name.clone();
+    if name.is_empty() {
+        return Err(TurbonnxError::Model(
+            "sparse_initializer 'values' tensor has no name".to_string(),
+        ));
     }
-    if is_onnx_domain(domain) {
-        for imp in imports {
-            if is_onnx_domain(&imp.domain) {
-                return imp.version;
+
+    let values = Tensor::from_proto(values_proto)?;
+    if values.shape().len() != 1 {
+        return Err(TurbonnxError::Model(format!(
+            "sparse_initializer '{name}': values must be rank 1, got shape {:?}",
+            values.shape()
+        )));
+    }
+    let nnz = values.len();
+
+    let indices_tensor = Tensor::from_proto(indices_proto)?;
+    let indices = indices_tensor.as_i64_vec().map_err(|_| {
+        TurbonnxError::Model(format!(
+            "sparse_initializer '{name}': indices must be I64 or I32"
+        ))
+    })?;
+    let indices_shape = indices_tensor.shape();
+
+    let dense_dims: Vec<usize> = sparse
+        .dims
+        .iter()
+        .map(|&d| {
+            usize::try_from(d).map_err(|_| {
+                TurbonnxError::Model(format!(
+                    "sparse_initializer '{name}': negative dense dim {d}"
+                ))
+            })
+        })
+        .collect::<Result<_>>()?;
+    let dense_len: usize = dense_dims.iter().product();
+
+    let linear_indices: Vec<usize> = match indices_shape {
+        [n] => {
+            if *n != nnz {
+                return Err(TurbonnxError::Model(format!(
+                    "sparse_initializer '{name}': indices length {n} does not match {nnz} values"
+                )));
             }
+            indices
+                .iter()
+                .map(|&idx| {
+                    if idx < 0 || idx as usize >= dense_len {
+                        return Err(TurbonnxError::Model(format!(
+                            "sparse_initializer '{name}': index {idx} out of range for {dense_len} dense elements"
+                        )));
+                    }
+                    Ok(idx as usize)
+                })
+                .collect::<Result<_>>()?
         }
+        [n, rank] => {
+            if *n != nnz {
+                return Err(TurbonnxError::Model(format!(
+                    "sparse_initializer '{name}': indices outer dim {n} does not match {nnz} values"
+                )));
+            }
+            if *rank != dense_dims.len() {
+                return Err(TurbonnxError::Model(format!(
+                    "sparse_initializer '{name}': indices rank {rank} does not match dense rank {}",
+                    dense_dims.len()
+                )));
+            }
+            // Row-major strides, e.g. shape [2,3,4] -> strides [12,4,1].
+            let mut strides = vec![1usize; *rank];
+            for r in (0..rank.saturating_sub(1)).rev() {
+                strides[r] = strides[r + 1] * dense_dims[r + 1];
+            }
+            (0..nnz)
+                .map(|i| {
+                    let mut linear = 0usize;
+                    for (j, &stride) in strides.iter().enumerate() {
+                        let coord = indices[i * rank + j];
+                        if coord < 0 || coord as usize >= dense_dims[j] {
+                            return Err(TurbonnxError::Model(format!(
+                                "sparse_initializer '{name}': coordinate {coord} out of range for dim {j} (size {})",
+                                dense_dims[j]
+                            )));
+                        }
+                        linear += coord as usize * stride;
+                    }
+                    Ok(linear)
+                })
+                .collect::<Result<_>>()?
+        }
+        other => {
+            return Err(TurbonnxError::Model(format!(
+                "sparse_initializer '{name}': indices must be rank 1 or 2, got shape {other:?}"
+            )));
+        }
+    };
+
+    macro_rules! densify {
+        ($variant:ident, $zero:expr) => {{
+            let Tensor::$variant(arr) = &values else {
+                unreachable!("values dtype already matched")
+            };
+            let mut dense = vec![$zero; dense_len];
+            for (flat, &lin) in arr.iter().zip(linear_indices.iter()) {
+                dense[lin] = *flat;
+            }
+            Tensor::$variant(
+                ArrayD::from_shape_vec(IxDyn(&dense_dims), dense)
+                    .expect("dense_len matches dense_dims' product"),
+            )
+        }};
     }
-    1
+
+    let dense = match &values {
+        Tensor::F32(_) => densify!(F32, 0.0f32),
+        Tensor::F64(_) => densify!(F64, 0.0f64),
+        Tensor::I64(_) => densify!(I64, 0i64),
+        Tensor::I32(_) => densify!(I32, 0i32),
+        Tensor::I8(_) => densify!(I8, 0i8),
+        Tensor::U8(_) => densify!(U8, 0u8),
+        Tensor::Bool(_) => densify!(Bool, false),
+    };
+
+    Ok((name, dense))
 }
 
 impl Session {
@@ -67,15 +212,21 @@ impl Session {
             .take()
             .ok_or_else(|| TurbonnxError::Model("model has no graph".to_string()))?;
 
+        // Resolved here, once per node, rather than deferred to the
+        // `node_opset` pass below: a missing opset_import entry for the
+        // ONNX domain must fail every node in that domain, not just the
+        // ones that happen to use an unsupported op.
+        let mut node_opset = Vec::with_capacity(graph.node.len());
         for node in &graph.node {
-            if !is_onnx_domain(&node.domain) || !ops::is_supported(&node.domain, &node.op_type) {
-                let opset = resolve_opset(&model.opset_import, &node.domain);
+            let opset = resolve_opset(&model.opset_import, &node.domain)?;
+            if !ops::is_supported(&node.domain, &node.op_type) {
                 return Err(TurbonnxError::Unsupported {
                     op: node.op_type.clone(),
                     domain: node.domain.clone(),
                     opset,
                 });
             }
+            node_opset.push(opset);
         }
 
         let mut seen_outputs: HashSet<&str> = HashSet::new();
@@ -94,6 +245,12 @@ impl Session {
 
         let mut known: HashSet<&str> = HashSet::new();
         known.extend(graph.initializer.iter().map(|t| t.name.as_str()));
+        known.extend(
+            graph
+                .sparse_initializer
+                .iter()
+                .filter_map(|s| s.values.as_ref().map(|v| v.name.as_str())),
+        );
         known.extend(graph.input.iter().map(|vi| vi.name.as_str()));
         known.extend(seen_outputs.iter().copied());
         for node in &graph.node {
@@ -114,21 +271,20 @@ impl Session {
         for t in &graph.initializer {
             initializers.insert(t.name.clone(), Tensor::from_proto(t)?);
         }
+        for sparse in &graph.sparse_initializer {
+            let (name, tensor) = densify_sparse_initializer(sparse)?;
+            initializers.insert(name, tensor);
+        }
 
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
 
-        let node_opset = graph
-            .node
-            .iter()
-            .map(|node| resolve_opset(&model.opset_import, &node.domain))
-            .collect();
-
         // The raw TensorProtos are no longer needed: `initializers` above
         // holds the decoded values, and `input_names` below reads
-        // `initializers`' keys instead of `graph.initializer`. Dropping
-        // them here avoids holding both the encoded and decoded copies of
-        // a model's weights at once.
+        // `initializers`' keys instead of `graph.initializer`/
+        // `graph.sparse_initializer`. Dropping them here avoids holding
+        // both the encoded and decoded copies of a model's weights at once.
         graph.initializer.clear();
+        graph.sparse_initializer.clear();
 
         Ok(Session {
             graph,
@@ -214,6 +370,12 @@ fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
     let n = graph.node.len();
     let mut produced: HashSet<&str> = HashSet::new();
     produced.extend(graph.initializer.iter().map(|t| t.name.as_str()));
+    produced.extend(
+        graph
+            .sparse_initializer
+            .iter()
+            .filter_map(|s| s.values.as_ref().map(|v| v.name.as_str())),
+    );
     produced.extend(graph.input.iter().map(|vi| vi.name.as_str()));
 
     let mut done = vec![false; n];

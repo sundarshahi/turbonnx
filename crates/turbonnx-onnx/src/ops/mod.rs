@@ -142,7 +142,10 @@ pub(crate) fn norm_axis(axis: i64, rank: usize) -> Result<usize> {
     Ok(a as usize)
 }
 
-fn is_onnx_domain(domain: &str) -> bool {
+/// An empty domain and `"ai.onnx"` are the same domain (the ONNX built-in
+/// op set); every other domain is unsupported in M1. `Session` reuses this
+/// to resolve a node's opset and to decide whether a node is supported.
+pub(crate) fn is_onnx_domain(domain: &str) -> bool {
     domain.is_empty() || domain == "ai.onnx"
 }
 
@@ -157,7 +160,7 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     match node.op_type {
         "Identity" => identity(node, inputs),
         "Constant" => constant(node, inputs),
-        "Clip" => clip(node, inputs),
+        "Clip" => elementwise::clip(node, inputs),
         "Add" => elementwise::add(node, inputs),
         "Sub" => elementwise::sub(node, inputs),
         "Mul" => elementwise::mul(node, inputs),
@@ -249,90 +252,4 @@ fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         domain: node.proto.domain.clone(),
         opset: node.opset,
     })
-}
-
-fn clamp<T: PartialOrd + Copy>(v: T, lo: Option<T>, hi: Option<T>) -> T {
-    let v = match lo {
-        Some(lo) if v < lo => lo,
-        _ => v,
-    };
-    match hi {
-        Some(hi) if v > hi => hi,
-        _ => v,
-    }
-}
-
-/// The opset 6 attribute form: `min`/`max` attributes, defaulting to the
-/// f32 lowest/highest values. F32 only -- opset 6 Clip predates Int
-/// support, which only arrived with the opset >= 11 input form below.
-fn clip_attrs(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let lo = node.attr_f("min").unwrap_or(f32::MIN);
-    let hi = node.attr_f("max").unwrap_or(f32::MAX);
-    match Node::input(inputs, 0)? {
-        Tensor::F32(xa) => Ok(vec![Tensor::F32(xa.mapv(|v| clamp(v, Some(lo), Some(hi))))]),
-        other => Err(TurbonnxError::Type(format!(
-            "Clip (opset < 11) only supports F32, got {:?}",
-            other.dtype()
-        ))),
-    }
-}
-
-/// The opset >= 11 input form: `data` plus optional scalar `min`/`max`
-/// inputs.
-fn clip(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    if node.opset < 11 {
-        return clip_attrs(node, inputs);
-    }
-    let x = Node::input(inputs, 0)?;
-    let min = inputs.get(1).copied().flatten();
-    let max = inputs.get(2).copied().flatten();
-
-    fn bound<T: Copy>(
-        t: Option<&Tensor>,
-        extract: impl Fn(&Tensor) -> Result<T>,
-    ) -> Result<Option<T>> {
-        match t {
-            None => Ok(None),
-            Some(tensor) => Ok(Some(extract(tensor)?)),
-        }
-    }
-
-    macro_rules! clip_variant {
-        ($variant:ident) => {{
-            let Tensor::$variant(xa) = x else {
-                unreachable!()
-            };
-            let extract = |t: &Tensor| -> Result<_> {
-                match t {
-                    Tensor::$variant(a) if a.len() == 1 => Ok(*a.iter().next().expect("len == 1")),
-                    Tensor::$variant(a) => Err(TurbonnxError::Shape(format!(
-                        "Clip min/max must be scalar, got shape {:?}",
-                        a.shape()
-                    ))),
-                    other => Err(TurbonnxError::Type(format!(
-                        "Clip min/max dtype {:?} does not match input dtype",
-                        other.dtype()
-                    ))),
-                }
-            };
-            let lo = bound(min, extract)?;
-            let hi = bound(max, extract)?;
-            Tensor::$variant(xa.mapv(|v| clamp(v, lo, hi)))
-        }};
-    }
-
-    let out = match x {
-        Tensor::F32(_) => clip_variant!(F32),
-        Tensor::F64(_) => clip_variant!(F64),
-        Tensor::I64(_) => clip_variant!(I64),
-        Tensor::I32(_) => clip_variant!(I32),
-        Tensor::I8(_) => clip_variant!(I8),
-        Tensor::U8(_) => clip_variant!(U8),
-        Tensor::Bool(_) => {
-            return Err(TurbonnxError::Type(
-                "Clip does not support Bool".to_string(),
-            ));
-        }
-    };
-    Ok(vec![out])
 }

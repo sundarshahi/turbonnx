@@ -110,6 +110,10 @@ impl Tensor {
         let dtype = DType::from_onnx(p.data_type)?;
         let shape = to_usize_dims(&p.dims)?;
         let raw = &p.raw_data;
+        // `raw.is_empty()` can't distinguish "no raw_data was set" from "a
+        // zero-element tensor was encoded via raw_data", but that ambiguity
+        // is harmless: a zero-element tensor's typed field is empty too, so
+        // either branch below decodes it to the same empty array.
 
         match dtype {
             DType::F32 => {

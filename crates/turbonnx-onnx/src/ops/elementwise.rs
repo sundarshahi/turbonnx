@@ -427,6 +427,103 @@ pub(crate) fn hard_swish(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec
     )?])
 }
 
+fn clamp<T: PartialOrd + Copy>(v: T, lo: Option<T>, hi: Option<T>) -> T {
+    let v = match lo {
+        Some(lo) if v < lo => lo,
+        _ => v,
+    };
+    match hi {
+        Some(hi) if v > hi => hi,
+        _ => v,
+    }
+}
+
+/// ORT's `TensorShape::IsScalar`: rank 0, or rank 1 with a single element.
+/// A shape like `[1, 1]` has exactly one element too, but is not a scalar
+/// by this definition.
+fn is_scalar_shape(shape: &[usize]) -> bool {
+    matches!(shape, [] | [1])
+}
+
+/// The opset 6 attribute form: `min`/`max` attributes, defaulting to the
+/// f32 lowest/highest values. F32 only -- opset 6 Clip predates Int
+/// support, which only arrived with the opset >= 11 input form below.
+fn clip_attrs(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let lo = node.attr_f("min").unwrap_or(f32::MIN);
+    let hi = node.attr_f("max").unwrap_or(f32::MAX);
+    match Node::input(inputs, 0)? {
+        Tensor::F32(xa) => Ok(vec![Tensor::F32(xa.mapv(|v| clamp(v, Some(lo), Some(hi))))]),
+        other => Err(TurbonnxError::Type(format!(
+            "Clip (opset < 11) only supports F32, got {:?}",
+            other.dtype()
+        ))),
+    }
+}
+
+/// The opset >= 11 input form: `data` plus optional scalar `min`/`max`
+/// inputs. `min`/`max` must be scalars per ORT's `TensorShape::IsScalar`
+/// (shape `[]` or `[1]`); anything else, e.g. `[1,1]` or `[2]`, is
+/// `Err(Shape)`.
+pub(crate) fn clip(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    if node.opset < 11 {
+        return clip_attrs(node, inputs);
+    }
+    let x = Node::input(inputs, 0)?;
+    let min = inputs.get(1).copied().flatten();
+    let max = inputs.get(2).copied().flatten();
+
+    fn bound<T: Copy>(
+        t: Option<&Tensor>,
+        extract: impl Fn(&Tensor) -> Result<T>,
+    ) -> Result<Option<T>> {
+        match t {
+            None => Ok(None),
+            Some(tensor) => Ok(Some(extract(tensor)?)),
+        }
+    }
+
+    macro_rules! clip_variant {
+        ($variant:ident) => {{
+            let Tensor::$variant(xa) = x else {
+                unreachable!()
+            };
+            let extract = |t: &Tensor| -> Result<_> {
+                match t {
+                    Tensor::$variant(a) if is_scalar_shape(a.shape()) => {
+                        Ok(*a.iter().next().expect("scalar has exactly one element"))
+                    }
+                    Tensor::$variant(a) => Err(TurbonnxError::Shape(format!(
+                        "Clip min/max must be scalar, got shape {:?}",
+                        a.shape()
+                    ))),
+                    other => Err(TurbonnxError::Type(format!(
+                        "Clip min/max dtype {:?} does not match input dtype",
+                        other.dtype()
+                    ))),
+                }
+            };
+            let lo = bound(min, extract)?;
+            let hi = bound(max, extract)?;
+            Tensor::$variant(xa.mapv(|v| clamp(v, lo, hi)))
+        }};
+    }
+
+    let out = match x {
+        Tensor::F32(_) => clip_variant!(F32),
+        Tensor::F64(_) => clip_variant!(F64),
+        Tensor::I64(_) => clip_variant!(I64),
+        Tensor::I32(_) => clip_variant!(I32),
+        Tensor::I8(_) => clip_variant!(I8),
+        Tensor::U8(_) => clip_variant!(U8),
+        Tensor::Bool(_) => {
+            return Err(TurbonnxError::Type(
+                "Clip does not support Bool".to_string(),
+            ));
+        }
+    };
+    Ok(vec![out])
+}
+
 /// PRelu: `x >= 0 ? x : slope * x`, broadcasting `x` against `slope`. F32/F64 only.
 pub(crate) fn prelu(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;

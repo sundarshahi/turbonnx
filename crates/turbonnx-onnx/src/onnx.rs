@@ -16,7 +16,9 @@ use std::path::{Component, Path};
 /// bytes read from the referenced external file and inlined into
 /// `raw_data`, with `data_location` reset to `DEFAULT`. The external file's
 /// `location` must be a relative path, with no `..` component and no root,
-/// that stays inside the model's own directory once canonicalized.
+/// that stays inside the model's own directory once canonicalized. The same
+/// inlining applies to a sparse initializer's `values` and `indices`
+/// tensors.
 pub fn load_model(path: &Path) -> Result<ModelProto> {
     let bytes = std::fs::read(path)?;
     let mut model = ModelProto::decode(bytes.as_slice())
@@ -39,6 +41,14 @@ fn inline_external_data_in_graph(
 ) -> Result<()> {
     for tensor in &mut graph.initializer {
         inline_external_data_in_tensor(tensor, model_dir, canonical_model_dir)?;
+    }
+    for sparse in &mut graph.sparse_initializer {
+        if let Some(values) = sparse.values.as_mut() {
+            inline_external_data_in_tensor(values, model_dir, canonical_model_dir)?;
+        }
+        if let Some(indices) = sparse.indices.as_mut() {
+            inline_external_data_in_tensor(indices, model_dir, canonical_model_dir)?;
+        }
     }
     for node in &mut graph.node {
         for attr in &mut node.attribute {
@@ -84,6 +94,11 @@ fn inline_external_data_in_tensor(
 
     let location = location
         .ok_or_else(|| TurbonnxError::Model("external_data is missing 'location'".to_string()))?;
+    if location.is_empty() {
+        return Err(TurbonnxError::Model(
+            "external_data 'location' is empty".to_string(),
+        ));
+    }
     let canonical_target = resolve_external_data_path(location, model_dir, canonical_model_dir)?;
 
     let file_bytes = std::fs::read(&canonical_target)?;
