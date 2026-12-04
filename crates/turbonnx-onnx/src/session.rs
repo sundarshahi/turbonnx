@@ -1,5 +1,10 @@
 //! `Session`: validates a loaded `ModelProto`, computes an execution order,
 //! and runs it by dispatching each node to `crate::ops::run_op`.
+//!
+//! `densify_sparse_initializer` below is ported from onnxruntime v1.32.0
+//! onnxruntime/core/framework/tensorprotoutils.cc
+//! (SparseTensorProtoToDenseTensorProto).
+//! Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
 use std::collections::{HashMap, HashSet};
 
@@ -53,10 +58,7 @@ fn resolve_opset(imports: &[OperatorSetIdProto], domain: &str) -> Result<i64> {
     Ok(1)
 }
 
-// Ported from onnxruntime v1.32.0
-// onnxruntime/core/framework/tensorprotoutils.cc (SparseTensorProtoToDenseTensorProto).
-// Copyright (c) Microsoft Corporation. Licensed under the MIT License.
-//
+// see module header
 /// Densifies one `sparse_initializer` entry into a (name, dense `Tensor`)
 /// pair, the way ORT does: `indices` is either `[NNZ]` (linear indices into
 /// the dense tensor) or `[NNZ, rank]` (per-dimension coordinates), and
@@ -88,11 +90,17 @@ fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Ten
     let nnz = values.len();
 
     let indices_tensor = Tensor::from_proto(indices_proto)?;
-    let indices = indices_tensor.as_i64_vec().map_err(|_| {
-        TurbonnxError::Model(format!(
-            "sparse_initializer '{name}': indices must be I64 or I32"
-        ))
-    })?;
+    // ORT also allows I8 sparse indices, unlike the I64/I32-only contract of
+    // `Tensor::as_i64_vec` (shared with every ONNX shape/index input, which
+    // the spec restricts to I64/I32).
+    let indices: Vec<i64> = match &indices_tensor {
+        Tensor::I8(a) => a.iter().map(|&v| i64::from(v)).collect(),
+        other => other.as_i64_vec().map_err(|_| {
+            TurbonnxError::Model(format!(
+                "sparse_initializer '{name}': indices must be I64, I32, or I8"
+            ))
+        })?,
+    };
     let indices_shape = indices_tensor.shape();
 
     let dense_dims: Vec<usize> = sparse

@@ -360,6 +360,36 @@ fn sparse_initializer_with_coordinate_indices_feeds_add() {
 }
 
 #[test]
+fn sparse_initializer_with_i8_indices_feeds_add() {
+    // Same [2,2] dense tensor as sparse_w, but with I8 linear indices
+    // (ORT accepts I8 sparse indices, not just I64/I32).
+    let sparse = SparseTensorProto {
+        values: Some(TensorProto {
+            name: "w".to_string(),
+            data_type: 1, // FLOAT
+            dims: vec![2],
+            float_data: vec![5.0, 7.0],
+            ..Default::default()
+        }),
+        indices: Some(TensorProto {
+            data_type: 3, // INT8
+            dims: vec![2],
+            int32_data: vec![1, 2],
+            ..Default::default()
+        }),
+        dims: vec![2, 2],
+    };
+    let got = run_sparse_add(sparse).expect("sparse initializer with I8 indices must run");
+    assert_close(
+        "sparse_i8",
+        &got,
+        &t_f32(&[2, 2], vec![0.0, 5.0, 7.0, 0.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+#[test]
 fn sparse_initializer_out_of_range_index_is_model_error() {
     // The [2,2] dense tensor has 4 elements (valid linear indices 0..=3);
     // 4 is out of range.
