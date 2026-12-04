@@ -1,5 +1,11 @@
-//! Cast: elementwise dtype conversion between the seven M1 dtypes. Not
-//! ported from ORT -- this follows the plain ONNX operator spec directly.
+// Ported from onnxruntime v1.32.0 onnxruntime/core/providers/cpu/tensor/cast_op.cc.
+// Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+
+//! Cast: elementwise dtype conversion between the seven M1 dtypes. Mirrors
+//! `TensorCaster`'s generic `static_cast`/Eigen `.cast<T>()` path: numeric
+//! -> Bool is "nonzero or NaN" (NaN != 0 under IEEE 754, so plain `!= 0`
+//! already covers it), int <-> int truncates/reinterprets bits, float ->
+//! int saturates and maps NaN to 0, never panicking.
 
 use crate::error::{Result, TurbonnxError};
 use crate::ops::Node;

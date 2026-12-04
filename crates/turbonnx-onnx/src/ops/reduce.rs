@@ -138,6 +138,10 @@ fn reduce_core<T: Clone>(
 /// Assumes `x` is non-empty: callers handle the empty-input case
 /// themselves via `empty_reduce_output_shape` -- that's ORT's separate
 /// `fill_for_empty_set` pre-check, run before this aggregation ever starts.
+// ponytail: one index_axis_move view per output position (O(outputs) view
+// setup), not a vectorized fold; permute the reduced axes to the end and
+// fold contiguous lanes if ReduceMax over several axes on large tensors
+// ever gets hot.
 fn reduce_max_core<T: Clone + PartialOrd>(
     x: &ArrayD<T>,
     axes: &[usize],

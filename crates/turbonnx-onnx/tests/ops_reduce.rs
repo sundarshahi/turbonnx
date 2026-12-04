@@ -199,6 +199,56 @@ fn topk_k_zero() {
 }
 
 #[test]
+fn topk_k_equal_axis_length_is_a_full_sort() {
+    // k == the axis dimension is a degenerate but legal TopK: every
+    // element comes back, just sorted. Oracle-confirmed (onnxruntime
+    // 1.32.0, tools/.venv/bin/python -I) for both largest=1 and
+    // largest=0 -- see task-6-report.md "Fix round 1" for the script.
+    let x = t_f32(&[2, 3], vec![3., 1., 2., 5., 4., 6.]);
+    let k = t_i64(&[1], vec![3]);
+
+    let outputs = run_node(
+        "TopK",
+        11,
+        vec![attr_i("largest", 1)],
+        vec![x.clone(), k.clone()],
+        2,
+    )
+    .expect("TopK with k == axis length is supported");
+    assert_close(
+        "topk_full_sort_largest",
+        &outputs[0],
+        &t_f32(&[2, 3], vec![3., 2., 1., 6., 5., 4.]),
+        0.0,
+        0.0,
+    );
+    assert_close(
+        "topk_full_sort_largest_indices",
+        &outputs[1],
+        &t_i64(&[2, 3], vec![0, 2, 1, 2, 0, 1]),
+        0.0,
+        0.0,
+    );
+
+    let outputs = run_node("TopK", 11, vec![attr_i("largest", 0)], vec![x, k], 2)
+        .expect("TopK with k == axis length is supported");
+    assert_close(
+        "topk_full_sort_smallest",
+        &outputs[0],
+        &t_f32(&[2, 3], vec![1., 2., 3., 4., 5., 6.]),
+        0.0,
+        0.0,
+    );
+    assert_close(
+        "topk_full_sort_smallest_indices",
+        &outputs[1],
+        &t_i64(&[2, 3], vec![1, 2, 0, 1, 0, 2]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
 fn reduce_max_bool_tie_sanity() {
     // Smoke-check that ReduceMax on Bool (opset 20) works at all -- the full
     // vendored coverage (including the empty-set case) lives in node_tests_pass.
