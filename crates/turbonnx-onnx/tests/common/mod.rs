@@ -19,6 +19,10 @@ pub fn t_f32(shape: &[usize], data: Vec<f32>) -> Tensor {
     Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
 }
 
+pub fn t_f64(shape: &[usize], data: Vec<f64>) -> Tensor {
+    Tensor::F64(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
+}
+
 pub fn t_i64(shape: &[usize], data: Vec<i64>) -> Tensor {
     Tensor::I64(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
 }

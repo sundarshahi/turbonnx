@@ -126,7 +126,10 @@ fn mod_float_fmod0_is_rejected() {
     let b = t_f32(&[2], vec![3., -3.]);
     let err = run_node("Mod", 14, vec![], vec![a, b], 1)
         .expect_err("float Mod with fmod=0 must be rejected");
-    assert!(matches!(err, TurbonnxError::Model(_)), "expected Err(Model), got {err:?}");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Err(Model), got {err:?}"
+    );
 }
 
 #[test]

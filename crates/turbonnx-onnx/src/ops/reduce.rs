@@ -9,7 +9,7 @@
 
 use std::cmp::Ordering;
 
-use ndarray::{ArrayD, Axis, IxDyn};
+use ndarray::{ArrayD, Axis, IxDyn, indices};
 
 use super::{Node, norm_axis};
 use crate::error::{Result, TurbonnxError};
@@ -153,13 +153,29 @@ fn reduce_core<T: Clone>(
 }
 
 /// `ReduceMax`'s own fold, matching ORT's `ReduceAggregatorMax` exactly
-/// (`reduction_ops.h`): each reduced row is seeded with its own first
-/// element (not a `-inf`/lowest identity) and then updated with
+/// (`reduction_ops.h`): seeded with its own first element (not a
+/// `-inf`/lowest identity) and then updated with
 /// `if v > acc { v } else { acc }`. This -- not a commutative `max` -- is
-/// why a NaN *first* element makes the whole row NaN (comparing anything
-/// to the NaN accumulator is always false, so it never updates away), while
-/// a NaN *elsewhere* is silently dropped (`NaN > acc` is also always
-/// false). Assumes `x` is non-empty: callers handle the empty-input case
+/// why a NaN *first* element makes the whole reduced group NaN (comparing
+/// anything to the NaN accumulator is always false, so it never updates
+/// away), while a NaN *elsewhere* is silently dropped (`NaN > acc` is also
+/// always false).
+///
+/// With several reduced axes, "first" must be the single element at
+/// reduced-indices-all-zero for the whole group at once (ORT's
+/// `NoTransposePrepareForReduce` builds one flat projection over every
+/// reduced axis together and seeds from its first entry, which is always
+/// index 0 in that projection) -- not a per-axis re-seed from a nested
+/// nested fold, which would seed on a different, intermediate element
+/// whenever a NaN sits at a non-outermost axis's own index-0 position.
+/// Fixing the non-reduced axes and taking a view over just the reduced
+/// axes (in their original relative order) gives exactly that flat
+/// projection: its `.iter()` -- row-major over the view's own axes --
+/// visits reduced-indices-all-zero first and increments the
+/// original-order-last reduced axis fastest, matching ORT's own
+/// cumulative-shape flattening.
+///
+/// Assumes `x` is non-empty: callers handle the empty-input case
 /// themselves via `empty_reduce_output_shape` -- that's ORT's separate
 /// `fill_for_empty_set` pre-check, run before this aggregation ever starts.
 fn reduce_max_core<T: Clone + PartialOrd>(
@@ -167,28 +183,49 @@ fn reduce_max_core<T: Clone + PartialOrd>(
     axes: &[usize],
     keepdims: bool,
 ) -> ArrayD<T> {
-    let mut desc = axes.to_vec();
-    desc.sort_unstable_by(|a, b| b.cmp(a));
-    let mut acc: ArrayD<T> = x.to_owned();
-    for &a in &desc {
-        let mut lanes = acc.axis_iter(Axis(a));
-        let mut out = lanes
-            .next()
-            .expect("axis dim > 0 -- the empty-input case is handled by the caller")
-            .to_owned();
-        for lane in lanes {
-            out.zip_mut_with(&lane, |o: &mut T, v: &T| {
-                if *v > *o {
-                    *o = v.clone();
-                }
-            });
+    let rank = x.ndim();
+    let out_shape: Vec<usize> = x
+        .shape()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !axes.contains(i))
+        .map(|(_, &d)| d)
+        .collect();
+    let non_reduced: Vec<usize> = (0..rank).filter(|i| !axes.contains(i)).collect();
+    // Removing axes in descending original-index order never shifts the
+    // position of an axis with a smaller original index, so this can be
+    // computed once outside the loop below.
+    let mut non_reduced_desc = non_reduced.clone();
+    non_reduced_desc.sort_unstable_by(|a, b| b.cmp(a));
+
+    let mut out_data: Vec<T> = Vec::with_capacity(out_shape.iter().product());
+    let mut full_idx = vec![0usize; rank];
+    for out_idx in indices(IxDyn(&out_shape)) {
+        for (pos, &ax) in non_reduced.iter().enumerate() {
+            full_idx[ax] = out_idx[pos];
         }
-        acc = out;
+        let mut group = x.view();
+        for &ax in &non_reduced_desc {
+            group = group.index_axis_move(Axis(ax), full_idx[ax]);
+        }
+        let mut it = group.iter();
+        let mut acc = it
+            .next()
+            .expect("each reduced group has >= 1 element -- x is non-empty")
+            .clone();
+        for v in it {
+            if *v > acc {
+                acc = v.clone();
+            }
+        }
+        out_data.push(acc);
     }
 
-    let mut asc = axes.to_vec();
-    asc.sort_unstable();
+    let mut acc = ArrayD::from_shape_vec(IxDyn(&out_shape), out_data)
+        .expect("out_data has exactly out_shape's element count");
     if keepdims {
+        let mut asc = axes.to_vec();
+        asc.sort_unstable();
         for &a in &asc {
             acc = acc.insert_axis(Axis(a));
         }
@@ -505,8 +542,11 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
             let b_flat: Option<Vec<$T>> = ba.map(|b| b.iter().cloned().collect());
 
             let mut y = vec![0.0 as $T; x_flat.len()];
-            let mut means = vec![0.0 as $T; num_rows];
-            let mut inv_std = vec![0.0 as $T; num_rows];
+            // ORT's `layer_norm.cc` registers `U` (Mean/InvStdDev's type) as
+            // `float` for every registered `T` (float/double/float16/
+            // bfloat16) -- these stay F32 regardless of X's own dtype.
+            let mut means = vec![0.0f32; num_rows];
+            let mut inv_std = vec![0.0f32; num_rows];
 
             for r in 0..num_rows {
                 let row = &x_flat[r * norm_size..(r + 1) * norm_size];
@@ -527,17 +567,17 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
                     let bv = b_flat.as_ref().map(|b| b[i] as f64).unwrap_or(0.0);
                     y[r * norm_size + i] = ((xv - mean) / denom * sv + bv) as $T;
                 }
-                means[r] = mean as $T;
-                inv_std[r] = (1.0 / denom) as $T;
+                means[r] = mean as f32;
+                inv_std[r] = (1.0 / denom) as f32;
             }
 
             let y_t = Tensor::$Variant(
                 ArrayD::from_shape_vec(IxDyn(xa.shape()), y).expect("length matches shape"),
             );
-            let mean_t = Tensor::$Variant(
+            let mean_t = Tensor::F32(
                 ArrayD::from_shape_vec(IxDyn(&stats_shape), means).expect("length matches shape"),
             );
-            let inv_t = Tensor::$Variant(
+            let inv_t = Tensor::F32(
                 ArrayD::from_shape_vec(IxDyn(&stats_shape), inv_std).expect("length matches shape"),
             );
             (y_t, mean_t, inv_t)

@@ -2,9 +2,9 @@
 
 mod common;
 
-use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_i64};
-use turbonnx_onnx::TurbonnxError;
+use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_f64, t_i64};
 use turbonnx_onnx::onnx::AttributeProto;
+use turbonnx_onnx::{DType, TurbonnxError};
 
 /// Every op this task adds, per the task brief.
 const OPS: &[&str] = &[
@@ -258,6 +258,87 @@ fn reduce_max_nan_matches_ort_first_element_seeding() {
         "reduce_max_nan",
         &outputs[0],
         &t_f32(&[2], vec![nan, 2.]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
+fn layer_norm_mean_and_inv_std_dev_are_always_f32() {
+    // ORT's `layer_norm.cc` registers `U` (Mean/InvStdDev's type) as
+    // `float` only, for every registered `T` (float/double/float16/
+    // bfloat16) -- so these optional outputs stay F32 even when X is F64.
+    // Oracle-confirmed (onnxruntime 1.32.0, tools/.venv/bin/python -I):
+    // X=f64 still gives mean/istd dtype float32.
+    let x = t_f64(&[2, 3], vec![1., 2., 3., 4., 5., 6.]);
+    let scale = t_f64(&[3], vec![1., 1., 1.]);
+    let bias = t_f64(&[3], vec![0., 0., 0.]);
+    let outputs = run_node(
+        "LayerNormalization",
+        17,
+        vec![attr_i("stash_type", 1)],
+        vec![x, scale, bias],
+        3,
+    )
+    .expect("LayerNormalization on F64 is supported");
+    assert_eq!(outputs[0].dtype(), DType::F64, "Y keeps X's dtype");
+    assert_eq!(outputs[1].dtype(), DType::F32, "Mean is always F32");
+    assert_eq!(outputs[2].dtype(), DType::F32, "InvStdDev is always F32");
+    assert_close(
+        "layer_norm_f64_mean",
+        &outputs[1],
+        &t_f32(&[2, 1], vec![2., 5.]),
+        1e-5,
+        1e-5,
+    );
+}
+
+#[test]
+fn reduce_max_nan_multi_axis_seeds_on_the_true_first_element() {
+    // ORT's NoTransposePrepareForReduce builds one flat projection over all
+    // reduced axes together and seeds the accumulator with the single
+    // element at reduced-indices-all-zero; it never re-seeds per axis. A
+    // naive per-axis nested fold (reduce axis 2 first, then axis 0) instead
+    // re-seeds at each axis, which mis-poisons the result when a NaN sits
+    // at a *sub*-seed position that isn't the true first element.
+    //
+    // Oracle-confirmed (onnxruntime 1.32.0, tools/.venv/bin/python -I),
+    // ReduceMax over axes {0,2} of a [2,2,2] tensor, keepdims=0:
+    //   NaN at [0,0,0] (the true first element) -> [NaN, 8.0]
+    //   NaN at [1,0,0] (not the true first element) -> [4.0, 8.0]
+    let nan = f32::NAN;
+    let axes = t_i64(&[2], vec![0, 2]);
+
+    let x_true_first = t_f32(&[2, 2, 2], vec![nan, 2., 5., 6., 3., 4., 7., 8.]);
+    let outputs = run_node(
+        "ReduceMax",
+        18,
+        vec![attr_i("keepdims", 0)],
+        vec![x_true_first, axes.clone()],
+        1,
+    )
+    .expect("ReduceMax over two axes on F32 is supported");
+    assert_close(
+        "reduce_max_multi_axis_nan_at_true_first",
+        &outputs[0],
+        &t_f32(&[2], vec![nan, 8.]),
+        0.0,
+        0.0,
+    );
+
+    let x_not_first = t_f32(&[2, 2, 2], vec![1., 2., 5., 6., nan, 4., 7., 8.]);
+    let outputs = run_node(
+        "ReduceMax",
+        18,
+        vec![attr_i("keepdims", 0)],
+        vec![x_not_first, axes],
+        1,
+    )
+    .expect("ReduceMax over two axes on F32 is supported");
+    assert_close(
+        "reduce_max_multi_axis_nan_not_first",
+        &outputs[0],
+        &t_f32(&[2], vec![4., 8.]),
         0.0,
         0.0,
     );
