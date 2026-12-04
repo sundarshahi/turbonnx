@@ -2,6 +2,7 @@
 //! `run_op` matches on `op_type` to call the implementation.
 
 mod elementwise;
+mod matmul;
 mod reduce;
 mod shape;
 
@@ -120,6 +121,8 @@ pub const SUPPORTED: &[&str] = &[
     "BatchNormalization",
     "GlobalAveragePool",
     "TopK",
+    "MatMul",
+    "Gemm",
 ];
 
 /// Normalizes a (possibly negative) ONNX axis against `rank`, the number of
@@ -202,6 +205,8 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "BatchNormalization" => reduce::batch_normalization(node, inputs),
         "GlobalAveragePool" => reduce::global_average_pool(node, inputs),
         "TopK" => reduce::top_k(node, inputs),
+        "MatMul" => matmul::matmul(node, inputs),
+        "Gemm" => matmul::gemm(node, inputs),
         other => Err(TurbonnxError::Unsupported {
             op: other.to_string(),
             domain: node.proto.domain.clone(),
