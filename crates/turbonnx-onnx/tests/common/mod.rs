@@ -229,9 +229,9 @@ fn load_known_gaps() -> HashSet<String> {
         .collect()
 }
 
-fn vendored_node_tests() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = fs::read_dir(NODE_DATA_DIR)
-        .unwrap_or_else(|e| panic!("read_dir {NODE_DATA_DIR}: {e}"))
+fn vendored_node_tests(root: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(root)
+        .unwrap_or_else(|e| panic!("read_dir {root:?}: {e}"))
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.is_dir())
@@ -302,9 +302,22 @@ fn run_one_node_test(
 /// ruling R2 for the exact `inactive`/`blocked` split.
 pub fn run_node_tests(only_ops: Option<&[&str]>) -> NodeSummary {
     let known_gaps = load_known_gaps();
+    run_node_tests_in(Path::new(NODE_DATA_DIR), &known_gaps, only_ops)
+}
+
+/// The guts of `run_node_tests`, parameterized over the test-directory root
+/// and the known-gaps set so the `node_known_gaps.txt`/`inactive`-vs-
+/// `blocked` branches can be exercised against a synthetic directory
+/// instead of the real vendored suite. `run_node_tests` is the only public
+/// entry point other test files use; its signature/behavior are unchanged.
+pub fn run_node_tests_in(
+    root: &Path,
+    known_gaps: &HashSet<String>,
+    only_ops: Option<&[&str]>,
+) -> NodeSummary {
     let mut summary = NodeSummary::default();
 
-    for dir in vendored_node_tests() {
+    for dir in vendored_node_tests(root) {
         let test_name = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

@@ -3,7 +3,7 @@ use std::io::Write;
 use prost::Message;
 use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::{
-    GraphProto, ModelProto, StringStringEntryProto, TensorProto, load_model,
+    GraphProto, ModelProto, SparseTensorProto, StringStringEntryProto, TensorProto, load_model,
 };
 
 fn external_data_entry(key: &str, value: &str) -> StringStringEntryProto {
@@ -107,6 +107,73 @@ fn reads_external_data_with_offset_and_length() {
         vec![4, 5, 6, 7, 8, 9, 10, 11]
     );
     assert_eq!(graph.initializer[0].data_location, 0 /* DEFAULT */);
+}
+
+#[test]
+fn empty_external_data_location_is_model_error() {
+    // The problem here is a malformed model (an external_data entry that
+    // names no file), not an I/O failure, so this must not surface as
+    // TurbonnxError::Io.
+    let dir = tempfile::tempdir().unwrap();
+    let model = model_with_one_external_initializer("");
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+
+    let err =
+        load_model(&model_path).expect_err("an empty external_data location must be rejected");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn sparse_initializer_external_data_is_inlined() {
+    let dir = tempfile::tempdir().unwrap();
+    let values_bytes: Vec<u8> = 5.0f32.to_le_bytes().to_vec();
+    std::fs::write(dir.path().join("values.bin"), &values_bytes).unwrap();
+
+    let values_tensor = TensorProto {
+        name: "w_values".to_string(),
+        data_type: 1, // FLOAT
+        dims: vec![1],
+        data_location: 1, // EXTERNAL
+        external_data: vec![external_data_entry("location", "values.bin")],
+        ..Default::default()
+    };
+    let indices_tensor = TensorProto {
+        name: "w_indices".to_string(),
+        data_type: 7, // INT64
+        dims: vec![1],
+        int64_data: vec![0],
+        ..Default::default()
+    };
+    let sparse = SparseTensorProto {
+        values: Some(values_tensor),
+        indices: Some(indices_tensor),
+        dims: vec![1],
+    };
+    let graph = GraphProto {
+        name: "g".to_string(),
+        sparse_initializer: vec![sparse],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+
+    let loaded = load_model(&model_path).expect("sparse initializer external data should load");
+    let graph = loaded.graph.expect("model has a graph");
+    let values = graph.sparse_initializer[0]
+        .values
+        .as_ref()
+        .expect("values present");
+    assert_eq!(values.raw_data, values_bytes);
+    assert_eq!(values.data_location, 0 /* DEFAULT */);
 }
 
 #[test]

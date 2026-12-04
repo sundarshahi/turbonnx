@@ -1,6 +1,12 @@
 mod common;
 
-use common::run_node_tests;
+use std::collections::HashSet;
+use std::path::Path;
+
+use common::{run_node_tests, run_node_tests_in, t_f32};
+use prost::Message;
+use turbonnx_onnx::Tensor;
+use turbonnx_onnx::onnx::{GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto};
 
 #[test]
 fn all_active_node_tests_pass() {
@@ -29,4 +35,174 @@ fn all_active_node_tests_pass() {
         summary.failed
     );
     assert!(summary.active > 0, "expected at least one active node test");
+}
+
+fn value_info(name: &str) -> ValueInfoProto {
+    ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    }
+}
+
+fn write_model(root: &Path, test_name: &str, graph: GraphProto) {
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let test_dir = root.join(test_name);
+    std::fs::create_dir_all(&test_dir).unwrap();
+    std::fs::write(test_dir.join("model.onnx"), model.encode_to_vec()).unwrap();
+}
+
+fn write_data_set(root: &Path, test_name: &str, inputs: &[Tensor], outputs: &[Tensor]) {
+    let data_set = root.join(test_name).join("test_data_set_0");
+    std::fs::create_dir_all(&data_set).unwrap();
+    for (i, t) in inputs.iter().enumerate() {
+        std::fs::write(
+            data_set.join(format!("input_{i}.pb")),
+            t.to_proto("").encode_to_vec(),
+        )
+        .unwrap();
+    }
+    for (i, t) in outputs.iter().enumerate() {
+        std::fs::write(
+            data_set.join(format!("output_{i}.pb")),
+            t.to_proto("").encode_to_vec(),
+        )
+        .unwrap();
+    }
+}
+
+/// Identity(x) -> y: a minimal, fully-supported one-node graph.
+fn identity_graph() -> GraphProto {
+    GraphProto {
+        node: vec![NodeProto {
+            input: vec!["x".to_string()],
+            output: vec!["y".to_string()],
+            op_type: "Identity".to_string(),
+            ..Default::default()
+        }],
+        input: vec![value_info("x")],
+        output: vec![value_info("y")],
+        ..Default::default()
+    }
+}
+
+/// A single node using an op that is never in `SUPPORTED`.
+fn unsupported_graph(op: &str) -> GraphProto {
+    GraphProto {
+        node: vec![NodeProto {
+            output: vec!["y".to_string()],
+            op_type: op.to_string(),
+            ..Default::default()
+        }],
+        output: vec![value_info("y")],
+        ..Default::default()
+    }
+}
+
+/// Identity(x) -> t ; FakeOp2(t) -> y: one supported node and one
+/// unsupported node, so `used_ops` straddles `only_ops` depending on
+/// whether `FakeOp2` is in it.
+fn mixed_graph() -> GraphProto {
+    GraphProto {
+        node: vec![
+            NodeProto {
+                input: vec!["x".to_string()],
+                output: vec!["t".to_string()],
+                op_type: "Identity".to_string(),
+                ..Default::default()
+            },
+            NodeProto {
+                input: vec!["t".to_string()],
+                output: vec!["y".to_string()],
+                op_type: "FakeOp2".to_string(),
+                ..Default::default()
+            },
+        ],
+        input: vec![value_info("x")],
+        output: vec![value_info("y")],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn known_gap_that_now_passes_is_reported_as_a_failure() {
+    // R2/A7: a test listed in node_known_gaps.txt that actually passes must
+    // land in `failed` -- it's stale bookkeeping, not a free pass.
+    let dir = tempfile::tempdir().unwrap();
+    let test_name = "test_known_gap_now_passing";
+    write_model(dir.path(), test_name, identity_graph());
+    write_data_set(
+        dir.path(),
+        test_name,
+        &[t_f32(&[1], vec![1.0])],
+        &[t_f32(&[1], vec![1.0])],
+    );
+    let mut known_gaps = HashSet::new();
+    known_gaps.insert(test_name.to_string());
+
+    let summary = run_node_tests_in(dir.path(), &known_gaps, None);
+
+    assert_eq!(summary.active, 1);
+    assert_eq!(summary.passed, 0);
+    assert_eq!(summary.known_gap, 0);
+    assert_eq!(summary.failed.len(), 1, "failed: {:#?}", summary.failed);
+    assert!(
+        summary.failed[0].contains("remove from node_known_gaps.txt"),
+        "unexpected message: {}",
+        summary.failed[0]
+    );
+}
+
+#[test]
+fn known_gap_that_still_fails_is_counted_as_known_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let test_name = "test_known_gap_still_failing";
+    write_model(dir.path(), test_name, identity_graph());
+    // Identity(1.0) is 1.0, not 2.0: this test data set is wrong on
+    // purpose, so the run fails.
+    write_data_set(
+        dir.path(),
+        test_name,
+        &[t_f32(&[1], vec![1.0])],
+        &[t_f32(&[1], vec![2.0])],
+    );
+    let mut known_gaps = HashSet::new();
+    known_gaps.insert(test_name.to_string());
+
+    let summary = run_node_tests_in(dir.path(), &known_gaps, None);
+
+    assert_eq!(summary.active, 1);
+    assert_eq!(summary.known_gap, 1);
+    assert!(summary.failed.is_empty(), "failed: {:#?}", summary.failed);
+}
+
+#[test]
+fn only_ops_with_unsupported_op_inside_it_is_inactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let test_name = "test_fake_op_within_family";
+    write_model(dir.path(), test_name, unsupported_graph("FakeOp"));
+
+    let summary = run_node_tests_in(dir.path(), &HashSet::new(), Some(&["FakeOp"]));
+
+    assert_eq!(summary.inactive, vec![test_name.to_string()]);
+    assert!(summary.blocked.is_empty());
+}
+
+#[test]
+fn only_ops_with_unsupported_op_outside_it_is_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let test_name = "test_fake_op_outside_family";
+    write_model(dir.path(), test_name, mixed_graph());
+
+    let summary = run_node_tests_in(dir.path(), &HashSet::new(), Some(&["Identity"]));
+
+    assert_eq!(summary.blocked, vec![test_name.to_string()]);
+    assert!(summary.inactive.is_empty());
 }

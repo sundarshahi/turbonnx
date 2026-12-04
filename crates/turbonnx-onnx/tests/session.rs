@@ -2,7 +2,8 @@ mod common;
 
 use common::{assert_close, run_node, t_f32};
 use turbonnx_onnx::onnx::{
-    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
+    TensorProto, ValueInfoProto,
 };
 use turbonnx_onnx::{Session, TurbonnxError};
 
@@ -46,7 +47,7 @@ fn custom_domain_is_unsupported() {
             },
             OperatorSetIdProto {
                 domain: "com.microsoft".to_string(),
-                version: 1,
+                version: 7,
             },
         ],
         graph: Some(graph),
@@ -54,10 +55,49 @@ fn custom_domain_is_unsupported() {
     };
 
     let err = Session::new(model).expect_err("a non-ai.onnx domain must be unsupported");
-    assert!(
-        matches!(err, TurbonnxError::Unsupported { .. }),
-        "expected Unsupported, got {err:?}"
-    );
+    match err {
+        // The imported version is 7, not 1: the error must carry it
+        // through rather than default to a made-up opset.
+        TurbonnxError::Unsupported { opset, .. } => assert_eq!(opset, 7),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn onnx_domain_without_opset_import_is_model_error() {
+    // The node is otherwise perfectly valid (Identity is supported), but
+    // the model never declares an opset_import entry for the ONNX domain
+    // at all -- an invalid model, not something to silently default to
+    // opset 1 for.
+    let node = NodeProto {
+        input: vec!["a".to_string()],
+        output: vec!["b".to_string()],
+        op_type: "Identity".to_string(),
+        domain: "ai.onnx".to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        input: vec![value_info("a")],
+        output: vec![value_info("b")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let err = Session::new(model)
+        .expect_err("a missing opset_import entry for the ONNX domain must be a model error");
+    match err {
+        TurbonnxError::Model(msg) => assert!(
+            msg.contains("ai.onnx"),
+            "expected the error to name the domain, got: {msg}"
+        ),
+        other => panic!("expected Model, got {other:?}"),
+    }
 }
 
 #[test]
@@ -236,6 +276,166 @@ fn empty_input_name_is_none() {
         &t_f32(&[3], vec![-1.0, 0.0, 2.0]),
         1e-3,
         1e-5,
+    );
+}
+
+/// A sparse initializer named "w" densifying to dense dims [2,2] with
+/// non-zero values 5.0 at (0,1) and 7.0 at (1,0) -- flattened (row-major)
+/// that's dense [0, 5, 7, 0] -- using whichever index encoding the caller
+/// supplies.
+fn sparse_w(indices_dims: Vec<i64>, indices_data: Vec<i64>) -> SparseTensorProto {
+    SparseTensorProto {
+        values: Some(TensorProto {
+            name: "w".to_string(),
+            data_type: 1, // FLOAT
+            dims: vec![2],
+            float_data: vec![5.0, 7.0],
+            ..Default::default()
+        }),
+        indices: Some(TensorProto {
+            data_type: 7, // INT64
+            dims: indices_dims,
+            int64_data: indices_data,
+            ..Default::default()
+        }),
+        dims: vec![2, 2],
+    }
+}
+
+fn run_sparse_add(sparse: SparseTensorProto) -> turbonnx_onnx::Result<turbonnx_onnx::Tensor> {
+    let add = NodeProto {
+        input: vec!["x".to_string(), "w".to_string()],
+        output: vec!["y".to_string()],
+        op_type: "Add".to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![add],
+        sparse_initializer: vec![sparse],
+        input: vec![value_info("x")],
+        output: vec![value_info("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let session = Session::new(model)?;
+    let outputs = session.run(vec![("x".to_string(), t_f32(&[2, 2], vec![0.0; 4]))])?;
+    Ok(outputs.into_iter().next().expect("one output").1)
+}
+
+#[test]
+fn sparse_initializer_with_linear_indices_feeds_add() {
+    // Indices shape [NNZ] = [2]: linear (flattened) indices 1 and 2 into
+    // the [2,2] dense tensor.
+    let sparse = sparse_w(vec![2], vec![1, 2]);
+    let got = run_sparse_add(sparse).expect("sparse initializer with linear indices must run");
+    assert_close(
+        "sparse_linear",
+        &got,
+        &t_f32(&[2, 2], vec![0.0, 5.0, 7.0, 0.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+#[test]
+fn sparse_initializer_with_coordinate_indices_feeds_add() {
+    // Indices shape [NNZ, rank] = [2, 2]: coordinates (0,1) and (1,0).
+    let sparse = sparse_w(vec![2, 2], vec![0, 1, 1, 0]);
+    let got = run_sparse_add(sparse).expect("sparse initializer with coordinate indices must run");
+    assert_close(
+        "sparse_coord",
+        &got,
+        &t_f32(&[2, 2], vec![0.0, 5.0, 7.0, 0.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+#[test]
+fn sparse_initializer_out_of_range_index_is_model_error() {
+    // The [2,2] dense tensor has 4 elements (valid linear indices 0..=3);
+    // 4 is out of range.
+    let sparse = sparse_w(vec![2], vec![1, 4]);
+    let err = run_sparse_add(sparse).expect_err("an out-of-range sparse index must error");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn initializer_returned_directly_as_graph_output() {
+    // No node at all: the graph output "w" resolves straight to an
+    // initializer. Run the same Session twice to prove the initializer
+    // isn't consumed/moved out on the first run.
+    let w = t_f32(&[2], vec![3.0, 4.0]).to_proto("w");
+    let graph = GraphProto {
+        initializer: vec![w],
+        output: vec![value_info("w")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let session = Session::new(model).expect("a graph with only an initializer output is valid");
+
+    for _ in 0..2 {
+        let outputs = session.run(vec![]).expect("run should succeed");
+        assert_eq!(outputs.len(), 1);
+        let (name, got) = &outputs[0];
+        assert_eq!(name, "w");
+        assert_close(
+            "initializer_as_output",
+            got,
+            &t_f32(&[2], vec![3.0, 4.0]),
+            1e-6,
+            1e-6,
+        );
+    }
+}
+
+#[test]
+fn clip_min_shape_1_1_is_rejected() {
+    // [1,1] has exactly one element but is not a scalar by ORT's
+    // TensorShape::IsScalar (shape [] or [1] only).
+    let x = t_f32(&[2], vec![-1.0, 5.0]);
+    let min = turbonnx_onnx::Tensor::F32(
+        ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&[1, 1]), vec![0.0]).unwrap(),
+    );
+    let err =
+        run_node("Clip", 14, vec![], vec![x, min], 1).expect_err("[1,1] min must be rejected");
+    assert!(
+        matches!(err, TurbonnxError::Shape(_)),
+        "expected Shape, got {err:?}"
+    );
+}
+
+#[test]
+fn clip_min_shape_1_is_accepted() {
+    let x = t_f32(&[2], vec![-1.0, 5.0]);
+    let min = t_f32(&[1], vec![0.0]);
+    let outputs = run_node("Clip", 14, vec![], vec![x, min], 1).expect("[1] min must be accepted");
+    assert_close(
+        "clip_shape1",
+        &outputs[0],
+        &t_f32(&[2], vec![0.0, 5.0]),
+        1e-6,
+        1e-6,
     );
 }
 
