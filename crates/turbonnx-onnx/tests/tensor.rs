@@ -120,6 +120,65 @@ fn roundtrip_every_vendored_pb() {
     assert!(count > 0, "expected at least one vendored .pb file");
 }
 
+#[test]
+#[should_panic]
+fn close_opposite_sign_infinities_mismatch() {
+    assert_close(
+        "opposite_sign_infinities",
+        &t_f32(&[1], vec![f32::INFINITY]),
+        &t_f32(&[1], vec![f32::NEG_INFINITY]),
+        1e-3,
+        1e-5,
+    );
+}
+
+#[test]
+#[should_panic]
+fn close_finite_vs_infinite_mismatch() {
+    assert_close(
+        "finite_vs_infinite",
+        &t_f32(&[1], vec![1e30]),
+        &t_f32(&[1], vec![f32::INFINITY]),
+        1e-3,
+        1e-5,
+    );
+}
+
+#[test]
+#[should_panic]
+fn close_infinite_vs_finite_mismatch() {
+    assert_close(
+        "infinite_vs_finite",
+        &t_f32(&[1], vec![f32::INFINITY]),
+        &t_f32(&[1], vec![1e30]),
+        1e-3,
+        1e-5,
+    );
+}
+
+#[test]
+fn close_same_sign_infinities_match() {
+    assert_close(
+        "same_sign_infinities",
+        &t_f32(&[1], vec![f32::INFINITY]),
+        &t_f32(&[1], vec![f32::INFINITY]),
+        1e-3,
+        1e-5,
+    );
+}
+
+#[test]
+fn as_i64_vec_on_wrong_dtype_is_type_error() {
+    let tensor = t_f32(&[1], vec![1.0]);
+
+    let err = tensor.as_i64_vec().expect_err("F32 is not a shape dtype");
+
+    assert!(
+        matches!(err, TurbonnxError::Type(_)),
+        "expected Type error, got {err:?}"
+    );
+}
+
 fn vendored_pb_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     collect_pb_files(dir, &mut out);

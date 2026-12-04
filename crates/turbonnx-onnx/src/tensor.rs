@@ -220,7 +220,7 @@ impl Tensor {
         match self {
             Tensor::I64(a) => Ok(a.iter().copied().collect()),
             Tensor::I32(a) => Ok(a.iter().map(|&v| i64::from(v)).collect()),
-            other => Err(TurbonnxError::Shape(format!(
+            other => Err(TurbonnxError::Type(format!(
                 "expected an I64 or I32 tensor for shape data, got {:?}",
                 other.dtype()
             ))),

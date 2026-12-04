@@ -72,8 +72,16 @@ fn assert_exact<T: PartialEq + std::fmt::Debug + Copy>(label: &str, g: &ArrayD<T
 fn assert_close_f32(label: &str, g: &ArrayD<f32>, w: &ArrayD<f32>, rtol: f64, atol: f64) {
     for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
         let close = (gv.is_nan() && wv.is_nan())
-            || gv == wv // handles equal (including same-sign) infinities
-            || (f64::from(gv) - f64::from(wv)).abs() <= atol + rtol * f64::from(wv).abs();
+            || if gv.is_infinite() || wv.is_infinite() {
+                // Any infinity is only "close" to an exactly equal (same-sign)
+                // infinity -- never to a finite value, and never to an
+                // infinity of the opposite sign. The tolerance formula below
+                // can't tell those apart (inf - inf and inf - finite are both
+                // inf, and rtol * inf is inf), so it must not run here.
+                gv == wv
+            } else {
+                (f64::from(gv) - f64::from(wv)).abs() <= atol + rtol * f64::from(wv).abs()
+            };
         assert!(close, "{label}: mismatch at index {i}: got {gv}, want {wv}");
     }
 }
@@ -81,8 +89,11 @@ fn assert_close_f32(label: &str, g: &ArrayD<f32>, w: &ArrayD<f32>, rtol: f64, at
 fn assert_close_f64(label: &str, g: &ArrayD<f64>, w: &ArrayD<f64>, rtol: f64, atol: f64) {
     for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
         let close = (gv.is_nan() && wv.is_nan())
-            || gv == wv // handles equal (including same-sign) infinities
-            || (gv - wv).abs() <= atol + rtol * wv.abs();
+            || if gv.is_infinite() || wv.is_infinite() {
+                gv == wv
+            } else {
+                (gv - wv).abs() <= atol + rtol * wv.abs()
+            };
         assert!(close, "{label}: mismatch at index {i}: got {gv}, want {wv}");
     }
 }
