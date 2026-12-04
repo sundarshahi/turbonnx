@@ -16,44 +16,6 @@ use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
 // ---------------------------------------------------------------------------
-// Shared helpers: row-major strides and per-axis "row" base offsets, used by
-// Softmax (opset >= 13, arbitrary axis position) and TopK. `ArrayD::iter()`
-// always yields elements in shape-order regardless of the array's actual
-// memory layout, so every helper below works from a plain `Vec<T>` flattened
-// via `.iter().cloned().collect()` and never needs `as_standard_layout`.
-
-/// Standard (C-order) strides for `shape`.
-fn row_major_strides(shape: &[usize]) -> Vec<usize> {
-    let mut strides = vec![1usize; shape.len()];
-    for i in (0..shape.len().saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1] * shape[i + 1];
-    }
-    strides
-}
-
-/// The flat offset of index 0 along `axis`, for every combination of indices
-/// in the other dimensions of `shape` (using `strides`, which may belong to a
-/// differently-shaped-at-`axis` array -- see `top_k_generic`, which zips this
-/// against a second call sharing the same non-`axis` dims).
-fn base_offsets(shape: &[usize], strides: &[usize], axis: usize) -> Vec<usize> {
-    let mut offsets = vec![0usize];
-    for (d, &dim) in shape.iter().enumerate() {
-        if d == axis {
-            continue;
-        }
-        let stride = strides[d];
-        let mut next = Vec::with_capacity(offsets.len() * dim);
-        for &base in &offsets {
-            for i in 0..dim {
-                next.push(base + i * stride);
-            }
-        }
-        offsets = next;
-    }
-    offsets
-}
-
-// ---------------------------------------------------------------------------
 // ReduceSum / ReduceMean / ReduceMax shared machinery.
 //
 // `None` from `resolve_reduce_axes` means `noop_with_empty_axes` fired: the
@@ -390,12 +352,15 @@ pub(crate) fn global_average_pool(_node: &Node, inputs: &[Option<&Tensor>]) -> R
 // Softmax: opset < 13 coerces the input to 2D (`[prod(dims[..axis]),
 // prod(dims[axis..])]`) and softmaxes each row; opset >= 13 softmaxes only
 // over `axis` itself, independently for every combination of the other
-// axes (`softmax.cc`'s "transpose axis to the end" plan, done here via
-// strided gather/scatter instead of an actual transpose).
+// axes. Both forms work lane-by-lane over a single owned output copy
+// (ndarray's `lanes_mut`) rather than gathering the whole tensor into a
+// separate flat `Vec<T>` first: that owned copy -- unavoidable, since it
+// *is* the output -- is the only allocation; there is no second scratch
+// buffer.
 
-macro_rules! softmax_row_fn {
+macro_rules! softmax_lane_fn {
     ($name:ident, $T:ty) => {
-        fn $name(row: &mut [$T]) {
+        fn $name(mut row: ndarray::ArrayViewMut1<$T>) {
             let max = row
                 .iter()
                 .copied()
@@ -411,8 +376,8 @@ macro_rules! softmax_row_fn {
         }
     };
 }
-softmax_row_fn!(softmax_row_f32, f32);
-softmax_row_fn!(softmax_row_f64, f64);
+softmax_lane_fn!(softmax_lane_f32, f32);
+softmax_lane_fn!(softmax_lane_f64, f64);
 
 pub(crate) fn softmax(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
@@ -421,50 +386,40 @@ pub(crate) fn softmax(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
     let axis = norm_axis(node.attr_i("axis").unwrap_or(default_axis), rank)?;
 
     macro_rules! arm {
-        ($Variant:ident, $T:ty, $row_fn:ident) => {{
+        ($Variant:ident, $T:ty, $lane_fn:ident) => {{
             let Tensor::$Variant(xa) = x else {
                 unreachable!("dtype already matched below")
             };
             if xa.is_empty() {
                 Tensor::$Variant(xa.clone())
             } else if node.opset < 13 {
-                let d: usize = xa.shape()[axis..].iter().product();
-                let mut flat: Vec<$T> = xa.iter().cloned().collect();
-                if d > 0 {
-                    for row in flat.chunks_mut(d) {
-                        $row_fn(row);
-                    }
+                let dim0: usize = xa.shape()[..axis].iter().product();
+                let dim1: usize = xa.shape()[axis..].iter().product();
+                let mut y = xa
+                    .to_shape(IxDyn(&[dim0, dim1]))
+                    .map(|c| c.into_owned())
+                    .map_err(|e| TurbonnxError::Shape(format!("Softmax: {e}")))?;
+                for row in y.lanes_mut(Axis(1)) {
+                    $lane_fn(row);
                 }
                 Tensor::$Variant(
-                    ArrayD::from_shape_vec(IxDyn(xa.shape()), flat).expect("length matches shape"),
+                    y.into_shape_with_order(IxDyn(xa.shape())).expect(
+                        "y is a fresh standard-layout owned array of xa's own element count",
+                    ),
                 )
             } else {
-                let shape = xa.shape().to_vec();
-                let strides = row_major_strides(&shape);
-                let axis_dim = shape[axis];
-                let axis_stride = strides[axis];
-                let bases = base_offsets(&shape, &strides, axis);
-                let mut flat: Vec<$T> = xa.iter().cloned().collect();
-                let mut row = vec![0.0 as $T; axis_dim];
-                for &base in &bases {
-                    for (i, slot) in row.iter_mut().enumerate() {
-                        *slot = flat[base + i * axis_stride];
-                    }
-                    $row_fn(&mut row);
-                    for (i, &v) in row.iter().enumerate() {
-                        flat[base + i * axis_stride] = v;
-                    }
+                let mut y = xa.to_owned();
+                for row in y.lanes_mut(Axis(axis)) {
+                    $lane_fn(row);
                 }
-                Tensor::$Variant(
-                    ArrayD::from_shape_vec(IxDyn(&shape), flat).expect("length matches shape"),
-                )
+                Tensor::$Variant(y)
             }
         }};
     }
 
     let out = match x {
-        Tensor::F32(_) => arm!(F32, f32, softmax_row_f32),
-        Tensor::F64(_) => arm!(F64, f64, softmax_row_f64),
+        Tensor::F32(_) => arm!(F32, f32, softmax_lane_f32),
+        Tensor::F64(_) => arm!(F64, f64, softmax_lane_f64),
         other => {
             return Err(TurbonnxError::Type(format!(
                 "Softmax does not support {:?}",
@@ -837,6 +792,11 @@ macro_rules! topk_elem_float {
 topk_elem_float!(f32);
 topk_elem_float!(f64);
 
+/// Lane by lane along `axis`, writing straight into the two output arrays.
+/// `order` -- the current lane's candidate indices, sized to the axis
+/// length -- is the one scratch buffer this needs, reused across lanes
+/// instead of reallocated per lane; indexing through it into `in_lane`
+/// means no second buffer of cloned values is needed to sort by.
 fn top_k_generic<T: TopKElem>(
     xa: &ArrayD<T>,
     axis: usize,
@@ -844,42 +804,33 @@ fn top_k_generic<T: TopKElem>(
     largest: bool,
     out_shape: &[usize],
 ) -> (ArrayD<T>, ArrayD<i64>) {
-    let in_shape = xa.shape().to_vec();
-    let axis_dim = in_shape[axis];
-    let in_strides = row_major_strides(&in_shape);
-    let out_strides = row_major_strides(out_shape);
-    let in_bases = base_offsets(&in_shape, &in_strides, axis);
-    let out_bases = base_offsets(out_shape, &out_strides, axis);
-    let in_axis_stride = in_strides[axis];
-    let out_axis_stride = out_strides[axis];
+    let axis_dim = xa.shape()[axis];
+    let mut values = ArrayD::from_elem(IxDyn(out_shape), T::default());
+    let mut indices = ArrayD::from_elem(IxDyn(out_shape), 0i64);
 
-    let flat: Vec<T> = xa.iter().cloned().collect();
-    let total_out: usize = out_shape.iter().product();
-    let mut values = vec![T::default(); total_out];
-    let mut indices = vec![0i64; total_out];
+    let in_lanes = xa.lanes(Axis(axis)).into_iter();
+    let val_lanes = values.lanes_mut(Axis(axis)).into_iter();
+    let idx_lanes = indices.lanes_mut(Axis(axis)).into_iter();
 
-    for (&in_base, &out_base) in in_bases.iter().zip(out_bases.iter()) {
-        let mut pairs: Vec<(T, i64)> = (0..axis_dim)
-            .map(|i| (flat[in_base + i * in_axis_stride].clone(), i as i64))
-            .collect();
-        pairs.sort_by(|a, b| {
+    let mut order: Vec<usize> = Vec::with_capacity(axis_dim);
+    for ((in_lane, mut val_lane), mut idx_lane) in in_lanes.zip(val_lanes).zip(idx_lanes) {
+        order.clear();
+        order.extend(0..axis_dim);
+        order.sort_by(|&a, &b| {
             let primary = if largest {
-                b.0.topk_cmp(&a.0)
+                in_lane[b].topk_cmp(&in_lane[a])
             } else {
-                a.0.topk_cmp(&b.0)
+                in_lane[a].topk_cmp(&in_lane[b])
             };
-            primary.then_with(|| a.1.cmp(&b.1))
+            primary.then_with(|| a.cmp(&b))
         });
-        for (j, (val, idx)) in pairs.into_iter().take(k).enumerate() {
-            values[out_base + j * out_axis_stride] = val;
-            indices[out_base + j * out_axis_stride] = idx;
+        for (j, &i) in order.iter().take(k).enumerate() {
+            val_lane[j] = in_lane[i].clone();
+            idx_lane[j] = i as i64;
         }
     }
 
-    (
-        ArrayD::from_shape_vec(IxDyn(out_shape), values).expect("length matches shape"),
-        ArrayD::from_shape_vec(IxDyn(out_shape), indices).expect("length matches shape"),
-    )
+    (values, indices)
 }
 
 pub(crate) fn top_k(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
