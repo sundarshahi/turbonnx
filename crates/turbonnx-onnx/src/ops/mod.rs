@@ -67,7 +67,34 @@ impl<'a> Node<'a> {
 
 /// Ops with a working implementation. Later tasks append to this list; Task
 /// 11 makes it equal `tools/m1_ops.txt`.
-pub const SUPPORTED: &[&str] = &["Identity", "Constant", "Clip", "Add"];
+pub const SUPPORTED: &[&str] = &[
+    "Identity",
+    "Constant",
+    "Clip",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Pow",
+    "Mod",
+    "Sqrt",
+    "Exp",
+    "Erf",
+    "Sin",
+    "Cos",
+    "Relu",
+    "Sigmoid",
+    "HardSigmoid",
+    "HardSwish",
+    "PRelu",
+    "Not",
+    "And",
+    "Equal",
+    "Greater",
+    "Less",
+    "Where",
+    "Cast",
+];
 
 fn is_onnx_domain(domain: &str) -> bool {
     domain.is_empty() || domain == "ai.onnx"
@@ -86,6 +113,28 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "Constant" => constant(node, inputs),
         "Clip" => clip(node, inputs),
         "Add" => elementwise::add(node, inputs),
+        "Sub" => elementwise::sub(node, inputs),
+        "Mul" => elementwise::mul(node, inputs),
+        "Div" => elementwise::div(node, inputs),
+        "Pow" => elementwise::pow(node, inputs),
+        "Mod" => elementwise::modulo(node, inputs),
+        "Sqrt" => elementwise::sqrt(node, inputs),
+        "Exp" => elementwise::exp(node, inputs),
+        "Erf" => elementwise::erf(node, inputs),
+        "Sin" => elementwise::sin(node, inputs),
+        "Cos" => elementwise::cos(node, inputs),
+        "Relu" => elementwise::relu(node, inputs),
+        "Sigmoid" => elementwise::sigmoid(node, inputs),
+        "HardSigmoid" => elementwise::hard_sigmoid(node, inputs),
+        "HardSwish" => elementwise::hard_swish(node, inputs),
+        "PRelu" => elementwise::prelu(node, inputs),
+        "Not" => elementwise::not(node, inputs),
+        "And" => elementwise::and(node, inputs),
+        "Equal" => elementwise::equal(node, inputs),
+        "Greater" => elementwise::greater(node, inputs),
+        "Less" => elementwise::less(node, inputs),
+        "Where" => elementwise::where_op(node, inputs),
+        "Cast" => elementwise::cast(node, inputs),
         other => Err(TurbonnxError::Unsupported {
             op: other.to_string(),
             domain: node.proto.domain.clone(),
@@ -141,15 +190,26 @@ fn clamp<T: PartialOrd + Copy>(v: T, lo: Option<T>, hi: Option<T>) -> T {
     }
 }
 
+/// The opset 6 attribute form: `min`/`max` attributes, defaulting to the
+/// f32 lowest/highest values. F32 only -- opset 6 Clip predates Int
+/// support, which only arrived with the opset >= 11 input form below.
+fn clip_attrs(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let lo = node.attr_f("min").unwrap_or(f32::MIN);
+    let hi = node.attr_f("max").unwrap_or(f32::MAX);
+    match Node::input(inputs, 0)? {
+        Tensor::F32(xa) => Ok(vec![Tensor::F32(xa.mapv(|v| clamp(v, Some(lo), Some(hi))))]),
+        other => Err(TurbonnxError::Type(format!(
+            "Clip (opset < 11) only supports F32, got {:?}",
+            other.dtype()
+        ))),
+    }
+}
+
 /// The opset >= 11 input form: `data` plus optional scalar `min`/`max`
-/// inputs. The opset 6 attribute form is Task 4's job.
+/// inputs.
 fn clip(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     if node.opset < 11 {
-        return Err(TurbonnxError::Unsupported {
-            op: "Clip".to_string(),
-            domain: node.proto.domain.clone(),
-            opset: node.opset,
-        });
+        return clip_attrs(node, inputs);
     }
     let x = Node::input(inputs, 0)?;
     let min = inputs.get(1).copied().flatten();

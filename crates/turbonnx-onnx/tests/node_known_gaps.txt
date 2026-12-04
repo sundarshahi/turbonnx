@@ -1,0 +1,13 @@
+# Vendored node tests that are active (every op they use is supported) but
+# whose result our engine does not match, by design. One name per line;
+# text after `#` is a comment.
+
+# Pow with a mixed base/exponent dtype (ORT's Pow-12+ overload resolves
+# the two independently). Task 4's controller ruling scopes binary
+# arithmetic -- including Pow -- to a single homogeneous dtype shared by
+# both operands; anything else is `Err(Type)`. These four use a different
+# dtype for the exponent than the base.
+test_pow_types_float32_int32
+test_pow_types_float32_int64
+test_pow_types_int32_float32
+test_pow_types_int64_float32
