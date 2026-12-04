@@ -2,6 +2,7 @@
 //! `run_op` matches on `op_type` to call the implementation.
 
 mod elementwise;
+mod reduce;
 mod shape;
 
 use crate::error::{Result, TurbonnxError};
@@ -111,6 +112,14 @@ pub const SUPPORTED: &[&str] = &[
     "Range",
     "ConstantOfShape",
     "ScatterND",
+    "ReduceSum",
+    "ReduceMean",
+    "ReduceMax",
+    "Softmax",
+    "LayerNormalization",
+    "BatchNormalization",
+    "GlobalAveragePool",
+    "TopK",
 ];
 
 /// Normalizes a (possibly negative) ONNX axis against `rank`, the number of
@@ -185,6 +194,14 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "Range" => shape::range(node, inputs),
         "ConstantOfShape" => shape::constant_of_shape(node, inputs),
         "ScatterND" => shape::scatter_nd(node, inputs),
+        "ReduceSum" => reduce::reduce_sum(node, inputs),
+        "ReduceMean" => reduce::reduce_mean(node, inputs),
+        "ReduceMax" => reduce::reduce_max(node, inputs),
+        "Softmax" => reduce::softmax(node, inputs),
+        "LayerNormalization" => reduce::layer_normalization(node, inputs),
+        "BatchNormalization" => reduce::batch_normalization(node, inputs),
+        "GlobalAveragePool" => reduce::global_average_pool(node, inputs),
+        "TopK" => reduce::top_k(node, inputs),
         other => Err(TurbonnxError::Unsupported {
             op: other.to_string(),
             domain: node.proto.domain.clone(),
