@@ -343,3 +343,23 @@ fn reduce_max_nan_multi_axis_seeds_on_the_true_first_element() {
         0.0,
     );
 }
+
+#[test]
+fn reduce_max_scalar_input_is_identity_not_a_panic() {
+    // A rank-0 (scalar) input with no axes given resolves to an *empty*
+    // axes list (there is no axis to name), which is a real path into
+    // `reduce_max_core`'s rewritten multi-axis fold: the reduced-group
+    // view ends up with zero axes removed, i.e. the whole scalar itself.
+    // Must return the scalar unchanged, never panic.
+    let x = t_f32(&[], vec![7.]);
+    let empty_axes = t_i64(&[0], vec![]);
+    let outputs = run_node("ReduceMax", 18, vec![], vec![x, empty_axes], 1)
+        .expect("ReduceMax on a scalar with no axes is supported");
+    assert_close(
+        "reduce_max_scalar_identity",
+        &outputs[0],
+        &t_f32(&[], vec![7.]),
+        0.0,
+        0.0,
+    );
+}
