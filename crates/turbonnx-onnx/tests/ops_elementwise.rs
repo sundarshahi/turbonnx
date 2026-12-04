@@ -117,6 +117,19 @@ fn mod_int_sign_follows_divisor() {
 }
 
 #[test]
+fn mod_float_fmod0_is_rejected() {
+    // ORT (`element_wise_ops.cc`'s `CallModImpl` for floating-point types)
+    // enforces `fmod || supports_float_floor_mod`; `supports_float_floor_mod`
+    // only turns on at opset >= 28, so a float Mod with fmod unset (0) must
+    // be `Err(Model)`, not silently compute FloorMod.
+    let a = t_f32(&[2], vec![-7., 7.]);
+    let b = t_f32(&[2], vec![3., -3.]);
+    let err = run_node("Mod", 14, vec![], vec![a, b], 1)
+        .expect_err("float Mod with fmod=0 must be rejected");
+    assert!(matches!(err, TurbonnxError::Model(_)), "expected Err(Model), got {err:?}");
+}
+
+#[test]
 fn cast_f32_to_i64_truncates() {
     let x = t_f32(&[2], vec![2.7, -2.7]);
     let attrs = vec![attr_i("to", 7)]; // ONNX code 7 == INT64

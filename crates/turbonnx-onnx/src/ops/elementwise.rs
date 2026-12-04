@@ -333,6 +333,17 @@ pub(crate) fn modulo(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         }};
     }
 
+    // ORT's `CallModImpl` for floating-point types: `ORT_ENFORCE(fmod ||
+    // supports_float_floor_mod, ...)`. `supports_float_floor_mod` only turns
+    // on at opset >= 28 (`Mod::Mod`'s `SinceVersion() >= 28`); below that, a
+    // float Mod with `fmod` unset is a model error, not a silent FloorMod.
+    let supports_float_floor_mod = node.opset >= 28;
+    if matches!(a, Tensor::F32(_) | Tensor::F64(_)) && !fmod && !supports_float_floor_mod {
+        return Err(TurbonnxError::Model(
+            "Mod: 'fmod' must be 1 for floating point types before opset 28".to_string(),
+        ));
+    }
+
     let out = match (a, b) {
         (Tensor::F32(_), Tensor::F32(_)) => float_mod!(F32, f32),
         (Tensor::F64(_), Tensor::F64(_)) => float_mod!(F64, f64),
