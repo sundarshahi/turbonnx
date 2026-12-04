@@ -3,6 +3,7 @@
 mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_f32};
+use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::AttributeProto;
 
 /// Every op this task adds, per the task brief.
@@ -118,6 +119,78 @@ fn matmul_batch_broadcast() {
     );
 }
 
+/// A non-batched "weight" operand broadcasts across the other operand's
+/// batch, on either side: [4,2,3]x[3,5] (B is the fixed weight) and
+/// [2,3]x[4,3,5] (A is the fixed weight) -- both checked against a naive
+/// loop. `matmul_batch_broadcast` above already covers the B-is-fixed case
+/// with a leading size-1 batch dim on A ([2,1,2,3]x[3,4]); this covers both
+/// sides with no size-1 dim involved at all, which is what the eager
+/// materialization fix (fix round 1, Important finding) is specifically
+/// about: neither operand's broadcast batch is ever actually copied.
+#[test]
+fn matmul_weight_broadcast_either_side() {
+    // A batched [4,2,3], B fixed [3,5].
+    let (batch, m, k, n) = (4usize, 2usize, 3usize, 5usize);
+    let a_data: Vec<f32> = (0..(batch * m * k)).map(|i| i as f32 + 1.0).collect();
+    let b_data: Vec<f32> = (0..(k * n)).map(|i| i as f32 + 1.0).collect();
+    let a = t_f32(&[batch, m, k], a_data.clone());
+    let b = t_f32(&[k, n], b_data.clone());
+
+    let out = run_node("MatMul", 13, vec![], vec![a, b], 1).expect("MatMul [4,2,3]x[3,5]");
+    assert_eq!(out[0].shape(), &[batch, m, n]);
+
+    let mut want = vec![0.0f32; batch * m * n];
+    for bi in 0..batch {
+        let a_mat = &a_data[bi * m * k..(bi + 1) * m * k];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0f32;
+                for l in 0..k {
+                    acc += a_mat[i * k + l] * b_data[l * n + j];
+                }
+                want[bi * m * n + i * n + j] = acc;
+            }
+        }
+    }
+    assert_close(
+        "matmul [4,2,3]x[3,5]",
+        &out[0],
+        &t_f32(&[batch, m, n], want),
+        1e-4,
+        1e-5,
+    );
+
+    // A fixed [2,3], B batched [4,3,5].
+    let a = t_f32(&[m, k], a_data[..m * k].to_vec());
+    let b_batched_data: Vec<f32> = (0..(batch * k * n)).map(|i| i as f32 + 1.0).collect();
+    let b = t_f32(&[batch, k, n], b_batched_data.clone());
+
+    let out = run_node("MatMul", 13, vec![], vec![a, b], 1).expect("MatMul [2,3]x[4,3,5]");
+    assert_eq!(out[0].shape(), &[batch, m, n]);
+
+    let a_mat = &a_data[..m * k];
+    let mut want = vec![0.0f32; batch * m * n];
+    for bi in 0..batch {
+        let b_mat = &b_batched_data[bi * k * n..(bi + 1) * k * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0f32;
+                for l in 0..k {
+                    acc += a_mat[i * k + l] * b_mat[l * n + j];
+                }
+                want[bi * m * n + i * n + j] = acc;
+            }
+        }
+    }
+    assert_close(
+        "matmul [2,3]x[4,3,5]",
+        &out[0],
+        &t_f32(&[batch, m, n], want),
+        1e-4,
+        1e-5,
+    );
+}
+
 /// transA = 1, transB = 1, alpha = 0.5, beta = 2, C of shape [1, n]
 /// broadcast -- compared against a naive loop.
 #[test]
@@ -167,5 +240,27 @@ fn gemm_trans_alpha_beta_broadcast_c() {
         &t_f32(&[m, n], want),
         1e-4,
         1e-5,
+    );
+}
+
+/// Fix round 1, Critical finding: a `C` that can't unidirectionally
+/// broadcast to `[m, n]` must be `Err(Shape)`, never a panic. A [3,2], B
+/// [2,4] -> m=3, n=4; C [2,3,4] is NOT broadcastable to [3,4] (ndarray's
+/// `.broadcast` only pads/matches from the right, and C's leading "2" has
+/// nowhere to align), even though `broadcast_shape`'s own *symmetric* peer
+/// union of C's shape and [m,n] happens to succeed (it would return
+/// `[2,3,4]`) -- that mismatch between "symmetric union succeeds" and
+/// "unidirectional broadcast to the fixed target fails" was exactly the
+/// bug.
+#[test]
+fn gemm_c_broadcast_shape_mismatch_is_err_not_panic() {
+    let a = t_f32(&[3, 2], vec![1., 2., 3., 4., 5., 6.]);
+    let b = t_f32(&[2, 4], (0..8).map(|i| i as f32).collect());
+    let c = t_f32(&[2, 3, 4], (0..24).map(|i| i as f32).collect());
+    let err = run_node("Gemm", 13, vec![], vec![a, b, c], 1)
+        .expect_err("Gemm with a non-broadcastable C must be Err, not a panic");
+    assert!(
+        matches!(err, TurbonnxError::Shape(_)),
+        "expected Err(Shape), got {err:?}"
     );
 }

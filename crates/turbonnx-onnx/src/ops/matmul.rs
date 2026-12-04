@@ -103,20 +103,6 @@ pub(crate) fn sgemm(
     }
 }
 
-/// The shape bookkeeping `matmul_helper.h` does once, shared by the F32
-/// (`sgemm`) and F64 (plain triple loop) element paths below: `m`/`k`/`n`
-/// and the batch shape, plus the flattened `a_full_shape`/`b_full_shape`
-/// each operand broadcasts to and the final (1-D-collapsed) `out_shape`.
-struct MatmulPlan {
-    batch: usize,
-    m: usize,
-    k: usize,
-    n: usize,
-    a_full_shape: Vec<usize>,
-    b_full_shape: Vec<usize>,
-    out_shape: Vec<usize>,
-}
-
 /// A 1-D operand gets a 1 prepended (`append = false`, for `A`) or appended
 /// (`append = true`, for `B`) before broadcasting. `ndarray`'s own
 /// `broadcast` only pads missing dims on the left (like numpy), so `B`'s
@@ -135,62 +121,115 @@ fn promote_1d<T: Clone>(arr: &ArrayD<T>, append: bool) -> ArrayD<T> {
     }
 }
 
-fn matmul_plan(a_shape: &[usize], b_shape: &[usize]) -> Result<MatmulPlan> {
-    if a_shape.is_empty() || b_shape.is_empty() {
+/// Row-major strides for `shape`, in units of whatever the caller treats as
+/// one element -- here, whole `[m,k]`/`[k,n]` matrices, never raw floats.
+fn row_major_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1usize; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1] * shape[i + 1];
+    }
+    strides
+}
+
+/// Decomposes a flat row-major index into per-axis coordinates for `shape`.
+fn unravel(mut idx: usize, shape: &[usize]) -> Vec<usize> {
+    let mut coords = vec![0usize; shape.len()];
+    for i in (0..shape.len()).rev() {
+        let dim = shape[i].max(1);
+        coords[i] = idx % dim;
+        idx /= dim;
+    }
+    coords
+}
+
+/// The per-axis stride (in matrix-count units) that maps an output batch
+/// coordinate back to one of an operand's own matrices, given the
+/// operand's own (unbroadcast) batch dims `own_batch` -- right-aligned
+/// against `batch_rank`, per numpy broadcasting. A batch dim of size 1 (or
+/// a leading dim `own_batch` doesn't reach at all) gets stride 0: every
+/// output coordinate along that axis maps back to matrix index 0, i.e. the
+/// operand's one matrix is reused for the whole axis, broadcast without
+/// ever being copied. A real dim keeps its normal row-major stride.
+fn broadcast_batch_strides(own_batch: &[usize], batch_rank: usize) -> Vec<usize> {
+    let own_strides = row_major_strides(own_batch);
+    let offset = batch_rank - own_batch.len();
+    let mut strides = vec![0usize; batch_rank];
+    for (i, &dim) in own_batch.iter().enumerate() {
+        if dim != 1 {
+            strides[offset + i] = own_strides[i];
+        }
+    }
+    strides
+}
+
+/// The shared `matmul_helper.h` machinery: 1-D promotion/removal, numpy
+/// batch broadcasting, and per-batch-entry dispatch to `kernel` -- without
+/// ever materializing a broadcast operand. Each operand is made
+/// standard-layout and contiguous exactly once, at its own (unbroadcast)
+/// size; for every output batch entry, `broadcast_batch_strides` maps the
+/// batch coordinate straight to that operand's one real backing matrix
+/// (reused, never copied, along any axis where it's size 1), and a plain
+/// `&[T]` slice of that matrix goes straight to `kernel`. Memory and
+/// copying are O(each operand's own size), never O(batch size).
+fn matmul_core<T: Copy + Default>(
+    aa: &ArrayD<T>,
+    bb: &ArrayD<T>,
+    kernel: impl Fn(usize, usize, usize, &[T], &[T], &mut [T]),
+) -> Result<(Vec<T>, Vec<usize>)> {
+    if aa.ndim() == 0 || bb.ndim() == 0 {
         return Err(TurbonnxError::Shape(
             "MatMul: 'A' and 'B' must have rank >= 1".to_string(),
         ));
     }
-    let a_was_1d = a_shape.len() == 1;
-    let b_was_1d = b_shape.len() == 1;
-    // A 1-D operand gets a 1 prepended (A) or appended (B) before the
-    // batched machinery runs; `eff` always has rank >= 2.
-    let a_eff: Vec<usize> = if a_was_1d {
-        std::iter::once(1).chain(a_shape.iter().copied()).collect()
-    } else {
-        a_shape.to_vec()
-    };
-    let b_eff: Vec<usize> = if b_was_1d {
-        b_shape.iter().copied().chain(std::iter::once(1)).collect()
-    } else {
-        b_shape.to_vec()
-    };
+    let a_was_1d = aa.ndim() == 1;
+    let b_was_1d = bb.ndim() == 1;
+    let a_eff = promote_1d(aa, false).as_standard_layout().into_owned();
+    let b_eff = promote_1d(bb, true).as_standard_layout().into_owned();
 
-    let a_rank = a_eff.len();
-    let b_rank = b_eff.len();
-    let (m, k) = (a_eff[a_rank - 2], a_eff[a_rank - 1]);
-    let (k2, n) = (b_eff[b_rank - 2], b_eff[b_rank - 1]);
+    let a_rank = a_eff.ndim();
+    let b_rank = b_eff.ndim();
+    let (m, k) = (a_eff.shape()[a_rank - 2], a_eff.shape()[a_rank - 1]);
+    let (k2, n) = (b_eff.shape()[b_rank - 2], b_eff.shape()[b_rank - 1]);
     if k != k2 {
         return Err(TurbonnxError::Shape(format!(
             "MatMul: inner dimensions do not match ({k} vs {k2})"
         )));
     }
 
-    let batch_shape = broadcast_shape(&a_eff[..a_rank - 2], &b_eff[..b_rank - 2])?;
-    let mut a_full_shape = batch_shape.clone();
-    a_full_shape.push(m);
-    a_full_shape.push(k);
-    let mut b_full_shape = batch_shape.clone();
-    b_full_shape.push(k);
-    b_full_shape.push(n);
+    let a_batch = &a_eff.shape()[..a_rank - 2];
+    let b_batch = &b_eff.shape()[..b_rank - 2];
+    let batch_shape = broadcast_shape(a_batch, b_batch)?;
+    let batch_total: usize = batch_shape.iter().product();
 
-    let mut out_shape = batch_shape.clone();
+    let a_data = a_eff
+        .as_slice()
+        .expect("as_standard_layout().into_owned() is always contiguous");
+    let b_data = b_eff
+        .as_slice()
+        .expect("as_standard_layout().into_owned() is always contiguous");
+    let a_strides = broadcast_batch_strides(a_batch, batch_shape.len());
+    let b_strides = broadcast_batch_strides(b_batch, batch_shape.len());
+
+    let (a_mat_size, b_mat_size, out_mat_size) = (m * k, k * n, m * n);
+    let mut out = vec![T::default(); batch_total * out_mat_size];
+    for i in 0..batch_total {
+        let coords = unravel(i, &batch_shape);
+        let a_idx: usize = coords.iter().zip(&a_strides).map(|(&c, &s)| c * s).sum();
+        let b_idx: usize = coords.iter().zip(&b_strides).map(|(&c, &s)| c * s).sum();
+        let a_slice = &a_data[a_idx * a_mat_size..(a_idx + 1) * a_mat_size];
+        let b_slice = &b_data[b_idx * b_mat_size..(b_idx + 1) * b_mat_size];
+        let out_slice = &mut out[i * out_mat_size..(i + 1) * out_mat_size];
+        kernel(m, n, k, a_slice, b_slice, out_slice);
+    }
+
+    let mut out_shape = batch_shape;
     if !a_was_1d {
         out_shape.push(m);
     }
     if !b_was_1d {
         out_shape.push(n);
     }
-
-    Ok(MatmulPlan {
-        batch: batch_shape.iter().product(),
-        m,
-        k,
-        n,
-        a_full_shape,
-        b_full_shape,
-        out_shape,
-    })
+    Ok((out, out_shape))
 }
 
 /// MatMul (`matmul_helper.h`): a 1-D `A` gets a 1 prepended (removed from the
@@ -199,90 +238,42 @@ fn matmul_plan(a_shape: &[usize], b_shape: &[usize]) -> Result<MatmulPlan> {
 /// last two dims of each operand are the `[m,k]`/`[k,n]` matrices multiplied
 /// per batch entry.
 ///
-/// F32 uses `sgemm` (the fast path Task 8's Conv also reuses); F64 is a
-/// plain per-batch triple loop -- correctness, not a performance path (no
-/// real model or benchmark in this plan uses F64 MatMul), needed only
-/// because the vendored node-test suite has one F64 MatMul fixture
-/// (`test_flexattention_double_expanded_ver26`).
+/// F32 uses `sgemm` per batch entry (the fast path Task 8's Conv also
+/// reuses); F64 is a plain per-batch triple loop -- correctness, not a
+/// performance path (no real model or benchmark in this plan uses F64
+/// MatMul), needed only because the vendored node-test suite has one F64
+/// MatMul fixture (`test_flexattention_double_expanded_ver26`).
 pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let a = Node::input(inputs, 0)?;
     let b = Node::input(inputs, 1)?;
 
     match (a, b) {
         (Tensor::F32(aa), Tensor::F32(bb)) => {
-            let plan = matmul_plan(aa.shape(), bb.shape())?;
-            let a_eff = promote_1d(aa, false);
-            let b_eff = promote_1d(bb, true);
-            let a_view = a_eff.broadcast(IxDyn(&plan.a_full_shape)).ok_or_else(|| {
-                TurbonnxError::Shape(format!(
-                    "MatMul: cannot broadcast 'A' {:?} to {:?}",
-                    aa.shape(),
-                    plan.a_full_shape
-                ))
+            let (out, out_shape) = matmul_core(aa, bb, |m, n, k, a_mat, b_mat, out_mat| {
+                sgemm(m, n, k, a_mat, false, b_mat, false, out_mat, 1.0, 0.0);
             })?;
-            let b_view = b_eff.broadcast(IxDyn(&plan.b_full_shape)).ok_or_else(|| {
-                TurbonnxError::Shape(format!(
-                    "MatMul: cannot broadcast 'B' {:?} to {:?}",
-                    bb.shape(),
-                    plan.b_full_shape
-                ))
-            })?;
-            let a_flat: Vec<f32> = a_view.iter().cloned().collect();
-            let b_flat: Vec<f32> = b_view.iter().cloned().collect();
-
-            let (m, k, n) = (plan.m, plan.k, plan.n);
-            let mut out_flat = vec![0.0f32; plan.batch * m * n];
-            for i in 0..plan.batch {
-                let a_slice = &a_flat[i * m * k..(i + 1) * m * k];
-                let b_slice = &b_flat[i * k * n..(i + 1) * k * n];
-                let out_slice = &mut out_flat[i * m * n..(i + 1) * m * n];
-                sgemm(m, n, k, a_slice, false, b_slice, false, out_slice, 1.0, 0.0);
-            }
             Ok(vec![Tensor::F32(
-                ArrayD::from_shape_vec(IxDyn(&plan.out_shape), out_flat)
-                    .expect("length matches shape"),
+                ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
             )])
         }
         (Tensor::F64(aa), Tensor::F64(bb)) => {
-            let plan = matmul_plan(aa.shape(), bb.shape())?;
-            let a_eff = promote_1d(aa, false);
-            let b_eff = promote_1d(bb, true);
-            let a_view = a_eff.broadcast(IxDyn(&plan.a_full_shape)).ok_or_else(|| {
-                TurbonnxError::Shape(format!(
-                    "MatMul: cannot broadcast 'A' {:?} to {:?}",
-                    aa.shape(),
-                    plan.a_full_shape
-                ))
-            })?;
-            let b_view = b_eff.broadcast(IxDyn(&plan.b_full_shape)).ok_or_else(|| {
-                TurbonnxError::Shape(format!(
-                    "MatMul: cannot broadcast 'B' {:?} to {:?}",
-                    bb.shape(),
-                    plan.b_full_shape
-                ))
-            })?;
-            let a_flat: Vec<f64> = a_view.iter().cloned().collect();
-            let b_flat: Vec<f64> = b_view.iter().cloned().collect();
-
-            let (m, k, n) = (plan.m, plan.k, plan.n);
-            let mut out_flat = vec![0.0f64; plan.batch * m * n];
-            for i in 0..plan.batch {
-                let a_mat = &a_flat[i * m * k..(i + 1) * m * k];
-                let b_mat = &b_flat[i * k * n..(i + 1) * k * n];
-                let out_mat = &mut out_flat[i * m * n..(i + 1) * m * n];
-                for row in 0..m {
-                    for col in 0..n {
-                        let mut acc = 0.0f64;
-                        for d in 0..k {
-                            acc += a_mat[row * k + d] * b_mat[d * n + col];
+            let (out, out_shape) = matmul_core(
+                aa,
+                bb,
+                |m, n, k, a_mat: &[f64], b_mat: &[f64], out_mat: &mut [f64]| {
+                    for row in 0..m {
+                        for col in 0..n {
+                            let mut acc = 0.0f64;
+                            for d in 0..k {
+                                acc += a_mat[row * k + d] * b_mat[d * n + col];
+                            }
+                            out_mat[row * n + col] = acc;
                         }
-                        out_mat[row * n + col] = acc;
                     }
-                }
-            }
+                },
+            )?;
             Ok(vec![Tensor::F64(
-                ArrayD::from_shape_vec(IxDyn(&plan.out_shape), out_flat)
-                    .expect("length matches shape"),
+                ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
             )])
         }
         _ => Err(TurbonnxError::Type(format!(
@@ -354,15 +345,20 @@ pub(crate) fn gemm(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
                     c.dtype()
                 )));
             };
-            broadcast_shape(ca.shape(), &[m, n]).map_err(|_| {
+            // `ArrayD::broadcast` IS the real unidirectional check here
+            // (numpy-style, right-aligned against the fixed `[m, n]`
+            // target): it returns `None` exactly when `C` can't broadcast
+            // to `[m, n]`. `broadcast_shape` is a *symmetric* peer union of
+            // two shapes, not this -- e.g. unioning `[2,3,4]` with `[m,n]`
+            // can succeed (giving back `[2,3,4]`) even though `C` of shape
+            // `[2,3,4]` can never actually broadcast into the fixed
+            // `[m, n]` target, so it must never gate this check.
+            let view = ca.broadcast(IxDyn(&[m, n])).ok_or_else(|| {
                 TurbonnxError::Shape(format!(
                     "Gemm: 'C' shape {:?} does not broadcast to [{m}, {n}]",
                     ca.shape()
                 ))
             })?;
-            let view = ca
-                .broadcast(IxDyn(&[m, n]))
-                .expect("broadcastability already validated above");
             c_buf = view.iter().cloned().collect();
             beta
         }
