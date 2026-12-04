@@ -4,9 +4,12 @@
 mod cast;
 mod elementwise;
 mod erf;
+mod layer_norm;
 mod matmul;
 mod reduce;
 mod shape;
+mod softmax;
+mod topk;
 
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
@@ -205,11 +208,11 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "ReduceSum" => reduce::reduce_sum(node, inputs),
         "ReduceMean" => reduce::reduce_mean(node, inputs),
         "ReduceMax" => reduce::reduce_max(node, inputs),
-        "Softmax" => reduce::softmax(node, inputs),
-        "LayerNormalization" => reduce::layer_normalization(node, inputs),
-        "BatchNormalization" => reduce::batch_normalization(node, inputs),
+        "Softmax" => softmax::softmax(node, inputs),
+        "LayerNormalization" => layer_norm::layer_normalization(node, inputs),
+        "BatchNormalization" => layer_norm::batch_normalization(node, inputs),
         "GlobalAveragePool" => reduce::global_average_pool(node, inputs),
-        "TopK" => reduce::top_k(node, inputs),
+        "TopK" => topk::top_k(node, inputs),
         "MatMul" => matmul::matmul(node, inputs),
         "Gemm" => matmul::gemm(node, inputs),
         other => Err(TurbonnxError::Unsupported {
