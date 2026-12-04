@@ -1,0 +1,1170 @@
+// Ported from onnxruntime v1.32.0
+// onnxruntime/core/providers/cpu/tensor/{reshape_helper.h,squeeze.h,unsqueeze.h,
+// unsqueeze.cc,split.h,split.cc,slice.cc,slice_helper.h,gather.cc,
+// gather_elements.cc,expand.cc,tile.cc,scatter_nd.cc,shape_op.h},
+// onnxruntime/core/providers/cpu/nn/flatten.h,
+// onnxruntime/core/providers/cpu/generator/{range.cc,constant_of_shape.cc}.
+// Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+
+//! Shape and indexing ops: Shape, Reshape, Flatten, Transpose, Squeeze,
+//! Unsqueeze, Concat, Split, Slice, Gather, GatherElements, Expand, Tile,
+//! Range, ConstantOfShape, ScatterND.
+
+use ndarray::{ArrayD, Axis, IxDyn, concatenate};
+
+use super::elementwise::broadcast_shape;
+use super::{Node, norm_axis};
+use crate::error::{Result, TurbonnxError};
+use crate::tensor::Tensor;
+
+// ---------------------------------------------------------------------------
+// Shared dtype dispatch.
+//
+// Shape ops move data without interpreting it, so every single-tensor op
+// below is written once, generic over the element type (`T: Elem`, i.e.
+// `Clone`); `dispatch!` is the one place that matches on the `Tensor`
+// variant to pick which monomorphization to call.
+
+/// Bridges a `Tensor` variant to its element type, so a generic op body
+/// (selected once via `dispatch!`, on the first/data tensor) can pull out
+/// any *other* tensor expected to share that dtype (Concat's later inputs,
+/// ScatterND's `updates`) without a second enum match.
+trait Elem: Clone {
+    fn unwrap(t: &Tensor) -> Option<&ArrayD<Self>>;
+    fn wrap(a: ArrayD<Self>) -> Tensor;
+}
+
+macro_rules! impl_elem {
+    ($t:ty, $Variant:ident) => {
+        impl Elem for $t {
+            fn unwrap(t: &Tensor) -> Option<&ArrayD<Self>> {
+                match t {
+                    Tensor::$Variant(a) => Some(a),
+                    _ => None,
+                }
+            }
+            fn wrap(a: ArrayD<Self>) -> Tensor {
+                Tensor::$Variant(a)
+            }
+        }
+    };
+}
+
+impl_elem!(f32, F32);
+impl_elem!(f64, F64);
+impl_elem!(i64, I64);
+impl_elem!(i32, I32);
+impl_elem!(i8, I8);
+impl_elem!(u8, U8);
+impl_elem!(bool, Bool);
+
+/// Extracts a tensor expected to share a dtype already fixed by
+/// `dispatch!`'s match, erroring (never panicking) if it doesn't.
+fn as_elem<'a, T: Elem>(t: &'a Tensor, op: &str) -> Result<&'a ArrayD<T>> {
+    T::unwrap(t).ok_or_else(|| {
+        TurbonnxError::Type(format!(
+            "{op}: dtype mismatch, got {:?}, expected to match the first tensor",
+            t.dtype()
+        ))
+    })
+}
+
+/// The one dispatcher, on the `Tensor` variant, shared by every op below
+/// that only moves data: `dispatch!(x, |a| body)` matches `x`, binds `a` to
+/// the inner `&ArrayD<T>` for whichever variant it is, evaluates `body`
+/// (any expression of type `ArrayD<T>`, typically ending in `?`), and
+/// rewraps the result in that same variant.
+macro_rules! dispatch {
+    ($x:expr, |$a:ident| $body:expr) => {
+        match $x {
+            Tensor::F32($a) => Elem::wrap($body),
+            Tensor::F64($a) => Elem::wrap($body),
+            Tensor::I64($a) => Elem::wrap($body),
+            Tensor::I32($a) => Elem::wrap($body),
+            Tensor::I8($a) => Elem::wrap($body),
+            Tensor::U8($a) => Elem::wrap($body),
+            Tensor::Bool($a) => Elem::wrap($body),
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers.
+
+/// Converts a flattened shape-like `i64` list (a Shape/Expand/Tile input,
+/// etc.) to `usize` dims, rejecting negatives with `Err(Model)` instead of
+/// panicking on the `as` cast.
+fn to_usize_dims(dims: &[i64], op: &str) -> Result<Vec<usize>> {
+    dims.iter()
+        .map(|&d| {
+            usize::try_from(d)
+                .map_err(|_| TurbonnxError::Model(format!("{op}: negative dimension {d}")))
+        })
+        .collect()
+}
+
+/// Checked total element count of `shape`: `Err(Shape)` instead of a
+/// capacity-overflow panic on the later allocation.
+fn checked_size(shape: &[usize], op: &str) -> Result<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| TurbonnxError::Shape(format!("{op}: output size overflows")))
+}
+
+/// Reshapes `a` to `shape` (same total element count), copying if `a`'s
+/// current memory layout doesn't already support it as a pure relabeling
+/// (e.g. a non-contiguous array coming out of Transpose).
+fn reshape_to<T: Clone>(a: &ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+    a.to_shape(IxDyn(shape))
+        .map(|c| c.into_owned())
+        .map_err(|e| {
+            TurbonnxError::Shape(format!("cannot reshape {:?} to {shape:?}: {e}", a.shape()))
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Shape (opset 15's start/end attributes; defaults are the identity slice).
+
+pub(crate) fn shape(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let rank = x.shape().len() as i64;
+    let clamp = |v: i64| -> i64 {
+        let v = if v < 0 { v.saturating_add(rank) } else { v };
+        v.clamp(0, rank)
+    };
+    let start = clamp(node.attr_i("start").unwrap_or(0));
+    let end = clamp(node.attr_i("end").unwrap_or(rank));
+    let len = (end - start).max(0) as usize;
+    let dims: Vec<i64> = x.shape()[start as usize..start as usize + len]
+        .iter()
+        .map(|&d| d as i64)
+        .collect();
+    Ok(vec![Tensor::I64(
+        ArrayD::from_shape_vec(IxDyn(&[len]), dims).expect("length matches the dims collected"),
+    )])
+}
+
+// ---------------------------------------------------------------------------
+// Reshape (opset 14's allowzero attribute).
+
+/// Resolves Reshape's requested shape against `input_shape`, per ORT's
+/// `ReshapeHelper` (`reshape_helper.h`): at most one `-1` (inferred from the
+/// total element count), and -- when `allow_zero` is false -- a `0` dim
+/// copies the corresponding input dim instead of literally sizing to zero.
+fn resolve_reshape(
+    input_shape: &[usize],
+    requested: &[i64],
+    allow_zero: bool,
+) -> Result<Vec<usize>> {
+    let n = requested.len();
+    let mut dims = vec![0i64; n];
+    let mut unknown: Option<usize> = None;
+    let mut size: i64 = 1;
+    let mut size_for_inference: i64 = 1;
+    let mut has_zero_dim = false;
+
+    let overflow = || TurbonnxError::Shape("Reshape: requested shape overflows".to_string());
+
+    for i in 0..n {
+        let mut d = requested[i];
+        if d < -1 {
+            return Err(TurbonnxError::Model(format!(
+                "Reshape: a dimension cannot be less than -1, got {d}"
+            )));
+        }
+        if d == -1 {
+            if unknown.is_some() {
+                return Err(TurbonnxError::Model(
+                    "Reshape: at most one dimension can be -1".to_string(),
+                ));
+            }
+            unknown = Some(i);
+            continue;
+        }
+        if !allow_zero && d == 0 {
+            if i >= input_shape.len() {
+                return Err(TurbonnxError::Model(
+                    "Reshape: a zero dimension exceeds the input tensor's rank".to_string(),
+                ));
+            }
+            d = input_shape[i] as i64;
+        }
+        dims[i] = d;
+        size = size.checked_mul(d).ok_or_else(overflow)?;
+        if d == 0 {
+            has_zero_dim = allow_zero;
+        } else {
+            size_for_inference = size_for_inference.checked_mul(d).ok_or_else(overflow)?;
+        }
+    }
+
+    let input_size: i64 = input_shape.iter().map(|&d| d as i64).product();
+
+    if let Some(u) = unknown {
+        if has_zero_dim {
+            if input_size != 0 || size_for_inference == 0 {
+                return Err(TurbonnxError::Shape(format!(
+                    "Reshape: cannot infer the -1 dimension, input shape {input_shape:?}, requested {requested:?}"
+                )));
+            }
+            let mut input_nonzero: i64 = 1;
+            for &d in input_shape {
+                if d != 0 {
+                    input_nonzero = input_nonzero.checked_mul(d as i64).ok_or_else(overflow)?;
+                }
+            }
+            if input_nonzero % size_for_inference != 0 {
+                return Err(TurbonnxError::Shape(format!(
+                    "Reshape: cannot infer the -1 dimension, input shape {input_shape:?}, requested {requested:?}"
+                )));
+            }
+            dims[u] = input_nonzero / size_for_inference;
+        } else {
+            if size == 0 || input_size % size != 0 {
+                return Err(TurbonnxError::Shape(format!(
+                    "Reshape: cannot infer the -1 dimension, input shape {input_shape:?}, requested {requested:?}"
+                )));
+            }
+            dims[u] = input_size / size;
+        }
+    } else if input_size != size {
+        return Err(TurbonnxError::Shape(format!(
+            "Reshape: cannot reshape {input_shape:?} to {requested:?}"
+        )));
+    }
+
+    dims.iter()
+        .map(|&d| {
+            usize::try_from(d).map_err(|_| {
+                TurbonnxError::Model(format!("Reshape: negative resolved dimension {d}"))
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn reshape(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let requested = Node::input(inputs, 1)?.as_i64_vec()?;
+    let allow_zero = node.attr_i("allowzero").unwrap_or(0) != 0;
+    let shape = resolve_reshape(x.shape(), &requested, allow_zero)?;
+    let out = dispatch!(x, |a| reshape_to(a, &shape)?);
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// Flatten.
+
+pub(crate) fn flatten(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let rank = x.shape().len();
+    let axis_attr = node.attr_i("axis").unwrap_or(1);
+    // Flatten's valid range is [-rank, rank] (axis == rank is allowed, unlike
+    // `norm_axis`'s [-rank, rank) -- see `nn/flatten.h`'s own comment).
+    let axis = if axis_attr < 0 {
+        norm_axis(axis_attr, rank)?
+    } else {
+        let a = usize::try_from(axis_attr)
+            .map_err(|_| TurbonnxError::Model(format!("Flatten: invalid axis {axis_attr}")))?;
+        if a > rank {
+            return Err(TurbonnxError::Model(format!(
+                "Flatten: axis {axis_attr} out of range for rank {rank}"
+            )));
+        }
+        a
+    };
+    let dim0: usize = x.shape()[..axis].iter().product();
+    let dim1: usize = x.shape()[axis..].iter().product();
+    let out = dispatch!(x, |a| reshape_to(a, &[dim0, dim1])?);
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// Transpose.
+
+pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let rank = x.shape().len();
+    let perm: Vec<usize> = match node.attr_ints("perm") {
+        Some(p) => {
+            if p.len() != rank {
+                return Err(TurbonnxError::Model(format!(
+                    "Transpose: 'perm' length {} does not match rank {rank}",
+                    p.len()
+                )));
+            }
+            let mut seen = vec![false; rank];
+            let mut out = Vec::with_capacity(rank);
+            for &a in &p {
+                let idx = norm_axis(a, rank)?;
+                if seen[idx] {
+                    return Err(TurbonnxError::Model(
+                        "Transpose: 'perm' has a duplicate axis".to_string(),
+                    ));
+                }
+                seen[idx] = true;
+                out.push(idx);
+            }
+            out
+        }
+        None => (0..rank).rev().collect(),
+    };
+    let out = dispatch!(x, |a| a.clone().permuted_axes(IxDyn(&perm)));
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// Squeeze (opset 13's axes-as-input).
+
+pub(crate) fn squeeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let rank = x.shape().len();
+    let axes: Option<Vec<i64>> = if node.opset >= 13 {
+        match inputs.get(1).copied().flatten() {
+            Some(t) => Some(t.as_i64_vec()?),
+            None => None,
+        }
+    } else {
+        node.attr_ints("axes")
+    };
+
+    let shape = x.shape();
+    let squeeze_axes: Vec<usize> = match axes {
+        Some(axes) => {
+            let mut resolved: Vec<usize> = Vec::with_capacity(axes.len());
+            for a in axes {
+                let idx = norm_axis(a, rank)?;
+                if shape[idx] != 1 {
+                    return Err(TurbonnxError::Model(format!(
+                        "Squeeze: dimension {idx} has size {}, not 1",
+                        shape[idx]
+                    )));
+                }
+                if resolved.contains(&idx) {
+                    return Err(TurbonnxError::Model(
+                        "Squeeze: 'axes' has a duplicate axis".to_string(),
+                    ));
+                }
+                resolved.push(idx);
+            }
+            resolved
+        }
+        None => shape
+            .iter()
+            .enumerate()
+            .filter(|&(_, &d)| d == 1)
+            .map(|(i, _)| i)
+            .collect(),
+    };
+
+    let new_shape: Vec<usize> = shape
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !squeeze_axes.contains(i))
+        .map(|(_, &d)| d)
+        .collect();
+
+    let out = dispatch!(x, |a| reshape_to(a, &new_shape)?);
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// Unsqueeze (opset 13's axes-as-input; axes normalize against the *output*
+// rank, per the controller's ruling).
+
+pub(crate) fn unsqueeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let in_rank = x.shape().len();
+    let axes_raw: Vec<i64> = if node.opset >= 13 {
+        Node::input(inputs, 1)?.as_i64_vec()?
+    } else {
+        node.attr_ints("axes").ok_or_else(|| {
+            TurbonnxError::Model("Unsqueeze requires an 'axes' attribute".to_string())
+        })?
+    };
+    if axes_raw.is_empty() {
+        return Err(TurbonnxError::Model(
+            "Unsqueeze: 'axes' must not be empty".to_string(),
+        ));
+    }
+
+    let out_rank = in_rank + axes_raw.len();
+    let mut axes: Vec<usize> = axes_raw
+        .iter()
+        .map(|&a| norm_axis(a, out_rank))
+        .collect::<Result<_>>()?;
+    axes.sort_unstable();
+    if axes.windows(2).any(|w| w[0] == w[1]) {
+        return Err(TurbonnxError::Model(
+            "Unsqueeze: 'axes' has a duplicate axis".to_string(),
+        ));
+    }
+
+    let mut out_shape = Vec::with_capacity(out_rank);
+    let mut in_iter = x.shape().iter();
+    let mut ai = 0;
+    for pos in 0..out_rank {
+        if ai < axes.len() && axes[ai] == pos {
+            out_shape.push(1);
+            ai += 1;
+        } else {
+            out_shape.push(
+                *in_iter
+                    .next()
+                    .expect("remaining input dims match remaining output positions"),
+            );
+        }
+    }
+
+    let out = dispatch!(x, |a| reshape_to(a, &out_shape)?);
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// Concat.
+
+pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let tensors: Vec<&Tensor> = (0..inputs.len())
+        .map(|i| Node::input(inputs, i))
+        .collect::<Result<_>>()?;
+    let first = tensors[0];
+    let rank = first.shape().len();
+    let axis_attr = node
+        .attr_i("axis")
+        .ok_or_else(|| TurbonnxError::Model("Concat requires an 'axis' attribute".to_string()))?;
+    let axis = norm_axis(axis_attr, rank)?;
+
+    for &t in &tensors[1..] {
+        if t.dtype() != first.dtype() {
+            return Err(TurbonnxError::Type(format!(
+                "Concat dtype mismatch: {:?} vs {:?}",
+                first.dtype(),
+                t.dtype()
+            )));
+        }
+        if t.shape().len() != rank {
+            return Err(TurbonnxError::Shape(format!(
+                "Concat: rank mismatch {:?} vs {:?}",
+                first.shape(),
+                t.shape()
+            )));
+        }
+        for d in 0..rank {
+            if d != axis && t.shape()[d] != first.shape()[d] {
+                return Err(TurbonnxError::Shape(format!(
+                    "Concat: dim {d} mismatch between {:?} and {:?}",
+                    first.shape(),
+                    t.shape()
+                )));
+            }
+        }
+    }
+
+    let out = dispatch!(first, |a| {
+        let mut views = vec![a.view()];
+        for &t in &tensors[1..] {
+            views.push(as_elem(t, "Concat")?.view());
+        }
+        concatenate(Axis(axis), &views).map_err(|e| TurbonnxError::Shape(format!("Concat: {e}")))?
+    });
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// Split (opset 13's split-as-input, opset 18's num_outputs). Implemented as
+// repeated contiguous `Slice`s along `axis`.
+
+pub(crate) fn split(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let rank = x.shape().len();
+    let axis = norm_axis(node.attr_i("axis").unwrap_or(0), rank)?;
+    let dim = x.shape()[axis];
+    let n_out = node.proto.output.len();
+    if n_out == 0 {
+        return Err(TurbonnxError::Model(
+            "Split: at least one output is required".to_string(),
+        ));
+    }
+
+    let explicit_split: Option<Vec<i64>> = if node.opset >= 13 {
+        match inputs.get(1).copied().flatten() {
+            Some(t) => Some(t.as_i64_vec()?),
+            None => None,
+        }
+    } else {
+        node.attr_ints("split")
+    };
+    let num_outputs_attr = if node.opset >= 18 {
+        node.attr_i("num_outputs")
+    } else {
+        None
+    };
+
+    let sizes: Vec<usize> = if let Some(sizes) = explicit_split {
+        if sizes.len() != n_out {
+            return Err(TurbonnxError::Model(format!(
+                "Split: 'split' has {} entries but there are {n_out} outputs",
+                sizes.len()
+            )));
+        }
+        let mut remaining = dim as i64;
+        let mut out = Vec::with_capacity(n_out);
+        for &s in &sizes {
+            if s < 0 {
+                return Err(TurbonnxError::Model(
+                    "Split: 'split' values must be >= 0".to_string(),
+                ));
+            }
+            if s > remaining {
+                return Err(TurbonnxError::Model(
+                    "Split: 'split' exceeds the remaining axis size".to_string(),
+                ));
+            }
+            remaining -= s;
+            out.push(s as usize);
+        }
+        if remaining != 0 {
+            return Err(TurbonnxError::Model(
+                "Split: 'split' does not sum to the axis size".to_string(),
+            ));
+        }
+        out
+    } else if let Some(num_outputs) = num_outputs_attr {
+        if num_outputs <= 0 || num_outputs as usize != n_out {
+            return Err(TurbonnxError::Model(
+                "Split: 'num_outputs' must be positive and match the node's output count"
+                    .to_string(),
+            ));
+        }
+        let num_outputs = num_outputs as usize;
+        let split_size = dim.div_ceil(num_outputs);
+        let last = dim as i64 - split_size as i64 * (num_outputs as i64 - 1);
+        if last < 0 {
+            return Err(TurbonnxError::Model(
+                "Split: 'num_outputs' produces a negative final chunk".to_string(),
+            ));
+        }
+        let mut out = vec![split_size; num_outputs];
+        *out.last_mut().expect("num_outputs > 0") = last as usize;
+        out
+    } else {
+        if dim % n_out != 0 {
+            return Err(TurbonnxError::Model(format!(
+                "Split: axis size {dim} does not divide evenly into {n_out} outputs"
+            )));
+        }
+        vec![dim / n_out; n_out]
+    };
+
+    let mut outputs = Vec::with_capacity(n_out);
+    let mut start = 0usize;
+    for &len in &sizes {
+        let end = start + len;
+        let resolved: Vec<(i64, i64, i64)> = x
+            .shape()
+            .iter()
+            .enumerate()
+            .map(|(d, &dv)| {
+                if d == axis {
+                    (start as i64, end as i64, 1)
+                } else {
+                    (0, dv as i64, 1)
+                }
+            })
+            .collect();
+        outputs.push(dispatch!(x, |a| slice_generic(a, &resolved)));
+        start = end;
+    }
+    Ok(outputs)
+}
+
+// ---------------------------------------------------------------------------
+// Slice (opset >= 10's input form only; below that is `Err(Unsupported)`
+// since M1 models use opset 11-20). Clamps per `slice_helper.h`'s
+// `PrepareForComputeHelper` and never errors on an out-of-range value.
+
+pub(crate) fn slice(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    if node.opset < 10 {
+        return Err(TurbonnxError::Unsupported {
+            op: "Slice".to_string(),
+            domain: node.proto.domain.clone(),
+            opset: node.opset,
+        });
+    }
+    let x = Node::input(inputs, 0)?;
+    let rank = x.shape().len();
+    if rank == 0 {
+        return Err(TurbonnxError::Model(
+            "Slice: cannot slice a scalar".to_string(),
+        ));
+    }
+    let starts = Node::input(inputs, 1)?.as_i64_vec()?;
+    let ends = Node::input(inputs, 2)?.as_i64_vec()?;
+    let n = starts.len();
+    let axes: Vec<i64> = match inputs.get(3).copied().flatten() {
+        Some(t) => t.as_i64_vec()?,
+        None => (0..n as i64).collect(),
+    };
+    let steps: Vec<i64> = match inputs.get(4).copied().flatten() {
+        Some(t) => t.as_i64_vec()?,
+        None => vec![1; n],
+    };
+    if ends.len() != n || axes.len() != n || steps.len() != n {
+        return Err(TurbonnxError::Model(
+            "Slice: 'starts'/'ends'/'axes'/'steps' must have the same length".to_string(),
+        ));
+    }
+
+    // Default: the full range at step 1, for every axis `axes` doesn't name.
+    let mut resolved: Vec<(i64, i64, i64)> = x.shape().iter().map(|&d| (0, d as i64, 1)).collect();
+    let mut seen = vec![false; rank];
+
+    for i in 0..n {
+        let axis = norm_axis(axes[i], rank)?;
+        if seen[axis] {
+            return Err(TurbonnxError::Model(
+                "Slice: 'axes' has duplicates".to_string(),
+            ));
+        }
+        seen[axis] = true;
+
+        let dim = x.shape()[axis] as i64;
+        let step_in = steps[i];
+        if step_in == 0 {
+            return Err(TurbonnxError::Model(
+                "Slice: 'steps' cannot be 0".to_string(),
+            ));
+        }
+        if dim == 0 {
+            resolved[axis] = (0, 0, 1);
+            continue;
+        }
+        // Clamp step to avoid overflow on a stupidly large value.
+        let step = step_in.clamp(-dim, dim);
+
+        let mut start = starts[i];
+        if start < 0 {
+            start = start.saturating_add(dim);
+        }
+        start = if step < 0 {
+            start.clamp(0, dim - 1)
+        } else {
+            start.clamp(0, dim)
+        };
+
+        let mut end = ends[i];
+        // INT32_MAX/INT64_MAX are a special "to the end" sentinel.
+        if end == i64::MAX || end == i64::from(i32::MAX) {
+            end = if step < 0 { -1 } else { dim };
+        } else {
+            if end < 0 {
+                end = end.saturating_add(dim);
+            }
+            end = if step < 0 {
+                end.clamp(-1, dim)
+            } else {
+                end.clamp(0, dim)
+            };
+        }
+
+        resolved[axis] = (start, end, step);
+    }
+
+    let out = dispatch!(x, |a| slice_generic(a, &resolved));
+    Ok(vec![out])
+}
+
+/// Slices `a` per `(start, end, step)` on each axis, by repeated `select`:
+/// each axis's explicit index list (built below) is already bounds-checked
+/// by the caller, so this never panics.
+fn slice_generic<T: Clone>(a: &ArrayD<T>, resolved: &[(i64, i64, i64)]) -> ArrayD<T> {
+    fn axis_indices((start, end, step): (i64, i64, i64)) -> Vec<usize> {
+        let mut idxs = Vec::new();
+        let mut cur = start;
+        if step > 0 {
+            while cur < end {
+                idxs.push(cur as usize);
+                cur += step;
+            }
+        } else {
+            while cur > end {
+                idxs.push(cur as usize);
+                cur += step;
+            }
+        }
+        idxs
+    }
+
+    let Some((first, rest)) = resolved.split_first() else {
+        return a.clone();
+    };
+    let mut out = a.select(Axis(0), &axis_indices(*first));
+    for (axis, &spec) in rest.iter().enumerate() {
+        out = out.select(Axis(axis + 1), &axis_indices(spec));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Gather.
+
+pub(crate) fn gather(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let indices_t = Node::input(inputs, 1)?;
+    let rank = x.shape().len();
+    let axis = norm_axis(node.attr_i("axis").unwrap_or(0), rank)?;
+    let axis_dim = x.shape()[axis] as i64;
+
+    let idx_shape = indices_t.shape().to_vec();
+    let mut resolved = Vec::with_capacity(idx_shape.iter().product());
+    for raw in indices_t.as_i64_vec()? {
+        let i = if raw < 0 { raw + axis_dim } else { raw };
+        if i < 0 || i >= axis_dim {
+            return Err(TurbonnxError::Model(format!(
+                "Gather: index {raw} out of range for axis dim {axis_dim}"
+            )));
+        }
+        resolved.push(i as usize);
+    }
+
+    let out = dispatch!(x, |a| gather_generic(a, axis, &resolved, &idx_shape)?);
+    Ok(vec![out])
+}
+
+fn gather_generic<T: Clone>(
+    a: &ArrayD<T>,
+    axis: usize,
+    resolved: &[usize],
+    idx_shape: &[usize],
+) -> Result<ArrayD<T>> {
+    let selected = a.select(Axis(axis), resolved);
+    let mut out_shape = a.shape()[..axis].to_vec();
+    out_shape.extend_from_slice(idx_shape);
+    out_shape.extend_from_slice(&a.shape()[axis + 1..]);
+    reshape_to(&selected, &out_shape)
+}
+
+// ---------------------------------------------------------------------------
+// GatherElements.
+
+fn to_i64_array(t: &Tensor) -> Result<ArrayD<i64>> {
+    match t {
+        Tensor::I64(a) => Ok(a.clone()),
+        Tensor::I32(a) => Ok(a.mapv(i64::from)),
+        other => Err(TurbonnxError::Type(format!(
+            "expected I64 or I32 indices, got {:?}",
+            other.dtype()
+        ))),
+    }
+}
+
+pub(crate) fn gather_elements(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let indices_t = Node::input(inputs, 1)?;
+    let rank = x.shape().len();
+    if rank == 0 {
+        return Err(TurbonnxError::Model(
+            "GatherElements: cannot operate on a scalar".to_string(),
+        ));
+    }
+    if indices_t.shape().len() != rank {
+        return Err(TurbonnxError::Shape(format!(
+            "GatherElements: indices rank {} must equal data rank {rank}",
+            indices_t.shape().len()
+        )));
+    }
+    let axis = norm_axis(node.attr_i("axis").unwrap_or(0), rank)?;
+    for d in 0..rank {
+        if d != axis && indices_t.shape()[d] > x.shape()[d] {
+            return Err(TurbonnxError::Shape(format!(
+                "GatherElements: indices dim {d} ({}) exceeds data dim ({})",
+                indices_t.shape()[d],
+                x.shape()[d]
+            )));
+        }
+    }
+    let idx = to_i64_array(indices_t)?;
+    let out = dispatch!(x, |a| gather_elements_generic(a, axis, &idx)?);
+    Ok(vec![out])
+}
+
+fn gather_elements_generic<T: Clone>(
+    a: &ArrayD<T>,
+    axis: usize,
+    idx: &ArrayD<i64>,
+) -> Result<ArrayD<T>> {
+    let axis_dim = a.shape()[axis] as i64;
+    let rank = a.ndim();
+    let mut out: Vec<T> = Vec::with_capacity(idx.len());
+    let mut data_index = vec![0usize; rank];
+    for (out_idx, &raw) in idx.indexed_iter() {
+        let i = if raw < 0 { raw + axis_dim } else { raw };
+        if i < 0 || i >= axis_dim {
+            return Err(TurbonnxError::Model(format!(
+                "GatherElements: index {raw} out of range for axis dim {axis_dim}"
+            )));
+        }
+        for d in 0..rank {
+            data_index[d] = if d == axis { i as usize } else { out_idx[d] };
+        }
+        out.push(a[data_index.as_slice()].clone());
+    }
+    ArrayD::from_shape_vec(IxDyn(idx.shape()), out)
+        .map_err(|e| TurbonnxError::Shape(format!("GatherElements: {e}")))
+}
+
+// ---------------------------------------------------------------------------
+// Expand (numpy multidirectional broadcasting, per `broadcast_shape`).
+
+pub(crate) fn expand(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let shape_in = to_usize_dims(&Node::input(inputs, 1)?.as_i64_vec()?, "Expand")?;
+    let out_shape = broadcast_shape(x.shape(), &shape_in)?;
+    checked_size(&out_shape, "Expand")?;
+    let out = dispatch!(x, |a| {
+        a.broadcast(IxDyn(&out_shape))
+            .ok_or_else(|| {
+                TurbonnxError::Shape(format!(
+                    "Expand: cannot broadcast {:?} to {out_shape:?}",
+                    a.shape()
+                ))
+            })?
+            .to_owned()
+    });
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// Tile.
+
+pub(crate) fn tile(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    let repeats_raw = Node::input(inputs, 1)?.as_i64_vec()?;
+    if repeats_raw.len() != x.shape().len() {
+        return Err(TurbonnxError::Model(
+            "Tile: 'repeats' length must equal the input rank".to_string(),
+        ));
+    }
+    let repeats = to_usize_dims(&repeats_raw, "Tile")?;
+    let mut out_shape = Vec::with_capacity(repeats.len());
+    for (&d, &r) in x.shape().iter().zip(&repeats) {
+        out_shape.push(
+            d.checked_mul(r)
+                .ok_or_else(|| TurbonnxError::Shape("Tile: output size overflows".to_string()))?,
+        );
+    }
+    checked_size(&out_shape, "Tile")?;
+    let out = dispatch!(x, |a| tile_generic(a, &out_shape));
+    Ok(vec![out])
+}
+
+fn tile_generic<T: Clone>(a: &ArrayD<T>, out_shape: &[usize]) -> ArrayD<T> {
+    let in_shape = a.shape().to_vec();
+    let rank = in_shape.len();
+    ArrayD::from_shape_fn(IxDyn(out_shape), |idx| {
+        let mut src = vec![0usize; rank];
+        for d in 0..rank {
+            src[d] = idx[d] % in_shape[d].max(1);
+        }
+        a[src.as_slice()].clone()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Range.
+
+pub(crate) fn range(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let start = Node::input(inputs, 0)?;
+    let limit = Node::input(inputs, 1)?;
+    let delta = inputs.get(2).copied().flatten();
+
+    /// `ceil((limit - start) / delta)`, clamped to `>= 0`, per `range.cc`'s
+    /// float path (used here for both the float and int dtypes -- the
+    /// vendored node tests use small enough values that `f64` is exact).
+    fn count(start: f64, limit: f64, delta: f64) -> Result<usize> {
+        let c = ((limit - start) / delta).ceil();
+        if !c.is_finite() {
+            return Err(TurbonnxError::Shape(
+                "Range: the computed element count is not finite".to_string(),
+            ));
+        }
+        if c <= 0.0 {
+            return Ok(0);
+        }
+        if c >= 9_223_372_036_854_775_808.0 {
+            return Err(TurbonnxError::Shape(
+                "Range: the computed number of elements exceeds the supported range".to_string(),
+            ));
+        }
+        Ok(c as usize)
+    }
+
+    macro_rules! range_variant {
+        ($Variant:ident, $T:ty, $zero:expr, $one:expr, $step:expr) => {{
+            let scalar = |t: &Tensor| -> Result<$T> {
+                match t {
+                    Tensor::$Variant(a) if a.len() == 1 => Ok(*a.iter().next().expect("len == 1")),
+                    Tensor::$Variant(_) => Err(TurbonnxError::Shape(
+                        "Range: start/limit/delta must be scalar".to_string(),
+                    )),
+                    other => Err(TurbonnxError::Type(format!(
+                        "Range: dtype mismatch, got {:?}",
+                        other.dtype()
+                    ))),
+                }
+            };
+            let s = scalar(start)?;
+            let l = scalar(limit)?;
+            let d = match delta {
+                Some(t) => scalar(t)?,
+                None => $one,
+            };
+            if d == $zero {
+                return Err(TurbonnxError::Model("Range: delta cannot be 0".to_string()));
+            }
+            let n = count(s as f64, l as f64, d as f64)?;
+            let mut data: Vec<$T> = Vec::with_capacity(n);
+            let mut cur = s;
+            for i in 0..n {
+                data.push(cur);
+                if i + 1 < n {
+                    cur = $step(cur, d);
+                }
+            }
+            Tensor::$Variant(ArrayD::from_shape_vec(IxDyn(&[n]), data).expect("length matches n"))
+        }};
+    }
+
+    let out = match start {
+        Tensor::F32(_) => range_variant!(F32, f32, 0.0, 1.0, |a: f32, b: f32| a + b),
+        Tensor::F64(_) => range_variant!(F64, f64, 0.0, 1.0, |a: f64, b: f64| a + b),
+        Tensor::I64(_) => range_variant!(I64, i64, 0, 1, i64::wrapping_add),
+        Tensor::I32(_) => range_variant!(I32, i32, 0, 1, i32::wrapping_add),
+        other => {
+            return Err(TurbonnxError::Type(format!(
+                "Range does not support {:?}",
+                other.dtype()
+            )));
+        }
+    };
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// ConstantOfShape.
+
+fn fill_value<T: Clone>(a: &ArrayD<T>) -> Result<T> {
+    if a.len() != 1 {
+        return Err(TurbonnxError::Model(
+            "ConstantOfShape: 'value' must have exactly one element".to_string(),
+        ));
+    }
+    Ok(a.iter().next().expect("len == 1").clone())
+}
+
+pub(crate) fn constant_of_shape(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let shape_t = Node::input(inputs, 0)?;
+    let shape = to_usize_dims(&shape_t.as_i64_vec()?, "ConstantOfShape")?;
+    checked_size(&shape, "ConstantOfShape")?;
+    // Default (no `value` attribute): a 0-valued F32 scalar, per spec.
+    let value = match node.attr_t("value") {
+        Some(t) => t?,
+        None => Tensor::F32(ArrayD::from_elem(IxDyn(&[]), 0.0)),
+    };
+    let out = dispatch!(&value, |a| {
+        let v = fill_value(a)?;
+        ArrayD::from_elem(IxDyn(&shape), v)
+    });
+    Ok(vec![out])
+}
+
+// ---------------------------------------------------------------------------
+// ScatterND (opset 16's `reduction` attribute: none/add/mul/max/min).
+
+/// Combines a value already written to the output with the matching
+/// `updates` value for ScatterND's `reduction` attribute. `none` (a plain
+/// overwrite) is defined for every M1 dtype; the arithmetic reductions
+/// mirror ORT's `Func_*_ND` functors (`scatter_nd.cc`) and are undefined for
+/// Bool, matching ORT's own `NOT_IMPLEMENTED` there.
+trait ScatterReduce: Clone {
+    fn reduce(op: &str, current: Self, update: Self) -> Result<Self>;
+}
+
+macro_rules! scatter_reduce_float {
+    ($t:ty) => {
+        impl ScatterReduce for $t {
+            fn reduce(op: &str, current: Self, update: Self) -> Result<Self> {
+                Ok(match op {
+                    "none" => update,
+                    "add" => current + update,
+                    "mul" => current * update,
+                    "max" => current.max(update),
+                    "min" => current.min(update),
+                    other => {
+                        return Err(TurbonnxError::Model(format!(
+                            "ScatterND: unknown reduction '{other}'"
+                        )));
+                    }
+                })
+            }
+        }
+    };
+}
+
+macro_rules! scatter_reduce_int {
+    ($t:ty) => {
+        impl ScatterReduce for $t {
+            fn reduce(op: &str, current: Self, update: Self) -> Result<Self> {
+                Ok(match op {
+                    "none" => update,
+                    "add" => current.wrapping_add(update),
+                    "mul" => current.wrapping_mul(update),
+                    "max" => current.max(update),
+                    "min" => current.min(update),
+                    other => {
+                        return Err(TurbonnxError::Model(format!(
+                            "ScatterND: unknown reduction '{other}'"
+                        )));
+                    }
+                })
+            }
+        }
+    };
+}
+
+scatter_reduce_float!(f32);
+scatter_reduce_float!(f64);
+scatter_reduce_int!(i64);
+scatter_reduce_int!(i32);
+scatter_reduce_int!(i8);
+scatter_reduce_int!(u8);
+
+impl ScatterReduce for bool {
+    fn reduce(op: &str, _current: Self, update: Self) -> Result<Self> {
+        match op {
+            "none" => Ok(update),
+            other => Err(TurbonnxError::Type(format!(
+                "ScatterND: reduction '{other}' is not supported for Bool"
+            ))),
+        }
+    }
+}
+
+pub(crate) fn scatter_nd(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let data = Node::input(inputs, 0)?;
+    let indices_t = Node::input(inputs, 1)?;
+    let updates = Node::input(inputs, 2)?;
+    if data.dtype() != updates.dtype() {
+        return Err(TurbonnxError::Type(format!(
+            "ScatterND: data/updates dtype mismatch: {:?} vs {:?}",
+            data.dtype(),
+            updates.dtype()
+        )));
+    }
+
+    let data_shape = data.shape().to_vec();
+    let rank = data_shape.len();
+    let indices_shape = indices_t.shape().to_vec();
+    let k = *indices_shape.last().ok_or_else(|| {
+        TurbonnxError::Model("ScatterND: 'indices' must have rank >= 1".to_string())
+    })?;
+    if k == 0 || k > rank {
+        return Err(TurbonnxError::Model(format!(
+            "ScatterND: indices' last dimension {k} must be in [1, {rank}]"
+        )));
+    }
+
+    let expected_updates_shape: Vec<usize> = indices_shape[..indices_shape.len() - 1]
+        .iter()
+        .copied()
+        .chain(data_shape[k..].iter().copied())
+        .collect();
+    if updates.shape() != expected_updates_shape.as_slice() {
+        return Err(TurbonnxError::Shape(format!(
+            "ScatterND: 'updates' shape {:?} does not match the expected {:?}",
+            updates.shape(),
+            expected_updates_shape
+        )));
+    }
+
+    // Standard row-major strides over the *full* data shape: summing
+    // `idx[j] * full_strides[j]` for `j` in `0..k` gives the flat element
+    // offset of the first element of the `data_shape[k..]`-sized block that
+    // index tuple addresses.
+    let mut full_strides = vec![1i64; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        full_strides[d] = full_strides[d + 1] * data_shape[d + 1] as i64;
+    }
+    let element_to_copy: usize = data_shape[k..].iter().product();
+    let indices = indices_t.as_i64_vec()?;
+    let num_tuples = indices.len() / k;
+
+    let reduction = node
+        .attr_s("reduction")
+        .unwrap_or_else(|| "none".to_string());
+
+    let out = dispatch!(data, |a| {
+        let upd = as_elem(updates, "ScatterND")?;
+        scatter_nd_generic(
+            a,
+            upd,
+            &indices,
+            num_tuples,
+            k,
+            &full_strides,
+            &data_shape,
+            element_to_copy,
+            &reduction,
+        )?
+    });
+    Ok(vec![out])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scatter_nd_generic<T: ScatterReduce>(
+    data: &ArrayD<T>,
+    updates: &ArrayD<T>,
+    indices: &[i64],
+    num_tuples: usize,
+    k: usize,
+    full_strides: &[i64],
+    data_shape: &[usize],
+    element_to_copy: usize,
+    reduction: &str,
+) -> Result<ArrayD<T>> {
+    let mut out: Vec<T> = data.iter().cloned().collect();
+    let updates_flat: Vec<T> = updates.iter().cloned().collect();
+
+    for t in 0..num_tuples {
+        let mut flat_offset: i64 = 0;
+        for j in 0..k {
+            let mut idx = indices[t * k + j];
+            let dim = data_shape[j] as i64;
+            if idx >= 0 {
+                if idx >= dim {
+                    return Err(TurbonnxError::Model(format!(
+                        "ScatterND: index {idx} out of range for dimension {j} (size {dim})"
+                    )));
+                }
+            } else {
+                if idx < -dim {
+                    return Err(TurbonnxError::Model(format!(
+                        "ScatterND: index {idx} out of range for dimension {j} (size {dim})"
+                    )));
+                }
+                idx += dim;
+            }
+            flat_offset += idx * full_strides[j];
+        }
+        let out_start = flat_offset as usize;
+        let upd_start = t * element_to_copy;
+        for e in 0..element_to_copy {
+            let current = out[out_start + e].clone();
+            let update = updates_flat[upd_start + e].clone();
+            out[out_start + e] = T::reduce(reduction, current, update)?;
+        }
+    }
+
+    ArrayD::from_shape_vec(IxDyn(data_shape), out)
+        .map_err(|e| TurbonnxError::Shape(format!("ScatterND: {e}")))
+}

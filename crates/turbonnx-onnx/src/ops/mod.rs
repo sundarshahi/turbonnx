@@ -2,6 +2,7 @@
 //! `run_op` matches on `op_type` to call the implementation.
 
 mod elementwise;
+mod shape;
 
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
@@ -94,7 +95,40 @@ pub const SUPPORTED: &[&str] = &[
     "Less",
     "Where",
     "Cast",
+    "Shape",
+    "Reshape",
+    "Flatten",
+    "Transpose",
+    "Squeeze",
+    "Unsqueeze",
+    "Concat",
+    "Split",
+    "Slice",
+    "Gather",
+    "GatherElements",
+    "Expand",
+    "Tile",
+    "Range",
+    "ConstantOfShape",
+    "ScatterND",
 ];
+
+/// Normalizes a (possibly negative) ONNX axis against `rank`, the number of
+/// valid positions: `axis` in `[-rank, rank)` maps to `[0, rank)`; anything
+/// else is `Err(Model)`. Later tasks (reduce, softmax, conv, resize) reuse
+/// this -- callers whose op allows an axis equal to the input rank
+/// (Unsqueeze, which works on the *output* rank) must pass that rank
+/// instead, rather than a second normalizer.
+pub(crate) fn norm_axis(axis: i64, rank: usize) -> Result<usize> {
+    let r = rank as i64;
+    let a = if axis < 0 { axis + r } else { axis };
+    if a < 0 || a >= r {
+        return Err(TurbonnxError::Model(format!(
+            "axis {axis} out of range for rank {rank}"
+        )));
+    }
+    Ok(a as usize)
+}
 
 fn is_onnx_domain(domain: &str) -> bool {
     domain.is_empty() || domain == "ai.onnx"
@@ -135,6 +169,22 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "Less" => elementwise::less(node, inputs),
         "Where" => elementwise::where_op(node, inputs),
         "Cast" => elementwise::cast(node, inputs),
+        "Shape" => shape::shape(node, inputs),
+        "Reshape" => shape::reshape(node, inputs),
+        "Flatten" => shape::flatten(node, inputs),
+        "Transpose" => shape::transpose(node, inputs),
+        "Squeeze" => shape::squeeze(node, inputs),
+        "Unsqueeze" => shape::unsqueeze(node, inputs),
+        "Concat" => shape::concat(node, inputs),
+        "Split" => shape::split(node, inputs),
+        "Slice" => shape::slice(node, inputs),
+        "Gather" => shape::gather(node, inputs),
+        "GatherElements" => shape::gather_elements(node, inputs),
+        "Expand" => shape::expand(node, inputs),
+        "Tile" => shape::tile(node, inputs),
+        "Range" => shape::range(node, inputs),
+        "ConstantOfShape" => shape::constant_of_shape(node, inputs),
+        "ScatterND" => shape::scatter_nd(node, inputs),
         other => Err(TurbonnxError::Unsupported {
             op: other.to_string(),
             domain: node.proto.domain.clone(),
