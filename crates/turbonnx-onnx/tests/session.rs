@@ -293,6 +293,71 @@ fn add_incompatible_shapes_is_shape_error() {
 }
 
 #[test]
+fn initializer_survives_dropping_across_repeated_runs() {
+    // Add(x, w) -> t ; Identity(t) -> y, with `w` an initializer. `w` is
+    // consumed once (by the Add) and is also not a graph output, so it is
+    // exactly the kind of value `compute_drop_plan` must *not* schedule
+    // for eviction -- and `Session::run` must not re-decode it either.
+    // Running twice with different `x` proves both: a stale/dropped or
+    // re-decoded-wrong initializer would corrupt the second run.
+    let w = t_f32(&[2], vec![10.0, 20.0]).to_proto("w");
+    let add = NodeProto {
+        input: vec!["x".to_string(), "w".to_string()],
+        output: vec!["t".to_string()],
+        op_type: "Add".to_string(),
+        ..Default::default()
+    };
+    let id = NodeProto {
+        input: vec!["t".to_string()],
+        output: vec!["y".to_string()],
+        op_type: "Identity".to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![add, id],
+        initializer: vec![w],
+        input: vec![value_info("x")],
+        output: vec![value_info("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let session = Session::new(model).expect("Add+Identity with an initializer is supported");
+
+    let first = session
+        .run(vec![("x".to_string(), t_f32(&[2], vec![1.0, 2.0]))])
+        .expect("first run should succeed");
+    assert_eq!(first.len(), 1);
+    assert_close(
+        "first_run",
+        &first[0].1,
+        &t_f32(&[2], vec![11.0, 22.0]),
+        1e-6,
+        1e-6,
+    );
+
+    let second = session
+        .run(vec![("x".to_string(), t_f32(&[2], vec![5.0, 5.0]))])
+        .expect("second run should succeed");
+    assert_eq!(second.len(), 1);
+    assert_close(
+        "second_run",
+        &second[0].1,
+        &t_f32(&[2], vec![15.0, 25.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+#[test]
 fn add_i8_wraps_on_overflow_without_panicking() {
     let a = common::t_i8(&[1], vec![120]);
     let b = common::t_i8(&[1], vec![10]);

@@ -10,14 +10,23 @@ use crate::tensor::Tensor;
 
 /// A validated, ready-to-run graph: node domains/ops are all supported,
 /// every input resolves to an initializer/graph input/earlier node output,
-/// and the execution order is fixed.
+/// and the execution order and per-position eviction plan are both fixed.
 #[derive(Debug)]
 pub struct Session {
     graph: GraphProto,
+    /// Initializers, decoded once here rather than on every `run` -- some
+    /// M1 models carry hundreds of MB of weights, and `run` is benchmarked
+    /// against ONNX Runtime (Task 13).
+    initializers: HashMap<String, Tensor>,
     /// Resolved opset version per node, parallel to `graph.node`.
     node_opset: Vec<i64>,
     /// Node indices (into `graph.node`) in execution order.
     order: Vec<usize>,
+    /// `drop_at[pos]`: the non-output, non-initializer value names to evict
+    /// from the live value map right after the node at `order[pos]` runs.
+    /// Precomputed once here (see `compute_drop_plan`), not rebuilt by
+    /// every `run` call.
+    drop_at: Vec<Vec<String>>,
 }
 
 fn is_onnx_domain(domain: &str) -> bool {
@@ -50,9 +59,10 @@ impl Session {
     /// order) whose domain isn't `ai.onnx` or whose op isn't implemented,
     /// and with `Err(Model)` when a node reads a value that no input,
     /// initializer, or any node produces, when two nodes share an output
-    /// name, or when the graph has a cycle.
+    /// name, when the graph has a cycle, or when an initializer's
+    /// `TensorProto` itself fails to decode.
     pub fn new(mut model: ModelProto) -> Result<Session> {
-        let graph = model
+        let mut graph = model
             .graph
             .take()
             .ok_or_else(|| TurbonnxError::Model("model has no graph".to_string()))?;
@@ -99,60 +109,54 @@ impl Session {
 
         let order = topological_order(&graph)?;
 
+        // Decode initializers once, here, instead of on every `run`.
+        let mut initializers = HashMap::with_capacity(graph.initializer.len());
+        for t in &graph.initializer {
+            initializers.insert(t.name.clone(), Tensor::from_proto(t)?);
+        }
+
+        let drop_at = compute_drop_plan(&graph, &order, &initializers);
+
         let node_opset = graph
             .node
             .iter()
             .map(|node| resolve_opset(&model.opset_import, &node.domain))
             .collect();
 
+        // The raw TensorProtos are no longer needed: `initializers` above
+        // holds the decoded values, and `input_names` below reads
+        // `initializers`' keys instead of `graph.initializer`. Dropping
+        // them here avoids holding both the encoded and decoded copies of
+        // a model's weights at once.
+        graph.initializer.clear();
+
         Ok(Session {
             graph,
+            initializers,
             node_opset,
             order,
+            drop_at,
         })
     }
 
     /// Graph inputs that are not initializers.
     pub fn input_names(&self) -> Vec<String> {
-        let initializers: HashSet<&str> = self
-            .graph
-            .initializer
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect();
         self.graph
             .input
             .iter()
-            .filter(|vi| !initializers.contains(vi.name.as_str()))
+            .filter(|vi| !self.initializers.contains_key(&vi.name))
             .map(|vi| vi.name.clone())
             .collect()
     }
 
     /// Runs the graph against `inputs`, returning outputs in graph-output
-    /// order. Each intermediate value is dropped after its last consumer.
+    /// order. Each intermediate value is dropped after its last consumer
+    /// (per the precomputed `drop_at` plan); initializers are never
+    /// dropped and are never re-decoded.
     pub fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<(String, Tensor)>> {
         let mut values: HashMap<String, Tensor> = HashMap::new();
-        for t in &self.graph.initializer {
-            values.insert(t.name.clone(), Tensor::from_proto(t)?);
-        }
         for (name, tensor) in inputs {
             values.insert(name, tensor);
-        }
-
-        // Last position (index into `order`) at which each value is read.
-        // Graph outputs get position `order.len()` (one past the last real
-        // node) so they survive the per-node drop below and are still
-        // there for the final gather.
-        let mut last_use: HashMap<&str, usize> = HashMap::new();
-        for (pos, &idx) in self.order.iter().enumerate() {
-            for name in &self.graph.node[idx].input {
-                if !name.is_empty() {
-                    last_use.insert(name.as_str(), pos);
-                }
-            }
-        }
-        for out in &self.graph.output {
-            last_use.insert(out.name.as_str(), self.order.len());
         }
 
         for (pos, &idx) in self.order.iter().enumerate() {
@@ -169,7 +173,7 @@ impl Session {
                     if name.is_empty() {
                         None
                     } else {
-                        values.get(name)
+                        values.get(name).or_else(|| self.initializers.get(name))
                     }
                 })
                 .collect();
@@ -182,21 +186,19 @@ impl Session {
                 }
             }
 
-            let to_drop: Vec<String> = values
-                .keys()
-                .filter(|k| last_use.get(k.as_str()).copied() == Some(pos))
-                .cloned()
-                .collect();
-            for k in to_drop {
-                values.remove(&k);
+            for name in &self.drop_at[pos] {
+                values.remove(name);
             }
         }
 
         let mut result = Vec::with_capacity(self.graph.output.len());
         for out in &self.graph.output {
-            let tensor = values.remove(&out.name).ok_or_else(|| {
-                TurbonnxError::Model(format!("graph output '{}' was never produced", out.name))
-            })?;
+            let tensor = match values.remove(&out.name) {
+                Some(t) => t,
+                None => self.initializers.get(&out.name).cloned().ok_or_else(|| {
+                    TurbonnxError::Model(format!("graph output '{}' was never produced", out.name))
+                })?,
+            };
             result.push((out.name.clone(), tensor));
         }
         Ok(result)
@@ -249,4 +251,175 @@ fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
         ));
     }
     Ok(order)
+}
+
+/// Precomputes, for each position in `order`, the non-output,
+/// non-initializer value names to evict right after that node runs:
+/// each such value's *last* consumer position, or (if it has no consumer
+/// at all) the position that produced it. Graph outputs are never
+/// scheduled here -- `run` gathers them from the live map once the loop
+/// ends, then returns.
+fn compute_drop_plan(
+    graph: &GraphProto,
+    order: &[usize],
+    initializers: &HashMap<String, Tensor>,
+) -> Vec<Vec<String>> {
+    let output_names: HashSet<&str> = graph.output.iter().map(|o| o.name.as_str()).collect();
+    let is_droppable = |name: &str| {
+        !name.is_empty() && !output_names.contains(name) && !initializers.contains_key(name)
+    };
+
+    let mut last_use: HashMap<&str, usize> = HashMap::new();
+    for (pos, &idx) in order.iter().enumerate() {
+        for name in &graph.node[idx].input {
+            if is_droppable(name) {
+                last_use.insert(name.as_str(), pos);
+            }
+        }
+    }
+
+    let mut drop_at: Vec<Vec<String>> = vec![Vec::new(); order.len()];
+    for (&name, &pos) in &last_use {
+        drop_at[pos].push(name.to_string());
+    }
+
+    // A value with no consumer at all (dead, but still produced) is never
+    // in `last_use`; drop it right after its own production instead.
+    for (pos, &idx) in order.iter().enumerate() {
+        for name in &graph.node[idx].output {
+            if is_droppable(name) && !last_use.contains_key(name.as_str()) {
+                drop_at[pos].push(name.clone());
+            }
+        }
+    }
+
+    drop_at
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onnx::{NodeProto, TensorProto, ValueInfoProto};
+    use ndarray::{ArrayD, IxDyn};
+
+    fn value_info(name: &str) -> ValueInfoProto {
+        ValueInfoProto {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn identity(input: &str, output: &str) -> NodeProto {
+        NodeProto {
+            input: vec![input.to_string()],
+            output: vec![output.to_string()],
+            op_type: "Identity".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    /// `x` is consumed twice (by the `t` and `dead` branches), `t` is
+    /// consumed once (by `y`), `dead` is produced but never consumed, and
+    /// `y` is the sole graph output.
+    fn chain_with_a_dead_branch() -> GraphProto {
+        GraphProto {
+            node: vec![
+                identity("x", "t"),
+                identity("x", "dead"),
+                identity("t", "y"),
+            ],
+            input: vec![value_info("x")],
+            output: vec![value_info("y")],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn drop_plan_evicts_each_value_right_after_its_last_use() {
+        let graph = chain_with_a_dead_branch();
+        let order = topological_order(&graph).expect("no cycle");
+        let drop_at = compute_drop_plan(&graph, &order, &HashMap::new());
+
+        assert_eq!(drop_at.len(), 3);
+        // pos 0: Identity(x) -> t. `x` is read again at pos 1, so it must
+        // not be dropped yet.
+        assert_eq!(sorted(drop_at[0].clone()), Vec::<String>::new());
+        // pos 1: Identity(x) -> dead. This is `x`'s last use, and `dead`
+        // has no consumer at all -- both drop here.
+        assert_eq!(
+            sorted(drop_at[1].clone()),
+            sorted(vec!["dead".to_string(), "x".to_string()])
+        );
+        // pos 2: Identity(t) -> y. `t`'s last (only) use; `y` is the graph
+        // output and must never be scheduled for eviction.
+        assert_eq!(drop_at[2], vec!["t".to_string()]);
+    }
+
+    #[test]
+    fn drop_plan_never_evicts_an_initializer() {
+        // `w` only needs to be structurally available for
+        // `topological_order` (a graph input serves that here); the
+        // `initializers` map passed to `compute_drop_plan` below is what
+        // actually drives the "never evict" behavior under test.
+        let graph = GraphProto {
+            node: vec![identity("w", "y")],
+            input: vec![value_info("w")],
+            output: vec![value_info("y")],
+            ..Default::default()
+        };
+        let order = topological_order(&graph).expect("no cycle");
+        let mut initializers = HashMap::new();
+        initializers.insert(
+            "w".to_string(),
+            Tensor::F32(ArrayD::from_elem(IxDyn(&[]), 1.0)),
+        );
+
+        let drop_at = compute_drop_plan(&graph, &order, &initializers);
+
+        assert_eq!(drop_at, vec![Vec::<String>::new()]);
+    }
+
+    #[test]
+    fn initializers_are_decoded_once_and_the_raw_bytes_are_freed() {
+        let tensor_proto = TensorProto {
+            name: "w".to_string(),
+            dims: vec![],
+            data_type: 1, // FLOAT
+            float_data: vec![2.5],
+            ..Default::default()
+        };
+        let graph = GraphProto {
+            node: vec![identity("w", "y")],
+            initializer: vec![tensor_proto],
+            output: vec![value_info("y")],
+            ..Default::default()
+        };
+        let model = ModelProto {
+            ir_version: 10,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 14,
+            }],
+            graph: Some(graph),
+            ..Default::default()
+        };
+
+        let session = Session::new(model).expect("Identity with an initializer is supported");
+
+        match session.initializers.get("w") {
+            Some(Tensor::F32(arr)) => {
+                assert_eq!(arr.iter().next().copied(), Some(2.5));
+            }
+            other => panic!("expected a decoded F32 initializer, got {other:?}"),
+        }
+        assert!(
+            session.graph.initializer.is_empty(),
+            "the raw TensorProto should be freed once decoded"
+        );
+    }
 }
