@@ -2,7 +2,8 @@
 
 mod common;
 
-use common::{assert_close, run_node, run_node_tests, t_f32, t_i64};
+use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_i64};
+use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::AttributeProto;
 
 /// Every op this task adds, per the task brief.
@@ -60,6 +61,14 @@ fn attr_i(name: &str, value: i64) -> AttributeProto {
     AttributeProto {
         name: name.to_string(),
         i: value,
+        ..Default::default()
+    }
+}
+
+fn attr_s(name: &str, value: &str) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        s: value.as_bytes().to_vec(),
         ..Default::default()
     }
 }
@@ -151,4 +160,71 @@ fn gather_negative_index() {
         0.0,
         0.0,
     );
+}
+
+#[test]
+fn scatter_nd_bool_add_is_or_mul_is_and() {
+    // ORT's `scatter_nd.cc` specializes `Func_Add_ND<bool>` as `a |= b` and
+    // `Func_Mul_ND<bool>` as `a &= b`. Confirmed against the oracle
+    // (onnxruntime 1.32.0, tools/.venv/bin/python -I): data
+    // [T,F,T,F] with indices [[1],[2]] and updates [T,F] gives
+    // add -> [T,T,T,F], mul -> [T,F,F,F].
+    let data = t_bool(&[4], vec![true, false, true, false]);
+    let indices = t_i64(&[2, 1], vec![1, 2]);
+    let updates = t_bool(&[2], vec![true, false]);
+
+    let outputs = run_node(
+        "ScatterND",
+        16,
+        vec![attr_s("reduction", "add")],
+        vec![data.clone(), indices.clone(), updates.clone()],
+        1,
+    )
+    .expect("ScatterND reduction=add on Bool is supported");
+    assert_close(
+        "scatter_nd_bool_add",
+        &outputs[0],
+        &t_bool(&[4], vec![true, true, true, false]),
+        0.0,
+        0.0,
+    );
+
+    let outputs = run_node(
+        "ScatterND",
+        16,
+        vec![attr_s("reduction", "mul")],
+        vec![data, indices, updates],
+        1,
+    )
+    .expect("ScatterND reduction=mul on Bool is supported");
+    assert_close(
+        "scatter_nd_bool_mul",
+        &outputs[0],
+        &t_bool(&[4], vec![true, false, false, false]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
+fn scatter_nd_bool_max_min_still_rejected() {
+    // ORT's `Func_Max_ND<bool>`/`Func_Min_ND<bool>` stay `ORT_NOT_IMPLEMENTED`
+    // -- only add/mul gain Bool support.
+    let data = t_bool(&[4], vec![true, false, true, false]);
+    let indices = t_i64(&[2, 1], vec![1, 2]);
+    let updates = t_bool(&[2], vec![true, false]);
+    for reduction in ["max", "min"] {
+        let err = run_node(
+            "ScatterND",
+            18,
+            vec![attr_s("reduction", reduction)],
+            vec![data.clone(), indices.clone(), updates.clone()],
+            1,
+        )
+        .expect_err("ScatterND max/min on Bool must be rejected");
+        assert!(
+            matches!(err, TurbonnxError::Type(_)),
+            "expected Err(Type), got {err:?}"
+        );
+    }
 }

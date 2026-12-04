@@ -1040,9 +1040,14 @@ scatter_reduce_int!(i8);
 scatter_reduce_int!(u8);
 
 impl ScatterReduce for bool {
-    fn reduce(op: &str, _current: Self, update: Self) -> Result<Self> {
+    fn reduce(op: &str, current: Self, update: Self) -> Result<Self> {
         match op {
+            // ORT's `Func_Add_ND<bool>`/`Func_Mul_ND<bool>` (`scatter_nd.cc`)
+            // specialize Add as logical OR and Mul as logical AND. Max/Min
+            // stay `ORT_NOT_IMPLEMENTED` there, so they stay `Err` here too.
             "none" => Ok(update),
+            "add" => Ok(current || update),
+            "mul" => Ok(current && update),
             other => Err(TurbonnxError::Type(format!(
                 "ScatterND: reduction '{other}' is not supported for Bool"
             ))),
