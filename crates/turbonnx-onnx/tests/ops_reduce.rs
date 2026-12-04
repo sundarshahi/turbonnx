@@ -3,6 +3,7 @@
 mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_i64};
+use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::AttributeProto;
 
 /// Every op this task adds, per the task brief.
@@ -215,6 +216,48 @@ fn reduce_max_bool_tie_sanity() {
         "reduce_max_bool",
         &outputs[0],
         &t_bool(&[2], vec![true, false]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
+fn topk_rejects_bool() {
+    // ONNX's TopK type constraint excludes Bool.
+    let x = t_bool(&[4], vec![false, true, true, false]);
+    let k = t_i64(&[1], vec![2]);
+    let err =
+        run_node("TopK", 11, vec![], vec![x, k], 2).expect_err("TopK on Bool must be rejected");
+    assert!(
+        matches!(err, TurbonnxError::Type(_)),
+        "expected Err(Type), got {err:?}"
+    );
+}
+
+#[test]
+fn reduce_max_nan_matches_ort_first_element_seeding() {
+    // ORT's `ReduceAggregatorMax` seeds each reduced row with its own first
+    // element and updates with `v > acc`, not a commutative `max`: a NaN
+    // *first* element makes the whole row NaN (nothing ever compares
+    // greater than NaN), while a NaN elsewhere is silently dropped.
+    // Confirmed against the oracle (onnxruntime 1.32.0,
+    // tools/.venv/bin/python -I): output [NaN, 2.0] -- see task-6-report.md
+    // "Fix round 1" for the exact oracle script and output.
+    let nan = f32::NAN;
+    let x = t_f32(&[2, 3], vec![nan, 1., 2., 1., nan, 2.]);
+    let axes = t_i64(&[1], vec![1]);
+    let outputs = run_node(
+        "ReduceMax",
+        18,
+        vec![attr_i("keepdims", 0)],
+        vec![x, axes],
+        1,
+    )
+    .expect("ReduceMax on F32 is supported");
+    assert_close(
+        "reduce_max_nan",
+        &outputs[0],
+        &t_f32(&[2], vec![nan, 2.]),
         0.0,
         0.0,
     );

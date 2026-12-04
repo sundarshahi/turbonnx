@@ -152,6 +152,50 @@ fn reduce_core<T: Clone>(
     acc
 }
 
+/// `ReduceMax`'s own fold, matching ORT's `ReduceAggregatorMax` exactly
+/// (`reduction_ops.h`): each reduced row is seeded with its own first
+/// element (not a `-inf`/lowest identity) and then updated with
+/// `if v > acc { v } else { acc }`. This -- not a commutative `max` -- is
+/// why a NaN *first* element makes the whole row NaN (comparing anything
+/// to the NaN accumulator is always false, so it never updates away), while
+/// a NaN *elsewhere* is silently dropped (`NaN > acc` is also always
+/// false). Assumes `x` is non-empty: callers handle the empty-input case
+/// themselves via `empty_reduce_output_shape` -- that's ORT's separate
+/// `fill_for_empty_set` pre-check, run before this aggregation ever starts.
+fn reduce_max_core<T: Clone + PartialOrd>(
+    x: &ArrayD<T>,
+    axes: &[usize],
+    keepdims: bool,
+) -> ArrayD<T> {
+    let mut desc = axes.to_vec();
+    desc.sort_unstable_by(|a, b| b.cmp(a));
+    let mut acc: ArrayD<T> = x.to_owned();
+    for &a in &desc {
+        let mut lanes = acc.axis_iter(Axis(a));
+        let mut out = lanes
+            .next()
+            .expect("axis dim > 0 -- the empty-input case is handled by the caller")
+            .to_owned();
+        for lane in lanes {
+            out.zip_mut_with(&lane, |o: &mut T, v: &T| {
+                if *v > *o {
+                    *o = v.clone();
+                }
+            });
+        }
+        acc = out;
+    }
+
+    let mut asc = axes.to_vec();
+    asc.sort_unstable();
+    if keepdims {
+        for &a in &asc {
+            acc = acc.insert_axis(Axis(a));
+        }
+    }
+    acc
+}
+
 fn reduce_sum_or_mean(
     node: &Node,
     inputs: &[Option<&Tensor>],
@@ -225,14 +269,7 @@ pub(crate) fn reduce_max(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<
                     let shape = empty_reduce_output_shape(xa.shape(), axes, keepdims);
                     Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), <$T>::NEG_INFINITY))
                 }
-                Some(axes) => Tensor::$Variant(reduce_core(
-                    xa,
-                    axes,
-                    keepdims,
-                    || <$T>::NEG_INFINITY,
-                    |a: $T, b: $T| a.max(b),
-                    |a: $T, _count: usize| a,
-                )),
+                Some(axes) => Tensor::$Variant(reduce_max_core(xa, axes, keepdims)),
             }
         }};
     }
@@ -251,14 +288,7 @@ pub(crate) fn reduce_max(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<
                 let shape = empty_reduce_output_shape(xa.shape(), axes, keepdims);
                 Tensor::Bool(ArrayD::from_elem(IxDyn(&shape), false))
             }
-            Some(axes) => Tensor::Bool(reduce_core(
-                xa,
-                axes,
-                keepdims,
-                || false,
-                |a: bool, b: bool| a || b,
-                |a: bool, _count: usize| a,
-            )),
+            Some(axes) => Tensor::Bool(reduce_max_core(xa, axes, keepdims)),
         },
         other => {
             return Err(TurbonnxError::Type(format!(
@@ -749,7 +779,6 @@ topk_elem_ord!(i64);
 topk_elem_ord!(i32);
 topk_elem_ord!(i8);
 topk_elem_ord!(u8);
-topk_elem_ord!(bool);
 
 macro_rules! topk_elem_float {
     ($t:ty) => {
@@ -856,7 +885,12 @@ pub(crate) fn top_k(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
         Tensor::I32(_) => arm!(I32, i32),
         Tensor::I8(_) => arm!(I8, i8),
         Tensor::U8(_) => arm!(U8, u8),
-        Tensor::Bool(_) => arm!(Bool, bool),
+        // ONNX's TopK type constraint excludes bool.
+        Tensor::Bool(_) => {
+            return Err(TurbonnxError::Type(
+                "TopK does not support Bool".to_string(),
+            ));
+        }
     };
     Ok(vec![values, Tensor::I64(indices)])
 }
