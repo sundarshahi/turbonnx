@@ -1,7 +1,9 @@
 //! Op dispatch: `Node` pairs a `NodeProto` with its resolved opset, and
 //! `run_op` matches on `op_type` to call the implementation.
 
+mod cast;
 mod elementwise;
+mod erf;
 mod matmul;
 mod reduce;
 mod shape;
@@ -169,7 +171,7 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "Mod" => elementwise::modulo(node, inputs),
         "Sqrt" => elementwise::sqrt(node, inputs),
         "Exp" => elementwise::exp(node, inputs),
-        "Erf" => elementwise::erf(node, inputs),
+        "Erf" => erf::erf(node, inputs),
         "Sin" => elementwise::sin(node, inputs),
         "Cos" => elementwise::cos(node, inputs),
         "Relu" => elementwise::relu(node, inputs),
@@ -183,7 +185,7 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "Greater" => elementwise::greater(node, inputs),
         "Less" => elementwise::less(node, inputs),
         "Where" => elementwise::where_op(node, inputs),
-        "Cast" => elementwise::cast(node, inputs),
+        "Cast" => cast::cast(node, inputs),
         "Shape" => shape::shape(node, inputs),
         "Reshape" => shape::reshape(node, inputs),
         "Flatten" => shape::flatten(node, inputs),
