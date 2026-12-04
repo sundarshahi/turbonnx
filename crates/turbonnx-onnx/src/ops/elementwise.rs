@@ -35,14 +35,15 @@ pub(crate) fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// Broadcasts `a` and `b` to `shape` and zips them through `op`. `op` may
-/// return a different type than its inputs (e.g. comparisons go numeric ->
-/// `bool`).
-fn broadcast_zip<T: Copy, O>(
-    a: &ArrayD<T>,
-    b: &ArrayD<T>,
+/// Broadcasts `a` and `b` to `shape` and zips them through `op`. `a` and
+/// `b` may differ in element type (e.g. Pow's independently-typed
+/// base/exponent), and `op` may return a type different from either (e.g.
+/// comparisons go numeric -> `bool`).
+fn broadcast_zip<T1: Copy, T2: Copy, O>(
+    a: &ArrayD<T1>,
+    b: &ArrayD<T2>,
     shape: &[usize],
-    op: impl Fn(T, T) -> O,
+    op: impl Fn(T1, T2) -> O,
 ) -> Result<ArrayD<O>> {
     let av = a.broadcast(IxDyn(shape)).ok_or_else(|| {
         TurbonnxError::Shape(format!("cannot broadcast {:?} to {shape:?}", a.shape()))
@@ -161,50 +162,114 @@ pub(crate) fn div(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
     Ok(vec![out])
 }
 
-/// Pow: homogeneous base/exponent dtype (ORT's mixed-base/exponent-type
-/// overload is out of scope). Floats use `powf` directly. Integers compute
-/// in `f64` (matching ORT's own `std::pow` promotion for integral types)
-/// and cast back with `as`, which saturates instead of panicking on a
-/// negative or huge exponent.
+/// Converts a Pow operand (base or exponent) to `f64` for the computation.
+trait PowOperand: Copy {
+    fn to_pow_f64(self) -> f64;
+}
+
+impl PowOperand for f32 {
+    fn to_pow_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+impl PowOperand for f64 {
+    fn to_pow_f64(self) -> f64 {
+        self
+    }
+}
+impl PowOperand for i32 {
+    fn to_pow_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+impl PowOperand for i64 {
+    fn to_pow_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+/// A Pow base dtype: also casts the `f64` result back, with `as` (which
+/// saturates instead of panicking on a negative or huge exponent).
+trait PowBase: PowOperand {
+    fn from_pow_f64(v: f64) -> Self;
+}
+
+impl PowBase for f32 {
+    fn from_pow_f64(v: f64) -> Self {
+        v as f32
+    }
+}
+impl PowBase for f64 {
+    fn from_pow_f64(v: f64) -> Self {
+        v
+    }
+}
+impl PowBase for i32 {
+    fn from_pow_f64(v: f64) -> Self {
+        v as i32
+    }
+}
+impl PowBase for i64 {
+    fn from_pow_f64(v: f64) -> Self {
+        v as i64
+    }
+}
+
+/// `x^y`, computed in `f64` regardless of `T`/`E` and cast back to the
+/// base's type `T`. This mirrors `std::pow`'s own promotion of its
+/// arguments to a common floating type, which is what ORT's `PowImpl<T,
+/// E>` relies on for every `T`/`E` combination (including same-type pairs
+/// like `f32`/`f32`) -- there's no need for a separate same-type fast path.
+fn pow_f64<T: PowBase, E: PowOperand>(x: T, y: E) -> T {
+    T::from_pow_f64(x.to_pow_f64().powf(y.to_pow_f64()))
+}
+
+/// Pow: base and exponent dtype are independent, per ORT's Pow-12+ kernel
+/// (`element_wise_ops.cc`'s `EnabledPow12BaseTypes`/`EnabledPow12ExpTypes`),
+/// which registers `{i32, i64, f32, f64}` for each -- I8/U8/Bool play
+/// neither role. The output dtype is the base's dtype.
 pub(crate) fn pow(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let a = Node::input(inputs, 0)?;
     let b = Node::input(inputs, 1)?;
-    if a.dtype() != b.dtype() {
-        return Err(TurbonnxError::Type(format!(
-            "Pow dtype mismatch: {:?} vs {:?}",
-            a.dtype(),
-            b.dtype()
-        )));
-    }
     let shape = broadcast_shape(a.shape(), b.shape())?;
 
-    macro_rules! int_pow {
-        ($Variant:ident) => {{
-            let (Tensor::$Variant(aa), Tensor::$Variant(bb)) = (a, b) else {
-                unreachable!("dtype equality already checked above")
-            };
-            Tensor::$Variant(broadcast_zip(aa, bb, &shape, |x, y| {
-                (x as f64).powf(y as f64) as _
-            })?)
-        }};
+    macro_rules! pow_arms {
+        ($(($Base:ident, $Exp:ident)),+ $(,)?) => {
+            match (a, b) {
+                $(
+                    (Tensor::$Base(aa), Tensor::$Exp(bb)) => {
+                        Tensor::$Base(broadcast_zip(aa, bb, &shape, pow_f64)?)
+                    }
+                )+
+                _ => {
+                    return Err(TurbonnxError::Type(format!(
+                        "Pow does not support base {:?} with exponent {:?}",
+                        a.dtype(),
+                        b.dtype()
+                    )));
+                }
+            }
+        };
     }
 
-    let out = match (a, b) {
-        (Tensor::F32(aa), Tensor::F32(bb)) => {
-            Tensor::F32(broadcast_zip(aa, bb, &shape, f32::powf)?)
-        }
-        (Tensor::F64(aa), Tensor::F64(bb)) => {
-            Tensor::F64(broadcast_zip(aa, bb, &shape, f64::powf)?)
-        }
-        (Tensor::I64(_), Tensor::I64(_)) => int_pow!(I64),
-        (Tensor::I32(_), Tensor::I32(_)) => int_pow!(I32),
-        (Tensor::I8(_), Tensor::I8(_)) => int_pow!(I8),
-        (Tensor::U8(_), Tensor::U8(_)) => int_pow!(U8),
-        (Tensor::Bool(_), Tensor::Bool(_)) => {
-            return Err(TurbonnxError::Type("Pow does not support Bool".to_string()));
-        }
-        _ => unreachable!("dtype equality already checked above"),
-    };
+    let out = pow_arms!(
+        (F32, F32),
+        (F32, F64),
+        (F32, I32),
+        (F32, I64),
+        (F64, F32),
+        (F64, F64),
+        (F64, I32),
+        (F64, I64),
+        (I32, F32),
+        (I32, F64),
+        (I32, I32),
+        (I32, I64),
+        (I64, F32),
+        (I64, F64),
+        (I64, I32),
+        (I64, I64),
+    );
     Ok(vec![out])
 }
 
