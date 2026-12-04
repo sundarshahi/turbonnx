@@ -147,8 +147,12 @@ See `2026-12-04-turbonnx-m1-cpu-onnx.md` (13 tasks).
    - `turbonnx generate` and `turbonnx chat`;
    - an unknown block gives an `unsupported` error (Review Focus 1).
 
-**Done when:** Qwen3-0.6B, Granite-4.2-3B and gemma-4-E2B pass per-layer parity and give identical
-64-token greedy output against transformers. Slice parity passes for gpt-oss-120b's first 2 layers.
+**Done when:**
+- Qwen3-0.6B passes per-layer parity and gives identical 64-token greedy output against transformers.
+- Slice parity passes for granite-4.2-3b (first 4 layers), gemma-4-12B-it (first 6 layers, which
+  include the first global layer), and Seed-OSS-36B (first 2 layers).
+- Full fp32 runs of 3B+ models don't fit in 16 GB, and gpt-oss needs MoE, so gpt-oss moves to L3.
+- Step-level plan: `2026-12-04-turbonnx-l1-llm-core.md`.
 
 ### O2 — ONNX CPU speed (L) · Phase 2
 1. Graph optimizer: constant folding; Conv+BN/activation, Gemm+activation, LayerNorm, GELU and Attention
