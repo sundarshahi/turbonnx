@@ -1,0 +1,266 @@
+//! `Tensor`: an ndarray-backed in-memory value, converted to/from ONNX
+//! `TensorProto`. Only the M1 dtypes are supported; anything else is
+//! `TurbonnxError::Type`.
+
+use crate::error::{Result, TurbonnxError};
+use crate::onnx::TensorProto;
+use ndarray::{ArrayD, IxDyn};
+
+/// The M1-supported ONNX tensor element types (ONNX codes 1, 11, 7, 6, 3, 2, 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DType {
+    F32,
+    F64,
+    I64,
+    I32,
+    I8,
+    U8,
+    Bool,
+}
+
+impl DType {
+    pub fn from_onnx(code: i32) -> Result<DType> {
+        match code {
+            1 => Ok(DType::F32),
+            11 => Ok(DType::F64),
+            7 => Ok(DType::I64),
+            6 => Ok(DType::I32),
+            3 => Ok(DType::I8),
+            2 => Ok(DType::U8),
+            9 => Ok(DType::Bool),
+            other => Err(TurbonnxError::Type(format!(
+                "unsupported ONNX tensor data_type {other}"
+            ))),
+        }
+    }
+
+    pub fn onnx_code(self) -> i32 {
+        match self {
+            DType::F32 => 1,
+            DType::F64 => 11,
+            DType::I64 => 7,
+            DType::I32 => 6,
+            DType::I8 => 3,
+            DType::U8 => 2,
+            DType::Bool => 9,
+        }
+    }
+}
+
+/// An in-memory tensor value, one ndarray per supported dtype.
+#[derive(Debug, Clone)]
+pub enum Tensor {
+    F32(ArrayD<f32>),
+    F64(ArrayD<f64>),
+    I64(ArrayD<i64>),
+    I32(ArrayD<i32>),
+    I8(ArrayD<i8>),
+    U8(ArrayD<u8>),
+    Bool(ArrayD<bool>),
+}
+
+impl Tensor {
+    pub fn dtype(&self) -> DType {
+        match self {
+            Tensor::F32(_) => DType::F32,
+            Tensor::F64(_) => DType::F64,
+            Tensor::I64(_) => DType::I64,
+            Tensor::I32(_) => DType::I32,
+            Tensor::I8(_) => DType::I8,
+            Tensor::U8(_) => DType::U8,
+            Tensor::Bool(_) => DType::Bool,
+        }
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        match self {
+            Tensor::F32(a) => a.shape(),
+            Tensor::F64(a) => a.shape(),
+            Tensor::I64(a) => a.shape(),
+            Tensor::I32(a) => a.shape(),
+            Tensor::I8(a) => a.shape(),
+            Tensor::U8(a) => a.shape(),
+            Tensor::Bool(a) => a.shape(),
+        }
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        match self {
+            Tensor::F32(a) => a.len(),
+            Tensor::F64(a) => a.len(),
+            Tensor::I64(a) => a.len(),
+            Tensor::I32(a) => a.len(),
+            Tensor::I8(a) => a.len(),
+            Tensor::U8(a) => a.len(),
+            Tensor::Bool(a) => a.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Decodes a `TensorProto` into a `Tensor`. Prefers `raw_data` (always
+    /// little-endian) when present, otherwise falls back to the dtype's
+    /// typed field (per `onnx.proto3`: FLOAT -> `float_data`, DOUBLE ->
+    /// `double_data`, INT64 -> `int64_data`, everything 8-bit-or-narrower
+    /// -- INT32, INT8, UINT8, BOOL -- -> `int32_data`).
+    pub fn from_proto(p: &TensorProto) -> Result<Tensor> {
+        let dtype = DType::from_onnx(p.data_type)?;
+        let shape = to_usize_dims(&p.dims)?;
+        let raw = &p.raw_data;
+
+        match dtype {
+            DType::F32 => {
+                let data = if raw.is_empty() {
+                    p.float_data.clone()
+                } else {
+                    decode_raw(raw, f32::from_le_bytes)?
+                };
+                to_array(&shape, data).map(Tensor::F32)
+            }
+            DType::F64 => {
+                let data = if raw.is_empty() {
+                    p.double_data.clone()
+                } else {
+                    decode_raw(raw, f64::from_le_bytes)?
+                };
+                to_array(&shape, data).map(Tensor::F64)
+            }
+            DType::I64 => {
+                let data = if raw.is_empty() {
+                    p.int64_data.clone()
+                } else {
+                    decode_raw(raw, i64::from_le_bytes)?
+                };
+                to_array(&shape, data).map(Tensor::I64)
+            }
+            DType::I32 => {
+                let data = if raw.is_empty() {
+                    p.int32_data.clone()
+                } else {
+                    decode_raw(raw, i32::from_le_bytes)?
+                };
+                to_array(&shape, data).map(Tensor::I32)
+            }
+            DType::I8 => {
+                let data = if raw.is_empty() {
+                    p.int32_data.iter().map(|&v| v as i8).collect()
+                } else {
+                    decode_raw(raw, i8::from_le_bytes)?
+                };
+                to_array(&shape, data).map(Tensor::I8)
+            }
+            DType::U8 => {
+                let data = if raw.is_empty() {
+                    p.int32_data.iter().map(|&v| v as u8).collect()
+                } else {
+                    decode_raw(raw, u8::from_le_bytes)?
+                };
+                to_array(&shape, data).map(Tensor::U8)
+            }
+            DType::Bool => {
+                let data = if raw.is_empty() {
+                    p.int32_data.iter().map(|&v| v != 0).collect()
+                } else {
+                    decode_raw(raw, |b: [u8; 1]| b[0] != 0)?
+                };
+                to_array(&shape, data).map(Tensor::Bool)
+            }
+        }
+    }
+
+    /// Encodes this tensor as a `TensorProto` named `name`, always via
+    /// `raw_data` (little-endian).
+    pub fn to_proto(&self, name: &str) -> TensorProto {
+        let dims = self.shape().iter().map(|&d| d as i64).collect();
+        let (data_type, raw_data) = match self {
+            Tensor::F32(a) => (
+                DType::F32.onnx_code(),
+                encode_le(a.iter().copied(), f32::to_le_bytes),
+            ),
+            Tensor::F64(a) => (
+                DType::F64.onnx_code(),
+                encode_le(a.iter().copied(), f64::to_le_bytes),
+            ),
+            Tensor::I64(a) => (
+                DType::I64.onnx_code(),
+                encode_le(a.iter().copied(), i64::to_le_bytes),
+            ),
+            Tensor::I32(a) => (
+                DType::I32.onnx_code(),
+                encode_le(a.iter().copied(), i32::to_le_bytes),
+            ),
+            Tensor::I8(a) => (
+                DType::I8.onnx_code(),
+                encode_le(a.iter().copied(), i8::to_le_bytes),
+            ),
+            Tensor::U8(a) => (
+                DType::U8.onnx_code(),
+                encode_le(a.iter().copied(), u8::to_le_bytes),
+            ),
+            Tensor::Bool(a) => (
+                DType::Bool.onnx_code(),
+                encode_le(a.iter().copied(), |v: bool| [v as u8]),
+            ),
+        };
+        TensorProto {
+            name: name.to_string(),
+            dims,
+            data_type,
+            raw_data,
+            ..Default::default()
+        }
+    }
+
+    /// Flattens this tensor into a `Vec<i64>`, for shape-like inputs.
+    /// Accepts `I64` and `I32` only.
+    pub fn as_i64_vec(&self) -> Result<Vec<i64>> {
+        match self {
+            Tensor::I64(a) => Ok(a.iter().copied().collect()),
+            Tensor::I32(a) => Ok(a.iter().map(|&v| i64::from(v)).collect()),
+            other => Err(TurbonnxError::Shape(format!(
+                "expected an I64 or I32 tensor for shape data, got {:?}",
+                other.dtype()
+            ))),
+        }
+    }
+}
+
+fn to_usize_dims(dims: &[i64]) -> Result<Vec<usize>> {
+    dims.iter()
+        .map(|&d| {
+            usize::try_from(d).map_err(|_| TurbonnxError::Model(format!("negative tensor dim {d}")))
+        })
+        .collect()
+}
+
+fn to_array<T>(shape: &[usize], data: Vec<T>) -> Result<ArrayD<T>> {
+    ArrayD::from_shape_vec(IxDyn(shape), data).map_err(|e| {
+        TurbonnxError::Model(format!("tensor data does not match dims {shape:?}: {e}"))
+    })
+}
+
+/// Decodes `raw` as a sequence of little-endian `N`-byte elements.
+fn decode_raw<T, const N: usize>(raw: &[u8], from_le: impl Fn([u8; N]) -> T) -> Result<Vec<T>> {
+    if !raw.len().is_multiple_of(N) {
+        return Err(TurbonnxError::Model(format!(
+            "raw_data length {} is not a multiple of element size {N}",
+            raw.len()
+        )));
+    }
+    let (chunks, _remainder) = raw.as_chunks::<N>();
+    Ok(chunks.iter().copied().map(from_le).collect())
+}
+
+fn encode_le<T: Copy, const N: usize>(
+    iter: impl Iterator<Item = T>,
+    to_le: impl Fn(T) -> [u8; N],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for v in iter {
+        out.extend_from_slice(&to_le(v));
+    }
+    out
+}
