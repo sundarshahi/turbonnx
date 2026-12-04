@@ -132,7 +132,9 @@ fn row_major_strides(shape: &[usize]) -> Vec<usize> {
 }
 
 /// Decomposes a flat row-major index into per-axis coordinates for `shape`.
-fn unravel(mut idx: usize, shape: &[usize]) -> Vec<usize> {
+/// `pub(crate)`: Task 8's Conv/ConvTranspose/pooling reuse this for kernel-
+/// and output-position decoding instead of a second copy.
+pub(crate) fn unravel(mut idx: usize, shape: &[usize]) -> Vec<usize> {
     let mut coords = vec![0usize; shape.len()];
     for i in (0..shape.len()).rev() {
         let dim = shape[i].max(1);
