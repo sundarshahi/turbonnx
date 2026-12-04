@@ -3,12 +3,17 @@
 //! helper, hence the blanket dead-code allow.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use ndarray::{ArrayD, IxDyn};
 use prost::Message;
-use turbonnx_onnx::Tensor;
-use turbonnx_onnx::onnx::TensorProto;
+use turbonnx_onnx::onnx::{
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
+    ValueInfoProto, load_model,
+};
+use turbonnx_onnx::{Session, Tensor, ops};
 
 pub fn t_f32(shape: &[usize], data: Vec<f32>) -> Tensor {
     Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
@@ -20,6 +25,10 @@ pub fn t_i64(shape: &[usize], data: Vec<i64>) -> Tensor {
 
 pub fn t_bool(shape: &[usize], data: Vec<bool>) -> Tensor {
     Tensor::Bool(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
+}
+
+pub fn t_i8(shape: &[usize], data: Vec<i8>) -> Tensor {
+    Tensor::I8(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
 }
 
 /// Reads and decodes a vendored `.pb` fixture (a raw serialized `TensorProto`,
@@ -37,39 +46,60 @@ pub fn read_pb(path: impl AsRef<Path>) -> Tensor {
 /// (integers, bool). Panics with `label`, the index, `got` and `want` on the
 /// first mismatch.
 pub fn assert_close(label: &str, got: &Tensor, want: &Tensor, rtol: f64, atol: f64) {
-    assert_eq!(
-        got.dtype(),
-        want.dtype(),
-        "{label}: dtype mismatch: got {got:?}, want {want:?}"
-    );
-    assert_eq!(
-        got.shape(),
-        want.shape(),
-        "{label}: shape mismatch: got {got:?}, want {want:?}"
-    );
+    if let Err(msg) = close(label, got, want, rtol, atol) {
+        panic!("{msg}");
+    }
+}
+
+/// Non-panicking version of `assert_close`: returns `Err(reason)` on the
+/// first mismatch instead of aborting, so a test runner (see
+/// `run_node_tests`) can record a failure without taking down the whole run.
+pub fn close(label: &str, got: &Tensor, want: &Tensor, rtol: f64, atol: f64) -> Result<(), String> {
+    if got.dtype() != want.dtype() {
+        return Err(format!(
+            "{label}: dtype mismatch: got {got:?}, want {want:?}"
+        ));
+    }
+    if got.shape() != want.shape() {
+        return Err(format!(
+            "{label}: shape mismatch: got {got:?}, want {want:?}"
+        ));
+    }
 
     match (got, want) {
-        (Tensor::F32(g), Tensor::F32(w)) => assert_close_f32(label, g, w, rtol, atol),
-        (Tensor::F64(g), Tensor::F64(w)) => assert_close_f64(label, g, w, rtol, atol),
-        (Tensor::I64(g), Tensor::I64(w)) => assert_exact(label, g, w),
-        (Tensor::I32(g), Tensor::I32(w)) => assert_exact(label, g, w),
-        (Tensor::I8(g), Tensor::I8(w)) => assert_exact(label, g, w),
-        (Tensor::U8(g), Tensor::U8(w)) => assert_exact(label, g, w),
-        (Tensor::Bool(g), Tensor::Bool(w)) => assert_exact(label, g, w),
+        (Tensor::F32(g), Tensor::F32(w)) => close_f32(label, g, w, rtol, atol),
+        (Tensor::F64(g), Tensor::F64(w)) => close_f64(label, g, w, rtol, atol),
+        (Tensor::I64(g), Tensor::I64(w)) => close_exact(label, g, w),
+        (Tensor::I32(g), Tensor::I32(w)) => close_exact(label, g, w),
+        (Tensor::I8(g), Tensor::I8(w)) => close_exact(label, g, w),
+        (Tensor::U8(g), Tensor::U8(w)) => close_exact(label, g, w),
+        (Tensor::Bool(g), Tensor::Bool(w)) => close_exact(label, g, w),
         _ => unreachable!("dtype equality already checked above"),
     }
 }
 
-fn assert_exact<T: PartialEq + std::fmt::Debug + Copy>(label: &str, g: &ArrayD<T>, w: &ArrayD<T>) {
+fn close_exact<T: PartialEq + std::fmt::Debug + Copy>(
+    label: &str,
+    g: &ArrayD<T>,
+    w: &ArrayD<T>,
+) -> Result<(), String> {
     for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
-        assert_eq!(
-            gv, wv,
-            "{label}: mismatch at index {i}: got {gv:?}, want {wv:?}"
-        );
+        if gv != wv {
+            return Err(format!(
+                "{label}: mismatch at index {i}: got {gv:?}, want {wv:?}"
+            ));
+        }
     }
+    Ok(())
 }
 
-fn assert_close_f32(label: &str, g: &ArrayD<f32>, w: &ArrayD<f32>, rtol: f64, atol: f64) {
+fn close_f32(
+    label: &str,
+    g: &ArrayD<f32>,
+    w: &ArrayD<f32>,
+    rtol: f64,
+    atol: f64,
+) -> Result<(), String> {
     for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
         let close = (gv.is_nan() && wv.is_nan())
             || if gv.is_infinite() || wv.is_infinite() {
@@ -82,11 +112,22 @@ fn assert_close_f32(label: &str, g: &ArrayD<f32>, w: &ArrayD<f32>, rtol: f64, at
             } else {
                 (f64::from(gv) - f64::from(wv)).abs() <= atol + rtol * f64::from(wv).abs()
             };
-        assert!(close, "{label}: mismatch at index {i}: got {gv}, want {wv}");
+        if !close {
+            return Err(format!(
+                "{label}: mismatch at index {i}: got {gv}, want {wv}"
+            ));
+        }
     }
+    Ok(())
 }
 
-fn assert_close_f64(label: &str, g: &ArrayD<f64>, w: &ArrayD<f64>, rtol: f64, atol: f64) {
+fn close_f64(
+    label: &str,
+    g: &ArrayD<f64>,
+    w: &ArrayD<f64>,
+    rtol: f64,
+    atol: f64,
+) -> Result<(), String> {
     for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
         let close = (gv.is_nan() && wv.is_nan())
             || if gv.is_infinite() || wv.is_infinite() {
@@ -94,6 +135,253 @@ fn assert_close_f64(label: &str, g: &ArrayD<f64>, w: &ArrayD<f64>, rtol: f64, at
             } else {
                 (gv - wv).abs() <= atol + rtol * wv.abs()
             };
-        assert!(close, "{label}: mismatch at index {i}: got {gv}, want {wv}");
+        if !close {
+            return Err(format!(
+                "{label}: mismatch at index {i}: got {gv}, want {wv}"
+            ));
+        }
     }
+    Ok(())
+}
+
+/// Builds and runs a one-node model: `inputs[i]` feeds a graph input named
+/// `in{i}`, and the node produces `n_out` outputs named `out{0..n_out}`,
+/// returned in that order.
+pub fn run_node(
+    op: &str,
+    opset: i64,
+    attrs: Vec<AttributeProto>,
+    inputs: Vec<Tensor>,
+    n_out: usize,
+) -> turbonnx_onnx::Result<Vec<Tensor>> {
+    let input_names: Vec<String> = (0..inputs.len()).map(|i| format!("in{i}")).collect();
+    let output_names: Vec<String> = (0..n_out).map(|i| format!("out{i}")).collect();
+
+    let node = NodeProto {
+        input: input_names.clone(),
+        output: output_names.clone(),
+        op_type: op.to_string(),
+        attribute: attrs,
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        input: input_names
+            .iter()
+            .map(|name| ValueInfoProto {
+                name: name.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        output: output_names
+            .iter()
+            .map(|name| ValueInfoProto {
+                name: name.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: opset,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let session = Session::new(model)?;
+    let feed: Vec<(String, Tensor)> = input_names.into_iter().zip(inputs).collect();
+    let mut outputs = session.run(feed)?;
+    outputs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(outputs.into_iter().map(|(_, t)| t).collect())
+}
+
+/// Tallies one run of the vendored ONNX node-test suite. See ruling R2 in
+/// the global constraints for the exact `inactive` vs `blocked` semantics.
+#[derive(Debug, Default)]
+pub struct NodeSummary {
+    pub active: usize,
+    pub passed: usize,
+    pub failed: Vec<String>,
+    pub known_gap: usize,
+    pub inactive: Vec<String>,
+    pub blocked: Vec<String>,
+}
+
+const NODE_DATA_DIR: &str = "tests/data/node";
+const KNOWN_GAPS_PATH: &str = "tests/node_known_gaps.txt";
+
+fn load_known_gaps() -> HashSet<String> {
+    let content = fs::read_to_string(KNOWN_GAPS_PATH).unwrap_or_default();
+    content
+        .lines()
+        .filter_map(|line| {
+            let name = line.split('#').next().unwrap_or("").trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })
+        .collect()
+}
+
+fn vendored_node_tests() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(NODE_DATA_DIR)
+        .unwrap_or_else(|e| panic!("read_dir {NODE_DATA_DIR}: {e}"))
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Runs every data set of one node test, feeding `Session::input_names()` in
+/// order to `input_<i>.pb` and comparing outputs (in graph-output order) to
+/// `output_<i>.pb` with the node tolerances (rtol 1e-3, atol 1e-5).
+fn run_one_node_test(
+    model: ModelProto,
+    test_dir: &Path,
+    output_names: &[String],
+) -> Result<(), String> {
+    let session = Session::new(model).map_err(|e| format!("Session::new: {e}"))?;
+    let input_names = session.input_names();
+
+    let mut data_sets: Vec<PathBuf> = fs::read_dir(test_dir)
+        .map_err(|e| format!("read_dir {test_dir:?}: {e}"))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("test_data_set_"))
+        })
+        .collect();
+    data_sets.sort();
+    if data_sets.is_empty() {
+        return Err("no test_data_set_* directories".to_string());
+    }
+
+    for data_set in &data_sets {
+        let feed: Vec<(String, Tensor)> = input_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    name.clone(),
+                    read_pb(data_set.join(format!("input_{i}.pb"))),
+                )
+            })
+            .collect();
+
+        let outputs = session
+            .run(feed)
+            .map_err(|e| format!("{data_set:?}: run failed: {e}"))?;
+        let output_map: HashMap<String, Tensor> = outputs.into_iter().collect();
+
+        for (i, name) in output_names.iter().enumerate() {
+            let want = read_pb(data_set.join(format!("output_{i}.pb")));
+            let got = output_map
+                .get(name)
+                .ok_or_else(|| format!("{data_set:?}: output '{name}' missing from result"))?;
+            close(&format!("{data_set:?} output_{i}"), got, &want, 1e-3, 1e-5)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs the vendored `tests/data/node` suite.
+///
+/// `only_ops` narrows which tests are even candidates (an op-family task
+/// passes its own ops); `None` means every vendored test is a candidate. See
+/// ruling R2 for the exact `inactive`/`blocked` split.
+pub fn run_node_tests(only_ops: Option<&[&str]>) -> NodeSummary {
+    let known_gaps = load_known_gaps();
+    let mut summary = NodeSummary::default();
+
+    for dir in vendored_node_tests() {
+        let test_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let model = match load_model(&dir.join("model.onnx")) {
+            Ok(m) => m,
+            Err(e) => {
+                summary.failed.push(format!("{test_name}: load_model: {e}"));
+                continue;
+            }
+        };
+        let graph = match &model.graph {
+            Some(g) => g,
+            None => {
+                summary
+                    .failed
+                    .push(format!("{test_name}: model has no graph"));
+                continue;
+            }
+        };
+
+        let used_ops: Vec<(String, String)> = graph
+            .node
+            .iter()
+            .map(|n| (n.domain.clone(), n.op_type.clone()))
+            .collect();
+        let output_names: Vec<String> = graph.output.iter().map(|o| o.name.clone()).collect();
+
+        let is_candidate = match only_ops {
+            None => true,
+            Some(ops) => used_ops.iter().any(|(_, op)| ops.contains(&op.as_str())),
+        };
+        if !is_candidate {
+            continue;
+        }
+
+        let unsupported: Vec<&(String, String)> = used_ops
+            .iter()
+            .filter(|(domain, op)| !ops::is_supported(domain, op))
+            .collect();
+
+        if !unsupported.is_empty() {
+            match only_ops {
+                None => summary.inactive.push(test_name),
+                Some(ops) => {
+                    let all_within = unsupported.iter().all(|(_, op)| ops.contains(&op.as_str()));
+                    if all_within {
+                        summary.inactive.push(test_name);
+                    } else {
+                        summary.blocked.push(test_name);
+                    }
+                }
+            }
+            continue;
+        }
+
+        summary.active += 1;
+        match run_one_node_test(model, &dir, &output_names) {
+            Ok(()) => {
+                if known_gaps.contains(&test_name) {
+                    summary
+                        .failed
+                        .push(format!("{test_name}: remove from node_known_gaps.txt"));
+                } else {
+                    summary.passed += 1;
+                }
+            }
+            Err(msg) => {
+                if known_gaps.contains(&test_name) {
+                    summary.known_gap += 1;
+                } else {
+                    summary.failed.push(format!("{test_name}: {msg}"));
+                }
+            }
+        }
+    }
+
+    summary
 }

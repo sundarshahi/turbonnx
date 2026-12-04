@@ -1,0 +1,304 @@
+mod common;
+
+use common::{assert_close, run_node, t_f32};
+use turbonnx_onnx::onnx::{
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
+};
+use turbonnx_onnx::{Session, TurbonnxError};
+
+fn value_info(name: &str) -> ValueInfoProto {
+    ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn unknown_op_is_unsupported_error() {
+    let err = run_node("Foo", 1, vec![], vec![], 1).expect_err("unknown op must be unsupported");
+    match err {
+        TurbonnxError::Unsupported { op, .. } => assert_eq!(op, "Foo"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn custom_domain_is_unsupported() {
+    let node = NodeProto {
+        input: vec!["a".to_string(), "b".to_string()],
+        output: vec!["c".to_string()],
+        op_type: "Add".to_string(),
+        domain: "com.microsoft".to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        input: vec![value_info("a"), value_info("b")],
+        output: vec![value_info("c")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![
+            OperatorSetIdProto {
+                domain: String::new(),
+                version: 14,
+            },
+            OperatorSetIdProto {
+                domain: "com.microsoft".to_string(),
+                version: 1,
+            },
+        ],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let err = Session::new(model).expect_err("a non-ai.onnx domain must be unsupported");
+    assert!(
+        matches!(err, TurbonnxError::Unsupported { .. }),
+        "expected Unsupported, got {err:?}"
+    );
+}
+
+#[test]
+fn dangling_input_is_model_error() {
+    let node = NodeProto {
+        input: vec!["ghost".to_string()],
+        output: vec!["y".to_string()],
+        op_type: "Identity".to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        output: vec![value_info("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let err = Session::new(model).expect_err("a node reading an unresolvable value must error");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn duplicate_output_name_is_model_error() {
+    let node_a = NodeProto {
+        output: vec!["y".to_string()],
+        op_type: "Constant".to_string(),
+        attribute: vec![AttributeProto {
+            name: "value_int".to_string(),
+            i: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let node_b = NodeProto {
+        output: vec!["y".to_string()],
+        op_type: "Constant".to_string(),
+        attribute: vec![AttributeProto {
+            name: "value_int".to_string(),
+            i: 2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node_a, node_b],
+        output: vec![value_info("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let err = Session::new(model).expect_err("two nodes sharing an output name must error");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn cycle_is_model_error() {
+    // Two nodes that each read the other's output: every input is
+    // structurally "known" (something produces it), but no execution order
+    // can ever satisfy both, so the topological sort must fail.
+    let node_a = NodeProto {
+        input: vec!["b".to_string()],
+        output: vec!["a".to_string()],
+        op_type: "Identity".to_string(),
+        ..Default::default()
+    };
+    let node_b = NodeProto {
+        input: vec!["a".to_string()],
+        output: vec!["b".to_string()],
+        op_type: "Identity".to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node_a, node_b],
+        output: vec![value_info("a")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let err = Session::new(model).expect_err("a cyclic graph must error");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn missing_feed_is_model_error() {
+    let model = turbonnx_onnx::onnx::load_model(std::path::Path::new(
+        "tests/data/node/test_add/model.onnx",
+    ))
+    .expect("vendored Add model should load");
+    let session = Session::new(model).expect("Add is supported");
+    let input_names = session.input_names();
+    assert_eq!(input_names.len(), 2, "test_add has two graph inputs");
+
+    let only_one = vec![(input_names[0].clone(), t_f32(&[1], vec![1.0]))];
+    let err = session
+        .run(only_one)
+        .expect_err("running with only one of two feeds must error");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn empty_input_name_is_none() {
+    // Clip(x, "", max): the empty middle name means "min" is absent, so this
+    // is min(x, max) -- proves optional inputs are threaded through as None.
+    let node = NodeProto {
+        input: vec!["x".to_string(), String::new(), "max".to_string()],
+        output: vec!["y".to_string()],
+        op_type: "Clip".to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        input: vec![value_info("x"), value_info("max")],
+        output: vec![value_info("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+
+    let session = Session::new(model).expect("Clip with an absent min is supported");
+    let outputs = session
+        .run(vec![
+            ("x".to_string(), t_f32(&[3], vec![-1.0, 0.0, 5.0])),
+            ("max".to_string(), t_f32(&[], vec![2.0])),
+        ])
+        .expect("run should succeed");
+
+    assert_eq!(outputs.len(), 1);
+    let (name, got) = &outputs[0];
+    assert_eq!(name, "y");
+    assert_close(
+        "clip_min_absent",
+        got,
+        &t_f32(&[3], vec![-1.0, 0.0, 2.0]),
+        1e-3,
+        1e-5,
+    );
+}
+
+#[test]
+fn constant_value_float_is_a_scalar_f32() {
+    let attrs = vec![AttributeProto {
+        name: "value_float".to_string(),
+        f: 3.5,
+        ..Default::default()
+    }];
+    let outputs = run_node("Constant", 14, attrs, vec![], 1).expect("value_float is supported");
+    assert_close(
+        "constant_value_float",
+        &outputs[0],
+        &t_f32(&[], vec![3.5]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
+fn constant_without_a_supported_value_attr_is_unsupported() {
+    // `sparse_value` is a real Constant attribute this task does not
+    // implement: it must error, never panic.
+    let attrs = vec![AttributeProto {
+        name: "sparse_value".to_string(),
+        ..Default::default()
+    }];
+    let err =
+        run_node("Constant", 14, attrs, vec![], 1).expect_err("sparse_value is not implemented");
+    assert!(matches!(err, TurbonnxError::Unsupported { .. }));
+}
+
+#[test]
+fn add_dtype_mismatch_is_type_error() {
+    let a = t_f32(&[1], vec![1.0]);
+    let b = common::t_i64(&[1], vec![1]);
+    let err = run_node("Add", 14, vec![], vec![a, b], 1).expect_err("dtype mismatch must error");
+    assert!(
+        matches!(err, TurbonnxError::Type(_)),
+        "expected Type, got {err:?}"
+    );
+}
+
+#[test]
+fn add_incompatible_shapes_is_shape_error() {
+    let a = t_f32(&[2], vec![1.0, 2.0]);
+    let b = t_f32(&[3], vec![1.0, 2.0, 3.0]);
+    let err =
+        run_node("Add", 14, vec![], vec![a, b], 1).expect_err("incompatible shapes must error");
+    assert!(
+        matches!(err, TurbonnxError::Shape(_)),
+        "expected Shape, got {err:?}"
+    );
+}
+
+#[test]
+fn add_i8_wraps_on_overflow_without_panicking() {
+    let a = common::t_i8(&[1], vec![120]);
+    let b = common::t_i8(&[1], vec![10]);
+    let outputs = run_node("Add", 14, vec![], vec![a, b], 1).expect("wrapping add must not panic");
+    match &outputs[0] {
+        turbonnx_onnx::Tensor::I8(arr) => assert_eq!(arr[[0]], 120i8.wrapping_add(10)),
+        other => panic!("expected I8, got {other:?}"),
+    }
+}
