@@ -1,0 +1,21 @@
+turbonnx
+Copyright (c) 2026 turbonnx Contributors
+
+This product includes software and data derived from other open-source
+projects:
+
+ONNX Runtime
+Copyright (c) Microsoft Corporation.
+Licensed under the MIT License.
+https://github.com/microsoft/onnxruntime
+Portions of turbonnx's operator implementations are ported from ONNX
+Runtime v1.32.0 source; each ported file carries its own attribution
+comment naming the original source path.
+
+ONNX
+Copyright (c) ONNX Project Contributors.
+Licensed under the Apache License, Version 2.0.
+https://github.com/onnx/onnx
+`crates/turbonnx-onnx/proto/onnx.proto3` is derived from the ONNX protobuf
+schema (onnx==1.23.2). `crates/turbonnx-onnx/tests/data/node/` is vendored
+from ONNX's node-level backend test suite (onnx==1.23.2).
