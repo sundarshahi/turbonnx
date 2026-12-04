@@ -3,7 +3,8 @@
 mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_f32};
-use turbonnx_onnx::onnx::AttributeProto;
+use turbonnx_onnx::Tensor;
+use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
 
 /// Every op this task adds, per the task brief.
 const OPS: &[&str] = &["Conv", "ConvTranspose", "MaxPool", "AveragePool"];
@@ -401,4 +402,517 @@ fn maxpool_unsupported_dtype_is_err_not_panic() {
     )
     .expect_err("I64 MaxPool must be Err, not a panic");
     assert!(matches!(err, turbonnx_onnx::TurbonnxError::Type(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: I1 -- a crafted model's pads/strides can be in-range as an
+// element count but too large to actually allocate.
+
+/// `x=[1,1,1]`, `w=[1,1,1]`, `pads=[2^61, 2^61]`: every shape/overflow check
+/// on the element *count* passes (`out_dims` comes out as `2^62`, which
+/// fits `usize`), but the resulting `f32` buffer needs ~4.6e18 * 4 bytes --
+/// past what any allocator can give out. Before the fix this was
+/// `vec![0.0f32; y_len]` panicking with "capacity overflow"; now it must be
+/// `Err(Shape)`.
+#[test]
+fn conv_huge_pad_is_err_not_panic() {
+    let huge = 1i64 << 61;
+    let x = t_f32(&[1, 1, 1], vec![0.0]);
+    let kernel = t_f32(&[1, 1, 1], vec![0.0]);
+    let err = run_node(
+        "Conv",
+        13,
+        vec![attr_ints("pads", vec![huge, huge])],
+        vec![x, kernel],
+        1,
+    )
+    .expect_err("a too-large output buffer must be Err, not a capacity-overflow panic");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+/// `x=[1,1,3]`, `w=[1,1,1]`, `strides=[2^61]`: `out_size = (in-1)*stride +
+/// kernel = 2*2^61 + 1`, same "fits `usize`, doesn't fit an allocation"
+/// shape as the Conv repro above.
+#[test]
+fn conv_transpose_huge_stride_is_err_not_panic() {
+    let huge = 1i64 << 61;
+    let x = t_f32(&[1, 1, 3], vec![0.0; 3]);
+    let kernel = t_f32(&[1, 1, 1], vec![0.0]);
+    let err = run_node(
+        "ConvTranspose",
+        13,
+        vec![attr_ints("strides", vec![huge])],
+        vec![x, kernel],
+        1,
+    )
+    .expect_err("a too-large output buffer must be Err, not a capacity-overflow panic");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M1 -- Conv's `auto_pad` SAME_UPPER/SAME_LOWER with a kernel
+// smaller than the stride computes a negative pad, which ORT runs (not an
+// error) -- confirmed against onnxruntime 1.32.0 (see the fix-round-1
+// report for the oracle script and output).
+
+/// `in=[0..7)`, kernel 1, stride 4, `SAME_UPPER`: `conv_compute_pad` works
+/// out `pad_head=0, pad_tail=-1` (the "+1 legacy fixup" lands exactly on
+/// `pad_head`, so only the unused tail goes negative here); ORT's real
+/// output is `[0, 4]` -- `x[0]` and `x[4]`, i.e. it runs with the signed
+/// pad rather than rejecting it. Oracle: `tools/.venv/bin/python -I` running
+/// onnxruntime 1.32.0 on this exact Conv node gives `y = [0., 4.]`.
+#[test]
+fn conv_same_upper_kernel_smaller_than_stride_matches_oracle() {
+    let x = t_f32(&[1, 1, 7], (0..7).map(|i| i as f32).collect());
+    let kernel = t_f32(&[1, 1, 1], vec![1.0]);
+    let out = run_node(
+        "Conv",
+        13,
+        vec![
+            attr_ints("strides", vec![4]),
+            attr_s("auto_pad", "SAME_UPPER"),
+        ],
+        vec![x, kernel],
+        1,
+    )
+    .expect("Conv SAME_UPPER with kernel < stride must run, not Err, matching ORT");
+    assert_close(
+        "conv SAME_UPPER kernel<stride oracle",
+        &out[0],
+        &t_f32(&[1, 1, 2], vec![0.0, 4.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M2 -- ConvTranspose must reject `auto_pad` and `pads`
+// together, the same way Conv already does (`conv_attributes.h`'s
+// `ORT_ENFORCE`, inherited by `ConvTransposeAttributes`).
+
+#[test]
+fn conv_transpose_rejects_auto_pad_and_pads_together() {
+    let x = t_f32(&[1, 1, 3, 3], vec![0.0; 9]);
+    let kernel = t_f32(&[1, 1, 2, 2], vec![0.0; 4]);
+    let err = run_node(
+        "ConvTranspose",
+        13,
+        vec![
+            attr_s("auto_pad", "SAME_UPPER"),
+            attr_ints("pads", vec![0, 0, 0, 0]),
+        ],
+        vec![x, kernel],
+        1,
+    )
+    .expect_err("auto_pad + pads together must be Err");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Model(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M3 -- a present-but-empty `pads` attribute is ORT's own
+// "unset" shorthand for all-zero, not a length-mismatch error.
+
+#[test]
+fn conv_empty_pads_defaults_to_zero() {
+    let x = t_f32(&[1, 1, 3, 3], (0..9).map(|i| i as f32).collect());
+    let kernel = t_f32(&[1, 1, 2, 2], vec![1.0; 4]);
+    let out = run_node(
+        "Conv",
+        13,
+        vec![attr_ints("pads", vec![])],
+        vec![x, kernel],
+        1,
+    )
+    .expect("an empty (not absent) pads attribute must default to all-zero, not Err");
+    // No padding: a 3x3 input with a 2x2 kernel gives a 2x2 output, window
+    // sums of 4 adjacent pixels each.
+    assert_close(
+        "conv empty pads defaults to zero",
+        &out[0],
+        &t_f32(&[1, 1, 2, 2], vec![8.0, 12.0, 20.0, 24.0]),
+        1e-5,
+        1e-6,
+    );
+}
+
+#[test]
+fn conv_transpose_empty_pads_defaults_to_zero() {
+    let x = t_f32(&[1, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let kernel = t_f32(&[1, 1, 2, 2], vec![1.0; 4]);
+    let out = run_node(
+        "ConvTranspose",
+        13,
+        vec![attr_ints("pads", vec![])],
+        vec![x, kernel],
+        1,
+    )
+    .expect("an empty (not absent) pads attribute must default to all-zero, not Err");
+    assert_eq!(out[0].shape(), &[1, 1, 3, 3]);
+}
+
+#[test]
+fn pool_empty_pads_defaults_to_zero() {
+    let x = t_f32(&[1, 1, 3, 3], (0..9).map(|i| i as f32).collect());
+    let out = run_node(
+        "AveragePool",
+        11,
+        vec![
+            attr_ints("kernel_shape", vec![2, 2]),
+            attr_ints("pads", vec![]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect("an empty (not absent) pads attribute must default to all-zero, not Err");
+    assert_eq!(out[0].shape(), &[1, 1, 2, 2]);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M4 -- the pool negative-pad check on the *raw* `pads`
+// attribute only applies when `auto_pad` is NOTSET: when `auto_pad`
+// overrides `pads` anyway, ORT never looks at the (possibly nonsensical)
+// raw attribute.
+
+#[test]
+fn pool_negative_raw_pads_ignored_under_auto_pad() {
+    let x = t_f32(&[1, 1, 4, 4], (0..16).map(|i| i as f32).collect());
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2, 2]),
+            attr_s("auto_pad", "SAME_UPPER"),
+            // Nonsensical under NOTSET (negative, and -5 < -kernel), but
+            // auto_pad overrides pads entirely, so this must never be
+            // validated at all.
+            attr_ints("pads", vec![-5, -5, -5, -5]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect("a negative raw `pads` attribute must be ignored, not Err, when auto_pad overrides it");
+    // SAME_UPPER with stride 1 (default) keeps the spatial size unchanged.
+    assert_eq!(out[0].shape(), &[1, 1, 4, 4]);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M5 -- MaxPool's `Indices`, when no kernel position is valid
+// at all, runs the *same* flat-index formula over each per-axis index
+// left at its `-1` default rather than leaving a plain `-1` sentinel.
+// Oracle (`tools/.venv/bin/python -I`, onnxruntime 1.32.0): 1-D, in=1, k=2,
+// dilation=2, pads=[1,1], C=2 gives `Indices = [-1, 0]` (channel 1's `1 *
+// in_spatial + (-1) = 0`), not `[-1, -1]`.
+#[test]
+fn maxpool_indices_no_valid_position_matches_oracle() {
+    let x = t_f32(&[1, 2, 1], vec![7.0, 42.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2]),
+            attr_ints("dilations", vec![2]),
+            attr_ints("pads", vec![1, 1]),
+        ],
+        vec![x],
+        2,
+    )
+    .expect("MaxPool with Indices");
+    // Y keeps its `lowest()` fill: no kernel position was ever valid.
+    let turbonnx_onnx::Tensor::F32(y) = &out[0] else {
+        panic!("Y must be F32");
+    };
+    assert!(y.iter().all(|&v| v == f32::MIN));
+    let turbonnx_onnx::Tensor::I64(idx) = &out[1] else {
+        panic!("Indices must be I64");
+    };
+    assert_eq!(idx.iter().copied().collect::<Vec<_>>(), vec![-1, 0]);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M6 -- a zero spatial input dimension is always an error,
+// not an accidentally-empty output (ORT allows only the batch dim N to be
+// zero).
+
+#[test]
+fn conv_transpose_zero_input_dim_is_err_not_panic() {
+    // kernel=3, output_shape=[1], default stride/output_padding: the
+    // derived-input consistency check alone gives `derived_in = (1 + 1 +
+    // 0 - 3)/1 + 1 = 0`, i.e. it's satisfied by `in_dim = 0` (`adj` /
+    // `output_padding` = 0 throughout) -- so only the explicit zero-dim
+    // check (not the pre-existing consistency check) catches this one.
+    let x = t_f32(&[1, 1, 0], vec![]);
+    let kernel = t_f32(&[1, 1, 3], vec![1.0, 1.0, 1.0]);
+    let err = run_node(
+        "ConvTranspose",
+        13,
+        vec![attr_ints("output_shape", vec![1])],
+        vec![x, kernel],
+        1,
+    )
+    .expect_err("a zero spatial input dimension must be Err, not an empty output");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+#[test]
+fn maxpool_zero_input_dim_is_err_not_panic() {
+    let x = t_f32(&[1, 1, 0, 3], vec![]);
+    let err = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![1, 1])],
+        vec![x],
+        1,
+    )
+    .expect_err("a zero spatial input dimension must be Err, not an empty output");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M7 -- `ceil_div`'s `in_dim + stride - 1` must be checked:
+// an adversarial `stride` can overflow it in a debug build.
+
+#[test]
+fn conv_same_pad_huge_stride_is_err_not_panic() {
+    let x = t_f32(&[1, 1, 5], vec![0.0; 5]);
+    let kernel = t_f32(&[1, 1, 1], vec![0.0]);
+    let err = run_node(
+        "Conv",
+        13,
+        vec![
+            attr_ints("strides", vec![i64::MAX]),
+            attr_s("auto_pad", "SAME_UPPER"),
+        ],
+        vec![x, kernel],
+        1,
+    )
+    .expect_err("an overflowing ceil_div must be Err, not a debug-build overflow panic");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+#[test]
+fn pool_same_pad_huge_stride_is_err_not_panic() {
+    let x = t_f32(&[1, 1, 5], vec![0.0; 5]);
+    let err = run_node(
+        "AveragePool",
+        11,
+        vec![
+            attr_ints("kernel_shape", vec![1]),
+            attr_ints("strides", vec![i64::MAX]),
+            attr_s("auto_pad", "SAME_UPPER"),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("an overflowing ceil_div must be Err, not a debug-build overflow panic");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M10 -- `want_indices` must check the second output is a
+// *real* (non-empty) name, not just that the node declares 2 outputs:
+// ONNX's optional-output convention is an empty name in that slot.
+
+#[test]
+fn maxpool_empty_second_output_name_skips_indices() {
+    // `Session::run` only ever returns the *graph's* declared outputs, so
+    // it can't observe whether the op itself computed an extra tensor
+    // internally -- this has to call `ops::run_op` directly and check the
+    // length of what `max_pool` itself returns.
+    let x = t_f32(&[1, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let node_proto = NodeProto {
+        input: vec!["in0".to_string()],
+        // A real "Y" output plus an explicitly-skipped optional "Indices"
+        // (empty name) -- `output.len() > 1` alone would wrongly compute
+        // Indices for this node.
+        output: vec!["out0".to_string(), String::new()],
+        op_type: "MaxPool".to_string(),
+        attribute: vec![attr_ints("kernel_shape", vec![2, 2])],
+        ..Default::default()
+    };
+    let node = turbonnx_onnx::ops::Node {
+        op_type: "MaxPool",
+        opset: 12,
+        proto: &node_proto,
+    };
+    let outs = turbonnx_onnx::ops::run_op(&node, &[Some(&x)])
+        .expect("MaxPool with an explicitly-skipped Indices output");
+    // Only Y comes back: Indices was never requested, so `max_pool` must
+    // not have computed it (a plain `output.len() > 1` check would wrongly
+    // return 2 tensors here).
+    assert_eq!(outs.len(), 1);
+    let Tensor::F32(y) = &outs[0] else {
+        panic!("Y must be F32");
+    };
+    assert_eq!(y.iter().copied().collect::<Vec<_>>(), vec![4.0]);
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1: M11 -- test gaps the reviewer flagged.
+
+/// The 1x1 fast path (kernel all-1s, stride 1, no padding, dilation 1)
+/// with `group > 1` AND `N > 1`: both the fast-path `if` and the grouped
+/// batch loop have to agree on indexing, checked against a naive
+/// per-group matmul.
+#[test]
+fn conv_1x1_grouped_fast_path_batch_gt_1() {
+    let (n, group, c_per_group, m_per_group, hw) = (2usize, 2usize, 2usize, 1usize, 4usize);
+    let c = group * c_per_group;
+    let m = group * m_per_group;
+    let x_data: Vec<f32> = (0..n * c * hw).map(|i| (i % 11) as f32 - 5.0).collect();
+    let w_data: Vec<f32> = (0..m * c_per_group)
+        .map(|i| (i % 3) as f32 * 0.5 - 0.5)
+        .collect();
+    let x = t_f32(&[n, c, 2, 2], x_data.clone());
+    let kernel = t_f32(&[m, c_per_group, 1, 1], w_data.clone());
+
+    let out = run_node(
+        "Conv",
+        13,
+        vec![attr_i("group", group as i64)],
+        vec![x, kernel],
+        1,
+    )
+    .expect("grouped 1x1 Conv, batch > 1");
+    assert_eq!(out[0].shape(), &[n, m, 2, 2]);
+
+    let mut want = vec![0.0f32; n * m * hw];
+    for ni in 0..n {
+        for g in 0..group {
+            for mi in 0..m_per_group {
+                let mg = g * m_per_group + mi;
+                for p in 0..hw {
+                    let mut acc = 0.0f32;
+                    for ci in 0..c_per_group {
+                        let cg = g * c_per_group + ci;
+                        acc += x_data[(ni * c + cg) * hw + p] * w_data[mg * c_per_group + ci];
+                    }
+                    want[(ni * m + mg) * hw + p] = acc;
+                }
+            }
+        }
+    }
+    assert_close(
+        "conv 1x1 grouped fast path, batch > 1",
+        &out[0],
+        &t_f32(&[n, m, 2, 2], want),
+        1e-4,
+        1e-5,
+    );
+}
+
+/// 3-D Conv with dilation and asymmetric pads (different head/tail per
+/// axis), checked against a naive direct convolution -- the N-d window
+/// walk's `pads`/`dilations` handling had no 3-D+asymmetric coverage.
+#[test]
+fn conv_3d_dilated_asymmetric_pads() {
+    let (d, h, w) = (4usize, 4usize, 4usize);
+    let x_data: Vec<f32> = (0..d * h * w).map(|i| (i % 13) as f32 - 6.0).collect();
+    let k_data: Vec<f32> = (0..8).map(|i| i as f32 * 0.25).collect(); // [1,1,2,2,2]
+    let x = t_f32(&[1, 1, d, h, w], x_data.clone());
+    let kernel = t_f32(&[1, 1, 2, 2, 2], k_data.clone());
+    // head = [1,0,0], tail = [0,1,1], dilation = [2,2,2].
+    let pads = vec![1, 0, 0, 0, 1, 1];
+
+    let out = run_node(
+        "Conv",
+        13,
+        vec![
+            attr_ints("pads", pads),
+            attr_ints("dilations", vec![2, 2, 2]),
+        ],
+        vec![x, kernel],
+        1,
+    )
+    .expect("3-D dilated Conv with asymmetric pads");
+
+    // dkernel = 2*(2-1)+1 = 3; out = in + pad_head + pad_tail - dkernel + 1.
+    let (od, oh, ow) = (d + 1 - 3 + 1, h + 1 - 3 + 1, w + 1 - 3 + 1);
+    assert_eq!(out[0].shape(), &[1, 1, od, oh, ow]);
+
+    let get = |z: i64, y: i64, x: i64| -> f32 {
+        if (0..d as i64).contains(&z) && (0..h as i64).contains(&y) && (0..w as i64).contains(&x) {
+            x_data[(z as usize * h + y as usize) * w + x as usize]
+        } else {
+            0.0
+        }
+    };
+    let mut want = vec![0.0f32; od * oh * ow];
+    for oz in 0..od {
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let mut acc = 0.0f32;
+                for kz in 0..2i64 {
+                    for ky in 0..2i64 {
+                        for kx in 0..2i64 {
+                            let iz = oz as i64 + kz * 2 - 1;
+                            let iy = oy as i64 + ky * 2;
+                            let ix = ox as i64 + kx * 2;
+                            let kidx = ((kz * 2 + ky) * 2 + kx) as usize;
+                            acc += get(iz, iy, ix) * k_data[kidx];
+                        }
+                    }
+                }
+                want[(oz * oh + oy) * ow + ox] = acc;
+            }
+        }
+    }
+    assert_close(
+        "conv 3d dilated asymmetric pads",
+        &out[0],
+        &t_f32(&[1, 1, od, oh, ow], want),
+        1e-4,
+        1e-5,
+    );
+}
+
+/// MaxPool `Indices` with `C > 1`: the channel offset (`ch * in_spatial`)
+/// must be folded into the flat index, not just the spatial position
+/// within a single channel.
+#[test]
+fn maxpool_indices_channel_offset() {
+    // Channel 0's max is at spatial position 0; channel 1's max is at
+    // spatial position 3 -- if the channel offset were dropped, both
+    // would report the same (wrong, channel-0-sized) index.
+    let x = t_f32(&[1, 2, 2, 2], vec![9.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![2, 2])],
+        vec![x],
+        2,
+    )
+    .expect("MaxPool with Indices, C > 1");
+    let turbonnx_onnx::Tensor::I64(idx) = &out[1] else {
+        panic!("Indices must be I64");
+    };
+    // in_spatial = 4: channel 0's max (9.0) is at position 0 -> index 0;
+    // channel 1's max (9.0) is at position 3 -> index 1*4 + 3 = 7.
+    assert_eq!(idx.iter().copied().collect::<Vec<_>>(), vec![0, 7]);
+}
+
+/// No panics: ConvTranspose's filter channel count must equal X's channel
+/// count (an error path this family hadn't covered for ConvTranspose).
+#[test]
+fn conv_transpose_channel_mismatch_is_err_not_panic() {
+    let x = t_f32(&[1, 3, 3, 3], vec![0.0; 27]);
+    let kernel = t_f32(&[2, 1, 2, 2], vec![0.0; 8]);
+    let err = run_node("ConvTranspose", 13, vec![], vec![x, kernel], 1)
+        .expect_err("filter/input channel mismatch must be Err, not a panic");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Model(_)));
+}
+
+/// No panics: a pool kernel larger than the (padded) input is a shape
+/// error, not a crash or a silently-empty output.
+#[test]
+fn averagepool_kernel_larger_than_input_is_err_not_panic() {
+    let x = t_f32(&[1, 1, 2, 2], vec![0.0; 4]);
+    let err = run_node(
+        "AveragePool",
+        11,
+        vec![attr_ints("kernel_shape", vec![5, 5])],
+        vec![x],
+        1,
+    )
+    .expect_err("kernel larger than input must be Err, not a panic");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
 }
