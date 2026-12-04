@@ -1,10 +1,8 @@
+// Ported from onnxruntime v1.32.0 onnxruntime/core/framework/tensorprotoutils.cc.
+// Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+
 //! `Session`: validates a loaded `ModelProto`, computes an execution order,
 //! and runs it by dispatching each node to `crate::ops::run_op`.
-//!
-//! `densify_sparse_initializer` below is ported from onnxruntime v1.32.0
-//! onnxruntime/core/framework/tensorprotoutils.cc
-//! (SparseTensorProtoToDenseTensorProto).
-//! Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,7 +35,10 @@ pub struct Session {
 }
 
 /// The `opset_import` version for `domain`, treating an empty domain and
-/// `"ai.onnx"` as the same domain. A domain with no matching `opset_import`
+/// `"ai.onnx"` as the same domain. An exact string match on `domain` wins
+/// over an ONNX-domain-equivalence match (so an import list carrying both
+/// `""` and `"ai.onnx"` at different versions resolves by the node's own
+/// spelling, not file order). A domain with no matching `opset_import`
 /// entry at all is only tolerated for a non-ONNX domain (M1 never executes
 /// those; the reported version is purely diagnostic for the `Unsupported`
 /// error). The ONNX domain itself always needs a real entry: with none,
@@ -45,14 +46,23 @@ pub struct Session {
 /// is an invalid model, not something to silently default.
 fn resolve_opset(imports: &[OperatorSetIdProto], domain: &str) -> Result<i64> {
     for imp in imports {
-        if imp.domain == domain || (ops::is_onnx_domain(domain) && ops::is_onnx_domain(&imp.domain))
-        {
+        if imp.domain == domain {
             return Ok(imp.version);
         }
     }
     if ops::is_onnx_domain(domain) {
+        for imp in imports {
+            if ops::is_onnx_domain(&imp.domain) {
+                return Ok(imp.version);
+            }
+        }
+        let named = if domain.is_empty() {
+            "ai.onnx (default domain)"
+        } else {
+            domain
+        };
         return Err(TurbonnxError::Model(format!(
-            "no opset_import entry for domain '{domain}'"
+            "no opset_import entry for domain '{named}'"
         )));
     }
     Ok(1)
@@ -114,7 +124,18 @@ fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Ten
             })
         })
         .collect::<Result<_>>()?;
-    let dense_len: usize = dense_dims.iter().product();
+    // `dims` comes straight from the model: a value like [i64::MAX, 3]
+    // overflows usize on multiply. Caught here, before any allocation
+    // sized by the product, as Err(Model) -- not a wraparound that would
+    // either panic downstream (debug) or silently build the wrong-size
+    // dense tensor (release).
+    let dense_len: usize = dense_dims.iter().try_fold(1usize, |acc, &d| {
+        acc.checked_mul(d).ok_or_else(|| {
+            TurbonnxError::Model(format!(
+                "sparse_initializer '{name}': dense shape {dense_dims:?} overflows usize"
+            ))
+        })
+    })?;
 
     let linear_indices: Vec<usize> = match indices_shape {
         [n] => {
@@ -150,7 +171,11 @@ fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Ten
             // Row-major strides, e.g. shape [2,3,4] -> strides [12,4,1].
             let mut strides = vec![1usize; *rank];
             for r in (0..rank.saturating_sub(1)).rev() {
-                strides[r] = strides[r + 1] * dense_dims[r + 1];
+                strides[r] = strides[r + 1].checked_mul(dense_dims[r + 1]).ok_or_else(|| {
+                    TurbonnxError::Model(format!(
+                        "sparse_initializer '{name}': dense shape {dense_dims:?} overflows usize"
+                    ))
+                })?;
             }
             (0..nnz)
                 .map(|i| {
@@ -176,6 +201,19 @@ fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Ten
         }
     };
 
+    // onnx.proto3 requires sparse indices "in ascending order without
+    // duplication". A duplicate is ambiguous (which value wins?), so it's
+    // Err(Model); unsorted-but-unique indices are unambiguous and accepted
+    // (some exporters don't sort).
+    let mut seen_linear = HashSet::with_capacity(linear_indices.len());
+    for &lin in &linear_indices {
+        if !seen_linear.insert(lin) {
+            return Err(TurbonnxError::Model(format!(
+                "sparse_initializer '{name}': duplicate index {lin}"
+            )));
+        }
+    }
+
     macro_rules! densify {
         ($variant:ident, $zero:expr) => {{
             let Tensor::$variant(arr) = &values else {
@@ -186,8 +224,11 @@ fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Ten
                 dense[lin] = *flat;
             }
             Tensor::$variant(
-                ArrayD::from_shape_vec(IxDyn(&dense_dims), dense)
-                    .expect("dense_len matches dense_dims' product"),
+                ArrayD::from_shape_vec(IxDyn(&dense_dims), dense).map_err(|e| {
+                    TurbonnxError::Model(format!(
+                        "sparse_initializer '{name}': failed to build dense tensor: {e}"
+                    ))
+                })?,
             )
         }};
     }
@@ -591,5 +632,40 @@ mod tests {
             session.graph.initializer.is_empty(),
             "the raw TensorProto should be freed once decoded"
         );
+    }
+
+    #[test]
+    fn resolve_opset_prefers_exact_domain_spelling_over_equivalence() {
+        // Both spellings of the ONNX domain are present, at different
+        // versions. A node spelled "" must resolve to the "" entry (9),
+        // and a node spelled "ai.onnx" must resolve to the "ai.onnx" entry
+        // (13) -- not whichever of the two comes first in the list.
+        let imports = vec![
+            OperatorSetIdProto {
+                domain: String::new(),
+                version: 9,
+            },
+            OperatorSetIdProto {
+                domain: "ai.onnx".to_string(),
+                version: 13,
+            },
+        ];
+        assert_eq!(resolve_opset(&imports, "").unwrap(), 9);
+        assert_eq!(resolve_opset(&imports, "ai.onnx").unwrap(), 13);
+    }
+
+    #[test]
+    fn resolve_opset_missing_empty_domain_names_ai_onnx_default() {
+        // No opset_import entry at all; the node's domain is the empty
+        // string (ONNX's "default domain" spelling). The error must name
+        // it as such, not just echo the unhelpful empty string back.
+        let err = resolve_opset(&[], "").expect_err("a missing ONNX opset_import must error");
+        match err {
+            TurbonnxError::Model(msg) => assert!(
+                msg.contains("ai.onnx (default domain)"),
+                "expected the error to name the default domain, got: {msg}"
+            ),
+            other => panic!("expected Model, got {other:?}"),
+        }
     }
 }

@@ -402,6 +402,96 @@ fn sparse_initializer_out_of_range_index_is_model_error() {
 }
 
 #[test]
+fn sparse_initializer_oversized_dims_is_model_error_not_a_panic() {
+    // i64::MAX * 3 overflows usize. This must be caught -- as Err(Model)
+    // -- before any allocation sized by the (wrapped/wrong) product; a
+    // oneshot test can't directly observe "nothing was allocated", but a
+    // clean Err (rather than a debug-build overflow panic, or hanging/
+    // OOMing on a huge allocation) is proof the checked multiply ran
+    // first.
+    let sparse = SparseTensorProto {
+        values: Some(TensorProto {
+            name: "w".to_string(),
+            data_type: 1, // FLOAT
+            dims: vec![1],
+            float_data: vec![5.0],
+            ..Default::default()
+        }),
+        indices: Some(TensorProto {
+            data_type: 7, // INT64
+            dims: vec![1],
+            int64_data: vec![0],
+            ..Default::default()
+        }),
+        dims: vec![i64::MAX, 3],
+    };
+    let err = run_sparse_add(sparse).expect_err("an overflowing dense shape must error");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn sparse_initializer_oversized_coordinate_strides_is_model_error_not_a_panic() {
+    // dense_dims [0, i64::MAX, 3]: the *full* product is 0 (no overflow),
+    // but computing row-major strides multiplies the trailing dims
+    // (i64::MAX * 3) before the leading 0 ever applies -- a distinct
+    // overflow from the dense_len one above, on the dims::iter().rev()
+    // stride computation itself. nnz is 0 (no actual sparse entries;
+    // the dense tensor is empty anyway), so this exercises only the
+    // strides multiply, not the index-range checks.
+    let sparse = SparseTensorProto {
+        values: Some(TensorProto {
+            name: "w".to_string(),
+            data_type: 1, // FLOAT
+            dims: vec![0],
+            float_data: vec![],
+            ..Default::default()
+        }),
+        indices: Some(TensorProto {
+            data_type: 7, // INT64
+            dims: vec![0, 3],
+            int64_data: vec![],
+            ..Default::default()
+        }),
+        dims: vec![0, i64::MAX, 3],
+    };
+    let err = run_sparse_add(sparse).expect_err("overflowing strides must error, not panic");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn sparse_initializer_duplicate_index_is_model_error() {
+    // Linear index 1 appears twice: ambiguous which value (5.0 or 7.0)
+    // should land there.
+    let sparse = sparse_w(vec![2], vec![1, 1]);
+    let err = run_sparse_add(sparse).expect_err("a duplicate sparse index must error");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn sparse_initializer_unsorted_unique_indices_are_accepted() {
+    // Indices 2 then 1, i.e. descending -- not ascending as onnx.proto3
+    // suggests, but unique, so unambiguous and accepted.
+    let sparse = sparse_w(vec![2], vec![2, 1]);
+    let got = run_sparse_add(sparse).expect("unsorted but unique sparse indices must run");
+    assert_close(
+        "sparse_unsorted",
+        &got,
+        &t_f32(&[2, 2], vec![0.0, 7.0, 5.0, 0.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+#[test]
 fn initializer_returned_directly_as_graph_output() {
     // No node at all: the graph output "w" resolves straight to an
     // initializer. Run the same Session twice to prove the initializer
