@@ -422,21 +422,93 @@ fn matmul_integer_empty_dims() {
     check_i32("K = 0", &got, &[2, 2], vec![0, 0, 0, 0]);
 }
 
-/// ORT 1.32.0 rejects a per-row A zero point ("input1 zero point must be a
-/// scalar or 1D tensor of size 1") and any B zero point that is neither a
-/// scalar, `[N]` for a 2-D B, nor B's shape with the second-to-last dim 1
-/// ("B zero point is not valid").
+/// `(a - a_zp[row]) . (b - b_zp[col])` for one `[m, k]` x `[k, n]` pair.
+fn mmi_loop(
+    a: &[i32],
+    b: &[i32],
+    (m, k, n): (usize, usize, usize),
+    a_zp: &[i32],
+    b_zp: &[i32],
+) -> Vec<i32> {
+    let mut c = vec![0i32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            for d in 0..k {
+                c[row * n + col] += (a[row * k + d] - a_zp[row]) * (b[d * n + col] - b_zp[col]);
+            }
+        }
+    }
+    c
+}
+
+/// A per-row `a_zero_point` follows the ONNX spec (`[M]` for a 2-D A, A's
+/// shape with the last dim 1 for an N-D one), which ORT 1.32.0's CPU
+/// kernel rejects ("input1 zero point must be a scalar or 1D tensor of
+/// size 1"): each row subtracts its own zero point, checked against a
+/// plain loop, alone, with a per-column B zero point, and batched.
+#[test]
+fn matmul_integer_per_row_a_zero_point() {
+    let a: Vec<i32> = vec![0, 128, 255, 1, 200, 77];
+    let b: Vec<i32> = vec![-128, 127, 5, -3, 100, -100];
+    let want = mmi_loop(&a, &b, (2, 3, 2), &[5, 200], &[0, 0]);
+    let got = mmi(&a_u8(), &b_i8(), Some(&t_u8(&[2], vec![5, 200])), None).unwrap();
+    check_i32("[M]", &got, &[2, 2], want.clone());
+    let got = mmi(&a_u8(), &b_i8(), Some(&t_u8(&[2, 1], vec![5, 200])), None).unwrap();
+    check_i32("[M, 1]", &got, &[2, 2], want);
+
+    let want = mmi_loop(&a, &b, (2, 3, 2), &[5, 200], &[3, -4]);
+    let got = mmi(
+        &a_u8(),
+        &b_i8(),
+        Some(&t_u8(&[2], vec![5, 200])),
+        Some(&t_i8(&[2], vec![3, -4])),
+    )
+    .unwrap();
+    check_i32("[M] with a per-column B", &got, &[2, 2], want);
+
+    // A [2, 2, 3] over a 2-D B: batch `i` reads zero-point rows `i`.
+    let a3: Vec<i32> = (0..12).map(|v| v * 20).collect();
+    let zps = [9, 250, 0, 77];
+    let mut want = mmi_loop(&a3[..6], &b, (2, 3, 2), &zps[..2], &[0, 0]);
+    want.extend(mmi_loop(&a3[6..], &b, (2, 3, 2), &zps[2..], &[0, 0]));
+    let got = mmi(
+        &t_u8(&[2, 2, 3], a3.iter().map(|&v| v as u8).collect()),
+        &b_i8(),
+        Some(&t_u8(&[2, 2, 1], zps.iter().map(|&v| v as u8).collect())),
+        None,
+    )
+    .unwrap();
+    check_i32("batched [2, M, 1]", &got, &[2, 2, 2], want);
+}
+
+/// A zero point that is neither per-tensor nor per-row is a shape error,
+/// and so is a B zero point that is neither a scalar, `[N]` for a 2-D B,
+/// nor B's shape with the second-to-last dim 1 (ORT 1.32.0: "B zero point
+/// is not valid").
 #[test]
 fn matmul_integer_rejects_unsupported_zero_point_shapes() {
     let a = a_u8();
     let b = b_i8();
     assert_shape_err(
-        "a_zero_point [M]",
-        mmi(&a, &b, Some(&t_u8(&[2], vec![1, 2])), None),
+        "a_zero_point [K]",
+        mmi(&a, &b, Some(&t_u8(&[3], vec![1, 2, 3])), None),
     );
     assert_shape_err(
         "a_zero_point [1, 1]",
         mmi(&a, &b, Some(&t_u8(&[1, 1], vec![128])), None),
+    );
+    assert_shape_err(
+        "a_zero_point [M, 2]",
+        mmi(&a, &b, Some(&t_u8(&[2, 2], vec![1, 2, 3, 4])), None),
+    );
+    assert_shape_err(
+        "a_zero_point [M] with a 3-D A",
+        mmi(
+            &t_u8(&[2, 2, 3], (0..12).collect()),
+            &b,
+            Some(&t_u8(&[2], vec![1, 2])),
+            None,
+        ),
     );
     assert_shape_err(
         "b_zero_point [K]",

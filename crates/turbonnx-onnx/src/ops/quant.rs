@@ -244,18 +244,72 @@ pub(crate) fn dynamic_quantize_linear(
 // ---------------------------------------------------------------------------
 // MatMulInteger
 
-/// `MatMulIntegerBase::IsBQuantParamSupported`: a B zero point is a
-/// scalar, a 1-element 1-D tensor, `[N]` for a 2-D B, or B's own shape
-/// with the second-to-last dim 1 (one row of `N` per B matrix).
-fn is_b_zero_point_supported(zp: &[usize], b: &[usize]) -> bool {
-    if is_scalar_or_1_element_vector(zp) || (zp.len() == 1 && b.len() == 2 && zp[0] == b[1]) {
+/// Whether a MatMulInteger zero point's shape is supported for an operand
+/// of shape `operand`, whose reduced `K` axis sits `k_from_end` axes from
+/// the end (1 for A, 2 for B): per-tensor (a scalar or a 1-element 1-D
+/// tensor), a 1-D vector over the other matrix axis of a 2-D operand
+/// (`[M]` for A, `[N]` for B), or the operand's own shape with the `K`
+/// axis set to 1. For B this is `MatMulIntegerBase::IsBQuantParamSupported`.
+///
+/// For A it is the ONNX spec's per-row rule (`[M]` for a 2-D A,
+/// `[D1, D2, M, 1]` for an N-D one). ORT 1.32.0's CPU kernel rejects any
+/// per-row `a_zero_point` ("input1 zero point must be a scalar or 1D
+/// tensor of size 1"); this follows the spec instead.
+fn is_zero_point_supported(zp: &[usize], operand: &[usize], k_from_end: usize) -> bool {
+    if is_scalar_or_1_element_vector(zp) {
         return true;
     }
     let rank = zp.len();
-    rank == b.len()
-        && rank > 1
-        && zp[rank - 2] == 1
-        && (0..rank).all(|d| d == rank - 2 || zp[d] == b[d])
+    if rank == 1 {
+        // Bounded: `k_from_end` is 1 or 2, so the index is 0 or 1.
+        return operand.len() == 2 && zp[0] == operand[k_from_end - 1];
+    }
+    rank == operand.len()
+        && zp[rank - k_from_end] == 1
+        && (0..rank).all(|d| d == rank - k_from_end || zp[d] == operand[d])
+}
+
+/// One MatMulInteger operand's zero point as `i32` values, and whether it
+/// is per row/column: then it holds one run of zero points per operand
+/// matrix, in the operand's own batch order. Absent is a per-tensor 0.
+fn matmul_zero_points<T: QuantElem>(
+    name: &str,
+    zp: Option<&Tensor>,
+    operand: &[usize],
+    k_from_end: usize,
+) -> Result<(Vec<i32>, bool)> {
+    let op = "MatMulInteger";
+    let Some(zp) = zp else {
+        return Ok((vec![0], false));
+    };
+    let za = zero_point_array::<T>(op, name, zp)?;
+    if !is_zero_point_supported(za.shape(), operand, k_from_end) {
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: {name} shape {:?} is not valid for an operand of shape {operand:?}",
+            za.shape()
+        )));
+    }
+    let values = za.iter().map(|&v| v.into()).collect();
+    Ok((values, !is_scalar_or_1_element_vector(za.shape())))
+}
+
+/// The zero points matrix `idx` reads: run `idx` of `len` values when
+/// `per_matrix`, else the one shared per-tensor value.
+fn zero_point_run<'a>(
+    name: &str,
+    zps: &'a [i32],
+    per_matrix: bool,
+    idx: usize,
+    len: usize,
+) -> Result<&'a [i32]> {
+    if !per_matrix {
+        return Ok(zps);
+    }
+    idx.checked_mul(len)
+        .and_then(|start| zps.get(start..start.checked_add(len)?))
+        .ok_or_else(|| {
+            TurbonnxError::Shape(format!("MatMulInteger: {name} has no run for matrix {idx}"))
+        })
 }
 
 fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
@@ -264,43 +318,18 @@ fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
     a_zp: Option<&Tensor>,
     b_zp: Option<&Tensor>,
 ) -> Result<Vec<Tensor>> {
-    let op = "MatMulInteger";
-    let a_zp: i32 = scalar_zero_point::<A>(op, "a_zero_point", a_zp)?.into();
-
-    // A per-column `b_zps` holds one row of `n` zero points per B matrix,
-    // in B's own batch order, so B matrix `b_idx` reads row `b_idx`; a
-    // per-tensor one is a single value shared by every matrix.
-    let (b_zps, per_column) = match b_zp {
-        None => (vec![0], false),
-        Some(zp) => {
-            let za = zero_point_array::<B>(op, "b_zero_point", zp)?;
-            if !is_b_zero_point_supported(za.shape(), b.shape()) {
-                return Err(TurbonnxError::Shape(format!(
-                    "{op}: b_zero_point shape {:?} is not valid for B {:?}",
-                    za.shape(),
-                    b.shape()
-                )));
-            }
-            let values: Vec<i32> = za.iter().map(|&v| v.into()).collect();
-            (values, !is_scalar_or_1_element_vector(za.shape()))
-        }
-    };
-
-    let (out, out_shape) = matmul_core(op, a, b, |m, n, k, a_mat, b_mat, b_idx, out_mat| {
-        let row = if per_column {
-            b_idx
-                .checked_mul(n)
-                .and_then(|start| b_zps.get(start..start.checked_add(n)?))
-                .ok_or_else(|| {
-                    TurbonnxError::Shape(format!(
-                        "{op}: b_zero_point has no row for B matrix {b_idx}"
-                    ))
-                })?
-        } else {
-            &b_zps[..]
-        };
-        qgemm(m, n, k, a_mat, &[a_zp], b_mat, row, out_mat)
-    })?;
+    let (a_zps, per_row) = matmul_zero_points::<A>("a_zero_point", a_zp, a.shape(), 1)?;
+    let (b_zps, per_column) = matmul_zero_points::<B>("b_zero_point", b_zp, b.shape(), 2)?;
+    let (out, out_shape) = matmul_core(
+        "MatMulInteger",
+        a,
+        b,
+        |m, n, k, a_mat, b_mat, (a_idx, b_idx), out_mat| {
+            let a_row = zero_point_run("a_zero_point", &a_zps, per_row, a_idx, m)?;
+            let b_row = zero_point_run("b_zero_point", &b_zps, per_column, b_idx, n)?;
+            qgemm(m, n, k, a_mat, a_row, b_mat, b_row, out_mat)
+        },
+    )?;
     Ok(vec![Tensor::I32(
         ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
     )])
@@ -308,7 +337,7 @@ fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
 
 /// MatMulInteger (`matmul_integer.cc`): MatMul's shapes and broadcasting
 /// over `(A - a_zero_point) . (B - b_zero_point)`, U8/I8 in any pairing,
-/// I32 out. `a_zero_point` is per-tensor only; `b_zero_point` may be per
+/// I32 out. `a_zero_point` may be per row and `b_zero_point` per
 /// column.
 pub(crate) fn matmul_integer(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let a = Node::input(inputs, 0)?;

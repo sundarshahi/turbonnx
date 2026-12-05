@@ -172,14 +172,15 @@ fn broadcast_batch_strides(own_batch: &[usize], batch_rank: usize) -> Vec<usize>
 /// slice of that matrix goes straight to `kernel`. Memory and copying are
 /// O(each operand's own size), never O(batch size).
 ///
-/// `kernel(m, n, k, a, b, b_idx, out)` also gets `b_idx`, the index of
-/// `b`'s matrix within B's own (unbroadcast) batch, for per-matrix
-/// parameters that follow B (MatMulInteger's per-column zero points).
+/// `kernel(m, n, k, a, b, (a_idx, b_idx), out)` also gets the index of
+/// each operand's matrix within that operand's own (unbroadcast) batch,
+/// for per-matrix parameters (MatMulInteger's per-row and per-column zero
+/// points).
 pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
     op: &str,
     aa: &ArrayD<TA>,
     bb: &ArrayD<TB>,
-    kernel: impl Fn(usize, usize, usize, &[TA], &[TB], usize, &mut [TO]) -> Result<()>,
+    kernel: impl Fn(usize, usize, usize, &[TA], &[TB], (usize, usize), &mut [TO]) -> Result<()>,
 ) -> Result<(Vec<TO>, Vec<usize>)> {
     if aa.ndim() == 0 || bb.ndim() == 0 {
         return Err(TurbonnxError::Shape(format!(
@@ -233,7 +234,7 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
         let a_slice = &a_data[a_idx * a_mat_size..(a_idx + 1) * a_mat_size];
         let b_slice = &b_data[b_idx * b_mat_size..(b_idx + 1) * b_mat_size];
         let out_slice = &mut out[i * out_mat_size..(i + 1) * out_mat_size];
-        kernel(m, n, k, a_slice, b_slice, b_idx, out_slice)?;
+        kernel(m, n, k, a_slice, b_slice, (a_idx, b_idx), out_slice)?;
     }
 
     let mut out_shape = batch_shape;
