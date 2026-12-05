@@ -183,6 +183,15 @@ fn bad_args_exit_2() {
 }
 
 #[test]
+fn bench_iters_zero_exits_2() {
+    // `--iters 0` is a usage error (clap rejects it via a ranged value
+    // parser), not a runtime error: nothing valid to time with zero
+    // iterations.
+    let output = turbonnx(&["bench", TEST_ADD_MODEL, "--iters", "0"]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+}
+
+#[test]
 fn bench_json_has_median() {
     let output = turbonnx(&["bench", TEST_ADD_MODEL, "--iters", "3", "--json"]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));

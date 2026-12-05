@@ -17,9 +17,6 @@ pub(crate) fn bench_cmd(
     seed: u64,
     json: bool,
 ) -> Result<(), CliError> {
-    if iters == 0 {
-        return Err(CliError::Runtime("--iters must be at least 1".to_string()));
-    }
     let dims_map = parse_dims(dims_arg)?;
 
     let model = onnx::load_model(model_path)?;

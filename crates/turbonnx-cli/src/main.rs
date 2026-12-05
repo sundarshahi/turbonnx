@@ -53,7 +53,7 @@ enum Command {
         /// model has.
         #[arg(long)]
         dims: Option<String>,
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         iters: u32,
         #[arg(long, default_value_t = 3)]
         warmup: u32,
