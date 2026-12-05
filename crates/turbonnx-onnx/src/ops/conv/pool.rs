@@ -10,7 +10,7 @@ use ndarray::{ArrayD, IxDyn};
 
 use super::geometry::{
     PoolGeometry, check_pool_input_size, checked_product, column_major_flat_signed,
-    resolve_pool_geometry, row_major_flat_signed, try_filled_vec,
+    resolve_pool_geometry, row_major_flat_signed, shape_overflow, try_filled_vec,
 };
 use super::im2col::{axis_coord, inner_dim_range, odometer_step, window_step};
 use crate::error::{Result, TurbonnxError};
@@ -18,14 +18,15 @@ use crate::ops::Node;
 use crate::tensor::Tensor;
 
 /// What `max_pool_core`'s "MLAS path" (see its doc) needs per element
-/// type: a seed for its max-fold and whether a value is NaN. Only `f32`
-/// can ever be NaN; `i8`/`u8` get a seed of their own minimum and never
-/// take the NaN branch, so the fold degenerates to an ordinary max for
-/// them (unchanged from before this trait existed).
+/// type: a seed for its max-fold, whether a value is NaN, and whether it
+/// is `-0`. Only `f32` can be NaN or `-0`; `i8`/`u8` get a seed of their
+/// own minimum and never take either branch, so the fold is an ordinary
+/// max for them.
 trait PoolElement: Copy + PartialOrd {
     fn mlas_seed() -> Self;
     fn is_nan(self) -> bool;
     fn nan() -> Self;
+    fn is_neg_zero(self) -> bool;
 }
 
 impl PoolElement for f32 {
@@ -37,6 +38,9 @@ impl PoolElement for f32 {
     }
     fn nan() -> Self {
         f32::NAN
+    }
+    fn is_neg_zero(self) -> bool {
+        self == 0.0 && self.is_sign_negative()
     }
 }
 
@@ -50,6 +54,9 @@ impl PoolElement for i8 {
     fn nan() -> Self {
         0
     }
+    fn is_neg_zero(self) -> bool {
+        false
+    }
 }
 
 impl PoolElement for u8 {
@@ -62,16 +69,21 @@ impl PoolElement for u8 {
     fn nan() -> Self {
         0
     }
+    fn is_neg_zero(self) -> bool {
+        false
+    }
 }
 
 /// IEEE 754-2019 `maximum`: NaN propagates regardless of which operand it
 /// is in, unlike `std::max`/`PartialOrd::max`, where a NaN comparison is
-/// always `false` and the *first* operand silently wins. This is the
-/// `ponytail:` MLAS-path rule below; see `max_pool_core`'s doc.
+/// always `false` and the *first* operand silently wins; and `-0` orders
+/// below `+0`, so two zeros of different sign give `+0` whichever comes
+/// first. This is the `ponytail:` MLAS-path rule below; see
+/// `max_pool_core`'s doc.
 fn nan_propagating_max<T: PoolElement>(a: T, b: T) -> T {
     if a.is_nan() || b.is_nan() {
         T::nan()
-    } else if b > a {
+    } else if b > a || (b == a && a.is_neg_zero()) {
         b
     } else {
         a
@@ -107,11 +119,11 @@ fn max_pool_core<T: PoolElement>(
     geom: &PoolGeometry,
     storage_order: i64,
     declares_one_output: bool,
-) {
+) -> Result<()> {
     let rank = in_dims.len();
     let last = rank - 1;
-    let out_spatial: usize = geom.out_dims.iter().product();
-    let kernel_outer: usize = geom.kernel[..last].iter().product();
+    let out_spatial = checked_product("MaxPool", &geom.out_dims)?;
+    let kernel_outer = checked_product("MaxPool", &geom.kernel[..last])?;
 
     let mut o_pos = vec![0usize; rank];
     let mut k_outer = vec![0usize; last];
@@ -133,21 +145,34 @@ fn max_pool_core<T: PoolElement>(
     // ponytail: the MLAS path itself has no single rule to port -- which
     // of MLAS's several pooling kernels (global, 2-D/3-D vector, 1-D
     // sliding, generic) ORT's own kernel-selection logic picks depends on
-    // the shape, and its NaN behaviour then also depends on the CPU's
-    // SIMD max (arm64 propagates NaN, x86 drops it); the oracle shows ORT
-    // itself disagreeing with these fixed rules on some shapes (e.g. a
-    // 1-D 2-element window, or a 3x3 window with an interior NaN -- see
-    // the test module below for the full pinned/excluded list). Below
+    // the shape, and its NaN and signed-zero behaviour then also depends
+    // on the CPU's SIMD max (arm64 propagates NaN, x86 drops it). Below
     // uses ONE fixed, CPU-independent rule instead: IEEE 754-2019
-    // `maximum` (NaN propagates, seeded at `-inf`), which does match ORT's
-    // arm64 vector/global kernels, the ones a real 2-D CNN MaxPool takes.
-    // Upgrade path for M2: port MLAS's actual per-kernel-shape dispatch
-    // and its per-CPU SIMD max, so this then follows each CPU exactly the
-    // way ORT does.
+    // `maximum` (NaN propagates, `-0 < +0`, seeded at `-inf`, padding
+    // never counted). On arm64 that matches ORT's global kernel for a
+    // window of 4+ elements and its 2-D vector kernel at stride 2, the
+    // shapes the pinned tests in tests/ops_conv.rs cover. Known
+    // divergences from ORT 1.32.0 on arm64, none of them pinned:
+    // - 1-D `[NaN, 1]`, k=2: ORT gives 1 (a global window under 4
+    //   elements keeps the first value, so `[-0, +0]` gives `-0` too).
+    // - 6x6 arange with `x[0] = NaN`, k=2 s=3: ORT's generic kernel
+    //   gives `[7, 10, 25, 28]`.
+    // - 3x3 with a centre NaN, k=2 s=1: ORT gives `[3, 5, NaN, NaN]`.
+    // - all-`-inf` windows that overlap padding: ORT gives `-FLT_MAX`
+    //   (its padding value) for some of them, we give `-inf`.
+    // - signed zeros: ORT's 2-D vector kernel at stride 1 (e.g. 3x3 k=2)
+    //   and its generic kernel (e.g. 1-D k=2 s=2, 6x6 k=2 s=3) can return
+    //   `-0` for a window that holds a `+0`, giving mixed signs where
+    //   this rule gives `+0`.
+    // Upgrade path for M2: port the MLAS pool kernels per CPU, with
+    // MLAS's own kernel dispatch, so NaN and signed-zero results then
+    // follow each CPU the way ORT does.
     let use_mlas_fold =
         declares_one_output && storage_order == 0 && !geom.dilations.iter().any(|&d| d > 1);
 
     for ch in 0..total_channels {
+        // Bounded: `(ch + 1) * in_spatial <= x.len()` and `(ch + 1) *
+        // out_spatial <= y.len()`, both real buffers the caller sized.
         let x_ch = &x[ch * in_spatial..(ch + 1) * in_spatial];
         let y_ch = &mut y[ch * out_spatial..(ch + 1) * out_spatial];
         o_pos.fill(0);
@@ -173,10 +198,12 @@ fn max_pool_core<T: PoolElement>(
                 // an all-`-inf` window still folds to `-inf` rather than
                 // whatever sentinel the element type's `MIN` happens to
                 // be. Only committed to `y_ch[o]` if at least one
-                // position was valid, matching the scan path's own
-                // "leave the `lowest()` fill untouched" convention for a
-                // window with no valid position at all (reachable even
-                // without dilation, via padding alone).
+                // position was valid, the scan path's own convention.
+                // On this path `found` is always true: there is no
+                // dilation, every pad is smaller than the kernel, and a
+                // `ceil_mode` window starts inside `in + pad_head`, so
+                // every window overlaps the input (only dilation can
+                // skip it entirely, see the doc above).
                 let mut acc = T::mlas_seed();
                 let mut found = false;
                 k_outer.fill(0);
@@ -195,8 +222,11 @@ fn max_pool_core<T: PoolElement>(
                     ) else {
                         continue;
                     };
+                    // Bounded: `outer_flat < product(in_dims[..last])`.
                     let row = &x_ch[outer_flat * in_dims[last]..];
                     for k_last in lo..hi {
+                        // Bounded: `k_last` in `[lo, hi)` means `0 <= coord
+                        // < in_dims[last]` (`inner_dim_range`'s contract).
                         let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
                         acc = nan_propagating_max(acc, row[coord]);
                         found = true;
@@ -226,8 +256,10 @@ fn max_pool_core<T: PoolElement>(
                 ) else {
                     continue;
                 };
+                // Bounded: `outer_flat < product(in_dims[..last])`.
                 let row = &x_ch[outer_flat * in_dims[last]..];
                 for k_last in lo..hi {
+                    // Bounded, as in the fold above.
                     let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
                     let v = row[coord];
                     let better = match best {
@@ -254,11 +286,16 @@ fn max_pool_core<T: PoolElement>(
                     row_major_flat_signed(&best_pos, in_dims)
                 } else {
                     column_major_flat_signed(&best_pos, in_dims)
-                };
+                }
+                .ok_or_else(|| shape_overflow("MaxPool"))?;
+                // Bounded: `ch * in_spatial < x.len()`, and `spatial_idx <
+                // in_spatial`, so a positive sum stays `< x.len()`; a
+                // negative `spatial_idx` can't overflow a non-negative sum.
                 idx[ch * out_spatial + o] = ch as i64 * in_spatial as i64 + spatial_idx;
             }
         }
     }
+    Ok(())
 }
 
 /// `MaxPoolV8::ComputeImpl` (`pool.cc`): F32/I8/U8 (ORT's own
@@ -327,7 +364,7 @@ pub(crate) fn max_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Te
                 &geom,
                 storage_order,
                 declares_one_output,
-            );
+            )?;
 
             let mut out_shape = vec![n, c];
             out_shape.extend_from_slice(&geom.out_dims);
@@ -378,17 +415,19 @@ fn average_pool_core(
     in_dims: &[usize],
     geom: &PoolGeometry,
     count_include_pad: bool,
-) {
+) -> Result<()> {
     let rank = in_dims.len();
     let last = rank - 1;
-    let out_spatial: usize = geom.out_dims.iter().product();
-    let kernel_outer: usize = geom.kernel[..last].iter().product();
+    let out_spatial = checked_product("AveragePool", &geom.out_dims)?;
+    let kernel_outer = checked_product("AveragePool", &geom.kernel[..last])?;
 
     let mut o_pos = vec![0usize; rank];
     let mut k_outer = vec![0usize; last];
     let mut cur_outer = vec![0usize; last];
 
     for ch in 0..total_channels {
+        // Bounded: `(ch + 1) * in_spatial <= x.len()` and `(ch + 1) *
+        // out_spatial <= y.len()`, both real buffers the caller sized.
         let x_ch = &x[ch * in_spatial..(ch + 1) * in_spatial];
         let y_ch = &mut y[ch * out_spatial..(ch + 1) * out_spatial];
         o_pos.fill(0);
@@ -426,10 +465,14 @@ fn average_pool_core(
                 ) else {
                     continue;
                 };
+                // Bounded: `outer_flat < product(in_dims[..last])`.
                 let row = &x_ch[outer_flat * in_dims[last]..];
                 for k_last in lo..hi {
+                    // Bounded: `k_last` in `[lo, hi)` means `0 <= coord <
+                    // in_dims[last]` (`inner_dim_range`'s contract).
                     let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
                     sum += row[coord];
+                    // Bounded: one step per loop iteration.
                     counted += 1;
                 }
             }
@@ -447,14 +490,22 @@ fn average_pool_core(
                     let extent = i64::try_from(geom.kernel[d].saturating_mul(geom.dilations[d]))
                         .unwrap_or(i64::MAX);
                     let mut end = start.saturating_add(extent);
+                    // Bounded: `pool_output_size` already computed `in +
+                    // pad_head + pad_tail` checked, with both pads >= 0.
                     let tail_bound = in_dims[d] as i64 + geom.pad_tail[d] as i64;
                     end = end.min(tail_bound);
+                    // Bounded: `start >= -pad_head` and `end <= in +
+                    // pad_tail`, so `end - start` fits the same checked sum.
                     let count = if end > start {
                         1 + (end - start - 1) / geom.dilations[d] as i64
                     } else {
                         0
                     };
-                    clipped_total *= count;
+                    // Each `count` is at most `kernel[d]`, but their
+                    // product across axes can still pass `i64::MAX`.
+                    clipped_total = clipped_total
+                        .checked_mul(count)
+                        .ok_or_else(|| shape_overflow("AveragePool"))?;
                 }
                 y_ch[o] = sum / clipped_total as f32;
             } else {
@@ -462,6 +513,7 @@ fn average_pool_core(
             }
         }
     }
+    Ok(())
 }
 
 /// `Pool<float, AveragePool>::Compute` / `AveragePoolV19::Compute`
@@ -506,7 +558,7 @@ pub(crate) fn average_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Ve
         &in_dims,
         &geom,
         count_include_pad,
-    );
+    )?;
 
     let mut out_shape = vec![n, c];
     out_shape.extend_from_slice(&geom.out_dims);

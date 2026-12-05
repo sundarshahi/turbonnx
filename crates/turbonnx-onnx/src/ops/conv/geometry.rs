@@ -94,6 +94,8 @@ pub(super) fn parse_group(op: &str, node: &Node) -> Result<usize> {
 pub(super) fn kernel_shape_from(op: &str, node: &Node, w_shape: &[usize]) -> Result<Vec<usize>> {
     match node.attr_ints("kernel_shape") {
         Some(ks) => {
+            // Bounded: `ks.len()` is a real `Vec` length, so `+ 2` (and
+            // `i + 2` below, with `i < ks.len()`) fits `usize`.
             if ks.len() + 2 != w_shape.len() {
                 return Err(TurbonnxError::Shape(format!(
                     "{op}: kernel_shape {ks:?} is not compatible with W {w_shape:?}"
@@ -173,10 +175,12 @@ pub(super) fn non_negative_dims(
 /// `rank*2`); present-but-empty is ORT's own "unset" shorthand for the
 /// same all-zero default (`conv.cc`'s `pads.resize(rank * 2, 0)` when the
 /// attribute was never actually filled in), not a length-mismatch error.
-/// Negativity is each caller's own concern -- Conv/ConvTranspose check it
-/// unconditionally, Pool only when `auto_pad` is NOTSET (`pool_attributes.h`),
-/// so it can't live here.
+/// Negativity is each caller's own concern: Conv/ConvTranspose check it in
+/// `parse_auto_pad_and_raw_pads`, Pool in `resolve_pool_geometry` (each
+/// with its own error wording); all of them check it unconditionally.
 pub(super) fn parse_raw_pads(op: &str, node: &Node, rank: usize) -> Result<Vec<i64>> {
+    // Bounded: `rank` is the length of a `Vec` that already exists, so
+    // `rank * 2` fits `usize`.
     let raw = node.attr_ints("pads").unwrap_or_default();
     let pads = if raw.is_empty() {
         vec![0i64; rank * 2]
@@ -234,6 +238,7 @@ pub(super) fn parse_auto_pad_and_raw_pads(
 pub(super) fn row_major_flat(pos: &[usize], dims: &[usize]) -> usize {
     let mut idx = 0usize;
     for d in 0..pos.len() {
+        // Bounded: test-only, called with `pos < dims` on small dims.
         idx = idx * dims[d] + pos[d];
     }
     idx
@@ -248,23 +253,26 @@ pub(super) fn row_major_flat(pos: &[usize], dims: &[usize]) -> usize {
 /// `in_dim=1` window that never validates, channel 0 writes `-1` and
 /// channel 1 writes `0` (`0*1 + (-1)` and `1*1 + (-1)`), not a uniform
 /// `-1` -- so this has to do the same signed arithmetic ORT does, not
-/// return an `Option` that gets special-cased into a sentinel.
-pub(super) fn row_major_flat_signed(pos: &[i64], dims: &[usize]) -> i64 {
+/// special-case the not-found window into a sentinel. `None` only when
+/// that arithmetic overflows `i64`: the `-1` terms add up across axes, so
+/// the most negative result is about `rank * product(dims)`, past what
+/// `product(dims)` alone bounds.
+pub(super) fn row_major_flat_signed(pos: &[i64], dims: &[usize]) -> Option<i64> {
     let mut idx = 0i64;
     for d in 0..pos.len() {
-        idx = idx * dims[d] as i64 + pos[d];
+        idx = idx.checked_mul(dims[d] as i64)?.checked_add(pos[d])?;
     }
-    idx
+    Some(idx)
 }
 
-pub(super) fn column_major_flat_signed(pos: &[i64], dims: &[usize]) -> i64 {
+pub(super) fn column_major_flat_signed(pos: &[i64], dims: &[usize]) -> Option<i64> {
     let mut idx = 0i64;
     let mut stride = 1i64;
     for d in 0..pos.len() {
-        idx += pos[d] * stride;
-        stride *= dims[d] as i64;
+        idx = idx.checked_add(pos[d].checked_mul(stride)?)?;
+        stride = stride.checked_mul(dims[d] as i64)?;
     }
-    idx
+    Some(idx)
 }
 
 /// `dilation * (kernel - 1) + 1`, checked: the kernel's true extent once
@@ -362,6 +370,10 @@ pub(super) fn conv_compute_pad(
                 .ok_or_else(|| shape_overflow("Conv"))?;
             let actual_out_size =
                 conv_output_shape(in_dim, stride, kernel, 1, pad_needed, pad_needed)?;
+            // Bounded: `(ceil(in_dim / stride) - 1) * stride < in_dim`, so
+            // `pad_needed < kernel`, a real dim of `W`; `pad_needed + 1`
+            // (here, then again in the SAME_LOWER split) stays `<= kernel
+            // + 1`, which fits `i64`.
             if actual_out_size < legacy_target_size {
                 pad_needed += 1;
             }
@@ -406,6 +418,7 @@ pub(super) fn conv_pads_and_output_shape(
             dilations[d] as i64,
         );
         let mut ph = pads[d];
+        // Bounded: `d + rank < pads.len() == 2 * rank`.
         let mut pt = pads[d + rank];
         conv_compute_pad(in_d, stride, kernel, dilation, auto_pad, &mut ph, &mut pt)?;
         let out = conv_output_shape(in_d, stride, kernel, dilation, ph, pt)?;
@@ -516,7 +529,12 @@ pub(super) fn conv_transpose_pad_and_output(
             .ok_or_else(|| shape_overflow(op))?
     };
 
-    let derived_in = (out_size + *pad_head + *pad_tail - dkernel) / stride + 1;
+    let derived_in = out_size
+        .checked_add(*pad_head)
+        .and_then(|v| v.checked_add(*pad_tail))
+        .and_then(|v| v.checked_sub(dkernel))
+        .and_then(|v| (v / stride).checked_add(1))
+        .ok_or_else(|| shape_overflow(op))?;
     if derived_in != in_dim {
         return Err(TurbonnxError::Shape(format!(
             "{op}: output_shape/pads are inconsistent with the input spatial dimensions (expected input size {derived_in}, got {in_dim})"
@@ -577,13 +595,18 @@ pub(super) fn pool_output_size(
         .and_then(|v| v.checked_add(pad_tail))
         .and_then(|v| v.checked_sub(dkernel))
         .ok_or_else(|| shape_overflow(op))?;
+    // Bounded: `dkernel >= 1`, so `numerator < i64::MAX` and `+ 1` fits.
     let mut out = numerator / stride + 1;
     if ceil_mode {
         let ceil_div = (numerator as f32 / stride as f32).ceil();
         if !ceil_div.is_finite() {
             return Err(shape_overflow(op));
         }
-        out = ceil_div as i64 + 1;
+        // `f32` rounding can carry a quotient past `i64::MAX`, where `as
+        // i64` saturates, so this `+ 1` is checked.
+        out = (ceil_div as i64)
+            .checked_add(1)
+            .ok_or_else(|| shape_overflow(op))?;
         let last_pool_start = out
             .checked_sub(1)
             .and_then(|v| v.checked_mul(stride))
@@ -592,6 +615,7 @@ pub(super) fn pool_output_size(
             .checked_add(pad_head)
             .ok_or_else(|| shape_overflow(op))?;
         if last_pool_start >= input_extent {
+            // Bounded: `out` was just computed as a checked `+ 1`.
             out -= 1;
         }
     }
@@ -637,6 +661,8 @@ pub(super) fn pool_compute_pad(
                 .and_then(|v| v.checked_add(kernel))
                 .and_then(|v| v.checked_sub(in_dim))
                 .ok_or_else(|| shape_overflow("Pool"))?;
+            // Bounded: `(ceil(in_dim / stride) - 1) * stride < in_dim`, so
+            // `pad_needed < kernel <= i64::MAX` and `pad_needed + 1` fits.
             *pad_head = if auto_pad == AutoPad::SameLower {
                 (pad_needed + 1) / 2
             } else {
@@ -688,6 +714,7 @@ pub(super) fn resolve_pool_geometry(
     let dilations = positive_dims(op, "dilations", node, rank)?;
     let auto_pad = parse_auto_pad(node)?;
     let mut pads = parse_raw_pads(op, node, rank)?;
+    // Every `d + rank` index below is `< pads.len() == 2 * rank`.
     for d in 0..rank {
         let (head, tail) = (pads[d], pads[d + rank]);
         if head < 0 || tail < 0 {
@@ -901,6 +928,8 @@ pub(super) fn add_bias(
     };
     for ni in 0..n {
         for mi in 0..m {
+            // Bounded: `off + out_spatial <= n * m * out_spatial ==
+            // y.len()`, which the caller sized with `checked_product`.
             let off = (ni * m + mi) * out_spatial;
             let bv = bias[mi];
             for v in &mut y[off..off + out_spatial] {
@@ -912,7 +941,10 @@ pub(super) fn add_bias(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_sgemm_dims, try_filled_vec};
+    use super::{
+        check_sgemm_dims, column_major_flat_signed, pool_output_size, row_major_flat_signed,
+        try_filled_vec,
+    };
 
     /// Every `sgemm` call site must reject an undersized operand before
     /// reaching `sgemm`'s own internal `assert!`.
@@ -946,5 +978,32 @@ mod tests {
     #[test]
     fn try_filled_vec_accepts_a_small_length() {
         assert_eq!(try_filled_vec("Test", 3, 7i32).unwrap(), vec![7, 7, 7]);
+    }
+
+    /// The not-found `-1` terms add up across axes, so the flat index can
+    /// pass `i64::MIN` even when `product(dims)` (2^62 here) fits; that
+    /// must be `None`.
+    #[test]
+    fn flat_signed_overflow_is_none() {
+        let big = 1usize << 62;
+        let all_missing = [-1i64; 5];
+        assert_eq!(
+            row_major_flat_signed(&all_missing, &[1, 1, 1, 1, big]),
+            None
+        );
+        assert_eq!(
+            column_major_flat_signed(&all_missing, &[big, 1, 1, 1, 1]),
+            None
+        );
+        assert_eq!(row_major_flat_signed(&[0, 1, 2], &[2, 3, 4]), Some(6));
+        assert_eq!(column_major_flat_signed(&[0, 1, 2], &[2, 3, 4]), Some(14));
+    }
+
+    /// `ceil_mode`'s `f32` quotient rounds `i64::MAX - 2` up to `2^63`,
+    /// where `as i64` saturates; the `+ 1` after it must be `Err`.
+    #[test]
+    fn pool_output_size_ceil_mode_near_i64_max_is_err() {
+        assert!(pool_output_size(i64::MAX - 1, 1, 1, 0, 0, 1, true).is_err());
+        assert_eq!(pool_output_size(5, 2, 2, 0, 0, 1, true).unwrap(), 3);
     }
 }

@@ -44,6 +44,7 @@ use crate::error::{Result, TurbonnxError};
 /// dims are always validated positive before any loop using this runs).
 pub(super) fn odometer_step(pos: &mut [usize], dims: &[usize]) {
     for d in (0..dims.len()).rev() {
+        // Bounded: `pos[d] < dims[d] <= usize::MAX` before the step.
         pos[d] += 1;
         if pos[d] < dims[d] {
             return;
@@ -77,6 +78,8 @@ pub(super) fn window_step(
         }
         let c2 = coord as usize;
         pos[d] = c2;
+        // Bounded: `idx < product(dims[..=d])`, a prefix of a product
+        // every caller already took with `checked_product`.
         idx = idx * dims[d] + c2;
     }
     Some(idx)
@@ -110,10 +113,13 @@ fn div_ceil_i64(a: i64, b: i64) -> i64 {
 }
 
 /// For a linear sequence `coord(i) = i*step + base` (`i` in `[0, n)`,
-/// `step > 0`), returns the single contiguous `[lo, hi)` subrange of `i`
-/// where `coord` falls inside `[0, limit)`. `step > 0` makes `coord`
-/// strictly increasing in `i`, so the two inequalities `coord >= 0` and
-/// `coord < limit` each cut `i` at one point -- the valid set is always
+/// `step > 0`, and `n`, `step`, `limit` all `<= i64::MAX`), returns the
+/// single contiguous `[lo, hi)` subrange of `i` where `coord` falls inside
+/// `[0, limit)`. Every `i` in the range has `i*step < i64::MAX` and `0 <=
+/// i*step + base < limit`, so callers compute `coord` unchecked.
+/// `step > 0` makes `coord` strictly increasing in `i`, so the two
+/// inequalities `coord >= 0` and `coord < limit` each cut `i` at one
+/// point -- the valid set is always
 /// one contiguous range, never a scattered one, which is what lets a
 /// caller replace a per-`i` bounds check with a single pad-fill plus a
 /// single strided copy.
@@ -176,6 +182,9 @@ pub(super) fn im2col_into<T: Copy>(
 ) {
     let rank = in_dims.len();
     let last = rank - 1;
+    // Bounded: every caller has already taken `checked_product` of
+    // `kernel`, `in_dims` and `out_dims` (so of every prefix too), and
+    // `channels * in_spatial` is at most the length of the `x` it slices.
     let kernel_size: usize = kernel.iter().product();
     let in_spatial: usize = in_dims.iter().product();
     let out_outer: usize = out_dims[..last].iter().product();
@@ -219,6 +228,8 @@ pub(super) fn im2col_into<T: Copy>(
                 }
                 match outer_idx {
                     Some(outer_base) => {
+                        // Bounded: `outer_base < product(in_dims[..last])`;
+                        // `coord` per `inner_dim_range`'s contract.
                         let row = &x_c[outer_base * in_dims[last]..];
                         for o in lo..hi {
                             let coord = (base + (o * strides[last]) as i64) as usize;
@@ -280,6 +291,24 @@ pub(crate) fn im2col<T: Copy>(
             out_dims.len()
         )));
     }
+    // `inner_dim_range` divides by each stride/dilation and does its
+    // math in `i64`: a zero stride/dilation would divide by zero, and an
+    // output dim past `i64::MAX` would make its clamp panic.
+    let fits = |v: &usize| *v <= i64::MAX as usize;
+    if strides.iter().chain(dilations).any(|&v| v == 0)
+        || !strides
+            .iter()
+            .chain(dilations)
+            .chain(in_dims)
+            .chain(out_dims)
+            .all(fits)
+    {
+        return Err(TurbonnxError::Shape(format!(
+            "im2col: strides and dilations must be in 1..=i64::MAX and in_dims/out_dims at \
+             most i64::MAX, got strides {strides:?}, dilations {dilations:?}, in_dims \
+             {in_dims:?}, out_dims {out_dims:?}"
+        )));
+    }
     let in_spatial = checked_product("im2col", in_dims)?;
     let needed = channels
         .checked_mul(in_spatial)
@@ -327,6 +356,11 @@ pub(super) fn col2im_into(
     dst.fill(0.0);
     let rank = out_dims.len();
     let last = rank - 1;
+    // Bounded: ConvTranspose has already taken `checked_product` of
+    // `kernel`, `out_dims` and `free_dims` (so of every prefix too), and
+    // every offset below stays inside `dst`/`col`, buffers it sized with
+    // `checked_product` (`channels * out_spatial` and `channels *
+    // kernel_size * free_spatial`).
     let kernel_size: usize = kernel.iter().product();
     let out_spatial: usize = out_dims.iter().product();
     let free_spatial: usize = free_dims.iter().product();
@@ -368,6 +402,7 @@ pub(super) fn col2im_into(
                 let img_row = &mut img_c[outer_base * out_dims[last]..];
                 let row_base = outer * free_dims[last];
                 for f in lo..hi {
+                    // Bounded per `inner_dim_range`'s contract.
                     let coord = (base + (f * strides[last]) as i64) as usize;
                     img_row[coord] += row[row_base + f];
                 }
@@ -379,6 +414,7 @@ pub(super) fn col2im_into(
 #[cfg(test)]
 mod tests {
     use super::im2col;
+    use crate::error::TurbonnxError;
     use crate::ops::conv::geometry::row_major_flat;
 
     /// A 1-channel 3x3 input, kernel 2x2, stride 1, no padding: the column
@@ -464,9 +500,8 @@ mod tests {
     }
 
     /// `inner_dim_range` must not overflow when `step` (stride/dilation)
-    /// is near `i64::MAX`: `(a + b - 1) / b` panics in debug and gives the
-    /// wrong range in release here; the fixed `(a - 1) / b + 1` form gives
-    /// the correct single valid position.
+    /// is near `i64::MAX`: the ceiling division is `(a - 1) / b + 1`, which
+    /// never adds `b`, so the single valid position comes back as `[0, 1)`.
     #[test]
     fn inner_dim_range_handles_near_max_step() {
         assert_eq!(super::inner_dim_range(1, i64::MAX as usize, 0, 4), (0, 1));
@@ -478,5 +513,38 @@ mod tests {
     fn im2col_rejects_rank_zero() {
         let x = [1.0f32];
         assert!(im2col(&x, 1, &[], &[], &[], &[], &[], &[], 0.0).is_err());
+    }
+
+    /// A zero stride or dilation must be a shape error, not a division
+    /// by zero inside `inner_dim_range`.
+    #[test]
+    fn im2col_rejects_zero_stride_or_dilation() {
+        let x = [1.0f32, 2.0, 3.0];
+        let run = |strides: &[usize], dilations: &[usize]| {
+            im2col(&x, 1, &[3], &[1], &[0], strides, dilations, &[3], 0.0)
+        };
+        assert!(matches!(run(&[0], &[1]), Err(TurbonnxError::Shape(_))));
+        assert!(matches!(run(&[1], &[0]), Err(TurbonnxError::Shape(_))));
+        assert_eq!(run(&[1], &[1]).unwrap(), vec![1.0, 2.0, 3.0]);
+    }
+
+    /// An output dim past `i64::MAX` (here next to a zero dim, so the
+    /// element count is still 0) must be a shape error, not a panic in
+    /// `inner_dim_range`'s clamp.
+    #[test]
+    fn im2col_rejects_out_dim_past_i64_max() {
+        let x = [1.0f32];
+        let r = im2col(
+            &x,
+            1,
+            &[1, 1],
+            &[1, 1],
+            &[0, 0],
+            &[1, 1],
+            &[1, 1],
+            &[0, usize::MAX],
+            0.0,
+        );
+        assert!(matches!(r, Err(TurbonnxError::Shape(_))));
     }
 }

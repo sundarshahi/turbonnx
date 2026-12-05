@@ -61,6 +61,8 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
     let mut pad_tail_i = raw_pads[rank..].to_vec();
 
     let explicit_output_shape = node.attr_ints("output_shape");
+    // Bounded: `rank` is a real `Vec` length, so `rank + 2` (and `d + 2`
+    // below, with `d < rank`) fits `usize`.
     if let Some(os) = &explicit_output_shape
         && os.len() != rank
         && os.len() != rank + 2
@@ -74,8 +76,9 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
     // ORT checks a zero spatial input dim ONLY when `output_shape` was
     // given explicitly (`conv_transpose_attributes.h:316-319`): a crafted
     // `output_shape` can make the derived-input consistency check below
-    // pass even with `in_dim = 0` (see the regression test's own doc),
-    // so that branch needs its own explicit guard. Without an explicit
+    // pass even with `in_dim = 0` (see
+    // `conv_transpose_zero_input_dim_is_err_not_panic`), so that branch
+    // needs its own explicit guard. Without an explicit
     // `output_shape`, a zero input dim is a legitimate (if degenerate)
     // input -- ORT runs the ordinary output-size formula and produces an
     // all-zero output of the size that formula gives.
@@ -143,6 +146,9 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
     let col_len = checked_product("ConvTranspose", &[kernel_dim, in_spatial])?;
     let mut col_buffer = try_filled_vec("ConvTranspose", col_len, 0.0f32)?;
 
+    // Bounded: each offset below ends at most at the full length of its
+    // buffer -- `x` (`n * c * in_spatial`, a real tensor), `W` (`group *
+    // w_group_size`, a real tensor) or `y` (`y_len`, checked above).
     for ni in 0..n {
         for g in 0..group {
             let x_off = (ni * c + g * c_per_group) * in_spatial;

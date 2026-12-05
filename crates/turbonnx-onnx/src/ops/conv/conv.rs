@@ -81,6 +81,9 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
         try_filled_vec("Conv", col_len, 0.0f32)?
     };
 
+    // Bounded: each offset below ends at most at the full length of its
+    // buffer -- `x` (`n * c * in_spatial`, a real tensor), `W` (`group *
+    // w_group_size`, a real tensor) or `y` (`y_len`, checked above).
     for ni in 0..n {
         for g in 0..group {
             let x_off = (ni * c + g * c_per_group) * in_spatial;
