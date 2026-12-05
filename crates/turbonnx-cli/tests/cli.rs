@@ -159,6 +159,24 @@ fn unsupported_op_exits_3() {
 }
 
 #[test]
+fn bench_unsupported_op_exits_3() {
+    // Same synthetic model as `unsupported_op_exits_3` (see its comment
+    // for the generating snippet): `bench` rejects an unsupported op the
+    // same way `run` does, before it ever gets to timing anything.
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/unsupported_foo.onnx"
+    );
+    let output = turbonnx(&["bench", model]);
+    assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Foo"),
+        "stderr does not name the unsupported op: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn bad_args_exit_2() {
     let output = turbonnx(&["run"]);
     assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
