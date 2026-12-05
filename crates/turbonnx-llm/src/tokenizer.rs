@@ -1,0 +1,306 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use base64::Engine;
+use fancy_regex::Regex;
+use serde_json::{Map, Value};
+
+use crate::{Result, TurbonnxError};
+
+const UNSUPPORTED_PATTERN: &str = "unsupported: tokenizer pattern in config";
+
+/// A model's tokenizer, matching Hugging Face `AutoTokenizer` ids and text.
+pub struct Tokenizer {
+    inner: Inner,
+    /// `bos_token` from `tokenizer_config.json`, as HF's `bos_token_id`; `None` when the model has none.
+    pub bos_id: Option<u32>,
+    /// `generation_config.json`'s `eos_token_id` (an int or a list) when present, else `eos_token`.
+    pub eos_ids: Vec<u32>,
+}
+
+enum Inner {
+    Hf(Box<tokenizers::Tokenizer>),
+    Tiktoken(Box<Tiktoken>),
+}
+
+impl Tokenizer {
+    /// Loads `tokenizer.json`, or else `tiktoken.model` with `pat_str` and added tokens from
+    /// `tokenizer_config.json`.
+    pub fn from_dir(dir: &Path) -> Result<Tokenizer> {
+        let config = read_json(&dir.join("tokenizer_config.json"))?.unwrap_or_default();
+        let json_path = dir.join("tokenizer.json");
+        let inner = if json_path.is_file() {
+            let text = fs::read_to_string(&json_path)?;
+            let json: Value = serde_json::from_str(&text).map_err(|e| model(&json_path, e))?;
+            check_patterns(&json)?;
+            Inner::Hf(Box::new(text.parse().map_err(|e| model(&json_path, e))?))
+        } else if dir.join("tiktoken.model").is_file() {
+            Inner::Tiktoken(Box::new(Tiktoken::load(dir, &config)?))
+        } else {
+            return Err(TurbonnxError::Model(format!(
+                "no tokenizer.json or tiktoken.model in {}",
+                dir.display()
+            )));
+        };
+        let specials = special_tokens(dir, &config)?;
+        let id_of = |name: &str| {
+            specials
+                .get(name)
+                .and_then(Value::as_str)
+                .and_then(|t| inner.token_to_id(t))
+        };
+        let bos_id = id_of("bos_token");
+        let eos_ids = match read_json(&dir.join("generation_config.json"))?
+            .and_then(|g| g.get("eos_token_id").cloned())
+        {
+            Some(v) => token_ids(&v).ok_or_else(|| {
+                TurbonnxError::Model(format!("generation_config.json: bad eos_token_id {v}"))
+            })?,
+            None => id_of("eos_token").into_iter().collect(),
+        };
+        Ok(Tokenizer {
+            inner,
+            bos_id,
+            eos_ids,
+        })
+    }
+
+    /// Token ids for `text`. `add_special` applies the model's post-processor, as HF's
+    /// `add_special_tokens`. Added-token strings in `text` always map to their ids.
+    pub fn encode(&self, text: &str, add_special: bool) -> Result<Vec<u32>> {
+        match &self.inner {
+            Inner::Hf(t) => Ok(t
+                .encode(text, add_special)
+                .map_err(|e| TurbonnxError::Model(format!("tokenizer: {e}")))?
+                .get_ids()
+                .to_vec()),
+            Inner::Tiktoken(t) => t.encode(text),
+        }
+    }
+
+    pub fn decode(&self, ids: &[u32], skip_special: bool) -> Result<String> {
+        match &self.inner {
+            Inner::Hf(t) => t
+                .decode(ids, skip_special)
+                .map_err(|e| TurbonnxError::Model(format!("tokenizer: {e}"))),
+            Inner::Tiktoken(t) => t.decode(ids, skip_special),
+        }
+    }
+}
+
+impl Inner {
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        match self {
+            Inner::Hf(t) => t.token_to_id(token),
+            Inner::Tiktoken(t) => t
+                .added
+                .get(token)
+                .copied()
+                .or_else(|| t.ranks.get(token.as_bytes()).copied()),
+        }
+    }
+}
+
+fn model(path: &Path, e: impl std::fmt::Display) -> TurbonnxError {
+    TurbonnxError::Model(format!("{}: {e}", path.display()))
+}
+
+pub(crate) fn read_json(path: &Path) -> Result<Option<Map<String, Value>>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)?;
+    match serde_json::from_str(&text).map_err(|e| model(path, e))? {
+        Value::Object(map) => Ok(Some(map)),
+        _ => Err(model(path, "expected a JSON object")),
+    }
+}
+
+/// The named special tokens HF passes to chat templates: every `*_token` string (or
+/// `{"content": ...}`) in `tokenizer_config.json`, then any missing ones from `special_tokens_map.json`.
+pub(crate) fn special_tokens(
+    dir: &Path,
+    config: &Map<String, Value>,
+) -> Result<Map<String, Value>> {
+    let legacy = read_json(&dir.join("special_tokens_map.json"))?.unwrap_or_default();
+    let mut out = Map::new();
+    for (key, value) in config.iter().chain(&legacy) {
+        let token = match value {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(o) => o.get("content").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(token) = token.filter(|_| key.ends_with("_token") && !out.contains_key(key)) {
+            out.insert(key.clone(), Value::from(token));
+        }
+    }
+    Ok(out)
+}
+
+fn token_ids(v: &Value) -> Option<Vec<u32>> {
+    let one = |x: &Value| x.as_u64().and_then(|n| u32::try_from(n).ok());
+    match v {
+        Value::Array(items) => items.iter().map(one).collect(),
+        other => one(other).map(|id| vec![id]),
+    }
+}
+
+/// Refuses a `tokenizer.json` whose split or replace regexes fancy-regex cannot compile.
+fn check_patterns(v: &Value) -> Result<()> {
+    match v {
+        Value::Object(map) => {
+            if let Some(re) = map
+                .get("pattern")
+                .and_then(|p| p.get("Regex"))
+                .and_then(Value::as_str)
+            {
+                Regex::new(re)
+                    .map_err(|_| TurbonnxError::Unsupported(UNSUPPORTED_PATTERN.into()))?;
+            }
+            map.values().try_for_each(check_patterns)
+        }
+        Value::Array(items) => items.iter().try_for_each(check_patterns),
+        _ => Ok(()),
+    }
+}
+
+/// tiktoken BPE: base64 token ranks, a split regex and added tokens matched before splitting.
+struct Tiktoken {
+    ranks: HashMap<Vec<u8>, u32>,
+    bytes: HashMap<u32, Vec<u8>>,
+    added: HashMap<String, u32>,
+    special: HashSet<u32>,
+    pattern: Regex,
+}
+
+impl Tiktoken {
+    fn load(dir: &Path, config: &Map<String, Value>) -> Result<Tiktoken> {
+        let path = dir.join("tiktoken.model");
+        let mut ranks = HashMap::new();
+        for line in fs::read_to_string(&path)?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
+            let (token, rank) = line
+                .split_once(' ')
+                .ok_or_else(|| model(&path, "expected `<base64> <rank>`"))?;
+            let token = base64::engine::general_purpose::STANDARD
+                .decode(token)
+                .map_err(|e| model(&path, e))?;
+            ranks.insert(
+                token,
+                rank.trim().parse::<u32>().map_err(|e| model(&path, e))?,
+            );
+        }
+        let pattern = config
+            .get("pat_str")
+            .and_then(Value::as_str)
+            .and_then(|p| Regex::new(p).ok())
+            .ok_or_else(|| TurbonnxError::Unsupported(UNSUPPORTED_PATTERN.into()))?;
+        let mut bytes: HashMap<u32, Vec<u8>> = ranks.iter().map(|(t, r)| (*r, t.clone())).collect();
+        let (mut added, mut special) = (HashMap::new(), HashSet::new());
+        for (id, token) in config
+            .get("added_tokens_decoder")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let id: u32 = id
+                .parse()
+                .map_err(|_| model(&dir.join("tokenizer_config.json"), "bad added token id"))?;
+            let Some(content) = token.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            if token
+                .get("special")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                special.insert(id);
+            }
+            added.insert(content.to_string(), id);
+            bytes.insert(id, content.as_bytes().to_vec());
+        }
+        Ok(Tiktoken {
+            ranks,
+            bytes,
+            added,
+            special,
+            pattern,
+        })
+    }
+
+    fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            // Earliest added token, longest at that position.
+            let next = self
+                .added
+                .iter()
+                .filter_map(|(t, id)| {
+                    rest.find(t.as_str())
+                        .map(|at| (at, std::cmp::Reverse(t.len()), *id))
+                })
+                .min();
+            let plain_end = next.map_or(rest.len(), |(at, ..)| at);
+            for piece in self.pattern.find_iter(&rest[..plain_end]) {
+                let piece =
+                    piece.map_err(|e| TurbonnxError::Model(format!("tokenizer pattern: {e}")))?;
+                self.bpe(piece.as_str().as_bytes(), &mut ids)?;
+            }
+            match next {
+                Some((at, std::cmp::Reverse(len), id)) => {
+                    ids.push(id);
+                    rest = &rest[at + len..];
+                }
+                None => rest = "",
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Merges the adjacent pair with the lowest rank until no pair has one, as tiktoken does.
+    // ponytail: O(n^2) per piece; pieces are regex-split words, so n stays small.
+    fn bpe(&self, piece: &[u8], ids: &mut Vec<u32>) -> Result<()> {
+        if let Some(&id) = self.ranks.get(piece) {
+            ids.push(id);
+            return Ok(());
+        }
+        let mut cuts: Vec<usize> = (0..=piece.len()).collect();
+        while cuts.len() > 2 {
+            let best = (0..cuts.len() - 2)
+                .filter_map(|i| {
+                    self.ranks
+                        .get(&piece[cuts[i]..cuts[i + 2]])
+                        .map(|&r| (r, i))
+                })
+                .min();
+            let Some((_, i)) = best else { break };
+            cuts.remove(i + 1);
+        }
+        for w in cuts.windows(2) {
+            let part = &piece[w[0]..w[1]];
+            ids.push(*self.ranks.get(part).ok_or_else(|| {
+                TurbonnxError::Model(format!("tiktoken.model has no rank for bytes {part:?}"))
+            })?);
+        }
+        Ok(())
+    }
+
+    fn decode(&self, ids: &[u32], skip_special: bool) -> Result<String> {
+        let mut out = Vec::new();
+        for id in ids
+            .iter()
+            .filter(|id| !(skip_special && self.special.contains(id)))
+        {
+            out.extend_from_slice(
+                self.bytes
+                    .get(id)
+                    .ok_or_else(|| TurbonnxError::Model(format!("unknown token id {id}")))?,
+            );
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+}
