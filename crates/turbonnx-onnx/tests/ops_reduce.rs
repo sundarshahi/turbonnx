@@ -470,3 +470,48 @@ fn reduce_sum_and_mean_on_integers_match_ort() {
         0.0,
     );
 }
+
+#[test]
+fn layer_norm_matches_ort_bit_for_bit() {
+    // ORT's arm64 LayerNormalization runs Welford's single pass in f32 and
+    // contracts `M2 += delta * delta2` and `* scale + bias` into fused
+    // multiply-adds. Summing in f64, or dropping either fused multiply-add,
+    // changes 2-3 of these six outputs by an ulp. Oracle values
+    // (onnxruntime 1.32.0, arm64, epsilon 1e-5).
+    let x = t_f32(&[1, 6], vec![0.09, 3.6, -2.85, 3.59, -1.51, -0.61]);
+    let scale = t_f32(&[6], vec![1.31, -0.36, 0.2, -1.89, 1.01, 0.15]);
+    let bias = t_f32(&[6], vec![-0.34, 0.58, -0.39, -0.09, -0.73, -0.19]);
+    let outputs = run_node("LayerNormalization", 17, vec![], vec![x, scale, bias], 3)
+        .expect("LayerNormalization on F32 is supported");
+    assert_close(
+        "layer_norm_y",
+        &outputs[0],
+        &t_f32(
+            &[1, 6],
+            vec![
+                -0.49833685,
+                0.1057885,
+                -0.6550897,
+                -2.5718668,
+                -1.5141861,
+                -0.2511509,
+            ],
+        ),
+        0.0,
+        0.0,
+    );
+    assert_close(
+        "layer_norm_mean",
+        &outputs[1],
+        &t_f32(&[1, 1], vec![0.38500005]),
+        0.0,
+        0.0,
+    );
+    assert_close(
+        "layer_norm_inv_std_dev",
+        &outputs[2],
+        &t_f32(&[1, 1], vec![0.40972134]),
+        0.0,
+        0.0,
+    );
+}

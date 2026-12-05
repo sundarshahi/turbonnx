@@ -11,12 +11,17 @@ use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
 // ---------------------------------------------------------------------------
-// LayerNormalization: accumulates mean and mean-of-squares in f64 (per
-// `ComputeJobGenericShared` in `layer_norm_impl.cc`), then
-// `denom = sqrt(mean_sq - mean^2 + epsilon)` -- ORT's exact variance
-// formula, not a two-pass or Welford recomputation. `scale`/`bias` must
-// match the normalized dims exactly (no generic broadcasting): every
-// vendored test, and every ordinary model, uses that shape.
+// LayerNormalization: `ComputeJob` in `layer_norm_impl.cc`, the path ORT
+// takes when `scale`/`bias` match the normalized dims. It runs Welford's
+// single pass in X's own precision, then
+// `y = (x - mean) / sqrt(M2 / n + epsilon) * scale + bias`. ORT's arm64
+// build contracts `M2 += delta * delta2` and the final `* scale + bias`
+// into fused multiply-adds, so they are `mul_add` here.
+// ponytail: arm64 semantics only; x86 ORT routes f32 rows through MLAS's
+// AVX2 LayerNorm kernel instead, so port that kernel if x86 parity matters.
+// `scale`/`bias` must match the normalized dims exactly (no generic
+// broadcasting): every vendored test, and every ordinary model, uses that
+// shape.
 
 pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
@@ -85,25 +90,26 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
 
             for r in 0..num_rows {
                 let row = &x_flat[r * norm_size..(r + 1) * norm_size];
-                let mut mean = 0.0f64;
-                let mut mean_sq = 0.0f64;
-                for &v in row {
-                    let xv = v as f64;
-                    mean += xv;
-                    mean_sq += xv * xv;
+                let mut mean: $T = 0.0;
+                let mut m2: $T = 0.0;
+                for (h, &v) in row.iter().enumerate() {
+                    let delta = v - mean;
+                    mean += delta / (h + 1) as $T;
+                    let delta2 = v - mean;
+                    m2 = delta.mul_add(delta2, m2);
                 }
-                mean /= norm_size as f64;
-                mean_sq /= norm_size as f64;
-                let denom = (mean_sq - mean * mean + epsilon).sqrt();
+                let std_dev = (m2 / norm_size as $T + epsilon as $T).sqrt();
 
-                for i in 0..norm_size {
-                    let xv = row[i] as f64;
-                    let sv = s_flat[i] as f64;
-                    let bv = b_flat.as_ref().map(|b| b[i] as f64).unwrap_or(0.0);
-                    y[r * norm_size + i] = ((xv - mean) / denom * sv + bv) as $T;
+                let y_row = &mut y[r * norm_size..(r + 1) * norm_size];
+                for (i, out) in y_row.iter_mut().enumerate() {
+                    let q = (row[i] - mean) / std_dev;
+                    *out = match &b_flat {
+                        Some(b) => q.mul_add(s_flat[i], b[i]),
+                        None => q * s_flat[i],
+                    };
                 }
                 means[r] = mean as f32;
-                inv_std[r] = (1.0 / denom) as f32;
+                inv_std[r] = (1.0 / std_dev) as f32;
             }
 
             let y_t = Tensor::$Variant(
