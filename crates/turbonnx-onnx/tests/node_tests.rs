@@ -20,8 +20,8 @@ fn all_active_node_tests_pass() {
         summary.blocked.len(),
     );
 
-    // With `only_ops: None`, R2 says every non-active candidate lands in
-    // `inactive` and `blocked` stays empty -- so this is purely a sanity
+    // With `only_ops: None` every non-active candidate lands in `inactive`
+    // and `blocked` stays empty -- so this is purely a sanity
     // check on `run_node_tests`, not something every op family is on the
     // hook for (a dedicated test elsewhere asserts `inactive.is_empty()`
     // per family once its ops are all implemented).
@@ -134,8 +134,8 @@ fn mixed_graph() -> GraphProto {
 
 #[test]
 fn known_gap_that_now_passes_is_reported_as_a_failure() {
-    // R2/A7: a test listed in node_known_gaps.txt that actually passes must
-    // land in `failed` -- it's stale bookkeeping, not a free pass.
+    // A test listed in node_known_gaps.txt that actually passes must land
+    // in `failed` -- it's stale bookkeeping, not a free pass.
     let dir = tempfile::tempdir().unwrap();
     let test_name = "test_known_gap_now_passing";
     write_model(dir.path(), test_name, identity_graph());
@@ -232,8 +232,8 @@ fn supported_matches_m1_ops() {
 
 /// Every vendored node test whose ops are all in `SUPPORTED` must actually
 /// run and pass (or be an approved `node_known_gaps.txt` entry); none may be
-/// silently skipped. See ruling R2: with `only_ops: None`, `inactive` lists
-/// every non-active test and `blocked` stays empty.
+/// silently skipped. With `only_ops: None`, `inactive` lists every
+/// non-active test and `blocked` stays empty.
 #[test]
 fn no_inactive_node_tests() {
     let summary = run_node_tests(None);

@@ -53,6 +53,19 @@ pub fn read_pb(path: impl AsRef<Path>) -> Tensor {
     Tensor::from_proto(&proto).unwrap_or_else(|e| panic!("from_proto {path:?}: {e}"))
 }
 
+/// Like `read_pb`, but returns `Err` instead of panicking on a missing or
+/// corrupt fixture file. `read_pb` itself stays panicking (the vendored node
+/// tests trust their own fixtures); this is for a caller that walks many
+/// independent model directories (see `real_models.rs`) and wants to record
+/// one broken fixture as a failure and keep checking the rest.
+pub fn try_read_pb(path: impl AsRef<Path>) -> Result<Tensor, String> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path).map_err(|e| format!("read {path:?}: {e}"))?;
+    let proto =
+        TensorProto::decode(bytes.as_slice()).map_err(|e| format!("decode {path:?}: {e}"))?;
+    Tensor::from_proto(&proto).map_err(|e| format!("from_proto {path:?}: {e}"))
+}
+
 /// Asserts `got` equals `want`: same dtype, same shape, and element-wise
 /// close (floats, within `rtol`/`atol`, NaN == NaN) or exactly equal
 /// (integers, bool). Panics with `label`, the index, `got` and `want` on the
@@ -211,8 +224,11 @@ pub fn run_node(
     Ok(outputs.into_iter().map(|(_, t)| t).collect())
 }
 
-/// Tallies one run of the vendored ONNX node-test suite. See ruling R2 in
-/// the global constraints for the exact `inactive` vs `blocked` semantics.
+/// Tallies one run of the vendored ONNX node-test suite. A candidate test
+/// is `active` when every op it uses is supported (split into `passed` and
+/// `failed`); otherwise it is `inactive` when its unsupported ops all lie
+/// within the `only_ops` passed to `run_node_tests`, or `blocked` when at
+/// least one unsupported op lies outside `only_ops`.
 #[derive(Debug, Default)]
 pub struct NodeSummary {
     pub active: usize,
@@ -247,6 +263,10 @@ fn load_known_gaps() -> HashSet<String> {
 /// Formats one `inactive` entry: the test name followed by its sorted,
 /// deduplicated unsupported op names, so a failure message naming `inactive`
 /// tests doesn't need to re-derive which op(s) are missing.
+// ponytail: drops the op domain, reporting only the op name; every vendored
+// test is single-domain (empty/"ai.onnx") today, so that's unambiguous. Add
+// the domain to this message once the first non-default-domain node test
+// lands.
 fn inactive_entry(test_name: &str, unsupported: &[&(String, String)]) -> String {
     let mut ops: Vec<&str> = unsupported.iter().map(|(_, op)| op.as_str()).collect();
     ops.sort_unstable();
@@ -323,8 +343,11 @@ fn run_one_node_test(
 /// Runs the vendored `tests/data/node` suite.
 ///
 /// `only_ops` narrows which tests are even candidates (an op-family task
-/// passes its own ops); `None` means every vendored test is a candidate. See
-/// ruling R2 for the exact `inactive`/`blocked` split.
+/// passes its own ops); `None` means every vendored test is a candidate. A
+/// candidate not active because of an op outside `only_ops` is `blocked`
+/// (someone else's work to add later, reported but not failed); with
+/// `only_ops: None` there is no "outside", so every non-active candidate
+/// lands in `inactive` and `blocked` stays empty.
 pub fn run_node_tests(only_ops: Option<&[&str]>) -> NodeSummary {
     let known_gaps = load_known_gaps();
     run_node_tests_in(Path::new(NODE_DATA_DIR), &known_gaps, only_ops)
