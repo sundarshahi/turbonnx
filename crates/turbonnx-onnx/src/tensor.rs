@@ -5,6 +5,7 @@
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::TensorProto;
 use ndarray::{ArrayD, IxDyn};
+use prost::Message;
 
 /// The M1-supported ONNX tensor element types (ONNX codes 1, 11, 7, 6, 3, 2, 9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +219,22 @@ impl Tensor {
         }
     }
 
+    /// Decodes a tensor from the raw bytes of a serialized `TensorProto`
+    /// (e.g. a `.pb` fixture file on disk), wrapping the wire-format decode
+    /// a caller outside this crate has no other way to do (downstream
+    /// crates don't depend on `prost` themselves) around `from_proto`.
+    pub fn from_pb_bytes(bytes: &[u8]) -> Result<Tensor> {
+        let proto = TensorProto::decode(bytes)
+            .map_err(|e| TurbonnxError::Model(format!("invalid TensorProto: {e}")))?;
+        Tensor::from_proto(&proto)
+    }
+
+    /// Encodes this tensor as a serialized `TensorProto` named `name` (see
+    /// `to_proto`), ready to write to a `.pb` file.
+    pub fn to_pb_bytes(&self, name: &str) -> Vec<u8> {
+        self.to_proto(name).encode_to_vec()
+    }
+
     /// Flattens this tensor into a `Vec<i64>`, for shape-like inputs.
     /// Accepts `I64` and `I32` only.
     pub fn as_i64_vec(&self) -> Result<Vec<i64>> {
@@ -267,4 +284,49 @@ fn encode_le<T: Copy, const N: usize>(
         out.extend_from_slice(&to_le(v));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::{ArrayD, IxDyn};
+
+    /// `to_pb_bytes`/`from_pb_bytes` round-trip a tensor through the actual
+    /// wire format (not just `to_proto`/`from_proto`, which never leave the
+    /// in-memory `TensorProto`): this is the one path `turbonnx-cli` relies
+    /// on to read/write `.pb` files without depending on `prost` itself.
+    #[test]
+    fn pb_bytes_round_trip_f32() {
+        let original = Tensor::F32(
+            ArrayD::from_shape_vec(IxDyn(&[2, 3]), vec![1.0, -2.5, 3.0, 0.0, f32::NAN, 6.25])
+                .expect("shape matches data length"),
+        );
+
+        let bytes = original.to_pb_bytes("x");
+        let decoded = Tensor::from_pb_bytes(&bytes).expect("round-trip decodes");
+
+        assert_eq!(decoded.dtype(), DType::F32);
+        assert_eq!(decoded.shape(), [2, 3]);
+        match decoded {
+            Tensor::F32(arr) => {
+                let got: Vec<f32> = arr.iter().copied().collect();
+                let want = [1.0, -2.5, 3.0, 0.0, f32::NAN, 6.25];
+                for (g, w) in got.iter().zip(want) {
+                    assert!(
+                        (g.is_nan() && w.is_nan()) || g == &w,
+                        "got {got:?}, want {want:?}"
+                    );
+                }
+            }
+            other => panic!("expected F32, got {other:?}"),
+        }
+    }
+
+    /// `from_pb_bytes` on garbage input errors (`Err`), it does not panic:
+    /// `turbonnx-cli` decodes whatever bytes a `--input` file holds.
+    #[test]
+    fn pb_bytes_decode_rejects_garbage() {
+        let err = Tensor::from_pb_bytes(&[0xff, 0x00, 0x80, 0x01]);
+        assert!(err.is_err(), "garbage bytes should not decode as a tensor");
+    }
 }
