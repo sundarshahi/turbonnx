@@ -19,6 +19,10 @@ use crate::tensor::Tensor;
 // into fused multiply-adds, so they are `mul_add` here.
 // ponytail: arm64 semantics only; x86 ORT routes f32 rows through MLAS's
 // AVX2 LayerNorm kernel instead, so port that kernel if x86 parity matters.
+// The `mul_add` calls below also cost more on x86 than on arm64: without
+// `+fma` in the target features, `mul_add` is not a single instruction but
+// a per-element call into libm's `fmaf`/`fma`. Port a SIMD kernel (M2) if
+// that per-element call overhead ever matters.
 // `scale`/`bias` must match the normalized dims exactly (no generic
 // broadcasting): every vendored test, and every ordinary model, uses that
 // shape.
@@ -88,8 +92,11 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
             let mut means = vec![0.0f32; num_rows];
             let mut inv_std = vec![0.0f32; num_rows];
 
-            for r in 0..num_rows {
-                let row = &x_flat[r * norm_size..(r + 1) * norm_size];
+            for (r, (row, y_row)) in x_flat
+                .chunks_exact(norm_size)
+                .zip(y.chunks_exact_mut(norm_size))
+                .enumerate()
+            {
                 let mut mean: $T = 0.0;
                 let mut m2: $T = 0.0;
                 for (h, &v) in row.iter().enumerate() {
@@ -100,7 +107,6 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
                 }
                 let std_dev = (m2 / norm_size as $T + epsilon as $T).sqrt();
 
-                let y_row = &mut y[r * norm_size..(r + 1) * norm_size];
                 for (i, out) in y_row.iter_mut().enumerate() {
                     let q = (row[i] - mean) / std_dev;
                     *out = match &b_flat {
