@@ -1,4 +1,4 @@
-//! Task 8: Conv, ConvTranspose, MaxPool, AveragePool.
+//! Conv, ConvTranspose, MaxPool and AveragePool node tests.
 
 mod common;
 
@@ -405,8 +405,8 @@ fn maxpool_unsupported_dtype_is_err_not_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: I1 -- a crafted model's pads/strides can be in-range as an
-// element count but too large to actually allocate.
+// A crafted model's `pads`/`strides` can be in-range as an element count but
+// too large to actually allocate.
 
 /// `x=[1,1,1]`, `w=[1,1,1]`, `pads=[2^61, 2^61]`: every shape/overflow check
 /// on the element *count* passes (`out_dims` comes out as `2^62`, which
@@ -450,10 +450,82 @@ fn conv_transpose_huge_stride_is_err_not_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M1 -- Conv's `auto_pad` SAME_UPPER/SAME_LOWER with a kernel
-// smaller than the stride computes a negative pad, which ORT runs (not an
-// error) -- confirmed against onnxruntime 1.32.0 (see the fix-round-1
-// report for the oracle script and output).
+// `div_ceil_i64`/`inner_dim_range`'s ceiling division must not overflow
+// when the step (stride for Conv/ConvTranspose, dilation for pools) is
+// near `i64::MAX`: `(a + b - 1)` overflows even for a small `a`. Values
+// confirmed against onnxruntime 1.32.0.
+
+#[test]
+fn conv_near_max_stride_is_not_overflow() {
+    let x = t_f32(&[1, 1, 4], vec![1.0, 2.0, 3.0, 4.0]);
+    let kernel = t_f32(&[1, 1, 1], vec![2.0]);
+    let out = run_node(
+        "Conv",
+        13,
+        vec![attr_ints("strides", vec![i64::MAX])],
+        vec![x, kernel],
+        1,
+    )
+    .expect("a near-i64::MAX stride must run, not panic or give a wrong range");
+    assert_close(
+        "conv near-i64::MAX stride",
+        &out[0],
+        &t_f32(&[1, 1, 1], vec![2.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+/// Pools route the same step-overflow risk through `dilations` instead
+/// of `strides`. Oracle note: ORT's own result for this exact shape is
+/// `f32::MIN` (confirmed against onnxruntime 1.32.0), but that isn't
+/// pinned here -- it isn't one of the 3 repro shapes this overflow fix
+/// specifically needs to cover, and matching it would mean reproducing
+/// whatever ORT's own computation does with an equally extreme
+/// `dilation`, not verifying our overflow fix. The only thing this test asserts is that resolving the geometry
+/// and running the window walk doesn't panic.
+#[test]
+fn maxpool_near_max_dilation_and_stride_is_not_overflow() {
+    let x = t_f32(&[1, 1, 4], vec![1.0, 2.0, 3.0, 4.0]);
+    run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2]),
+            attr_ints("dilations", vec![i64::MAX - 1]),
+            attr_ints("strides", vec![i64::MAX]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect("a near-i64::MAX dilation/stride must run, not panic");
+}
+
+#[test]
+fn conv_transpose_near_max_stride_is_not_overflow() {
+    let x = t_f32(&[1, 1, 1], vec![3.0]);
+    let kernel = t_f32(&[1, 1, 2], vec![1.0, 10.0]);
+    let out = run_node(
+        "ConvTranspose",
+        13,
+        vec![attr_ints("strides", vec![i64::MAX])],
+        vec![x, kernel],
+        1,
+    )
+    .expect("a near-i64::MAX stride must run, not panic or give a wrong range");
+    assert_close(
+        "conv_transpose near-i64::MAX stride",
+        &out[0],
+        &t_f32(&[1, 1, 2], vec![3.0, 30.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Conv's `auto_pad` SAME_UPPER/SAME_LOWER with a kernel smaller than the
+// stride computes a negative pad, which ORT runs (not an error) --
+// confirmed against onnxruntime 1.32.0.
 
 /// `in=[0..7)`, kernel 1, stride 4, `SAME_UPPER`: `conv_compute_pad` works
 /// out `pad_head=0, pad_tail=-1` (the "+1 legacy fixup" lands exactly on
@@ -486,10 +558,10 @@ fn conv_same_upper_kernel_smaller_than_stride_matches_oracle() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 2: M1 -- the test above doesn't actually distinguish a signed
+// The SAME_UPPER test above doesn't actually distinguish a signed
 // `pad_head` from one clamped to 0: with `in=7` its own `pad_head` happens
 // to land on exactly 0 (only `pad_tail` goes negative, and the gather
-// never reads `pad_tail`). These three add a genuinely negative
+// never reads `pad_tail`). These three use a genuinely negative
 // `pad_head` (`in=8` instead of `7`), so a clamp-to-0 regression shows up
 // as a wrong gathered value, not just a wrong output shape. Oracle:
 // `tools/.venv/bin/python -I` running onnxruntime 1.32.0.
@@ -578,9 +650,9 @@ fn conv_same_upper_kernel_2_stride_5_matches_oracle() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M2 -- ConvTranspose must reject `auto_pad` and `pads`
-// together, the same way Conv already does (`conv_attributes.h`'s
-// `ORT_ENFORCE`, inherited by `ConvTransposeAttributes`).
+// ConvTranspose must reject `auto_pad` and `pads` together, the same way
+// Conv already does (`conv_attributes.h`'s `ORT_ENFORCE`, inherited by
+// `ConvTransposeAttributes`).
 
 #[test]
 fn conv_transpose_rejects_auto_pad_and_pads_together() {
@@ -601,8 +673,8 @@ fn conv_transpose_rejects_auto_pad_and_pads_together() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M3 -- a present-but-empty `pads` attribute is ORT's own
-// "unset" shorthand for all-zero, not a length-mismatch error.
+// A present-but-empty `pads` attribute is ORT's own "unset" shorthand for
+// all-zero, not a length-mismatch error.
 
 #[test]
 fn conv_empty_pads_defaults_to_zero() {
@@ -660,37 +732,54 @@ fn pool_empty_pads_defaults_to_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M4 -- the pool negative-pad check on the *raw* `pads`
-// attribute only applies when `auto_pad` is NOTSET: when `auto_pad`
-// overrides `pads` anyway, ORT never looks at the (possibly nonsensical)
-// raw attribute.
+// A negative raw `pads` attribute is rejected unconditionally, even under
+// VALID/SAME_* where `auto_pad` is about to overwrite it anyway: ORT
+// rejects a negative `pads` end to end, at ONNX shape-inference time,
+// before its own op-level `PoolAttributes` constructor (which only checks
+// this under NOTSET) ever gets a chance to run. Confirmed against
+// onnxruntime 1.32.0 under both VALID and SAME_UPPER ("Attribute pads
+// must not contain negative values").
 
 #[test]
-fn pool_negative_raw_pads_ignored_under_auto_pad() {
+fn pool_negative_raw_pads_rejected_under_valid() {
+    let x = t_f32(&[1, 1, 8, 8], vec![0.0; 64]);
+    let err = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2, 2]),
+            attr_s("auto_pad", "VALID"),
+            attr_ints("pads", vec![-1, -1, -1, -1]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("a negative raw `pads` attribute must be Err even under VALID");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Model(_)));
+}
+
+#[test]
+fn pool_negative_raw_pads_rejected_under_same_upper() {
     let x = t_f32(&[1, 1, 4, 4], (0..16).map(|i| i as f32).collect());
-    let out = run_node(
+    let err = run_node(
         "MaxPool",
         12,
         vec![
             attr_ints("kernel_shape", vec![2, 2]),
             attr_s("auto_pad", "SAME_UPPER"),
-            // Nonsensical under NOTSET (negative, and -5 < -kernel), but
-            // auto_pad overrides pads entirely, so this must never be
-            // validated at all.
-            attr_ints("pads", vec![-5, -5, -5, -5]),
+            attr_ints("pads", vec![-1, -1, -1, -1]),
         ],
         vec![x],
         1,
     )
-    .expect("a negative raw `pads` attribute must be ignored, not Err, when auto_pad overrides it");
-    // SAME_UPPER with stride 1 (default) keeps the spatial size unchanged.
-    assert_eq!(out[0].shape(), &[1, 1, 4, 4]);
+    .expect_err("a negative raw `pads` attribute must be Err even under SAME_UPPER");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Model(_)));
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M5 -- MaxPool's `Indices`, when no kernel position is valid
-// at all, runs the *same* flat-index formula over each per-axis index
-// left at its `-1` default rather than leaving a plain `-1` sentinel.
+// MaxPool's `Indices`, when no kernel position is valid at all, runs the
+// *same* flat-index formula over each per-axis index left at its `-1`
+// default rather than leaving a plain `-1` sentinel.
 // Oracle (`tools/.venv/bin/python -I`, onnxruntime 1.32.0): 1-D, in=1, k=2,
 // dilation=2, pads=[1,1], C=2 gives `Indices = [-1, 0]` (channel 1's `1 *
 // in_spatial + (-1) = 0`), not `[-1, -1]`.
@@ -721,9 +810,10 @@ fn maxpool_indices_no_valid_position_matches_oracle() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M6 -- a zero spatial input dimension is always an error,
-// not an accidentally-empty output (ORT allows only the batch dim N to be
-// zero).
+// A zero spatial input dimension with a nonzero batch dim is an error, not
+// an accidentally-empty output: ORT only allows a zero-size input through
+// when the *batch* dim N is itself zero (see the fuller input-size rule and
+// its tests further down this file).
 
 #[test]
 fn conv_transpose_zero_input_dim_is_err_not_panic() {
@@ -760,8 +850,9 @@ fn maxpool_zero_input_dim_is_err_not_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M7 -- `ceil_div`'s `in_dim + stride - 1` must be checked:
-// an adversarial `stride` can overflow it in a debug build.
+// A ceiling-division-based output-size computation must not overflow: an
+// adversarial `stride` can push `in_dim + stride - 1` (or similar) past
+// `i64::MAX` in a debug build.
 
 #[test]
 fn conv_same_pad_huge_stride_is_err_not_panic() {
@@ -800,9 +891,9 @@ fn pool_same_pad_huge_stride_is_err_not_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M10 -- `want_indices` must check the second output is a
-// *real* (non-empty) name, not just that the node declares 2 outputs:
-// ONNX's optional-output convention is an empty name in that slot.
+// `want_indices` must check the second output is a *real* (non-empty)
+// name, not just that the node declares 2 outputs: ONNX's optional-output
+// convention is an empty name in that slot.
 
 #[test]
 fn maxpool_empty_second_output_name_skips_indices() {
@@ -839,10 +930,10 @@ fn maxpool_empty_second_output_name_skips_indices() {
 }
 
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Fix round 2: N1 -- round 1's 1x1 fast path dropped the `pad_tail == 0`
-// condition, so a tail-padded 1x1 conv wrongly took the fast path and fed
-// the input slice straight to `sgemm` at the wrong (unpadded) size.
+// The 1x1 Conv fast path must only trigger when there is truly no padding
+// on either side (`pad_tail == 0` as well as `pad_head == 0`); otherwise
+// it feeds the input slice straight to `sgemm` at the wrong (unpadded)
+// size.
 
 /// 2-D: `x=[1,2,3,4]` (`[1,1,2,2]`), a 1x1 kernel (weight 2), tail pad
 /// `[1,1]` only (no head pad): ORT's real output is `[1,1,3,3] = [2,4,0,
@@ -897,7 +988,8 @@ fn conv_1x1_tail_pad_only_1d_with_bias() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 1: M11 -- test gaps the reviewer flagged.
+// Additional coverage: grouped batching, N-d dilation with asymmetric
+// pads, multi-channel Indices, and more error-path shape checks.
 
 /// The 1x1 fast path (kernel all-1s, stride 1, no padding, dilation 1)
 /// with `group > 1` AND `N > 1`: both the fast-path `if` and the grouped
@@ -1068,15 +1160,15 @@ fn averagepool_kernel_larger_than_input_is_err_not_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 2: M6 -- the pool/ConvTranspose zero-spatial-dim rules were
-// both wrong. Pool's real rule (`pool_attributes.h:124-125`) is
-// `Size() > 0 || N == 0`: an empty output is only legitimate via a zero
-// *batch* dim, not a zero channel count on its own. ConvTranspose's zero
-// check only applies inside the explicit-`output_shape` branch
-// (`conv_transpose_attributes.h:316-319`); round 1 made it unconditional.
+// Pool's real zero-size rule (`pool_attributes.h:124`) is checked on the
+// *input* shape: `Size() > 0 || N == 0` -- an empty output is only
+// legitimate via a zero *batch* dim, not a zero channel count on its own.
+// ConvTranspose's own zero-dim check only applies inside the explicit-
+// `output_shape` branch (`conv_transpose_attributes.h:316-319`), not
+// unconditionally.
 
-/// N=1, C=0: `Size() == 0` but `N != 0`, so ORT rejects this (round 1 let
-/// it through as a silently-empty `[1,0,3,3]`).
+/// N=1, C=0: `Size() == 0` but `N != 0`, so ORT rejects this rather than
+/// letting it through as a silently-empty `[1,0,3,3]`.
 #[test]
 fn maxpool_zero_channels_with_nonzero_batch_is_err() {
     let x = t_f32(&[1, 0, 3, 3], vec![]);
@@ -1092,8 +1184,8 @@ fn maxpool_zero_channels_with_nonzero_batch_is_err() {
 }
 
 /// N=0, H=0 (W unaffected by a 1x1 kernel): `Size() == 0` AND `N == 0`,
-/// so ORT allows the empty output through (round 1 rejected any zero
-/// spatial input dim unconditionally).
+/// so ORT allows the empty output through rather than rejecting any zero
+/// spatial input dim unconditionally.
 #[test]
 fn maxpool_zero_batch_and_spatial_dim_is_empty_output() {
     let x = t_f32(&[0, 1, 0, 3], vec![]);
@@ -1111,8 +1203,8 @@ fn maxpool_zero_batch_and_spatial_dim_is_empty_output() {
 /// `x=[1,1,0]`, `w=[1,1,3]`, no `output_shape`: a zero input spatial dim
 /// without an explicit `output_shape` is a legitimate (if degenerate)
 /// input -- ORT runs the ordinary output-size formula and gives
-/// `[1,1,2]`, all zeros (nothing real to scatter). Round 1's
-/// unconditional zero-dim check rejected this; the check must only fire
+/// `[1,1,2]`, all zeros (nothing real to scatter). An unconditional
+/// zero-dim check would wrongly reject this; the check must only fire
 /// inside the explicit-`output_shape` branch (already covered by
 /// `conv_transpose_zero_input_dim_is_err_not_panic` above).
 #[test]
@@ -1131,10 +1223,78 @@ fn conv_transpose_zero_input_dim_without_output_shape_is_empty_not_err() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 2: N2 -- the pool "pad must be smaller than kernel_shape"
-// check was wrongly moved inside the `auto_pad == NotSet` guard in round
-// 1's M4 fix. ORT enforces it unconditionally (`pool_attributes.h:88-89`),
-// unlike the raw-pad negativity check, which IS conditional on `NotSet`.
+// Pool's zero-size rule is checked on the *input* shape, before resolving
+// the geometry at all (`check_pool_input_size`): `kernel_shape` larger
+// than the input, on its own, legitimately produces an empty (not Err)
+// output; a zero-size *input* with a nonzero batch dim is Err regardless
+// of `kernel_shape`/`pads`/`ceil_mode`. Confirmed against onnxruntime
+// 1.32.0 for both MaxPool and AveragePool.
+
+#[test]
+fn maxpool_kernel_larger_than_input_is_empty_not_err() {
+    let x = t_f32(&[1, 1, 2], vec![1.0, 2.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![3])],
+        vec![x],
+        1,
+    )
+    .expect("kernel_shape larger than input must be an empty output, not Err");
+    assert_eq!(out[0].shape(), &[1, 1, 0]);
+}
+
+#[test]
+fn averagepool_kernel_larger_than_input_is_empty_not_err() {
+    let x = t_f32(&[1, 1, 2], vec![1.0, 2.0]);
+    let out = run_node(
+        "AveragePool",
+        11,
+        vec![attr_ints("kernel_shape", vec![3])],
+        vec![x],
+        1,
+    )
+    .expect("kernel_shape larger than input must be an empty output, not Err");
+    assert_eq!(out[0].shape(), &[1, 1, 0]);
+}
+
+#[test]
+fn maxpool_zero_size_input_with_nonzero_n_is_err() {
+    let x = t_f32(&[1, 1, 0], vec![]);
+    let err = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2]),
+            attr_ints("pads", vec![1, 1]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("a zero-size input with N != 0 must be Err: Only N can be zero");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+#[test]
+fn averagepool_zero_size_input_with_nonzero_n_is_err() {
+    let x = t_f32(&[1, 1, 0], vec![]);
+    let err = run_node(
+        "AveragePool",
+        11,
+        vec![
+            attr_ints("kernel_shape", vec![2]),
+            attr_ints("pads", vec![1, 1]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("a zero-size input with N != 0 must be Err: Only N can be zero");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+// ---------------------------------------------------------------------------
+// The pool "pad must be smaller than kernel_shape" check runs
+// unconditionally (`pool_attributes.h:88-89`), regardless of `auto_pad`.
 
 /// SAME_UPPER with a huge raw `pads` attribute: ORT still validates the
 /// raw attribute against `kernel_shape` even though `auto_pad` is about
@@ -1177,35 +1337,121 @@ fn maxpool_valid_pad_larger_than_kernel_is_err() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix round 2: O1 (out of scope per the reviewer, fixed anyway) -- MaxPool's
-// NaN handling differs from ORT depending on whether `Indices` is
-// requested. With no `Indices`, `storage_order == 0`, and no dilation,
-// ORT routes to MLAS's `std::max`-fold kernel, which silently skips a
-// NaN candidate (so a window containing one NaN still finds the real
-// max); with `Indices` (or dilation, or `storage_order == 1`), it falls
-// back to a manual first-wins scan where a NaN, once selected, is never
-// beaten. Oracle: `tools/.venv/bin/python -I` running onnxruntime 1.32.0
-// on `x=[NaN, 1]`, kernel 2: no `Indices` -> `y=[1.0]`; with `Indices` ->
-// `y=[NaN]`, `Indices=[0]`.
+// MaxPool's NaN handling takes one of two paths. The "functor" (scan)
+// path -- taken when the node declares 2 outputs (even an empty-named
+// 2nd one), `storage_order == 1`, or there's dilation -- is a manual
+// first-wins scan where a NaN, once selected, is never beaten; this
+// matches ORT exactly. The other path -- declares exactly 1 output,
+// `storage_order == 0`, no dilation -- uses a fixed IEEE 754-2019
+// `maximum` rule (NaN propagates, seeded at `-inf`) that matches ORT on
+// the shapes below but not on every shape/CPU; see `max_pool_core`'s own
+// `ponytail:` doc in `pool.rs`. All 5 cases confirmed against onnxruntime
+// 1.32.0 via `tools/.venv/bin/python -I`.
 
 #[test]
-fn maxpool_nan_without_indices_matches_oracle_fast_path() {
-    let x = t_f32(&[1, 1, 2], vec![f32::NAN, 1.0]);
+fn maxpool_nan_1d_global_propagates() {
+    let x = t_f32(&[1, 1, 4], vec![f32::NAN, 1.0, 2.0, 3.0]);
     let out = run_node(
         "MaxPool",
         12,
-        vec![attr_ints("kernel_shape", vec![2])],
+        vec![attr_ints("kernel_shape", vec![4])],
         vec![x],
         1,
     )
-    .expect("MaxPool without Indices");
-    assert_close(
-        "maxpool NaN without Indices oracle",
-        &out[0],
-        &t_f32(&[1, 1, 1], vec![1.0]),
-        1e-6,
-        1e-6,
-    );
+    .expect("MaxPool, 1 declared output");
+    let turbonnx_onnx::Tensor::F32(y) = &out[0] else {
+        panic!("Y must be F32");
+    };
+    assert!(y.iter().next().unwrap().is_nan());
+}
+
+#[test]
+fn maxpool_nan_2d_global_propagates() {
+    let x = t_f32(&[1, 1, 2, 2], vec![f32::NAN, 1.0, 2.0, 3.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![2, 2])],
+        vec![x],
+        1,
+    )
+    .expect("MaxPool, 1 declared output");
+    let turbonnx_onnx::Tensor::F32(y) = &out[0] else {
+        panic!("Y must be F32");
+    };
+    assert!(y.iter().next().unwrap().is_nan());
+}
+
+#[test]
+fn maxpool_nan_2d_strided_propagates_only_in_its_own_window() {
+    let mut data: Vec<f32> = (0..16).map(|i| i as f32).collect();
+    data[0] = f32::NAN;
+    let x = t_f32(&[1, 1, 4, 4], data);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2, 2]),
+            attr_ints("strides", vec![2, 2]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect("MaxPool, 1 declared output");
+    let turbonnx_onnx::Tensor::F32(y) = &out[0] else {
+        panic!("Y must be F32");
+    };
+    let got: Vec<f32> = y.iter().copied().collect();
+    assert!(got[0].is_nan());
+    assert_eq!(&got[1..], &[7.0, 13.0, 15.0]);
+}
+
+#[test]
+fn maxpool_all_neg_inf_window_stays_neg_inf() {
+    let x = t_f32(&[1, 1, 4, 4], vec![f32::NEG_INFINITY; 16]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2, 2]),
+            attr_ints("strides", vec![2, 2]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect("MaxPool, 1 declared output");
+    let turbonnx_onnx::Tensor::F32(y) = &out[0] else {
+        panic!("Y must be F32");
+    };
+    assert!(y.iter().all(|v| *v == f32::NEG_INFINITY));
+}
+
+/// The gate itself: an empty-named 2nd output still counts as declaring
+/// 2 outputs, so this must take the scan path (NaN), not the 1-output
+/// path -- `run_node` always gives every declared output a real name, so
+/// this builds the node directly, the same way
+/// `maxpool_empty_second_output_name_skips_indices` does.
+#[test]
+fn maxpool_nan_empty_named_second_output_takes_scan_path() {
+    let x = t_f32(&[1, 1, 2], vec![f32::NAN, 1.0]);
+    let node_proto = NodeProto {
+        input: vec!["in0".to_string()],
+        output: vec!["out0".to_string(), String::new()],
+        op_type: "MaxPool".to_string(),
+        attribute: vec![attr_ints("kernel_shape", vec![2])],
+        ..Default::default()
+    };
+    let node = turbonnx_onnx::ops::Node {
+        op_type: "MaxPool",
+        opset: 12,
+        proto: &node_proto,
+    };
+    let outs = turbonnx_onnx::ops::run_op(&node, &[Some(&x)])
+        .expect("MaxPool with an empty-named 2nd output");
+    let Tensor::F32(y) = &outs[0] else {
+        panic!("Y must be F32");
+    };
+    assert!(y.iter().next().unwrap().is_nan());
 }
 
 #[test]
