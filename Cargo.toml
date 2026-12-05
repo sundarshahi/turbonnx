@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+exclude = ["vendor/minijinja"]
 resolver = "3"
 
 [workspace.package]
@@ -11,3 +12,6 @@ half = "2.7.1"
 memmap2 = "0.9.12"
 safetensors = "0.8.0"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
+[patch.crates-io]
+minijinja = { path = "vendor/minijinja" }
