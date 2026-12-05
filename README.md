@@ -36,8 +36,9 @@ or a supported op with an attribute it doesn't (shown as `Op (attribute)`,
 e.g. `Resize (antialias)`). An unsupported op never fails `info` — it is
 where to look *before* `run` or `bench` reject them — but a model that
 can't be read or decoded exits 1. Limits that depend on input shapes
-(GridSample on 5-D input, cubic Resize on a channels-last layout) only show
-up when the model runs.
+(GridSample on 5-D input, cubic Resize on a channels-last layout, a
+LayerNormalization scale or bias that varies over the dims before `axis`)
+only show up when the model runs.
 
 ```sh
 turbonnx info model.onnx
@@ -92,9 +93,10 @@ tensor can raise it: `TURBONNX_MAX_TENSOR_BYTES=8589934592 turbonnx run ...`.
 
 ### Threads
 
-MatMul and Gemm run on all cores (the `gemm` crate's Rayon pool; set
-`RAYON_NUM_THREADS` to change that). Every other op runs on the calling
-thread.
+The f32 matrix products of MatMul, Gemm, Conv and ConvTranspose run on the
+`gemm` crate's Rayon pool, one worker per logical CPU by default. Every other op
+runs on the calling thread. `RAYON_NUM_THREADS=1` makes all of turbonnx
+single-threaded; any other value sets the pool size.
 
 ## The M1 op set
 
