@@ -1,0 +1,142 @@
+# Real-model parity fixtures: tools/oracle.py reads this manifest and runs
+# each model through onnxruntime 1.32.0 (CPUExecutionProvider) to write the
+# expected outputs that tests/real_models.rs checks turbonnx against.
+#
+# Per model:
+#   path         model file; a leading `~` is expanded.
+#   rtol, atol   comparison tolerances, copied into meta.json.
+#   inputs.<n>   how to fill graph input <n>: `low`/`high` for a seeded
+#                uniform draw, or `value` for a fixed (integer) fill.
+#   sets         one table per test_data_set_<k>: the rng `seed`, and `dims`
+#                giving every dim_param of every input (a missing one is an
+#                error). Static dims always come from the model itself.
+#
+# Image sizes follow two conventions: `W×H` in the comments below for camera
+# and page images, and the dims tables always name height/width explicitly.
+
+# YuNet face detector. Fed raw BGR pixels, so uniform 0-255.
+# Sets: 640×640, then a 320×240 (QVGA) frame, which is the second, dynamic,
+# non-square size. YuNet needs both sides to be multiples of its 32-pixel top
+# stride (ORT rejects a raw 240-high tensor in Add_44: 14 by 15), so the
+# frame is fed padded to 320×256, as OpenCV's FaceDetectorYN pads it.
+[[model]]
+name = "yunet"
+path = "~/models/face_detection_yunet_2026may.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.input = { low = 0.0, high = 255.0 }
+sets = [
+  { seed = 1, dims = { height = 640, width = 640 } },
+  { seed = 2, dims = { height = 256, width = 320 } },
+]
+
+# AuraFace (glintr100 ArcFace ResNet-100), 112×112 face crop. ArcFace
+# preprocessing is (pixel - 127.5) / 127.5, so uniform -1..1. The batch
+# dim_param is literally named "None" in this model.
+[[model]]
+name = "auraface"
+path = "~/models/glintr100.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.data = { low = -1.0, high = 1.0 }
+sets = [
+  { seed = 3, dims = { None = 1 } },
+]
+
+# MiniFASNetV2 anti-spoofing, 80×80 face crop. Silent-Face-Anti-Spoofing
+# feeds unnormalised BGR pixels, so uniform 0-255.
+[[model]]
+name = "minifasnet"
+path = "~/models/minifasnet_v2.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.input = { low = 0.0, high = 255.0 }
+sets = [
+  { seed = 4, dims = { batch = 1 } },
+]
+
+# RTMPose-t body pose, 192×256 person crop. MMPose normalises with the
+# ImageNet mean/std on 0-255 pixels, which spans about -2.1..2.6.
+[[model]]
+name = "rtmpose"
+path = "~/models/rtmpose_t_body7.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.input = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 5, dims = { batch = 1 } },
+]
+
+# RF-DETR nano detector at its native 384×384. ImageNet mean/std on 0-1
+# pixels, which spans about -2.1..2.6.
+[[model]]
+name = "rfdetr_nano"
+path = "~/models/rfdetr_nano.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.pixel_values = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 6, dims = { batch_size = 1, height = 384, width = 384 } },
+]
+
+# The same detector, dynamically quantised to int8. Same input as above.
+[[model]]
+name = "rfdetr_nano_int8"
+path = "~/models/rfdetr_nano_int8.onnx"
+rtol = 1e-2
+atol = 1e-2
+inputs.pixel_values = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 6, dims = { batch_size = 1, height = 384, width = 384 } },
+]
+
+# PP-OCRv6 medium text detector. PaddleOCR normalises 0-1 pixels with the
+# ImageNet mean/std, which spans about -2.1..2.6.
+# Sets: 640×640, and 960×736 (a 960-px long side, short side a multiple of 32).
+[[model]]
+name = "ppocr_v6_det"
+path = "~/models/PP-OCRv6_medium_det.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.x = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 7, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 640, "DynamicDimension.2" = 640 } },
+  { seed = 8, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 736, "DynamicDimension.2" = 960 } },
+]
+
+# PP-OCRv5 mobile text detector, 640×640. Same normalisation as v6.
+[[model]]
+name = "ppocr_v5_det"
+path = "~/models/PP-OCRv5_mobile_det.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.x = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 9, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 640, "DynamicDimension.2" = 640 } },
+]
+
+# PP-OCRv5 mobile Devanagari recogniser, one 48×320 (H×W) text line. The
+# recogniser normalises with (pixel / 255 - 0.5) / 0.5, so uniform -1..1.
+[[model]]
+name = "ppocr_v5_rec_deva"
+path = "~/models/devanagari_PP-OCRv5_mobile_rec.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.x = { low = -1.0, high = 1.0 }
+sets = [
+  { seed = 10, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 320 } },
+]
+
+# Omnilingual ASR (int8), 3 s of audio. This model takes the raw 16 kHz
+# waveform [N, num_samples], not 80-dim features: its own Conv front-end
+# extracts features. 3 s = 48000 samples; uniform -0.5..0.5 stays inside the
+# -1..1 PCM range with speech-like loudness.
+[[model]]
+name = "stt_int8"
+path = "~/models/model.int8.onnx"
+rtol = 1e-2
+atol = 1e-2
+inputs.x = { low = -0.5, high = 0.5 }
+sets = [
+  { seed = 11, dims = { N = 1, num_samples = 48000 } },
+]
