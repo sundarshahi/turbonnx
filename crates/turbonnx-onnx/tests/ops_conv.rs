@@ -1650,6 +1650,9 @@ fn maxpool_2_pow_62_kernel_returns_at_once() {
     let k = 1i64 << 31;
     let x = t_f32(&[1, 1, 1, 1, 1], vec![5.0]);
 
+    // On a timeout below, this thread is never joined: it's left running
+    // and, if the regression this guards against ever happens, dies only
+    // when the test process itself exits.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let out = run_node(
