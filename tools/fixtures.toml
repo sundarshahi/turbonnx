@@ -87,7 +87,10 @@ sets = [
 # The same detector, dynamically quantised to int8. Semantic parity: its
 # DynamicQuantizeLinear nodes turn sub-ulp float differences into flipped
 # uint8 levels, so even ORT's unfused and default graphs miss each other by
-# ~100x the element-wise tolerance (rtol/atol stay for the printed diff only).
+# ~100x the element-wise tolerance. For a semantic model, rtol/atol in
+# meta.json are not used by the check itself -- they're a required field of
+# the schema, nothing more (the printed max_abs_diff uses no tolerance at
+# all; it's informational only, never the pass/fail criterion here).
 # Input: a real street photo (a motorbike, a pedestrian, two benches),
 # resized to 384×384 without keeping the aspect ratio as RF-DETR's predict()
 # does, RGB 0-1, then the ImageNet mean/std.
