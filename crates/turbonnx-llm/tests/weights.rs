@@ -193,6 +193,26 @@ fn missing_shard_file_is_refused() {
 }
 
 #[test]
+fn indexed_tensor_absent_from_shard_is_refused() {
+    let dir = unique_dir("absent-from-shard");
+    write_safetensors(
+        &dir.join("shard0.safetensors"),
+        vec![("a".to_string(), f32_fixture(&[1.0]))],
+    );
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"ghost":"shard0.safetensors"}}"#,
+    )
+    .unwrap();
+
+    let err = Weights::open(&dir).unwrap_err();
+    assert!(matches!(err, TurbonnxError::Model(_)));
+    assert!(err.to_string().contains("ghost"));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn no_safetensors_weights_errors() {
     let dir = unique_dir("empty");
 

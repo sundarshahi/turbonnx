@@ -104,7 +104,10 @@ fn resolve_shard_path(dir: &Path, name: &str) -> Result<PathBuf> {
             "shard path escapes model directory: {name:?}"
         )));
     }
-    Ok(joined)
+    // ponytail: mmap the canonicalized path, not `joined`, so a symlink swapped in after this
+    // check can't slip through; a concurrent writer replacing a directory component between
+    // canonicalize and the mmap open below is still possible (TOCTOU), fine for local model dirs.
+    Ok(canonical_joined)
 }
 
 /// Reads a safetensors file's header and returns its metadata plus the byte
