@@ -52,8 +52,20 @@ mod tests {
 
     #[test]
     fn from_safetensors_maps_every_supported_dtype() {
-        assert_eq!(DType::from_safetensors(safetensors::Dtype::F32).unwrap(), DType::F32);
-        assert_eq!(DType::from_safetensors(safetensors::Dtype::BOOL).unwrap(), DType::Bool);
+        let cases = [
+            (safetensors::Dtype::F32, DType::F32),
+            (safetensors::Dtype::F16, DType::F16),
+            (safetensors::Dtype::BF16, DType::BF16),
+            (safetensors::Dtype::F64, DType::F64),
+            (safetensors::Dtype::I64, DType::I64),
+            (safetensors::Dtype::I32, DType::I32),
+            (safetensors::Dtype::I8, DType::I8),
+            (safetensors::Dtype::U8, DType::U8),
+            (safetensors::Dtype::BOOL, DType::Bool),
+        ];
+        for (st_dtype, expected) in cases {
+            assert_eq!(DType::from_safetensors(st_dtype).unwrap(), expected);
+        }
     }
 
     #[test]

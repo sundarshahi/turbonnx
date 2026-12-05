@@ -31,6 +31,24 @@ impl Storage {
             Storage::Mapped { map, start, len } => &map[*start..*start + *len],
         }
     }
+
+    /// Checked bounds for `Mapped` storage, so `as_bytes` can slice unconditionally.
+    fn validate(&self) -> Result<()> {
+        if let Storage::Mapped { map, start, len } = self {
+            let end = start.checked_add(*len).ok_or_else(|| {
+                TurbonnxError::Shape(format!(
+                    "mapped tensor range start {start} + len {len} overflows usize"
+                ))
+            })?;
+            if end > map.len() {
+                return Err(TurbonnxError::Shape(format!(
+                    "mapped tensor range {start}..{end} exceeds mmap length {}",
+                    map.len()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +60,7 @@ pub struct Tensor {
 
 impl Tensor {
     pub fn new(dtype: DType, shape: Vec<usize>, storage: Storage) -> Result<Tensor> {
+        storage.validate()?;
         let numel = shape
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -73,6 +92,8 @@ impl Tensor {
     /// Widens every element to f32. Bool, I8, U8 and I32 convert exactly; I64 and F64
     /// convert with a numeric `as` cast, which loses precision outside f32's 24-bit
     /// mantissa range.
+    // ponytail: widening bf16/f16 to f32 here doubles their stored bytes (4x vs an
+    // int8 weight later); K1 adds bf16/quant kernels that skip this widening.
     pub fn to_f32_vec(&self) -> Result<Vec<f32>> {
         let size = self.dtype.size_of();
         let bytes = self.bytes();
@@ -183,5 +204,71 @@ mod tests {
         let bytes = vec![0u8; 8];
         let err = Tensor::new(DType::F32, vec![3], Storage::Owned(bytes)).unwrap_err();
         assert!(matches!(err, TurbonnxError::Shape(_)));
+    }
+
+    fn mapped_test_file() -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "turbonnx-core-mmap-bounds-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&[0u8; 12]).unwrap();
+        path
+    }
+
+    #[test]
+    fn mapped_start_past_end_is_error() {
+        let path = mapped_test_file();
+        let map = mmap_readonly(&path).unwrap();
+        let err = Tensor::new(
+            DType::F32,
+            vec![2],
+            Storage::Mapped {
+                map,
+                start: 100,
+                len: 8,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, TurbonnxError::Shape(_)));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mapped_len_past_end_is_error() {
+        let path = mapped_test_file();
+        let map = mmap_readonly(&path).unwrap();
+        let err = Tensor::new(
+            DType::F32,
+            vec![25],
+            Storage::Mapped {
+                map,
+                start: 4,
+                len: 100,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, TurbonnxError::Shape(_)));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mapped_start_plus_len_overflow_is_error() {
+        let path = mapped_test_file();
+        let map = mmap_readonly(&path).unwrap();
+        let err = Tensor::new(
+            DType::U8,
+            vec![10],
+            Storage::Mapped {
+                map,
+                start: usize::MAX - 2,
+                len: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, TurbonnxError::Shape(_)));
+        std::fs::remove_file(&path).unwrap();
     }
 }
