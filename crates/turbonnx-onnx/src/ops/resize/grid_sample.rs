@@ -77,11 +77,14 @@ enum Padding {
 }
 
 /// `GsDenormalize`: a grid value in `[-1, 1]` to an image coordinate.
+/// `(n + 1) * len - 1` is one fused multiply-add in ORT's arm64 build, as
+/// is `GsReflect`'s remainder below; for a far grid value (1e10) the
+/// unfused form lands on a different pixel.
 fn denormalize<T: GsFloat>(n: T, len: i64, align_corners: bool) -> T {
     if align_corners {
         (n + T::ONE) / T::TWO * T::from_i64(len - 1)
     } else {
-        ((n + T::ONE) * T::from_i64(len) - T::ONE) / T::TWO
+        (n + T::ONE).mul_add(T::from_i64(len), T::ZERO - T::ONE) / T::TWO
     }
 }
 

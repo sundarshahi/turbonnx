@@ -1769,6 +1769,26 @@ fn gridsample_nearest_rounds_half_to_even() {
     );
 }
 
+/// Far from the image ORT's arm64 build fuses both the denormalise
+/// (`(n + 1) * len - 1`) and the reflection remainder; unfused, (-1e10,
+/// 1e10) lands on pixel 0 instead. ORT 1.32.0 value.
+#[test]
+fn gridsample_far_reflection_matches_fused_arithmetic() {
+    let x = t_f32(&[1, 1, 3, 4], (0..12).map(|v| v as f32).collect());
+    let grid = t_f32(&[1, 1, 1, 2], vec![-1e10, 1e10]);
+    let out = grid_sample(
+        16,
+        vec![
+            attr_s("mode", "nearest"),
+            attr_s("padding_mode", "reflection"),
+        ],
+        &x,
+        &grid,
+    )
+    .unwrap();
+    check_exact("nearest", &out, &t_f32(&[1, 1, 1, 1], vec![8.0]));
+}
+
 /// A one-pixel-wide image under align_corners has a zero reflection range:
 /// reflection then pins every sample to the low border. ORT 1.32.0 values.
 #[test]
