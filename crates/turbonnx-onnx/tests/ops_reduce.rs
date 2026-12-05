@@ -1,4 +1,4 @@
-//! Task 6: reductions, Softmax, normalization and TopK.
+//! Reductions, Softmax, normalization and TopK node tests.
 
 mod common;
 
@@ -203,7 +203,7 @@ fn topk_k_equal_axis_length_is_a_full_sort() {
     // k == the axis dimension is a degenerate but legal TopK: every
     // element comes back, just sorted. Oracle-confirmed (onnxruntime
     // 1.32.0, tools/.venv/bin/python -I) for both largest=1 and
-    // largest=0 -- see task-6-report.md "Fix round 1" for the script.
+    // largest=0.
     let x = t_f32(&[2, 3], vec![3., 1., 2., 5., 4., 6.]);
     let k = t_i64(&[1], vec![3]);
 
@@ -291,8 +291,7 @@ fn reduce_max_nan_matches_ort_first_element_seeding() {
     // *first* element makes the whole row NaN (nothing ever compares
     // greater than NaN), while a NaN elsewhere is silently dropped.
     // Confirmed against the oracle (onnxruntime 1.32.0,
-    // tools/.venv/bin/python -I): output [NaN, 2.0] -- see task-6-report.md
-    // "Fix round 1" for the exact oracle script and output.
+    // tools/.venv/bin/python -I): output [NaN, 2.0].
     let nan = f32::NAN;
     let x = t_f32(&[2, 3], vec![nan, 1., 2., 1., nan, 2.]);
     let axes = t_i64(&[1], vec![1]);

@@ -1,4 +1,4 @@
-//! Task 7: MatMul and Gemm.
+//! MatMul and Gemm node tests.
 
 mod common;
 
@@ -125,8 +125,8 @@ fn matmul_batch_broadcast() {
 /// loop. `matmul_batch_broadcast` above already covers the B-is-fixed case
 /// with a leading size-1 batch dim on A ([2,1,2,3]x[3,4]); this covers both
 /// sides with no size-1 dim involved at all, which is what the eager
-/// materialization fix (fix round 1, Important finding) is specifically
-/// about: neither operand's broadcast batch is ever actually copied.
+/// materialization fix is specifically about: neither operand's
+/// broadcast batch is ever actually copied.
 #[test]
 fn matmul_weight_broadcast_either_side() {
     // A batched [4,2,3], B fixed [3,5].
@@ -243,8 +243,8 @@ fn gemm_trans_alpha_beta_broadcast_c() {
     );
 }
 
-/// Fix round 1, Critical finding: a `C` that can't unidirectionally
-/// broadcast to `[m, n]` must be `Err(Shape)`, never a panic. A [3,2], B
+/// A `C` that can't unidirectionally broadcast to `[m, n]` must be
+/// `Err(Shape)`, never a panic. A [3,2], B
 /// [2,4] -> m=3, n=4; C [2,3,4] is NOT broadcastable to [3,4] (ndarray's
 /// `.broadcast` only pads/matches from the right, and C's leading "2" has
 /// nowhere to align), even though `broadcast_shape`'s own *symmetric* peer

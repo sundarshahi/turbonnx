@@ -21,7 +21,7 @@ pub struct Session {
     graph: GraphProto,
     /// Initializers, decoded once here rather than on every `run` -- some
     /// M1 models carry hundreds of MB of weights, and `run` is benchmarked
-    /// against ONNX Runtime (Task 13).
+    /// against ONNX Runtime.
     initializers: HashMap<String, Tensor>,
     /// Resolved opset version per node, parallel to `graph.node`.
     node_opset: Vec<i64>,

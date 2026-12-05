@@ -1,4 +1,4 @@
-//! Task 4: elementwise arithmetic, activations, logic, Clip, Cast and Where.
+//! Elementwise arithmetic, activations, logic, Clip, Cast and Where node tests.
 
 mod common;
 

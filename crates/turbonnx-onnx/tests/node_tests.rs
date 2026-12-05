@@ -22,8 +22,9 @@ fn all_active_node_tests_pass() {
 
     // With `only_ops: None`, R2 says every non-active candidate lands in
     // `inactive` and `blocked` stays empty -- so this is purely a sanity
-    // check on `run_node_tests`, not something Task 3's ops are on the hook
-    // for (Task 11 is the one that asserts `inactive.is_empty()`).
+    // check on `run_node_tests`, not something every op family is on the
+    // hook for (a dedicated test elsewhere asserts `inactive.is_empty()`
+    // per family once its ops are all implemented).
     assert!(
         summary.blocked.is_empty(),
         "blocked must stay empty when only_ops is None: {:#?}",

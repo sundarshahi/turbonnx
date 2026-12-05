@@ -1,4 +1,4 @@
-//! Task 5: shape and indexing ops.
+//! Shape and indexing node tests.
 
 mod common;
 
