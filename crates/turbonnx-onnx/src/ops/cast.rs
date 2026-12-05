@@ -57,13 +57,25 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
             _ => numeric_to_all!(a),
         },
         Tensor::F64(a) => match to {
-            // Same shape as the F32 case, but F64's natural intermediate
-            // width is 64 bits, not 32: the oracle for F64 3e9 -> I8 is 0
-            // (3_000_000_000 as i64, low byte 0), not -1 (which `v as i32 as
-            // i8` would give, since `3e9_f64 as i32` saturates to i32::MAX
-            // first). F64 -> I32 shows the same i64 intermediate: oracle
-            // 2147483648.0 -> I32 is -2147483648 (wraps through i64), not
-            // i32::MAX (which plain saturating `v as i32` would give).
+            // One rule for every element: same shape as the F32 case, but
+            // F64's natural intermediate width is 64 bits, not 32. The
+            // oracle for F64 3e9 -> I8 is 0 (3_000_000_000 as i64, low byte
+            // 0), not -1 (which `v as i32 as i8` would give, since
+            // `3e9_f64 as i32` saturates to i32::MAX first). F64 -> I32
+            // shows the same i64 intermediate: oracle 2147483648.0 at a
+            // bulk array position -> I32 is -2147483648 (wraps through
+            // i64), not i32::MAX (which plain saturating `v as i32` would
+            // give).
+            //
+            // Known divergence: ORT's own Cast kernel is vectorized and
+            // only applies this i64-intermediate rule to elements in a
+            // full SIMD lane. A scalar "tail" element (the last few of an
+            // array whose length isn't a multiple of the lane width)
+            // instead saturates through i32, like the F32 case above --
+            // e.g. the oracle gives 2147483648.0 -> I8 -1 there, not the 0
+            // this engine always returns. turbonnx does not replicate that
+            // position-dependent split; it applies the one bulk rule to
+            // every element.
             DType::I8 => Tensor::I8(a.mapv(|v| v as i64 as i8)),
             DType::U8 => Tensor::U8(a.mapv(|v| v as i64 as u8)),
             DType::I32 => Tensor::I32(a.mapv(|v| v as i64 as i32)),
