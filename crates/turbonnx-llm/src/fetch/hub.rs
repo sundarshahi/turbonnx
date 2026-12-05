@@ -3,13 +3,13 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use turbonnx_core::{Result, TurbonnxError};
+use ureq::BodyReader;
 use ureq::http::Uri;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::tls::TlsConfig;
 
 use super::paths::check_remote_path;
 use super::{COPY_BUF_LEN, RemoteFile};
@@ -20,6 +20,10 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_JSON_LEN: u64 = 64 * 1024 * 1024;
 /// Free space that must remain after a download.
 const DEFAULT_MIN_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+/// A transfer averaging under this many bytes/s after [`DEFAULT_RATE_GRACE`]
+/// is abandoned; its `.part` file resumes on the next run.
+const DEFAULT_MIN_RATE: u64 = 64 * 1024;
+const DEFAULT_RATE_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, PartialEq)]
 struct Origin {
@@ -60,14 +64,17 @@ impl Origin {
 /// An HTTP client for the hub. It follows redirects itself so every hop is
 /// checked: https to `huggingface.co`, `*.huggingface.co` or `*.hf.co` only
 /// (plain http is allowed only between loopback hosts, for tests). The
-/// `HF_TOKEN` goes only to the base origin, and only when that is
-/// `huggingface.co` itself or a loopback test server.
+/// `HF_TOKEN` is sent to the base origin, including on same-origin redirect
+/// hops, and only when that is `huggingface.co` itself or a loopback test
+/// server; it is never sent to a different origin.
 pub struct HubClient {
     agent: ureq::Agent,
     base: String,
     base_origin: Origin,
     token: Option<String>,
     pub(super) min_free_bytes: u64,
+    min_rate: u64,
+    rate_grace: Duration,
 }
 
 impl HubClient {
@@ -85,13 +92,8 @@ impl HubClient {
             return Err(refused());
         }
 
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::WebPki)
-            .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
-            .build();
         let mut config = ureq::Agent::config_builder()
-            .tls_config(tls)
+            .tls_config(tls_config()?)
             .max_redirects(0)
             .http_status_as_error(false)
             .user_agent(USER_AGENT)
@@ -108,6 +110,8 @@ impl HubClient {
             base_origin,
             token: std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()),
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            min_rate: DEFAULT_MIN_RATE,
+            rate_grace: DEFAULT_RATE_GRACE,
         })
     }
 
@@ -120,6 +124,14 @@ impl HubClient {
     /// Free space that must remain after a download (default 20 GiB).
     pub fn with_min_free_bytes(mut self, bytes: u64) -> HubClient {
         self.min_free_bytes = bytes;
+        self
+    }
+
+    /// Abandon a transfer whose average rate is under `bytes_per_sec` once
+    /// it has run for `grace` (default 64 KiB/s after 60 s).
+    pub fn with_min_rate(mut self, bytes_per_sec: u64, grace: Duration) -> HubClient {
+        self.min_rate = bytes_per_sec;
+        self.rate_grace = grace;
         self
     }
 
@@ -186,7 +198,10 @@ impl HubClient {
                     TurbonnxError::Network(format!("{what}: redirect without a Location"))
                 })?;
             current = resolve_location(&uri, location).ok_or_else(|| {
-                TurbonnxError::Network(format!("{what}: unsupported redirect {location:?}"))
+                TurbonnxError::Network(format!(
+                    "{what}: unsupported redirect {:?}",
+                    without_query(location)
+                ))
             })?;
         }
         Err(TurbonnxError::Network(format!(
@@ -201,18 +216,29 @@ impl HubClient {
         &self,
         url: &str,
         range: Option<(u64, u64, u64)>,
-    ) -> Result<impl Read + use<>> {
+    ) -> Result<BodyReader<'static>> {
+        self.try_open(url, range)?.ok_or_else(|| {
+            TurbonnxError::Network(format!(
+                "{}: server ignored the Range request (HTTP 200)",
+                without_query(url)
+            ))
+        })
+    }
+
+    /// Like [`HubClient::open`], but `Ok(None)` when the server answered a
+    /// Range request with the whole file (HTTP 200).
+    pub(super) fn try_open(
+        &self,
+        url: &str,
+        range: Option<(u64, u64, u64)>,
+    ) -> Result<Option<BodyReader<'static>>> {
         let header = range.map(|(a, b, _)| format!("bytes={a}-{b}"));
         let response = self.get(url, header.as_deref())?;
         let status = response.status().as_u16();
         let what = without_query(url);
         match (range, status) {
             (None, 200) => {}
-            (Some(_), 200) => {
-                return Err(TurbonnxError::Network(format!(
-                    "{what}: server ignored the Range request (HTTP 200)"
-                )));
-            }
+            (Some(_), 200) => return Ok(None),
             (Some((a, b, total)), 206) => {
                 let want = format!("bytes {a}-{b}/{total}");
                 let got = response
@@ -238,7 +264,7 @@ impl HubClient {
             }
             _ => return Err(TurbonnxError::Network(format!("{what}: HTTP {status}"))),
         }
-        Ok(response.into_body().into_reader())
+        Ok(Some(response.into_body().into_reader()))
     }
 
     /// Exactly `len` bytes of `url` starting at `start`, from a file of `total` bytes.
@@ -260,7 +286,7 @@ impl HubClient {
             })?;
         let mut reader = self.open(url, Some((start, end, total)))?;
         let mut buf = Vec::with_capacity(to_usize(len)?);
-        copy_exact(&mut reader, &mut buf, len, url)?;
+        self.copy_exact(&mut reader, &mut buf, len, url)?;
         Ok(buf)
     }
 
@@ -274,7 +300,7 @@ impl HubClient {
         }
         let mut reader = self.open(url, None)?;
         let mut buf = Vec::with_capacity(to_usize(size)?);
-        copy_exact(&mut reader, &mut buf, size, url)?;
+        self.copy_exact(&mut reader, &mut buf, size, url)?;
         Ok(buf)
     }
 
@@ -330,41 +356,93 @@ impl HubClient {
             })
             .collect()
     }
-}
 
-/// Copies exactly `len` bytes; a short or long body is a network error.
-pub(super) fn copy_exact(
-    reader: &mut impl Read,
-    out: &mut impl Write,
-    len: u64,
-    url: &str,
-) -> Result<()> {
-    let what = without_query(url);
-    let mut buf = vec![0u8; COPY_BUF_LEN];
-    let mut left = len;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            TurbonnxError::Network(format!("{what}: {e} after {} of {len} bytes", len - left))
-        })?;
-        if n == 0 {
-            break;
+    /// Copies exactly `len` bytes; a short or long body, or one arriving
+    /// slower than the minimum rate after the grace period, is a network
+    /// error. Bytes already written stay written, so a `.part` resumes.
+    pub(super) fn copy_exact(
+        &self,
+        reader: &mut impl Read,
+        out: &mut impl Write,
+        len: u64,
+        url: &str,
+    ) -> Result<()> {
+        let what = without_query(url);
+        let started = Instant::now();
+        let mut buf = vec![0u8; COPY_BUF_LEN];
+        let mut left = len;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| {
+                TurbonnxError::Network(format!("{what}: {e} after {} of {len} bytes", len - left))
+            })?;
+            if n == 0 {
+                break;
+            }
+            let n64 = n as u64;
+            if n64 > left {
+                return Err(TurbonnxError::Network(format!(
+                    "{what}: body longer than {len} bytes"
+                )));
+            }
+            out.write_all(&buf[..n])?;
+            left -= n64;
+            let elapsed = started.elapsed();
+            let done = len - left;
+            if elapsed >= self.rate_grace
+                && u128::from(done) * 1000 < u128::from(self.min_rate) * elapsed.as_millis()
+            {
+                return Err(TurbonnxError::Network(format!(
+                    "{what}: too slow: {done} of {len} bytes in {elapsed:.0?}, under {} bytes/s; run again to resume",
+                    self.min_rate
+                )));
+            }
         }
-        let n64 = n as u64;
-        if n64 > left {
+        if left != 0 {
             return Err(TurbonnxError::Network(format!(
-                "{what}: body longer than {len} bytes"
+                "{what}: body ended after {} of {len} bytes",
+                len - left
             )));
         }
-        out.write_all(&buf[..n])?;
-        left -= n64;
+        Ok(())
     }
-    if left != 0 {
-        return Err(TurbonnxError::Network(format!(
-            "{what}: body ended after {} of {len} bytes",
-            len - left
-        )));
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn tls_config() -> Result<TlsConfig> {
+    use std::sync::Arc;
+    use ureq::tls::{RootCerts, TlsProvider};
+
+    // graviola asserts these CPU features on first use; check them here so
+    // an older CPU gets an error instead of a panic.
+    #[cfg(target_arch = "aarch64")]
+    let cpu_ok = std::arch::is_aarch64_feature_detected!("neon")
+        && std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("pmull")
+        && std::arch::is_aarch64_feature_detected!("sha2");
+    #[cfg(target_arch = "x86_64")]
+    let cpu_ok = std::arch::is_x86_feature_detected!("aes")
+        && std::arch::is_x86_feature_detected!("pclmulqdq")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("adx")
+        && std::arch::is_x86_feature_detected!("avx")
+        && std::arch::is_x86_feature_detected!("avx2");
+    if !cpu_ok {
+        return Err(TurbonnxError::Network(
+            "fetch is not supported on this CPU: its TLS needs AES, carry-less multiply and SHA2 or AVX2 support".to_string(),
+        ));
     }
-    Ok(())
+    Ok(TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::WebPki)
+        .unversioned_rustls_crypto_provider(Arc::new(rustls_graviola::default_provider()))
+        .build())
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn tls_config() -> Result<TlsConfig> {
+    Err(TurbonnxError::Network(
+        "fetch is not supported on this CPU architecture".to_string(),
+    ))
 }
 
 fn to_usize(n: u64) -> Result<usize> {

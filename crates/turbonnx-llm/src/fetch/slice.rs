@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use turbonnx_core::{Result, TurbonnxError};
 
 use super::config::slice_config;
-use super::hub::{HubClient, copy_exact};
+use super::hub::HubClient;
 use super::paths::{check_free_space, prepare_dest};
 use super::{FetchSummary, RemoteFile, checked_sum, download, weight_files};
 use crate::Weights;
@@ -48,7 +48,7 @@ pub(super) fn fetch_slice(
     )?;
     let mut config: Value = serde_json::from_slice(&raw)
         .map_err(|e| TurbonnxError::Model(format!("invalid config.json in {repo}: {e}")))?;
-    slice_config(&mut config, n)?;
+    let reduced = slice_config(&mut config, n)?;
 
     let shards = weight_files(repo, revision, listing, client)?;
     let mut pieces = Vec::new();
@@ -56,10 +56,16 @@ pub(super) fn fetch_slice(
         let url = client.file_url(repo, revision, &shard.path);
         pieces.extend(shard_pieces(client, &url, shard, index)?);
     }
+    let total = pieces.len();
     let mut selected: Vec<Piece> = pieces
         .into_iter()
         .filter(|p| layer_index(&p.name).is_none_or(|i| i < n))
         .collect();
+    if reduced && selected.len() == total {
+        return Err(TurbonnxError::Unsupported(
+            "unsupported: layer naming for slicing in config".to_string(),
+        ));
+    }
     selected.sort_by(|a, b| a.name.cmp(&b.name));
     if let Some(pair) = selected.windows(2).find(|w| w[0].name == w[1].name) {
         return Err(TurbonnxError::Model(format!(
@@ -146,7 +152,7 @@ fn write_slice(
         let file = &shards[shard];
         let url = client.file_url(repo, revision, &file.path);
         let mut reader = client.open(&url, Some((start, end - 1, file.size)))?;
-        copy_exact(&mut reader, &mut out, end - start, &url)?;
+        client.copy_exact(&mut reader, &mut out, end - start, &url)?;
     }
     out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
 
@@ -222,7 +228,7 @@ fn shard_pieces(
         let offsets: Vec<u64> = info
             .get("data_offsets")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>())
             .unwrap_or_default();
         let [begin, end] = offsets[..] else {
             return Err(bad("data_offsets is not two integers"));

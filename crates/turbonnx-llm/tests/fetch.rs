@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use safetensors::{Dtype, SafeTensors, View};
 use sha2::{Digest, Sha256};
@@ -127,6 +128,8 @@ struct Reply {
     body: Vec<u8>,
     /// Send only this many body bytes, then drop the connection.
     cut_at: Option<usize>,
+    /// Send the body this many bytes at a time, pausing between chunks.
+    trickle: Option<(usize, Duration)>,
 }
 
 impl Reply {
@@ -136,6 +139,7 @@ impl Reply {
             headers: Vec::new(),
             body,
             cut_at: None,
+            trickle: None,
         }
     }
 
@@ -213,7 +217,19 @@ fn write_reply(mut stream: TcpStream, reply: Reply) {
         None => &reply.body[..],
     };
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
+    match reply.trickle {
+        Some((chunk, pause)) => {
+            for part in body.chunks(chunk) {
+                if stream.write_all(part).and_then(|_| stream.flush()).is_err() {
+                    break;
+                }
+                std::thread::sleep(pause);
+            }
+        }
+        None => {
+            let _ = stream.write_all(body);
+        }
+    }
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
@@ -225,6 +241,10 @@ struct HubOpts {
     ignore_range: bool,
     /// Drop this file's first full download halfway through.
     cut_first: Option<String>,
+    /// Drop every full download of `cut_first`, not just the first.
+    cut_every: bool,
+    /// Send this file's first full download slowly.
+    trickle_first: Option<String>,
     /// Advertise a wrong sha256 for every LFS file.
     bad_sha: bool,
     /// Listed with this size, but never served.
@@ -237,6 +257,7 @@ fn hub(files: Vec<(&str, Vec<u8>)>, opts: HubOpts) -> impl Fn(&Req) -> Reply + S
     let files: BTreeMap<String, Vec<u8>> =
         files.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     let cut_done = Mutex::new(false);
+    let trickle_done = Mutex::new(false);
     move |req: &Req| {
         if req.path == format!("/api/models/{REPO}/revision/main?blobs=true") {
             let mut siblings: Vec<serde_json::Value> = files
@@ -289,9 +310,16 @@ fn hub(files: Vec<(&str, Vec<u8>)>, opts: HubOpts) -> impl Fn(&Req) -> Reply + S
         let mut r = Reply::new(200, bytes.clone());
         if opts.cut_first.as_deref() == Some(name) {
             let mut done = cut_done.lock().unwrap();
-            if !*done {
+            if !*done || opts.cut_every {
                 *done = true;
                 r.cut_at = Some(total / 2);
+            }
+        }
+        if opts.trickle_first.as_deref() == Some(name) {
+            let mut done = trickle_done.lock().unwrap();
+            if !*done {
+                *done = true;
+                r.trickle = Some((1024, Duration::from_millis(10)));
             }
         }
         r
@@ -530,6 +558,118 @@ fn slice_rewrites_nested_text_config() {
 }
 
 #[test]
+fn slice_leaves_smaller_sub_models_whole() {
+    let config = serde_json::json!({
+        "text_config": {
+            "num_hidden_layers": 6,
+            "layer_types": ["a", "b", "c", "d", "e", "f"],
+        },
+        "vision_config": {"num_hidden_layers": 2, "layer_scales": [1.0, 2.0]},
+    });
+    let model = safetensors_bytes(&[
+        ("model.language_model.layers.3.w", 1.0, 4),
+        ("model.language_model.layers.4.w", 2.0, 4),
+        ("model.vision_tower.layers.0.w", 3.0, 4),
+        ("model.vision_tower.layers.1.w", 4.0, 4),
+    ]);
+    let server = Server::start(hub(
+        vec![
+            ("config.json", config.to_string().into_bytes()),
+            ("model.safetensors", model),
+        ],
+        HubOpts::default(),
+    ));
+    let out = TempDir::new("slice-sub-models");
+
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::Layers(0..4),
+        &client(&server.url),
+    )
+    .unwrap();
+
+    let got: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(got["text_config"]["num_hidden_layers"], 4);
+    assert_eq!(
+        got["text_config"]["layer_types"],
+        serde_json::json!(["a", "b", "c", "d"])
+    );
+    assert_eq!(got["vision_config"], config["vision_config"]);
+    let weights = turbonnx_llm::Weights::open(out.path()).unwrap();
+    assert_eq!(
+        weights.names(),
+        vec![
+            "model.language_model.layers.3.w",
+            "model.vision_tower.layers.0.w",
+            "model.vision_tower.layers.1.w"
+        ]
+    );
+}
+
+#[test]
+fn slice_that_drops_nothing_is_unsupported() {
+    let model = safetensors_bytes(&[
+        ("model.embed_tokens.weight", 1.0, 4),
+        ("model.blocks.0.w", 2.0, 4),
+        ("model.blocks.1.w", 3.0, 4),
+    ]);
+    let server = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(2)),
+            ("model.safetensors", model),
+        ],
+        HubOpts::default(),
+    ));
+    let out = TempDir::new("slice-no-op");
+
+    let err = fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::Layers(0..1),
+        &client(&server.url),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(&err, TurbonnxError::Unsupported(m) if m == "unsupported: layer naming for slicing in config"),
+        "{err:?}"
+    );
+    assert!(!out.path().join("model.safetensors").exists());
+}
+
+#[test]
+fn slice_of_all_layers_keeps_everything() {
+    let model = safetensors_bytes(&[
+        ("model.embed_tokens.weight", 1.0, 4),
+        ("model.blocks.0.w", 2.0, 4),
+    ]);
+    let server = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(1)),
+            ("model.safetensors", model),
+        ],
+        HubOpts::default(),
+    ));
+    let out = TempDir::new("slice-all");
+
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::Layers(0..1),
+        &client(&server.url),
+    )
+    .unwrap();
+
+    let weights = turbonnx_llm::Weights::open(out.path()).unwrap();
+    assert_eq!(weights.names().len(), 2);
+}
+
+#[test]
 fn slice_refuses_bad_layer_ranges() {
     let server = Server::start(hub(sharded_repo(), HubOpts::default()));
     let out = TempDir::new("slice-range");
@@ -723,10 +863,25 @@ fn slice_refuses_bad_shard_headers() {
         r#"{"a.w":{"dtype":"F32","shape":[0],"data_offsets":[8,0]}}"#,
         8,
     );
+    let negative_offset = raw_safetensors(
+        r#"{"a.w":{"dtype":"F32","shape":[4],"data_offsets":[0,-1,16]}}"#,
+        16,
+    );
+    let string_offset = raw_safetensors(
+        r#"{"a.w":{"dtype":"F32","shape":[4],"data_offsets":[0,"x",16]}}"#,
+        16,
+    );
+    let float_offset = raw_safetensors(
+        r#"{"a.w":{"dtype":"F32","shape":[4],"data_offsets":[0,16,1.5]}}"#,
+        16,
+    );
     for (label, model) in [
         ("offsets past the end", past_end),
         ("overlapping", overlapping),
         ("backwards", backwards),
+        ("three offsets, one negative", negative_offset),
+        ("three offsets, one a string", string_offset),
+        ("three offsets, one a float", float_offset),
     ] {
         let server = Server::start(hub(
             vec![
@@ -805,6 +960,8 @@ fn full_fetch_downloads_only_wanted_files() {
         ("chat_template.jinja", b"{{ x }}".to_vec()),
         ("model.safetensors", model.clone()),
         ("pytorch_model.bin", b"pickle".to_vec()),
+        ("model.pt", b"pickle".to_vec()),
+        ("consolidated.00.pth", b"pickle".to_vec()),
         ("metal/model.bin", b"metal".to_vec()),
         ("original/consolidated.safetensors", model.clone()),
         ("onnx/model.onnx", b"onnx".to_vec()),
@@ -842,6 +999,7 @@ fn full_fetch_downloads_only_wanted_files() {
     for path in server.paths() {
         assert!(
             !path.contains(".bin")
+                && !path.contains(".pt")
                 && !path.contains("original/")
                 && !path.contains("onnx/")
                 && !path.contains("README"),
@@ -1011,8 +1169,18 @@ fn resume_after_interrupt_is_byte_identical() {
     );
 }
 
+/// The `Range` header of every request for `file`, in order.
+fn ranges_for(server: &Server, file: &str) -> Vec<Option<String>> {
+    server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.ends_with(file))
+        .map(|r| r.header("range").map(str::to_string))
+        .collect()
+}
+
 #[test]
-fn resume_against_server_ignoring_range_is_error() {
+fn resume_against_server_ignoring_range_restarts_the_file_once() {
     let model = safetensors_bytes(&[("model.layers.0.w", 0.0, 4096)]);
     let server = Server::start(hub(
         vec![
@@ -1026,6 +1194,50 @@ fn resume_against_server_ignoring_range_is_error() {
         },
     ));
     let out = TempDir::new("resume-ignore");
+    let first = fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::All,
+        &client(&server.url),
+    );
+    assert!(matches!(first, Err(TurbonnxError::Network(_))), "{first:?}");
+
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::All,
+        &client(&server.url),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(out.path().join("model.safetensors")).unwrap(),
+        model
+    );
+    assert!(!out.path().join("model.safetensors.part").exists());
+    let ranges = ranges_for(&server, "model.safetensors");
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+    assert!(ranges[0].is_none() && ranges[1].is_some() && ranges[2].is_none());
+}
+
+#[test]
+fn server_ignoring_range_twice_is_error() {
+    let model = safetensors_bytes(&[("model.layers.0.w", 0.0, 4096)]);
+    let server = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(1)),
+            ("model.safetensors", model.clone()),
+        ],
+        HubOpts {
+            cut_first: Some("model.safetensors".into()),
+            cut_every: true,
+            ignore_range: true,
+            ..HubOpts::default()
+        },
+    ));
+    let out = TempDir::new("resume-ignore-twice");
     assert!(
         fetch(
             REPO,
@@ -1036,6 +1248,7 @@ fn resume_against_server_ignoring_range_is_error() {
         )
         .is_err()
     );
+    let before = ranges_for(&server, "model.safetensors").len();
 
     let err = fetch(
         REPO,
@@ -1046,11 +1259,87 @@ fn resume_against_server_ignoring_range_is_error() {
     )
     .unwrap_err();
 
+    assert!(matches!(err, TurbonnxError::Network(_)), "{err:?}");
+    assert!(!out.path().join("model.safetensors").exists());
+    let ranges = ranges_for(&server, "model.safetensors");
+    assert_eq!(
+        &ranges[before..],
+        &[
+            Some(format!("bytes={}-{}", model.len() / 2, model.len() - 1)),
+            None
+        ],
+        "one resume, one restart, no more"
+    );
+}
+
+#[test]
+fn stale_part_of_a_file_without_sha_is_restarted() {
+    let config = qwen_like_config(1);
+    let server = Server::start(hub(
+        vec![("config.json", config.clone())],
+        HubOpts::default(),
+    ));
+    let out = TempDir::new("stale-part");
+    let stale = vec![b'#'; config.len() / 2];
+    std::fs::write(out.path().join("config.json.part"), &stale).unwrap();
+
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::NoWeights,
+        &client(&server.url),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(out.path().join("config.json")).unwrap(),
+        config
+    );
+    assert_eq!(ranges_for(&server, "config.json"), vec![None]);
+}
+
+#[test]
+fn trickling_download_is_error_and_resumes_later() {
+    let model = safetensors_bytes(&[("model.layers.0.w", 0.0, 16384)]);
+    let server = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(1)),
+            ("model.safetensors", model.clone()),
+        ],
+        HubOpts {
+            trickle_first: Some("model.safetensors".into()),
+            ..HubOpts::default()
+        },
+    ));
+    let out = TempDir::new("trickle");
+    let impatient = client(&server.url).with_min_rate(10 * 1024 * 1024, Duration::from_millis(100));
+
+    let err = fetch(REPO, "main", out.path(), FetchSelect::All, &impatient).unwrap_err();
+
     assert!(
-        matches!(&err, TurbonnxError::Network(m) if m.contains("ignored the Range")),
+        matches!(&err, TurbonnxError::Network(m) if m.contains("too slow")),
         "{err:?}"
     );
-    assert!(!out.path().join("model.safetensors").exists());
+    let have = std::fs::metadata(out.path().join("model.safetensors.part"))
+        .unwrap()
+        .len();
+    assert!(
+        have > 0 && (have as usize) < model.len(),
+        "part has {have} bytes"
+    );
+
+    fetch(REPO, "main", out.path(), FetchSelect::All, &impatient).unwrap();
+
+    assert_eq!(
+        std::fs::read(out.path().join("model.safetensors")).unwrap(),
+        model
+    );
+    let ranges = ranges_for(&server, "model.safetensors");
+    assert_eq!(
+        ranges.last().unwrap().as_deref(),
+        Some(format!("bytes={have}-{}", model.len() - 1).as_str())
+    );
 }
 
 #[test]
@@ -1099,6 +1388,17 @@ fn low_disk_is_refused_before_downloading_weights() {
         assert!(
             matches!(&err, TurbonnxError::Io(e) if e.to_string().contains("bytes free")),
             "{err:?}"
+        );
+        let message = err.to_string();
+        let free: u64 = message
+            .split(": ")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("no free-byte count in {message:?}"));
+        assert!(
+            free > 0 && free < u64::MAX,
+            "implausible free bytes: {message}"
         );
     }
     for r in server.requests() {
@@ -1361,13 +1661,90 @@ fn token_goes_to_base_origin_only() {
     assert_eq!(names_in(out.path()), vec!["config.json", "tokenizer.json"]);
 }
 
+#[test]
+fn token_follows_same_origin_redirects_but_not_other_origins() {
+    let cdn = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let cdn_url = cdn.url.clone();
+    let inner = hub(sharded_repo(), HubOpts::default());
+    let base = Server::start(move |req: &Req| {
+        if let Some(rest) = req.path.strip_prefix("/cache") {
+            let mut moved = req.clone();
+            moved.path = rest.to_string();
+            inner(&moved)
+        } else if req.path.ends_with("/config.json") {
+            Reply::redirect(&format!("/cache{}", req.path))
+        } else if req.path.ends_with("/tokenizer.json") {
+            Reply::redirect(&format!("{cdn_url}{}", req.path))
+        } else {
+            inner(req)
+        }
+    });
+    let out = TempDir::new("token-same-origin");
+    let client = HubClient::new(&base.url)
+        .unwrap()
+        .with_token(Some("hf_secret".into()))
+        .with_min_free_bytes(0);
+
+    fetch(REPO, "main", out.path(), FetchSelect::NoWeights, &client).unwrap();
+
+    let cached: Vec<Req> = base
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.starts_with("/cache"))
+        .collect();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].header("authorization"), Some("Bearer hf_secret"));
+    let cdn_reqs = cdn.requests();
+    assert_eq!(cdn_reqs.len(), 1);
+    assert_eq!(cdn_reqs[0].header("authorization"), None);
+}
+
+#[test]
+fn unsupported_redirect_error_hides_the_query() {
+    let inner = hub(sharded_repo(), HubOpts::default());
+    let server = Server::start(move |req: &Req| {
+        if req.path.contains("/resolve/") {
+            Reply::redirect("relative/config.json?X-Amz-Signature=sekret")
+        } else {
+            inner(req)
+        }
+    });
+    let out = TempDir::new("redirect-query");
+
+    let err = fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::NoWeights,
+        &client(&server.url),
+    )
+    .unwrap_err();
+
+    let message = err.to_string();
+    assert!(
+        matches!(err, TurbonnxError::Network(_)) && message.contains("unsupported redirect"),
+        "{message}"
+    );
+    assert!(!message.contains("sekret"), "{message}");
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn fetch_is_refused_on_unsupported_architectures() {
+    assert!(matches!(
+        HubClient::new("https://huggingface.co"),
+        Err(TurbonnxError::Network(m)) if m == "fetch is not supported on this CPU architecture"
+    ));
+}
+
 // ------------------------------------------------------------ real hub
 
-/// Run with `cargo test -p turbonnx-llm --test fetch -- --ignored`; writes
-/// about 400 MB under `$TMPDIR` and removes it afterwards.
+/// Run with `cargo test -p turbonnx-llm --test fetch -- --ignored`; fetches
+/// Qwen3-0.6B's config and tokenizer files (about 10 MB) under `$TMPDIR`
+/// and removes them afterwards.
 #[test]
 #[ignore = "downloads from huggingface.co"]
-fn real_hub_slice_qwen3_0_6b() {
+fn real_hub_no_weights_qwen3_0_6b() {
     let out = TempDir::new("real-qwen3");
     let client = HubClient::new("https://huggingface.co").unwrap();
 
@@ -1375,19 +1752,19 @@ fn real_hub_slice_qwen3_0_6b() {
         "Qwen/Qwen3-0.6B",
         "main",
         out.path(),
-        FetchSelect::Layers(0..1),
+        FetchSelect::NoWeights,
         &client,
     )
     .unwrap();
     println!("{summary:?}");
 
-    let weights = turbonnx_llm::Weights::open(out.path()).unwrap();
-    let names = weights.names();
-    assert!(names.contains(&"model.embed_tokens.weight"));
-    assert!(names.iter().any(|n| n.starts_with("model.layers.0.")));
-    assert!(!names.iter().any(|n| n.starts_with("model.layers.1.")));
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.path().join("config.json")).unwrap()).unwrap();
-    assert_eq!(config["num_hidden_layers"], 1);
+    assert_eq!(config["num_hidden_layers"], 28);
     assert!(out.path().join("tokenizer.json").is_file());
+    assert!(
+        !names_in(out.path())
+            .iter()
+            .any(|n| n.ends_with(".safetensors"))
+    );
 }

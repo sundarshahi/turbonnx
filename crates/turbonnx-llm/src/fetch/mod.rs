@@ -25,7 +25,6 @@ use turbonnx_core::{Result, TurbonnxError};
 pub use hub::HubClient;
 
 use config::check_layer_range;
-use hub::copy_exact;
 use paths::{check_free_space, check_repo_id, prepare_dest};
 
 pub const DEFAULT_HUB: &str = "https://huggingface.co";
@@ -136,6 +135,10 @@ fn download_all(
 /// Downloads one file into `dest`, resuming a `.part` through Range, and
 /// renames it into place only once its size and sha256 match. A file
 /// already present and verified is skipped; returns the bytes written.
+///
+/// Only files with a sha256 resume: without one a stale `.part` could not
+/// be told apart from the real file, so it is restarted. A server that
+/// ignores the resume Range gets one restart from byte 0.
 fn download(
     repo: &str,
     revision: &str,
@@ -152,7 +155,7 @@ fn download(
     }
     let part = dest.join(format!("{}.part", file.path));
     let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    if have > file.size {
+    if part.exists() && (have > file.size || file.sha256.is_none()) {
         fs::remove_file(&part)?;
         have = 0;
     }
@@ -160,11 +163,23 @@ fn download(
     let mut written = 0;
     if !(part.is_file() && have == file.size) {
         let url = client.file_url(repo, revision, &file.path);
-        let range = (have > 0).then(|| (have, file.size - 1, file.size));
-        let mut reader = client.open(&url, range)?;
+        let resumed = match have {
+            0 => None,
+            _ => client.try_open(&url, Some((have, file.size - 1, file.size)))?,
+        };
+        let mut reader = match resumed {
+            Some(reader) => reader,
+            None => {
+                if have > 0 {
+                    fs::remove_file(&part)?;
+                    have = 0;
+                }
+                client.open(&url, None)?
+            }
+        };
         let mut out = OpenOptions::new().create(true).append(true).open(&part)?;
         written = file.size - have;
-        copy_exact(&mut reader, &mut out, written, &url)?;
+        client.copy_exact(&mut reader, &mut out, written, &url)?;
         out.sync_all()?;
     }
 
