@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_f64, t_i64};
+use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_f64, t_i32, t_i64};
 use turbonnx_onnx::onnx::AttributeProto;
 use turbonnx_onnx::{DType, TurbonnxError};
 
@@ -408,6 +408,64 @@ fn reduce_max_scalar_input_is_identity_not_a_panic() {
         "reduce_max_scalar_identity",
         &outputs[0],
         &t_f32(&[], vec![7.]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
+fn reduce_sum_and_mean_on_integers_match_ort() {
+    // ORT registers ReduceSum and ReduceMean for int32 and int64 too, and
+    // its integer aggregators sum in double, then convert back saturating
+    // (never wrapping) and truncating toward zero. RF-DETR sums an int64
+    // mask this way. Oracle values (onnxruntime 1.32.0, arm64):
+    //   ReduceSum  i64 [[1,0,1],[1,1,1]]                axes [1] -> [2, 3]
+    //   ReduceSum  i64 [[4e9, 4e9, -5]]                 axes [1] -> [7999999995]
+    //   ReduceSum  i32 [[i32::MAX, 1], [i32::MIN, -1]]  axes [1] -> [i32::MAX, i32::MIN]
+    //   ReduceMean i32 [[-3, -4], [3, 4]]               axes [1] -> [-3, 3]
+    //   ReduceMean i64 [[1, 2], [4, 7]] opset 13, axes attr [0] -> [[2, 4]]
+    let axis_1 = || t_i64(&[1], vec![1]);
+    let keep_0 = || vec![attr_i("keepdims", 0)];
+    let cases = [
+        (
+            "ReduceSum",
+            t_i64(&[2, 3], vec![1, 0, 1, 1, 1, 1]),
+            t_i64(&[2], vec![2, 3]),
+        ),
+        (
+            "ReduceSum",
+            t_i64(&[1, 3], vec![4_000_000_000, 4_000_000_000, -5]),
+            t_i64(&[1], vec![7_999_999_995]),
+        ),
+        (
+            "ReduceSum",
+            t_i32(&[2, 2], vec![i32::MAX, 1, i32::MIN, -1]),
+            t_i32(&[2], vec![i32::MAX, i32::MIN]),
+        ),
+        (
+            "ReduceMean",
+            t_i32(&[2, 2], vec![-3, -4, 3, 4]),
+            t_i32(&[2], vec![-3, 3]),
+        ),
+    ];
+    for (op, x, want) in cases {
+        let outputs =
+            run_node(op, 18, keep_0(), vec![x, axis_1()], 1).expect("integer reduce is supported");
+        assert_close(op, &outputs[0], &want, 0.0, 0.0);
+    }
+
+    let outputs = run_node(
+        "ReduceMean",
+        13,
+        vec![attr_ints("axes", vec![0])],
+        vec![t_i64(&[2, 2], vec![1, 2, 4, 7])],
+        1,
+    )
+    .expect("ReduceMean opset 13 on I64 is supported");
+    assert_close(
+        "ReduceMean i64",
+        &outputs[0],
+        &t_i64(&[1, 2], vec![2, 4]),
         0.0,
         0.0,
     );

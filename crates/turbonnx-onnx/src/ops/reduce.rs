@@ -232,9 +232,44 @@ fn reduce_sum_or_mean(
         }};
     }
 
+    // ORT's integer aggregators sum in f64 and convert back saturating, so
+    // an overflowing sum clamps to the type's range instead of wrapping.
+    // Rust's `f64 as` cast truncates toward zero and saturates exactly like
+    // ORT's `>= max` / `<= min` checks followed by `static_cast<T>`.
+    // ponytail: plain f64 sum, exact while partial sums stay under 2^53; ORT
+    // adds Kahan compensation for int64 on some reduce paths, which only
+    // differs past that, so port it if such sums ever matter.
+    macro_rules! int_arm {
+        ($Variant:ident, $T:ty) => {{
+            let Tensor::$Variant(xa) = x else {
+                unreachable!("dtype already matched below")
+            };
+            match &axes_spec {
+                None => Tensor::$Variant(xa.clone()),
+                Some(axes) if xa.is_empty() => {
+                    let shape = empty_reduce_output_shape(xa.shape(), axes, keepdims);
+                    Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0))
+                }
+                Some(axes) => {
+                    let sums = reduce_core(
+                        &xa.mapv(|v| v as f64),
+                        axes,
+                        keepdims,
+                        || 0.0,
+                        |a, b| a + b,
+                        |a, count| if is_mean { a / count as f64 } else { a },
+                    );
+                    Tensor::$Variant(sums.mapv(|v| v as $T))
+                }
+            }
+        }};
+    }
+
     let out = match x {
         Tensor::F32(_) => arm!(F32, f32),
         Tensor::F64(_) => arm!(F64, f64),
+        Tensor::I64(_) => int_arm!(I64, i64),
+        Tensor::I32(_) => int_arm!(I32, i32),
         other => {
             return Err(TurbonnxError::Type(format!(
                 "{op_name} does not support {:?}",
