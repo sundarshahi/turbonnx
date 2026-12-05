@@ -29,6 +29,18 @@ pub(crate) fn run_cmd(
 
     let outputs = session.run(feed)?;
 
+    // An empty output name maps to an empty file stem (`map_output_filename`
+    // is per-character, so it never collapses a non-empty name to one) --
+    // still inside `--out`, but a hidden `<out>/.pb` file is a surprise, not
+    // a sensible result. Caught before any other output is written, not
+    // just skipped, so a model that produces one doesn't half-write its
+    // outputs.
+    if outputs.iter().any(|(name, _)| name.is_empty()) {
+        return Err(CliError::Runtime(
+            "a graph output has an empty name; refusing to write it".to_string(),
+        ));
+    }
+
     // Every output name is mapped to a filesystem-safe filename *before*
     // anything is written, and checked for collisions up front, so a
     // colliding pair of outputs errors out (exit 1) without silently

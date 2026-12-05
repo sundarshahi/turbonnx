@@ -312,3 +312,52 @@ fn run_errors_on_output_name_collision_without_overwriting() {
         "expected no output written on a collision, found {entries:?}"
     );
 }
+
+#[test]
+fn run_rejects_empty_output_name() {
+    let tmp = TempDir::new("run_rejects_empty_output_name");
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/empty_output_name.onnx"
+    );
+    // Generated once with:
+    //   tools/.venv/bin/python -I -c "
+    //   import onnx
+    //   from onnx import helper, TensorProto, numpy_helper
+    //   import numpy as np
+    //   init = numpy_helper.from_array(np.array([1.0], dtype=np.float32), name='')
+    //   graph = helper.make_graph(
+    //       [], 'empty_output_name_graph',
+    //       [],
+    //       [helper.make_tensor_value_info('', TensorProto.FLOAT, [1])],
+    //       initializer=[init],
+    //   )
+    //   model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 14)])
+    //   model.ir_version = 10
+    //   onnx.save(model, 'crates/turbonnx-cli/tests/data/empty_output_name.onnx')
+    //   "
+    // No nodes: the graph output is named "" and fed directly from an
+    // initializer also named "" (an empty node-output name means "unused"
+    // in the engine, so a node can't produce this case -- an initializer
+    // can). `map_output_filename("")` is `""`, so without a guard this
+    // would silently write a hidden `<out>/.pb` file; `run` must reject it
+    // before writing anything instead.
+    let out_arg = tmp.path().display().to_string();
+    let output = turbonnx(&["run", model, "--out", &out_arg]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        !stderr(&output).is_empty(),
+        "expected an error message on stderr"
+    );
+
+    let entries: Vec<String> = std::fs::read_dir(tmp.path())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        entries.is_empty(),
+        "expected no output written for an empty output name, found {entries:?}"
+    );
+}
