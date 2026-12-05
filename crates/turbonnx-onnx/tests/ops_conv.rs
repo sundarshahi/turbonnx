@@ -486,6 +486,98 @@ fn conv_same_upper_kernel_smaller_than_stride_matches_oracle() {
 }
 
 // ---------------------------------------------------------------------------
+// Fix round 2: M1 -- the test above doesn't actually distinguish a signed
+// `pad_head` from one clamped to 0: with `in=7` its own `pad_head` happens
+// to land on exactly 0 (only `pad_tail` goes negative, and the gather
+// never reads `pad_tail`). These three add a genuinely negative
+// `pad_head` (`in=8` instead of `7`), so a clamp-to-0 regression shows up
+// as a wrong gathered value, not just a wrong output shape. Oracle:
+// `tools/.venv/bin/python -I` running onnxruntime 1.32.0.
+
+/// `in=[0..8)`, kernel 1, stride 4, `SAME_UPPER`: `pad_head=-1` (unlike
+/// the `in=7` case above), so the gather reads `x[o*4 - (-1)] = x[o*4+1]`
+/// -- `x[1]` and `x[5]`.
+#[test]
+fn conv_same_upper_negative_pad_head_1d_matches_oracle() {
+    let x = t_f32(&[1, 1, 8], (0..8).map(|i| i as f32).collect());
+    let kernel = t_f32(&[1, 1, 1], vec![1.0]);
+    let out = run_node(
+        "Conv",
+        13,
+        vec![
+            attr_ints("strides", vec![4]),
+            attr_s("auto_pad", "SAME_UPPER"),
+        ],
+        vec![x, kernel],
+        1,
+    )
+    .expect("Conv SAME_UPPER with a negative pad_head must run, not Err");
+    assert_close(
+        "conv SAME_UPPER negative pad_head 1-D oracle",
+        &out[0],
+        &t_f32(&[1, 1, 2], vec![1.0, 5.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+/// The same negative-`pad_head` case in 2-D: an 8x8 `arange`, kernel 1x1,
+/// stride 4x4, `SAME_UPPER` -- each spatial dim independently gathers
+/// `{1, 5}`, so the 4 output positions read `x[1,1], x[1,5], x[5,1],
+/// x[5,5]`.
+#[test]
+fn conv_same_upper_negative_pad_head_2d_matches_oracle() {
+    let x = t_f32(&[1, 1, 8, 8], (0..64).map(|i| i as f32).collect());
+    let kernel = t_f32(&[1, 1, 1, 1], vec![1.0]);
+    let out = run_node(
+        "Conv",
+        13,
+        vec![
+            attr_ints("strides", vec![4, 4]),
+            attr_s("auto_pad", "SAME_UPPER"),
+        ],
+        vec![x, kernel],
+        1,
+    )
+    .expect("Conv SAME_UPPER with a negative pad_head must run, not Err");
+    assert_close(
+        "conv SAME_UPPER negative pad_head 2-D oracle",
+        &out[0],
+        &t_f32(&[1, 1, 2, 2], vec![9.0, 13.0, 41.0, 45.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+/// `in=[0..12)`, kernel 2 (weight `[1, 10]`), stride 5, `SAME_UPPER`:
+/// 3 windows (`[0,1]`, `[5,6]`, `[10,11]`) exactly tile the input with no
+/// padding at all -- a non-negative-pad SAME_UPPER case with `kernel > 1`
+/// to round out the 3, alongside the two negative-`pad_head` ones above.
+#[test]
+fn conv_same_upper_kernel_2_stride_5_matches_oracle() {
+    let x = t_f32(&[1, 1, 12], (0..12).map(|i| i as f32).collect());
+    let kernel = t_f32(&[1, 1, 2], vec![1.0, 10.0]);
+    let out = run_node(
+        "Conv",
+        13,
+        vec![
+            attr_ints("strides", vec![5]),
+            attr_s("auto_pad", "SAME_UPPER"),
+        ],
+        vec![x, kernel],
+        1,
+    )
+    .expect("Conv SAME_UPPER, kernel 2, stride 5 must run");
+    assert_close(
+        "conv SAME_UPPER kernel 2 stride 5 oracle",
+        &out[0],
+        &t_f32(&[1, 1, 3], vec![10.0, 65.0, 120.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Fix round 1: M2 -- ConvTranspose must reject `auto_pad` and `pads`
 // together, the same way Conv already does (`conv_attributes.h`'s
 // `ORT_ENFORCE`, inherited by `ConvTransposeAttributes`).
@@ -747,6 +839,64 @@ fn maxpool_empty_second_output_name_skips_indices() {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Fix round 2: N1 -- round 1's 1x1 fast path dropped the `pad_tail == 0`
+// condition, so a tail-padded 1x1 conv wrongly took the fast path and fed
+// the input slice straight to `sgemm` at the wrong (unpadded) size.
+
+/// 2-D: `x=[1,2,3,4]` (`[1,1,2,2]`), a 1x1 kernel (weight 2), tail pad
+/// `[1,1]` only (no head pad): ORT's real output is `[1,1,3,3] = [2,4,0,
+/// 6,8,0,0,0,0]` -- the padded row/column is real zero-fill, not
+/// `sgemm` reading past the input.
+#[test]
+fn conv_1x1_tail_pad_only_is_not_fast_path() {
+    let x = t_f32(&[1, 1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let kernel = t_f32(&[1, 1, 1, 1], vec![2.0]);
+    let out = run_node(
+        "Conv",
+        13,
+        vec![attr_ints("pads", vec![0, 0, 1, 1])],
+        vec![x, kernel],
+        1,
+    )
+    .expect("a 1x1 conv with only a tail pad must run, not Err(sgemm operand too small)");
+    assert_close(
+        "conv 1x1 tail pad only",
+        &out[0],
+        &t_f32(
+            &[1, 1, 3, 3],
+            vec![2.0, 4.0, 0.0, 6.0, 8.0, 0.0, 0.0, 0.0, 0.0],
+        ),
+        1e-6,
+        1e-6,
+    );
+}
+
+/// 1-D: `x=[1,2,3]`, a 1x1 kernel (weight 2), bias 0.5, tail pad `[1]`
+/// only: ORT's real output is `[2.5, 4.5, 6.5, 0.5]`.
+#[test]
+fn conv_1x1_tail_pad_only_1d_with_bias() {
+    let x = t_f32(&[1, 1, 3], vec![1.0, 2.0, 3.0]);
+    let kernel = t_f32(&[1, 1, 1], vec![2.0]);
+    let bias = t_f32(&[1], vec![0.5]);
+    let out = run_node(
+        "Conv",
+        13,
+        vec![attr_ints("pads", vec![0, 1])],
+        vec![x, kernel, bias],
+        1,
+    )
+    .expect("a 1x1 conv with only a tail pad must run, not Err(sgemm operand too small)");
+    assert_close(
+        "conv 1x1 tail pad only 1d with bias",
+        &out[0],
+        &t_f32(&[1, 1, 4], vec![2.5, 4.5, 6.5, 0.5]),
+        1e-6,
+        1e-6,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Fix round 1: M11 -- test gaps the reviewer flagged.
 
 /// The 1x1 fast path (kernel all-1s, stride 1, no padding, dilation 1)
@@ -915,4 +1065,169 @@ fn averagepool_kernel_larger_than_input_is_err_not_panic() {
     )
     .expect_err("kernel larger than input must be Err, not a panic");
     assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 2: M6 -- the pool/ConvTranspose zero-spatial-dim rules were
+// both wrong. Pool's real rule (`pool_attributes.h:124-125`) is
+// `Size() > 0 || N == 0`: an empty output is only legitimate via a zero
+// *batch* dim, not a zero channel count on its own. ConvTranspose's zero
+// check only applies inside the explicit-`output_shape` branch
+// (`conv_transpose_attributes.h:316-319`); round 1 made it unconditional.
+
+/// N=1, C=0: `Size() == 0` but `N != 0`, so ORT rejects this (round 1 let
+/// it through as a silently-empty `[1,0,3,3]`).
+#[test]
+fn maxpool_zero_channels_with_nonzero_batch_is_err() {
+    let x = t_f32(&[1, 0, 3, 3], vec![]);
+    let err = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![2, 2])],
+        vec![x],
+        1,
+    )
+    .expect_err("N=1, C=0 must be Err: only N may be zero");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+/// N=0, H=0 (W unaffected by a 1x1 kernel): `Size() == 0` AND `N == 0`,
+/// so ORT allows the empty output through (round 1 rejected any zero
+/// spatial input dim unconditionally).
+#[test]
+fn maxpool_zero_batch_and_spatial_dim_is_empty_output() {
+    let x = t_f32(&[0, 1, 0, 3], vec![]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![1, 1])],
+        vec![x],
+        1,
+    )
+    .expect("N=0 makes an otherwise-zero output legitimate");
+    assert_eq!(out[0].shape(), &[0, 1, 0, 3]);
+}
+
+/// `x=[1,1,0]`, `w=[1,1,3]`, no `output_shape`: a zero input spatial dim
+/// without an explicit `output_shape` is a legitimate (if degenerate)
+/// input -- ORT runs the ordinary output-size formula and gives
+/// `[1,1,2]`, all zeros (nothing real to scatter). Round 1's
+/// unconditional zero-dim check rejected this; the check must only fire
+/// inside the explicit-`output_shape` branch (already covered by
+/// `conv_transpose_zero_input_dim_is_err_not_panic` above).
+#[test]
+fn conv_transpose_zero_input_dim_without_output_shape_is_empty_not_err() {
+    let x = t_f32(&[1, 1, 0], vec![]);
+    let kernel = t_f32(&[1, 1, 3], vec![1.0, 1.0, 1.0]);
+    let out = run_node("ConvTranspose", 13, vec![], vec![x, kernel], 1)
+        .expect("a zero input dim without output_shape must run, not Err");
+    assert_close(
+        "conv_transpose zero input dim, no output_shape",
+        &out[0],
+        &t_f32(&[1, 1, 2], vec![0.0, 0.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 2: N2 -- the pool "pad must be smaller than kernel_shape"
+// check was wrongly moved inside the `auto_pad == NotSet` guard in round
+// 1's M4 fix. ORT enforces it unconditionally (`pool_attributes.h:88-89`),
+// unlike the raw-pad negativity check, which IS conditional on `NotSet`.
+
+/// SAME_UPPER with a huge raw `pads` attribute: ORT still validates the
+/// raw attribute against `kernel_shape` even though `auto_pad` is about
+/// to overwrite it, and fails "Pad should be smaller than kernel".
+#[test]
+fn maxpool_same_upper_pad_larger_than_kernel_is_err() {
+    let x = t_f32(&[1, 1, 8, 8], vec![0.0; 64]);
+    let err = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2, 2]),
+            attr_ints("pads", vec![5, 5, 5, 5]),
+            attr_s("auto_pad", "SAME_UPPER"),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("pad >= kernel_shape must be Err even under SAME_UPPER");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Model(_)));
+}
+
+/// Same, under VALID.
+#[test]
+fn maxpool_valid_pad_larger_than_kernel_is_err() {
+    let x = t_f32(&[1, 1, 8, 8], vec![0.0; 64]);
+    let err = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![2, 2]),
+            attr_ints("pads", vec![2, 2, 2, 2]),
+            attr_s("auto_pad", "VALID"),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("pad >= kernel_shape must be Err even under VALID");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Model(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 2: O1 (out of scope per the reviewer, fixed anyway) -- MaxPool's
+// NaN handling differs from ORT depending on whether `Indices` is
+// requested. With no `Indices`, `storage_order == 0`, and no dilation,
+// ORT routes to MLAS's `std::max`-fold kernel, which silently skips a
+// NaN candidate (so a window containing one NaN still finds the real
+// max); with `Indices` (or dilation, or `storage_order == 1`), it falls
+// back to a manual first-wins scan where a NaN, once selected, is never
+// beaten. Oracle: `tools/.venv/bin/python -I` running onnxruntime 1.32.0
+// on `x=[NaN, 1]`, kernel 2: no `Indices` -> `y=[1.0]`; with `Indices` ->
+// `y=[NaN]`, `Indices=[0]`.
+
+#[test]
+fn maxpool_nan_without_indices_matches_oracle_fast_path() {
+    let x = t_f32(&[1, 1, 2], vec![f32::NAN, 1.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![2])],
+        vec![x],
+        1,
+    )
+    .expect("MaxPool without Indices");
+    assert_close(
+        "maxpool NaN without Indices oracle",
+        &out[0],
+        &t_f32(&[1, 1, 1], vec![1.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+#[test]
+fn maxpool_nan_with_indices_matches_oracle_scan_path() {
+    let x = t_f32(&[1, 1, 2], vec![f32::NAN, 1.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![2])],
+        vec![x],
+        2,
+    )
+    .expect("MaxPool with Indices");
+    assert_close(
+        "maxpool NaN with Indices oracle (Y)",
+        &out[0],
+        &t_f32(&[1, 1, 1], vec![f32::NAN]),
+        1e-6,
+        1e-6,
+    );
+    let turbonnx_onnx::Tensor::I64(idx) = &out[1] else {
+        panic!("Indices must be I64");
+    };
+    assert_eq!(idx.iter().copied().collect::<Vec<_>>(), vec![0]);
 }
