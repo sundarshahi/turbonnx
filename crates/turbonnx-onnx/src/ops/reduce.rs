@@ -81,8 +81,12 @@ fn empty_reduce_output_shape(orig_shape: &[usize], axes: &[usize], keepdims: boo
 /// axes' original sizes), then reinserts size-1 axes if `keepdims`. Assumes
 /// `x` is non-empty -- callers handle the empty-input case themselves via
 /// `empty_reduce_output_shape`.
+///
+/// Takes `x` by value: a caller that already owns the array it wants
+/// reduced (e.g. one produced by its own `mapv` conversion) passes it
+/// straight through instead of paying for a second copy here.
 fn reduce_core<T: Clone>(
-    x: &ArrayD<T>,
+    x: ArrayD<T>,
     axes: &[usize],
     keepdims: bool,
     identity: impl Fn() -> T,
@@ -94,7 +98,7 @@ fn reduce_core<T: Clone>(
 
     let mut desc = axes.to_vec();
     desc.sort_unstable_by(|a, b| b.cmp(a));
-    let mut acc: ArrayD<T> = x.to_owned();
+    let mut acc: ArrayD<T> = x;
     for &a in &desc {
         acc = acc.fold_axis(Axis(a), identity(), |acc_v, v| {
             fold(acc_v.clone(), v.clone())
@@ -210,10 +214,8 @@ fn reduce_sum_or_mean(
     let op_name = if is_mean { "ReduceMean" } else { "ReduceSum" };
 
     macro_rules! arm {
-        ($Variant:ident, $T:ty) => {{
-            let Tensor::$Variant(xa) = x else {
-                unreachable!("dtype already matched below")
-            };
+        ($xa:expr, $Variant:ident, $T:ty) => {{
+            let xa = $xa;
             match &axes_spec {
                 None => Tensor::$Variant(xa.clone()),
                 Some(axes) if xa.is_empty() => {
@@ -221,7 +223,7 @@ fn reduce_sum_or_mean(
                     Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0.0 as $T))
                 }
                 Some(axes) => Tensor::$Variant(reduce_core(
-                    xa,
+                    xa.to_owned(),
                     axes,
                     keepdims,
                     || 0.0 as $T,
@@ -240,10 +242,8 @@ fn reduce_sum_or_mean(
     // adds Kahan compensation for int64 on some reduce paths, which only
     // differs past that, so port it if such sums ever matter.
     macro_rules! int_arm {
-        ($Variant:ident, $T:ty) => {{
-            let Tensor::$Variant(xa) = x else {
-                unreachable!("dtype already matched below")
-            };
+        ($xa:expr, $Variant:ident, $T:ty) => {{
+            let xa = $xa;
             match &axes_spec {
                 None => Tensor::$Variant(xa.clone()),
                 Some(axes) if xa.is_empty() => {
@@ -251,8 +251,11 @@ fn reduce_sum_or_mean(
                     Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0))
                 }
                 Some(axes) => {
+                    // `mapv` already allocates a fresh owned f64 array, so
+                    // passing it straight through (rather than `&...`) is
+                    // the only copy of `xa`'s data this path makes.
                     let sums = reduce_core(
-                        &xa.mapv(|v| v as f64),
+                        xa.mapv(|v| v as f64),
                         axes,
                         keepdims,
                         || 0.0,
@@ -266,10 +269,10 @@ fn reduce_sum_or_mean(
     }
 
     let out = match x {
-        Tensor::F32(_) => arm!(F32, f32),
-        Tensor::F64(_) => arm!(F64, f64),
-        Tensor::I64(_) => int_arm!(I64, i64),
-        Tensor::I32(_) => int_arm!(I32, i32),
+        Tensor::F32(xa) => arm!(xa, F32, f32),
+        Tensor::F64(xa) => arm!(xa, F64, f64),
+        Tensor::I64(xa) => int_arm!(xa, I64, i64),
+        Tensor::I32(xa) => int_arm!(xa, I32, i32),
         other => {
             return Err(TurbonnxError::Type(format!(
                 "{op_name} does not support {:?}",
@@ -295,10 +298,8 @@ pub(crate) fn reduce_max(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<
     let keepdims = node.attr_i("keepdims").unwrap_or(1) != 0;
 
     macro_rules! float_arm {
-        ($Variant:ident, $T:ty) => {{
-            let Tensor::$Variant(xa) = x else {
-                unreachable!("dtype already matched below")
-            };
+        ($xa:expr, $Variant:ident, $T:ty) => {{
+            let xa = $xa;
             match &axes_spec {
                 None => Tensor::$Variant(xa.clone()),
                 Some(axes) if xa.is_empty() => {
@@ -311,8 +312,8 @@ pub(crate) fn reduce_max(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<
     }
 
     let out = match x {
-        Tensor::F32(_) => float_arm!(F32, f32),
-        Tensor::F64(_) => float_arm!(F64, f64),
+        Tensor::F32(xa) => float_arm!(xa, F32, f32),
+        Tensor::F64(xa) => float_arm!(xa, F64, f64),
         Tensor::Bool(xa) => match &axes_spec {
             None => Tensor::Bool(xa.clone()),
             Some(axes) if xa.is_empty() => {
@@ -352,16 +353,14 @@ pub(crate) fn global_average_pool(_node: &Node, inputs: &[Option<&Tensor>]) -> R
     let axes: Vec<usize> = (2..rank).collect();
 
     macro_rules! arm {
-        ($Variant:ident, $T:ty) => {{
-            let Tensor::$Variant(xa) = x else {
-                unreachable!("dtype already matched below")
-            };
+        ($xa:expr, $Variant:ident, $T:ty) => {{
+            let xa = $xa;
             if xa.is_empty() {
                 let shape = empty_reduce_output_shape(xa.shape(), &axes, true);
                 Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0.0 as $T))
             } else {
                 Tensor::$Variant(reduce_core(
-                    xa,
+                    xa.to_owned(),
                     &axes,
                     true,
                     || 0.0 as $T,
@@ -373,8 +372,8 @@ pub(crate) fn global_average_pool(_node: &Node, inputs: &[Option<&Tensor>]) -> R
     }
 
     let out = match x {
-        Tensor::F32(_) => arm!(F32, f32),
-        Tensor::F64(_) => arm!(F64, f64),
+        Tensor::F32(xa) => arm!(xa, F32, f32),
+        Tensor::F64(xa) => arm!(xa, F64, f64),
         other => {
             return Err(TurbonnxError::Type(format!(
                 "GlobalAveragePool does not support {:?}",
