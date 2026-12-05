@@ -12,22 +12,35 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use common::{close, read_pb};
-use turbonnx_onnx::onnx::load_model;
+use common::{close, try_read_pb};
+use ndarray::{ArrayD, IxDyn};
+use prost::Message;
+use turbonnx_onnx::onnx::{
+    GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto, load_model,
+};
 use turbonnx_onnx::{Session, Tensor};
 
 const EXPECTED_MODELS: usize = 10;
 
-/// Sorted subdirectories of `dir` whose name passes `keep`.
+/// Sorted subdirectories of `dir` whose name passes `keep`. Panics if `dir`
+/// itself can't be listed -- used only for the fixtures root, where that is
+/// a setup problem, not a broken fixture for one model.
 fn subdirs(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    try_subdirs(dir, keep).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Same as `subdirs`, but returns `Err` instead of panicking when `dir`
+/// can't be listed, so a caller walking one model directory at a time (see
+/// `check_model`) can record that as a failure for just that model.
+fn try_subdirs(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, String> {
     let mut out: Vec<PathBuf> = fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("read_dir {dir:?}: {e}"))
+        .map_err(|e| format!("read_dir {dir:?}: {e}"))?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(&keep))
         .collect();
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The raw JSON text stored under `key` in `meta.json`: a number, a quoted
@@ -230,12 +243,16 @@ fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
 
 /// rfdetr_nano_int8's check: the counts are equal, and every ORT detection
 /// matches exactly one turbonnx detection of the same class at IoU >=
-/// `iou_threshold`, no turbonnx detection matched twice.
+/// `iou_threshold`, no turbonnx detection matched twice. The matched boxes'
+/// own minimum IoU must also reach `min_iou_floor` (ORT's own unfused-vs-
+/// default self-agreement, from `meta.json`'s `ort_unfused_min_iou`), so
+/// this gate is never looser than ORT's own self-agreement.
 fn check_detection(
     got: (&Tensor, &Tensor),
     want: (&Tensor, &Tensor),
     score_threshold: f64,
     iou_threshold: f64,
+    min_iou_floor: f64,
 ) -> Result<String, String> {
     let g = detections(got.0, got.1, score_threshold)?;
     let w = detections(want.0, want.1, score_threshold)?;
@@ -265,6 +282,12 @@ fn check_detection(
                 ));
             }
         }
+    }
+    if min_iou < min_iou_floor {
+        return Err(format!(
+            "matched min IoU {min_iou:.4} is below ORT's own unfused-vs-default \
+             self-agreement {min_iou_floor:.4}"
+        ));
     }
     Ok(format!(
         "{} detections matched, min IoU {min_iou:.4}",
@@ -306,16 +329,42 @@ fn check_set(
                     .ok_or("meta.json has no ORT unfused argmax agreement for this set")?;
                 check_ctc(&got[0].1, &want[0], blank, min_agreement)
             }
-            "\"detection\"" if got.len() >= 2 => check_detection(
-                (&got[0].1, &got[1].1),
-                (&want[0], &want[1]),
-                meta_number(meta, "score_threshold")?,
-                meta_number(meta, "iou_threshold")?,
-            ),
+            "\"detection\"" => {
+                if got.len() < 2 {
+                    return Err(format!(
+                        "semantic metric \"detection\" needs >= 2 outputs (boxes, logits), \
+                         got {}",
+                        got.len()
+                    ));
+                }
+                let min_iou_floor = *meta_list(meta, "ort_unfused_min_iou")?
+                    .get(k)
+                    .ok_or("meta.json has no ORT unfused min IoU for this set")?;
+                check_detection(
+                    (&got[0].1, &got[1].1),
+                    (&want[0], &want[1]),
+                    meta_number(meta, "score_threshold")?,
+                    meta_number(meta, "iou_threshold")?,
+                    min_iou_floor,
+                )
+            }
             other => Err(format!("unknown semantic metric {other}")),
         },
         other => Err(format!("unknown parity {other}")),
     }
+}
+
+/// The numeric suffix of a `test_data_set_<k>` directory name, used to sort
+/// data sets in creation order rather than lexicographically by path (which
+/// would put `test_data_set_10` before `test_data_set_2`). A name that
+/// doesn't parse (shouldn't happen -- the caller already filtered on the
+/// `test_data_set_` prefix) sorts last rather than panicking.
+fn data_set_number(p: &Path) -> u64 {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("test_data_set_"))
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
 }
 
 /// Runs every data set of one model directory. Returns its table row and
@@ -335,21 +384,38 @@ fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
         Err(e) => return failed(e),
     };
     let input_names = session.input_names();
-    let sets = subdirs(model_dir, |n| n.starts_with("test_data_set_"));
+    let mut sets = match try_subdirs(model_dir, |n| n.starts_with("test_data_set_")) {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
     if sets.is_empty() {
         return failed("no test_data_set_* directories".to_string());
     }
+    // `try_subdirs` sorts its result lexicographically by path, which puts
+    // `test_data_set_10` before `test_data_set_2`. Re-sort by the numeric
+    // suffix so sets run (and are reported as `set {k}`) in the order
+    // oracle.py created them.
+    sets.sort_by_key(|p| data_set_number(p));
 
     let mut failures = Vec::new();
     let mut notes = Vec::new();
     let mut worst = 0.0f64;
     let mut first_ms = 0.0;
     for (k, set) in sets.iter().enumerate() {
-        let feed: Vec<(String, Tensor)> = input_names
+        let feed: Result<Vec<(String, Tensor)>, String> = input_names
             .iter()
             .enumerate()
-            .map(|(i, input)| (input.clone(), read_pb(set.join(format!("input_{i}.pb")))))
+            .map(|(i, input)| {
+                try_read_pb(set.join(format!("input_{i}.pb"))).map(|t| (input.clone(), t))
+            })
             .collect();
+        let feed = match feed {
+            Ok(f) => f,
+            Err(e) => {
+                failures.push(format!("{name} set {k}: {e}"));
+                continue;
+            }
+        };
         let start = Instant::now();
         let outputs = match session.run(feed) {
             Ok(o) => o,
@@ -361,11 +427,18 @@ fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
         if k == 0 {
             first_ms = start.elapsed().as_secs_f64() * 1000.0;
         }
-        let want: Vec<Tensor> = (0..)
+        let want: Result<Vec<Tensor>, String> = (0..)
             .map(|i| set.join(format!("output_{i}.pb")))
             .take_while(|p| p.exists())
-            .map(read_pb)
+            .map(try_read_pb)
             .collect();
+        let want = match want {
+            Ok(w) => w,
+            Err(e) => {
+                failures.push(format!("{name} set {k}: {e}"));
+                continue;
+            }
+        };
         for ((_, got), w) in outputs.iter().zip(&want) {
             worst = worst.max(max_abs_diff(got, w));
         }
@@ -424,5 +497,158 @@ fn real_models_match_ort() {
         "{} failure(s):\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+#[test]
+fn check_detection_also_enforces_orts_own_self_agreement_floor() {
+    // One query, one class: a box at (0,0)-(1,1) vs. a box at (0.02,0)-
+    // (1.02,1). Intersection 0.98, union 1.02, IoU = 0.98/1.02 ~= 0.9608:
+    // above the fixed 0.9 `iou_threshold` match gate (so it still counts as
+    // one match), but the matched-pair IoU itself is what the self-
+    // agreement floor compares against.
+    let boxes =
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1, 1, 4]), vec![0.5, 0.5, 1.0, 1.0]).unwrap());
+    let logits = Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1, 1, 1]), vec![5.0]).unwrap());
+    let want_boxes =
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1, 1, 4]), vec![0.52, 0.5, 1.0, 1.0]).unwrap());
+    let want_logits = logits.clone();
+
+    check_detection(
+        (&boxes, &logits),
+        (&want_boxes, &want_logits),
+        0.0,
+        0.9,
+        0.95,
+    )
+    .expect("matched IoU ~0.9608 clears a 0.95 floor");
+
+    let err = check_detection(
+        (&boxes, &logits),
+        (&want_boxes, &want_logits),
+        0.0,
+        0.9,
+        0.98,
+    )
+    .expect_err("matched IoU ~0.9608 must not clear a 0.98 floor");
+    assert!(err.contains("self-agreement"), "unexpected error: {err}");
+}
+
+#[test]
+fn data_sets_sort_numerically_not_lexicographically() {
+    let mut paths: Vec<PathBuf> = ["test_data_set_10", "test_data_set_2", "test_data_set_0"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    paths.sort_by_key(|p| data_set_number(p));
+    let names: Vec<&str> = paths
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["test_data_set_0", "test_data_set_2", "test_data_set_10"]
+    );
+}
+
+/// A minimal Identity(x) -> y model, written straight to `model_dir`, for
+/// tests that only need `check_model` to get past loading the model.
+fn write_identity_model(model_dir: &Path) {
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(GraphProto {
+            node: vec![NodeProto {
+                input: vec!["x".to_string()],
+                output: vec!["y".to_string()],
+                op_type: "Identity".to_string(),
+                ..Default::default()
+            }],
+            input: vec![ValueInfoProto {
+                name: "x".to_string(),
+                ..Default::default()
+            }],
+            output: vec![ValueInfoProto {
+                name: "y".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    fs::write(model_dir.join("model.onnx"), model.encode_to_vec()).expect("write model.onnx");
+}
+
+#[test]
+fn corrupt_input_fixture_is_a_collected_failure_not_a_panic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_dir = dir.path().join("broken_model");
+    fs::create_dir_all(&model_dir).expect("create model_dir");
+    write_identity_model(&model_dir);
+    fs::write(model_dir.join("meta.json"), "{}").expect("write meta.json");
+    let set_dir = model_dir.join("test_data_set_0");
+    fs::create_dir_all(&set_dir).expect("create set_dir");
+    fs::write(set_dir.join("input_0.pb"), b"not a valid tensorproto").expect("write input_0.pb");
+
+    let result = std::panic::catch_unwind(|| check_model("broken_model", &model_dir));
+    let (row, failures) =
+        result.expect("check_model must collect a broken fixture as a failure, not panic");
+    assert!(row.contains("FAIL"), "row: {row}");
+    assert_eq!(failures.len(), 1, "failures: {failures:#?}");
+    assert!(
+        failures[0].contains("decode") || failures[0].contains("from_proto"),
+        "unexpected failure message: {}",
+        failures[0]
+    );
+}
+
+#[test]
+fn missing_output_fixture_is_a_collected_failure_not_a_panic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_dir = dir.path().join("broken_model");
+    fs::create_dir_all(&model_dir).expect("create model_dir");
+    write_identity_model(&model_dir);
+    fs::write(model_dir.join("meta.json"), "{}").expect("write meta.json");
+    let set_dir = model_dir.join("test_data_set_0");
+    fs::create_dir_all(&set_dir).expect("create set_dir");
+    let x = Tensor::F32(ArrayD::from_elem(IxDyn(&[1]), 1.0f32));
+    fs::write(set_dir.join("input_0.pb"), x.to_proto("x").encode_to_vec())
+        .expect("write input_0.pb");
+    fs::write(set_dir.join("output_0.pb"), b"not a valid tensorproto").expect("write output_0.pb");
+
+    let result = std::panic::catch_unwind(|| check_model("broken_model", &model_dir));
+    let (row, failures) =
+        result.expect("check_model must collect a broken fixture as a failure, not panic");
+    assert!(row.contains("FAIL"), "row: {row}");
+    assert_eq!(failures.len(), 1, "failures: {failures:#?}");
+    assert!(
+        failures[0].contains("decode") || failures[0].contains("from_proto"),
+        "unexpected failure message: {}",
+        failures[0]
+    );
+}
+
+#[test]
+fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_dir = dir.path().join("no_sets_model");
+    fs::create_dir_all(&model_dir).expect("create model_dir");
+    write_identity_model(&model_dir);
+    fs::write(model_dir.join("meta.json"), "{}").expect("write meta.json");
+    // No test_data_set_* directory at all: `fs::read_dir(model_dir)` itself
+    // succeeds, but there is nothing to run.
+
+    let result = std::panic::catch_unwind(|| check_model("no_sets_model", &model_dir));
+    let (row, failures) =
+        result.expect("check_model must collect a missing-sets fixture as a failure, not panic");
+    assert!(row.contains("FAIL"), "row: {row}");
+    assert_eq!(failures.len(), 1, "failures: {failures:#?}");
+    assert!(
+        failures[0].contains("test_data_set"),
+        "unexpected failure message: {}",
+        failures[0]
     );
 }
