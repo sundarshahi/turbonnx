@@ -286,9 +286,10 @@ fn run_errors_on_output_name_collision_without_overwriting() {
     let out_arg = tmp.path().display().to_string();
     let output = turbonnx(&["run", model, "--input", &input, "--out", &out_arg]);
     assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
     assert!(
-        !stderr(&output).is_empty(),
-        "expected an error message on stderr"
+        err.contains("a/b") && err.contains("a_b"),
+        "expected both colliding output names on stderr: {err}"
     );
 
     let entries: Vec<String> = std::fs::read_dir(tmp.path())

@@ -37,11 +37,11 @@ pub(crate) fn run_cmd(
         .iter()
         .map(|(name, _)| map_output_filename(name))
         .collect();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for ((name, _), mapped) in outputs.iter().zip(&mapped_names) {
-        if !seen.insert(mapped.as_str()) {
+        if let Some(first_name) = seen.insert(mapped.as_str(), name.as_str()) {
             return Err(CliError::Runtime(format!(
-                "outputs '{name}' and another output both map to the file name '{mapped}.pb'"
+                "outputs '{first_name}' and '{name}' both map to the file name '{mapped}.pb'"
             )));
         }
     }
