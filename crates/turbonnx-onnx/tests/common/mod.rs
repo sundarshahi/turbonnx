@@ -35,6 +35,14 @@ pub fn t_i8(shape: &[usize], data: Vec<i8>) -> Tensor {
     Tensor::I8(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
 }
 
+pub fn t_i32(shape: &[usize], data: Vec<i32>) -> Tensor {
+    Tensor::I32(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
+}
+
+pub fn t_u8(shape: &[usize], data: Vec<u8>) -> Tensor {
+    Tensor::U8(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
+}
+
 /// Reads and decodes a vendored `.pb` fixture (a raw serialized `TensorProto`,
 /// not wrapped in anything else) into a `Tensor`.
 pub fn read_pb(path: impl AsRef<Path>) -> Tensor {

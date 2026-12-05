@@ -20,5 +20,5 @@ mod pool;
 pub(crate) use conv::conv;
 pub(crate) use conv_transpose::conv_transpose;
 #[allow(unused_imports)]
-pub(crate) use im2col::im2col;
+pub(crate) use im2col::{im2col, odometer_step};
 pub(crate) use pool::{average_pool, max_pool};

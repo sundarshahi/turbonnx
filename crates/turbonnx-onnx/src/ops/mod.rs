@@ -8,6 +8,7 @@ mod erf;
 mod layer_norm;
 mod matmul;
 mod reduce;
+mod resize;
 mod shape;
 mod softmax;
 mod topk;
@@ -133,6 +134,8 @@ pub const SUPPORTED: &[&str] = &[
     "ConvTranspose",
     "MaxPool",
     "AveragePool",
+    "Resize",
+    "GridSample",
 ];
 
 /// Normalizes a (possibly negative) ONNX axis against `rank`, the number of
@@ -150,6 +153,47 @@ pub(crate) fn norm_axis(axis: i64, rank: usize) -> Result<usize> {
         )));
     }
     Ok(a as usize)
+}
+
+pub(crate) fn shape_overflow(op: &str) -> TurbonnxError {
+    TurbonnxError::Shape(format!("{op}: a size calculation overflows"))
+}
+
+/// Checked total element count of `dims`: guards the `usize` multiply
+/// itself against overflow (`Err(Shape)` instead of silently wrapping),
+/// nothing more. An element count that fits `usize` can still be too
+/// large to actually allocate (e.g. a crafted model's pads turning a
+/// single spatial dim into 2^62), so this alone does NOT make a later
+/// `vec![val; n]` safe -- see `try_filled_vec`, which every buffer
+/// allocation sized from a model goes through instead.
+pub(crate) fn checked_product(op: &str, dims: &[usize]) -> Result<usize> {
+    dims.iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| shape_overflow(op))
+}
+
+/// Allocates a `Vec<T>` of `len` elements set to `val`, turning the
+/// "capacity overflow" panic a plain `vec![val; len]` would raise -- when
+/// `len` fits `usize` (already checked, e.g. by `checked_product`) but the
+/// actual byte count doesn't fit in an allocation -- into `Err(Shape)`
+/// instead. `Vec::try_reserve_exact` is the one entry point that reports
+/// both that case and genuine allocator failure as `Err` rather than
+/// panicking or aborting.
+pub(crate) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| shape_overflow(op))?;
+    v.resize(len, val);
+    Ok(v)
+}
+
+/// Like `try_filled_vec`, but reserves capacity without writing any
+/// element: for a buffer the caller is about to fill itself (e.g. by
+/// `push`ing), where pre-filling would mean every element is written
+/// twice.
+pub(crate) fn try_reserved_vec<T>(op: &str, len: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| shape_overflow(op))?;
+    Ok(v)
 }
 
 /// An empty domain and `"ai.onnx"` are the same domain (the ONNX built-in
@@ -224,6 +268,8 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "ConvTranspose" => conv::conv_transpose(node, inputs),
         "MaxPool" => conv::max_pool(node, inputs),
         "AveragePool" => conv::average_pool(node, inputs),
+        "Resize" => resize::resize(node, inputs),
+        "GridSample" => resize::grid_sample(node, inputs),
         other => Err(TurbonnxError::Unsupported {
             op: other.to_string(),
             domain: node.proto.domain.clone(),
@@ -266,4 +312,25 @@ fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         domain: node.proto.domain.clone(),
         opset: node.opset,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::try_filled_vec;
+
+    /// An element count that fits `usize` (so `checked_product` alone
+    /// would wave it through) can still be too large to actually allocate.
+    #[test]
+    fn try_filled_vec_rejects_an_unallocatable_length() {
+        // 2^62 elements of `f32` is ~4.6e18 * 4 bytes, past `isize::MAX`
+        // bytes on a 64-bit target -- a plain `vec![0.0f32; len]` panics
+        // with "capacity overflow" here; `try_filled_vec` must not.
+        let huge = 1usize << 62;
+        assert!(try_filled_vec::<f32>("Test", huge, 0.0).is_err());
+    }
+
+    #[test]
+    fn try_filled_vec_accepts_a_small_length() {
+        assert_eq!(try_filled_vec("Test", 3, 7i32).unwrap(), vec![7, 7, 7]);
+    }
 }

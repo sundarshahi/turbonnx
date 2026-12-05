@@ -33,8 +33,8 @@
 //! MLAS-style conv port is the next step up, if profiling ever calls
 //! for it.
 
-use super::geometry::{checked_product, shape_overflow, try_reserved_vec};
 use crate::error::{Result, TurbonnxError};
+use crate::ops::{checked_product, shape_overflow, try_reserved_vec};
 
 /// Increments `pos` (row-major, the same digit order `unravel` used to
 /// produce fresh every call) by one flat step against `dims`, carrying
@@ -42,7 +42,7 @@ use crate::error::{Result, TurbonnxError};
 /// the first instead of materializing a new `Vec` from scratch each time.
 /// `dims` must have every entry `>= 1` (guaranteed here: kernel/out/free
 /// dims are always validated positive before any loop using this runs).
-pub(super) fn odometer_step(pos: &mut [usize], dims: &[usize]) {
+pub(crate) fn odometer_step(pos: &mut [usize], dims: &[usize]) {
     for d in (0..dims.len()).rev() {
         // Bounded: `pos[d] < dims[d] <= usize::MAX` before the step.
         pos[d] += 1;

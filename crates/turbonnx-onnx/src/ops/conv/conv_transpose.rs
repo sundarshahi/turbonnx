@@ -7,14 +7,13 @@
 use ndarray::{ArrayD, IxDyn};
 
 use super::geometry::{
-    add_bias, check_bias_shape, check_sgemm_dims, checked_product, conv_prelude,
-    conv_transpose_pad_and_output, non_negative_dims, parse_auto_pad_and_raw_pads, parse_group,
-    shape_overflow, try_filled_vec,
+    add_bias, check_bias_shape, check_sgemm_dims, conv_prelude, conv_transpose_pad_and_output,
+    non_negative_dims, parse_auto_pad_and_raw_pads, parse_group,
 };
 use super::im2col::col2im_into;
 use crate::error::{Result, TurbonnxError};
-use crate::ops::Node;
 use crate::ops::matmul::sgemm;
+use crate::ops::{Node, checked_product, shape_overflow, try_filled_vec};
 use crate::tensor::Tensor;
 
 /// `ConvTranspose<float>::DoConvTranspose` (`conv_transpose.cc`): a

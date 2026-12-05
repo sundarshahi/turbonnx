@@ -6,13 +6,13 @@
 use ndarray::{ArrayD, IxDyn};
 
 use super::geometry::{
-    add_bias, check_bias_shape, check_sgemm_dims, checked_product, conv_pads_and_output_shape,
-    conv_prelude, parse_group, shape_overflow, try_filled_vec,
+    add_bias, check_bias_shape, check_sgemm_dims, conv_pads_and_output_shape, conv_prelude,
+    parse_group,
 };
 use super::im2col::im2col_into;
 use crate::error::{Result, TurbonnxError};
-use crate::ops::Node;
 use crate::ops::matmul::sgemm;
+use crate::ops::{Node, checked_product, shape_overflow, try_filled_vec};
 use crate::tensor::Tensor;
 
 /// `Conv<float>::Compute` (`conv.cc`): grouped im2col + `sgemm`, N-d

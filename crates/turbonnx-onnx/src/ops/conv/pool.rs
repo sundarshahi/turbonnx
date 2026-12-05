@@ -9,12 +9,12 @@
 use ndarray::{ArrayD, IxDyn};
 
 use super::geometry::{
-    PoolGeometry, check_pool_input_size, checked_product, column_major_flat_signed,
-    resolve_pool_geometry, row_major_flat_signed, shape_overflow, try_filled_vec,
+    PoolGeometry, check_pool_input_size, column_major_flat_signed, resolve_pool_geometry,
+    row_major_flat_signed,
 };
 use super::im2col::{axis_coord, inner_dim_range, odometer_step};
 use crate::error::{Result, TurbonnxError};
-use crate::ops::Node;
+use crate::ops::{Node, checked_product, shape_overflow, try_filled_vec};
 use crate::tensor::Tensor;
 
 /// What `max_pool_core`'s "MLAS path" (see its doc) needs per element
