@@ -543,6 +543,51 @@ fn resize_opset10_layout_and_rounding() {
     );
 }
 
+/// half_pixel_symmetric puts the first output a hair below 0 (about
+/// -1e-8), so its fraction `original - floor(original)` rounds to exactly
+/// 1.0: that is a real coefficient key (`[0, 0, 1, 0]`), not a miss.
+/// ORT 1.32.0 values.
+#[test]
+fn resize_cubic_fraction_rounding_to_one() {
+    let x = t_f32(&[1, 1, 5, 5], (1..=25).map(|v| v as f32).collect());
+    let s = scales(&[1.0, 1.0, 1.5, 1.5]);
+    let attrs = |exclude: i64| {
+        vec![
+            attr_s("mode", "cubic"),
+            attr_s("coordinate_transformation_mode", "half_pixel_symmetric"),
+            attr_i("exclude_outside", exclude),
+        ]
+    };
+    let out = resize(19, attrs(0), &[Some(&x), None, Some(&s)]).unwrap();
+    check(
+        "cubic",
+        &out,
+        &[1, 1, 7, 7],
+        vec![
+            1.0, 1.5740739, 2.3703697, 3.0, 3.6296299, 4.4259267, 5.0, 3.8703701, 4.444443,
+            5.2407393, 5.87037, 6.499999, 7.296296, 7.8703685, 7.8518496, 8.425921, 9.222217,
+            9.851849, 10.48148, 11.277776, 11.851849, 11.0, 11.574072, 12.370368, 13.0, 13.629631,
+            14.425928, 15.0, 14.148148, 14.722221, 15.518516, 16.14815, 16.77778, 17.574078,
+            18.148148, 18.129633, 18.703705, 19.5, 20.129633, 20.759262, 21.555561, 22.129633,
+            21.0, 21.57407, 22.370367, 23.0, 23.629631, 24.42593, 25.0,
+        ],
+    );
+    let out = resize(19, attrs(1), &[Some(&x), None, Some(&s)]).unwrap();
+    check(
+        "cubic exclude_outside",
+        &out,
+        &[1, 1, 7, 7],
+        vec![
+            1.0, 1.5438595, 2.37037, 3.0, 3.6296294, 4.45614, 5.0, 3.7192984, 4.263158, 5.0896683,
+            5.7192984, 6.348927, 7.175438, 7.7192974, 7.8518515, 8.395711, 9.22222, 9.8518505,
+            10.48148, 11.307991, 11.85185, 11.0, 11.5438595, 12.37037, 13.0, 13.629629, 14.4561405,
+            15.0, 14.148146, 14.692005, 15.518516, 16.148148, 16.777777, 17.604286, 18.148148,
+            18.2807, 18.82456, 19.65107, 20.2807, 20.910332, 21.736843, 22.2807, 21.0, 21.543858,
+            22.370369, 23.0, 23.62963, 24.45614, 25.0,
+        ],
+    );
+}
+
 /// A fractional align_corners downsample: ORT divides by the integer
 /// output length minus 1 (the ONNX reference uses scale * input length
 /// minus 1, so its numbers differ). ORT 1.32.0 values.

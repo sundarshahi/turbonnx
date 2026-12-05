@@ -36,11 +36,12 @@ fn taps(g: &Geometry, axis: usize, a: f32, exclude_outside: bool) -> Result<Vec<
         let int = original.floor() as i64;
         // ORT memoises coefficients in a map keyed by `original -
         // floor(original)` and reads it back with `original - int`. The two
-        // keys agree (a value in [0, 1)) unless `original` is NaN, infinite
-        // or past +-2^63; then the lookup misses and `operator[]` hands back
-        // zero coefficients.
+        // keys agree (a value in [0, 1]; a tiny negative `original` such as
+        // -1e-8 rounds it up to exactly 1) unless `original` is NaN,
+        // infinite or past +-2^63; then the lookup misses and `operator[]`
+        // hands back zero coefficients.
         let s = original - int as f32;
-        let mut coeffs = if (0.0..1.0).contains(&s) {
+        let mut coeffs = if (0.0..=1.0).contains(&s) {
             cubic_coeffs(s, a)
         } else {
             [0.0; 4]
