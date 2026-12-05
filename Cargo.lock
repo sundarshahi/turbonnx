@@ -1102,6 +1102,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "turbonnx-llm"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "safetensors",
+ "serde_json",
+ "turbonnx-core",
+]
+
+[[package]]
 name = "turbonnx-onnx"
 version = "0.1.0"
 dependencies = [
