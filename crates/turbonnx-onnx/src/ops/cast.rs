@@ -5,7 +5,10 @@
 //! `TensorCaster`'s generic `static_cast`/Eigen `.cast<T>()` path: numeric
 //! -> Bool is "nonzero or NaN" (NaN != 0 under IEEE 754, so plain `!= 0`
 //! already covers it), int <-> int truncates/reinterprets bits, float ->
-//! int saturates and maps NaN to 0, never panicking.
+//! int never panics (NaN maps to 0). For most targets that is a saturating
+//! `as` cast, but float -> I8/U8 (and F64 -> I32) first widens to the
+//! source's natural integer width and only then truncates — see
+//! `cast_tensor` below for the oracle evidence.
 
 use crate::error::{Result, TurbonnxError};
 use crate::ops::Node;
@@ -41,8 +44,31 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
         };
     }
     match x {
-        Tensor::F32(a) => numeric_to_all!(a),
-        Tensor::F64(a) => numeric_to_all!(a),
+        Tensor::F32(a) => match to {
+            // onnxruntime 1.32.0 does not saturate a float straight into the
+            // 8-bit range; it first converts to a 32-bit int (saturating,
+            // NaN -> 0) and only then truncates to the narrower width.
+            // Verified against the oracle, F32 [300, -1.7, 3e9, -300, 127.9,
+            // NaN] -> I8 [44, -1, -1, -44, 127, 0], -> U8 [44, 255, 255, 212,
+            // 127, 0]; both match `v as i32 as i8`/`as u8`, not `v as i8`/`as
+            // u8` directly (which would saturate 300 to 127, not wrap to 44).
+            DType::I8 => Tensor::I8(a.mapv(|v| v as i32 as i8)),
+            DType::U8 => Tensor::U8(a.mapv(|v| v as i32 as u8)),
+            _ => numeric_to_all!(a),
+        },
+        Tensor::F64(a) => match to {
+            // Same shape as the F32 case, but F64's natural intermediate
+            // width is 64 bits, not 32: the oracle for F64 3e9 -> I8 is 0
+            // (3_000_000_000 as i64, low byte 0), not -1 (which `v as i32 as
+            // i8` would give, since `3e9_f64 as i32` saturates to i32::MAX
+            // first). F64 -> I32 shows the same i64 intermediate: oracle
+            // 2147483648.0 -> I32 is -2147483648 (wraps through i64), not
+            // i32::MAX (which plain saturating `v as i32` would give).
+            DType::I8 => Tensor::I8(a.mapv(|v| v as i64 as i8)),
+            DType::U8 => Tensor::U8(a.mapv(|v| v as i64 as u8)),
+            DType::I32 => Tensor::I32(a.mapv(|v| v as i64 as i32)),
+            _ => numeric_to_all!(a),
+        },
         Tensor::I64(a) => numeric_to_all!(a),
         Tensor::I32(a) => numeric_to_all!(a),
         Tensor::I8(a) => numeric_to_all!(a),

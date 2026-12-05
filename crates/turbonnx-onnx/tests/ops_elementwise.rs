@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_i64};
+use common::{
+    assert_close, run_node, run_node_tests, t_bool, t_f32, t_f64, t_i8, t_i32, t_i64, t_u8,
+};
 use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::AttributeProto;
 
@@ -155,6 +157,78 @@ fn cast_f32_to_bool_nonzero_true() {
         "cast_f32_to_bool",
         &outputs[0],
         &t_bool(&[3], vec![false, true, true]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
+fn cast_f32_to_i8_u8_widens_through_i32() {
+    // onnxruntime 1.32.0, F32 [300, -1.7, 3e9, -300, 127.9, NaN]:
+    // -> INT8 [44, -1, -1, -44, 127, 0], -> UINT8 [44, 255, 255, 212, 127, 0].
+    let vals = vec![300., -1.7, 3e9, -300., 127.9, f32::NAN];
+    let x = t_f32(&[6], vals.clone());
+    let outputs = run_node("Cast", 14, vec![attr_i("to", 3)], vec![x], 1)
+        .expect("Cast F32 -> I8 is supported");
+    assert_close(
+        "cast_f32_to_i8",
+        &outputs[0],
+        &t_i8(&[6], vec![44, -1, -1, -44, 127, 0]),
+        0.0,
+        0.0,
+    );
+
+    let x = t_f32(&[6], vals);
+    let outputs = run_node("Cast", 14, vec![attr_i("to", 2)], vec![x], 1)
+        .expect("Cast F32 -> U8 is supported");
+    assert_close(
+        "cast_f32_to_u8",
+        &outputs[0],
+        &t_u8(&[6], vec![44, 255, 255, 212, 127, 0]),
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
+fn cast_f64_to_i8_u8_i32_widens_through_i64() {
+    // onnxruntime 1.32.0, F64 [300, -1.7, 3e9, -300, 127.9, NaN,
+    // 2147483648.0]: F64's natural intermediate width is 64 bits, not 32,
+    // so these differ from the F32 case above (e.g. 3e9 -> I8 is 0 here,
+    // not -1: `3e9_f64 as i32` would saturate to i32::MAX before
+    // truncating, `3e9_f64 as i64` does not).
+    let vals = vec![300., -1.7, 3e9, -300., 127.9, f64::NAN, 2147483648.0];
+    let x = t_f64(&[7], vals.clone());
+    let outputs = run_node("Cast", 14, vec![attr_i("to", 3)], vec![x], 1)
+        .expect("Cast F64 -> I8 is supported");
+    assert_close(
+        "cast_f64_to_i8",
+        &outputs[0],
+        &t_i8(&[7], vec![44, -1, 0, -44, 127, 0, 0]),
+        0.0,
+        0.0,
+    );
+
+    let x = t_f64(&[7], vals.clone());
+    let outputs = run_node("Cast", 14, vec![attr_i("to", 2)], vec![x], 1)
+        .expect("Cast F64 -> U8 is supported");
+    assert_close(
+        "cast_f64_to_u8",
+        &outputs[0],
+        &t_u8(&[7], vec![44, 255, 0, 212, 127, 0, 0]),
+        0.0,
+        0.0,
+    );
+
+    // I32: the oracle wraps through i64 (-2147483648), it does not
+    // saturate at i32::MAX as a direct `v as i32` would.
+    let x = t_f64(&[7], vals);
+    let outputs = run_node("Cast", 14, vec![attr_i("to", 6)], vec![x], 1)
+        .expect("Cast F64 -> I32 is supported");
+    assert_close(
+        "cast_f64_to_i32",
+        &outputs[0],
+        &t_i32(&[7], vec![300, -1, -1294967296, -300, 127, 0, -2147483648]),
         0.0,
         0.0,
     );
