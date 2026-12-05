@@ -117,7 +117,9 @@ def load_speech(spec: dict, samples: int, work: Path) -> np.ndarray:
     return out
 
 
-def make_input(value_info, spec: dict, data_set: dict, work: Path) -> np.ndarray:
+def make_input(
+    value_info, spec: dict, data_set: dict, work: Path, rng: np.random.Generator
+) -> np.ndarray:
     dtype = helper.tensor_dtype_to_np_dtype(value_info.type.tensor_type.elem_type)
     shape = input_shape(value_info, data_set["dims"])
     if "value" in spec:
@@ -128,7 +130,10 @@ def make_input(value_info, spec: dict, data_set: dict, work: Path) -> np.ndarray
     if "speech" in spec:
         one = load_speech(spec, shape[-1], work)
         return np.broadcast_to(one, shape).astype(dtype)
-    rng = np.random.default_rng(data_set["seed"])
+    # `rng` is shared across every uniform input of this data set (see the
+    # caller), drawn from in graph-input order, so two same-shaped uniform
+    # inputs of one set get different data instead of identical draws from
+    # two independently-seeded generators.
     return rng.uniform(spec["low"], spec["high"], size=shape).astype(dtype)
 
 
@@ -267,10 +272,11 @@ def write_model(entry: dict, out_root: Path) -> int:
     agreement = []
     for k, data_set in enumerate(entry["sets"]):
         feed = {}
+        rng = np.random.default_rng(data_set["seed"])
         for vi in graph_inputs:
             if vi.name not in specs:
                 raise SystemExit(f"{name}: no inputs.{vi.name} entry")
-            feed[vi.name] = make_input(vi, specs[vi.name], data_set, out)
+            feed[vi.name] = make_input(vi, specs[vi.name], data_set, out, rng)
         outputs = default.run(None, feed)
         if unfused is not None:
             agreement.append(semantic_agreement(entry, unfused.run(None, feed), outputs))
