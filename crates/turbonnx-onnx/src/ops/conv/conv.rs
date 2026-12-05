@@ -6,13 +6,13 @@
 use ndarray::{ArrayD, IxDyn};
 
 use super::geometry::{
-    add_bias, check_bias_shape, check_sgemm_dims, conv_pads_and_output_shape, conv_prelude,
-    parse_group,
+    add_bias, check_bias_shape, check_conv_channels, check_sgemm_dims, conv_pads_and_output_shape,
+    conv_prelude, parse_group,
 };
 use super::im2col::im2col_into;
-use crate::error::{Result, TurbonnxError};
+use crate::error::Result;
 use crate::ops::matmul::sgemm;
-use crate::ops::{Node, checked_product, shape_overflow, try_filled_vec};
+use crate::ops::{Node, checked_product, try_filled_vec};
 use crate::tensor::Tensor;
 
 /// `Conv<float>::Compute` (`conv.cc`): grouped im2col + `sgemm`, N-d
@@ -28,20 +28,7 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
     let w_shape = p.wa.shape().to_vec();
     let (n, c, m) = (x_shape[0], x_shape[1], w_shape[0]);
     let group = parse_group("Conv", node)?;
-    let w_channels = w_shape[1];
-    if c != w_channels
-        .checked_mul(group)
-        .ok_or_else(|| shape_overflow("Conv"))?
-    {
-        return Err(TurbonnxError::Model(format!(
-            "Conv: input channels C ({c}) is not equal to kernel channels ({w_channels}) * group ({group})"
-        )));
-    }
-    if m % group != 0 {
-        return Err(TurbonnxError::Model(format!(
-            "Conv: output channels M ({m}) is not divisible by group ({group})"
-        )));
-    }
+    check_conv_channels("Conv", c, w_shape[1], m, group)?;
     check_bias_shape("Conv", p.bias, m)?;
 
     let (pad_head, pad_tail, out_dims) = conv_pads_and_output_shape(

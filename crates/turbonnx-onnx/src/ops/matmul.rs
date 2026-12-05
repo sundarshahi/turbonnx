@@ -9,8 +9,8 @@
 
 use ndarray::{ArrayD, Axis, IxDyn};
 
-use super::Node;
 use super::elementwise::broadcast_shape;
+use super::{Node, checked_product, try_filled_vec};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -169,17 +169,22 @@ fn broadcast_batch_strides(own_batch: &[usize], batch_rank: usize) -> Vec<usize>
 /// size; for every output batch entry, `broadcast_batch_strides` maps the
 /// batch coordinate straight to that operand's one real backing matrix
 /// (reused, never copied, along any axis where it's size 1), and a plain
-/// `&[T]` slice of that matrix goes straight to `kernel`. Memory and
-/// copying are O(each operand's own size), never O(batch size).
-fn matmul_core<T: Copy + Default>(
-    aa: &ArrayD<T>,
-    bb: &ArrayD<T>,
-    kernel: impl Fn(usize, usize, usize, &[T], &[T], &mut [T]),
-) -> Result<(Vec<T>, Vec<usize>)> {
+/// slice of that matrix goes straight to `kernel`. Memory and copying are
+/// O(each operand's own size), never O(batch size).
+///
+/// `kernel(m, n, k, a, b, b_idx, out)` also gets `b_idx`, the index of
+/// `b`'s matrix within B's own (unbroadcast) batch, for per-matrix
+/// parameters that follow B (MatMulInteger's per-column zero points).
+pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
+    op: &str,
+    aa: &ArrayD<TA>,
+    bb: &ArrayD<TB>,
+    kernel: impl Fn(usize, usize, usize, &[TA], &[TB], usize, &mut [TO]) -> Result<()>,
+) -> Result<(Vec<TO>, Vec<usize>)> {
     if aa.ndim() == 0 || bb.ndim() == 0 {
-        return Err(TurbonnxError::Shape(
-            "MatMul: 'A' and 'B' must have rank >= 1".to_string(),
-        ));
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: 'A' and 'B' must have rank >= 1"
+        )));
     }
     let a_was_1d = aa.ndim() == 1;
     let b_was_1d = bb.ndim() == 1;
@@ -192,14 +197,18 @@ fn matmul_core<T: Copy + Default>(
     let (k2, n) = (b_eff.shape()[b_rank - 2], b_eff.shape()[b_rank - 1]);
     if k != k2 {
         return Err(TurbonnxError::Shape(format!(
-            "MatMul: inner dimensions do not match ({k} vs {k2})"
+            "{op}: inner dimensions do not match ({k} vs {k2})"
         )));
     }
 
     let a_batch = &a_eff.shape()[..a_rank - 2];
     let b_batch = &b_eff.shape()[..b_rank - 2];
     let batch_shape = broadcast_shape(a_batch, b_batch)?;
-    let batch_total: usize = batch_shape.iter().product();
+    // `m` comes from A and `n` from B, and broadcasting multiplies the two
+    // batches, so the output can be far larger than either operand.
+    let batch_total = checked_product(op, &batch_shape)?;
+    let out_mat_size = checked_product(op, &[m, n])?;
+    let out_len = checked_product(op, &[batch_total, out_mat_size])?;
 
     let a_data = a_eff
         .as_slice()
@@ -210,8 +219,13 @@ fn matmul_core<T: Copy + Default>(
     let a_strides = broadcast_batch_strides(a_batch, batch_shape.len());
     let b_strides = broadcast_batch_strides(b_batch, batch_shape.len());
 
-    let (a_mat_size, b_mat_size, out_mat_size) = (m * k, k * n, m * n);
-    let mut out = vec![T::default(); batch_total * out_mat_size];
+    // Bounded: `m * k` and `k * n` are each a factor of a real operand's
+    // element count, which ndarray keeps within `isize::MAX`; every
+    // `a_idx`/`b_idx` is below its operand's own batch count, so each slice
+    // end is at most that operand's length, and each `out` slice end is at
+    // most `out_len`.
+    let (a_mat_size, b_mat_size) = (m * k, k * n);
+    let mut out = try_filled_vec(op, out_len, TO::default())?;
     for i in 0..batch_total {
         let coords = unravel(i, &batch_shape);
         let a_idx: usize = coords.iter().zip(&a_strides).map(|(&c, &s)| c * s).sum();
@@ -219,7 +233,7 @@ fn matmul_core<T: Copy + Default>(
         let a_slice = &a_data[a_idx * a_mat_size..(a_idx + 1) * a_mat_size];
         let b_slice = &b_data[b_idx * b_mat_size..(b_idx + 1) * b_mat_size];
         let out_slice = &mut out[i * out_mat_size..(i + 1) * out_mat_size];
-        kernel(m, n, k, a_slice, b_slice, out_slice);
+        kernel(m, n, k, a_slice, b_slice, b_idx, out_slice)?;
     }
 
     let mut out_shape = batch_shape;
@@ -249,18 +263,21 @@ pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
 
     match (a, b) {
         (Tensor::F32(aa), Tensor::F32(bb)) => {
-            let (out, out_shape) = matmul_core(aa, bb, |m, n, k, a_mat, b_mat, out_mat| {
-                sgemm(m, n, k, a_mat, false, b_mat, false, out_mat, 1.0, 0.0);
-            })?;
+            let (out, out_shape) =
+                matmul_core("MatMul", aa, bb, |m, n, k, a_mat, b_mat, _, out_mat| {
+                    sgemm(m, n, k, a_mat, false, b_mat, false, out_mat, 1.0, 0.0);
+                    Ok(())
+                })?;
             Ok(vec![Tensor::F32(
                 ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
             )])
         }
         (Tensor::F64(aa), Tensor::F64(bb)) => {
             let (out, out_shape) = matmul_core(
+                "MatMul",
                 aa,
                 bb,
-                |m, n, k, a_mat: &[f64], b_mat: &[f64], out_mat: &mut [f64]| {
+                |m, n, k, a_mat: &[f64], b_mat: &[f64], _, out_mat: &mut [f64]| {
                     for row in 0..m {
                         for col in 0..n {
                             let mut acc = 0.0f64;
@@ -270,6 +287,7 @@ pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
                             out_mat[row * n + col] = acc;
                         }
                     }
+                    Ok(())
                 },
             )?;
             Ok(vec![Tensor::F64(

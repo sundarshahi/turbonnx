@@ -7,6 +7,7 @@ mod elementwise;
 mod erf;
 mod layer_norm;
 mod matmul;
+mod quant;
 mod reduce;
 mod resize;
 mod shape;
@@ -136,6 +137,9 @@ pub const SUPPORTED: &[&str] = &[
     "AveragePool",
     "Resize",
     "GridSample",
+    "DynamicQuantizeLinear",
+    "MatMulInteger",
+    "ConvInteger",
 ];
 
 /// Normalizes a (possibly negative) ONNX axis against `rank`, the number of
@@ -285,6 +289,9 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "AveragePool" => conv::average_pool(node, inputs),
         "Resize" => resize::resize(node, inputs),
         "GridSample" => resize::grid_sample(node, inputs),
+        "DynamicQuantizeLinear" => quant::dynamic_quantize_linear(node, inputs),
+        "MatMulInteger" => quant::matmul_integer(node, inputs),
+        "ConvInteger" => conv::conv_integer(node, inputs),
         other => Err(TurbonnxError::Unsupported {
             op: other.to_string(),
             domain: node.proto.domain.clone(),

@@ -778,33 +778,12 @@ pub(super) fn conv_prelude<'a>(
         }
     };
 
-    if xa.ndim() != wa.ndim() {
-        return Err(TurbonnxError::Shape(format!(
-            "{op}: X rank {} does not match W rank {}",
-            xa.ndim(),
-            wa.ndim()
-        )));
-    }
-    if xa.ndim() < 3 {
-        return Err(TurbonnxError::Shape(format!(
-            "{op}: X must have rank >= 3, got {}",
-            xa.ndim()
-        )));
-    }
-
-    let w_shape = wa.shape().to_vec();
-    let kernel_shape = kernel_shape_from(op, node, &w_shape)?;
-    let rank = kernel_shape.len();
-    let in_dims = xa.shape()[2..].to_vec();
-    if in_dims.len() != rank {
-        return Err(TurbonnxError::Shape(format!(
-            "{op}: X's spatial rank {} does not match the kernel's {rank}",
-            in_dims.len()
-        )));
-    }
-    let strides = positive_dims(op, "strides", node, rank)?;
-    let dilations = positive_dims(op, "dilations", node, rank)?;
-
+    let ConvDims {
+        kernel_shape,
+        in_dims,
+        strides,
+        dilations,
+    } = conv_dims(op, node, xa.shape(), wa.shape())?;
     Ok(ConvPrelude {
         xa,
         wa,
@@ -814,6 +793,80 @@ pub(super) fn conv_prelude<'a>(
         strides,
         dilations,
     })
+}
+
+/// The dtype-independent half of the prelude, shared with ConvInteger:
+/// `ValidateInputShape`'s rank checks, `ComputeKernelShape`, and the
+/// `strides`/`dilations` attributes.
+pub(super) struct ConvDims {
+    pub(super) kernel_shape: Vec<usize>,
+    pub(super) in_dims: Vec<usize>,
+    pub(super) strides: Vec<usize>,
+    pub(super) dilations: Vec<usize>,
+}
+
+pub(super) fn conv_dims(
+    op: &str,
+    node: &Node,
+    x_shape: &[usize],
+    w_shape: &[usize],
+) -> Result<ConvDims> {
+    if x_shape.len() != w_shape.len() {
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: X rank {} does not match W rank {}",
+            x_shape.len(),
+            w_shape.len()
+        )));
+    }
+    if x_shape.len() < 3 {
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: X must have rank >= 3, got {}",
+            x_shape.len()
+        )));
+    }
+
+    let kernel_shape = kernel_shape_from(op, node, w_shape)?;
+    let rank = kernel_shape.len();
+    let in_dims = x_shape[2..].to_vec();
+    if in_dims.len() != rank {
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: X's spatial rank {} does not match the kernel's {rank}",
+            in_dims.len()
+        )));
+    }
+    let strides = positive_dims(op, "strides", node, rank)?;
+    let dilations = positive_dims(op, "dilations", node, rank)?;
+    Ok(ConvDims {
+        kernel_shape,
+        in_dims,
+        strides,
+        dilations,
+    })
+}
+
+/// `ValidateInputShape`'s channel rules for Conv and ConvInteger: `C`
+/// equals W's channels times `group`, and `M` divides by `group`.
+pub(super) fn check_conv_channels(
+    op: &str,
+    c: usize,
+    w_channels: usize,
+    m: usize,
+    group: usize,
+) -> Result<()> {
+    if c != w_channels
+        .checked_mul(group)
+        .ok_or_else(|| shape_overflow(op))?
+    {
+        return Err(TurbonnxError::Model(format!(
+            "{op}: input channels C ({c}) is not equal to kernel channels ({w_channels}) * group ({group})"
+        )));
+    }
+    if !m.is_multiple_of(group) {
+        return Err(TurbonnxError::Model(format!(
+            "{op}: output channels M ({m}) is not divisible by group ({group})"
+        )));
+    }
+    Ok(())
 }
 
 /// `sgemm`'s own doc says every caller validates `a`/`b`/`c` lengths

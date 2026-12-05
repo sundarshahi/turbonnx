@@ -5,8 +5,8 @@
 //! `im2col`/`col2im`, and the N-d window-walk helpers they share with
 //! MaxPool/AveragePool's direct loops.
 //!
-//! `im2col` is `pub(crate)` and fallible, so it stays reachable for
-//! ConvInteger later, passing its zero point as `pad_value`. Its
+//! `im2col` is `pub(crate)` and fallible; ConvInteger calls it with its
+//! input zero point as `pad_value`. Its
 //! `pad_head` is the head pad per spatial dim only (length = rank):
 //! that's all a gather needs to locate the input relative to the
 //! (already-computed) output grid, matching `math::Im2col`'s own N-d
@@ -237,12 +237,7 @@ pub(super) fn im2col_into<T: Copy>(
 /// matrix `sgemm` multiplies against the reshaped weights, filling any
 /// position that falls outside `x` with `pad_value`. See the module doc
 /// for `pad_head`'s convention and why `im2col_into` does the real work.
-///
-/// `Conv`/`ConvTranspose` in this module call `im2col_into`/`col2im_into`
-/// directly (the reused-buffer requirement), so until ConvInteger lands
-/// this has no caller outside its own unit tests below -- hence the
-/// explicit `allow` rather than a false "unused" signal.
-#[allow(dead_code)]
+/// `Conv` calls `im2col_into` directly to reuse one buffer across groups.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn im2col<T: Copy>(
     x: &[T],
