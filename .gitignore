@@ -1,3 +1,4 @@
 /target
 /tools/.venv
 /.superpowers/
+/tools/fixtures.local.toml

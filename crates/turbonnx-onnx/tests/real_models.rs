@@ -3,8 +3,9 @@
 //! data sets through `Session` and is checked against onnxruntime 1.32.0.
 //! Element-wise models must match every output element at `meta.json`'s
 //! tolerances. Semantic models (the dynamic-int8 ones) must agree with ORT's
-//! default graph at least as well as ORT's own unfused graph does. Every
-//! model runs; all failures are reported together at the end.
+//! default graph at least as well as ORT's own unfused graph does, and each
+//! of their ConvInteger/MatMulInteger nodes must reproduce ORT's outputs
+//! exactly. Every model runs; all failures are reported together at the end.
 
 mod common;
 
@@ -21,6 +22,117 @@ use turbonnx_onnx::onnx::{
 use turbonnx_onnx::{Session, Tensor};
 
 const EXPECTED_MODELS: usize = 10;
+const EXPECTED_SETS: usize = 12;
+/// The only models checked by meaning rather than per element.
+const SEMANTIC_MODELS: &[&str] = &["rfdetr_nano_int8", "stt_int8"];
+
+/// `meta.json` must carry the project's fixed tolerances: f32 rtol 1e-3 /
+/// atol 1e-4 for every element-wise model, and semantic parity for the two
+/// int8 models only.
+fn check_meta(name: &str, meta: &str) -> Result<(), String> {
+    let parity = meta_raw(meta, "parity")?;
+    match (SEMANTIC_MODELS.contains(&name), parity) {
+        (false, "\"elementwise\"") => {
+            let (rtol, atol) = (meta_number(meta, "rtol")?, meta_number(meta, "atol")?);
+            if (rtol, atol) == (1e-3, 1e-4) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "rtol {rtol} / atol {atol}; f32 models use 1e-3 / 1e-4"
+                ))
+            }
+        }
+        (true, "\"semantic\"") => Ok(()),
+        _ => Err(format!(
+            "parity {parity}; only {SEMANTIC_MODELS:?} are semantic"
+        )),
+    }
+}
+
+/// Runs `node` alone (with its initializers from `model`) on the inputs
+/// oracle.py recorded in `dir` and compares every output exactly.
+fn run_int_node(model: &ModelProto, node: &NodeProto, dir: &Path) -> Result<(), String> {
+    let graph = model.graph.as_ref().ok_or("model has no graph")?;
+    let (mut inputs, mut initializer, mut feed) = (Vec::new(), Vec::new(), Vec::new());
+    for name in node.input.iter().filter(|n| !n.is_empty()) {
+        if let Some(t) = graph.initializer.iter().find(|t| &t.name == name) {
+            initializer.push(t.clone());
+        } else {
+            let t = try_read_pb(dir.join(format!("input_{}.pb", feed.len())))?;
+            inputs.push(ValueInfoProto {
+                name: name.clone(),
+                ..Default::default()
+            });
+            feed.push((name.clone(), t));
+        }
+    }
+    let outputs: Vec<&String> = node.output.iter().filter(|n| !n.is_empty()).collect();
+    let one = ModelProto {
+        ir_version: model.ir_version,
+        opset_import: model.opset_import.clone(),
+        graph: Some(GraphProto {
+            node: vec![node.clone()],
+            input: inputs,
+            output: outputs
+                .iter()
+                .map(|n| ValueInfoProto {
+                    name: n.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            initializer,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let session = Session::new(one).map_err(|e| format!("Session::new: {e}"))?;
+    let got = session.run(feed).map_err(|e| format!("run: {e}"))?;
+    for (i, name) in outputs.iter().enumerate() {
+        let want = try_read_pb(dir.join(format!("output_{i}.pb")))?;
+        let (_, g) = got
+            .iter()
+            .find(|(n, _)| &n == name)
+            .ok_or_else(|| format!("output '{name}' missing"))?;
+        close(&format!("output_{i} '{name}'"), g, &want, 0.0, 0.0)?;
+    }
+    Ok(())
+}
+
+/// Integer ops are exact: every ConvInteger/MatMulInteger node oracle.py
+/// recorded under `int_nodes/<node index>/` must match ORT. Returns how
+/// many nodes ran and every failure.
+fn check_int_nodes(name: &str, model_dir: &Path) -> (usize, Vec<String>) {
+    let fail = |e: String| (0, vec![format!("{name} int_nodes: {e}")]);
+    let dirs = match try_subdirs(&model_dir.join("int_nodes"), |_| true) {
+        Ok(d) if !d.is_empty() => d,
+        Ok(_) => return fail("none recorded; rerun tools/oracle.py".to_string()),
+        Err(e) => return fail(e),
+    };
+    let model = match load_model(&model_dir.join("model.onnx")) {
+        Ok(m) => m,
+        Err(e) => return fail(format!("load_model: {e}")),
+    };
+    let nodes = model
+        .graph
+        .as_ref()
+        .map(|g| g.node.as_slice())
+        .unwrap_or(&[]);
+    let mut failures = Vec::new();
+    for dir in &dirs {
+        let index = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.parse::<usize>().ok());
+        let Some(node) = index.and_then(|i| nodes.get(i)) else {
+            failures.push(format!("{name} int_nodes: {dir:?} names no node"));
+            continue;
+        };
+        if let Err(e) = run_int_node(&model, node, dir) {
+            failures.push(format!("{name} int node {dir:?} ({}): {e}", node.op_type));
+        }
+    }
+    (dirs.len(), failures)
+}
 
 /// Sorted subdirectories of `dir` whose name passes `keep`. Panics if `dir`
 /// itself can't be listed -- used only for the fixtures root, where that is
@@ -463,11 +575,12 @@ fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
 fn real_models_match_ort() {
     let root = std::env::var_os("TURBONNX_FIXTURES")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             panic!(
-                "TURBONNX_FIXTURES is unset: point it at the directory tools/oracle.py wrote \
-             (default ~/.turbonnx/fixtures)"
+                "TURBONNX_FIXTURES is unset or empty: point it at the directory \
+                 tools/oracle.py wrote"
             )
         });
 
@@ -476,6 +589,7 @@ fn real_models_match_ort() {
         "name", "sets", "max_abs_diff", "turbonnx_ms"
     );
     let mut ran = 0;
+    let mut sets = 0;
     let mut failures = Vec::new();
     for model_dir in subdirs(&root, |_| true) {
         let name = model_dir
@@ -486,10 +600,25 @@ fn real_models_match_ort() {
         println!("{row}");
         failures.extend(model_failures);
         ran += 1;
+        sets += try_subdirs(&model_dir, |n| n.starts_with("test_data_set_")).map_or(0, |s| s.len());
+        match fs::read_to_string(model_dir.join("meta.json")) {
+            Ok(meta) => {
+                if let Err(e) = check_meta(&name, &meta) {
+                    failures.push(format!("{name} meta.json: {e}"));
+                }
+            }
+            Err(e) => failures.push(format!("{name} meta.json: {e}")),
+        }
+        if SEMANTIC_MODELS.contains(&name.as_str()) {
+            let (nodes, node_failures) = check_int_nodes(&name, &model_dir);
+            println!("{:<20} {nodes} integer nodes, exact", "");
+            failures.extend(node_failures);
+        }
     }
-    if ran != EXPECTED_MODELS {
+    if (ran, sets) != (EXPECTED_MODELS, EXPECTED_SETS) {
         failures.push(format!(
-            "expected {EXPECTED_MODELS} model directories in {root:?}, found {ran}"
+            "expected {EXPECTED_MODELS} model directories and {EXPECTED_SETS} data sets in \
+             {root:?}, found {ran} and {sets}"
         ));
     }
     assert!(

@@ -1,8 +1,13 @@
 #!/usr/bin/env python
 """Write real-model parity fixtures with onnxruntime as the oracle.
 
-For each [[model]] in --manifest (see tools/fixtures.toml) this writes, under
---out/<name>/:
+The manifest is --manifest, else tools/fixtures.local.toml when it exists
+(a gitignored copy with this machine's paths), else tools/fixtures.toml.
+`$TURBONNX_MODELS` (and any other `$VAR` or leading `~`) in a path is
+expanded from the environment.
+
+For each [[model]] in the manifest (see tools/fixtures.toml) this writes,
+under --out/<name>/:
   model.onnx                     a copy of the model;
   test_data_set_<k>/input_<i>.pb one per non-initializer graph input, in
                                  graph order;
@@ -29,7 +34,10 @@ A model with `parity = "semantic"` is also run with graph optimisations off.
 ORT's unfused outputs must pass the model's semantic check against ORT's
 default outputs, or generation fails: a check ORT cannot meet against itself
 means the input or the metric is wrong. The measured self-agreement goes into
-meta.json, one entry per set.
+meta.json, one entry per set. Integer ops are exact, so for such a model the
+unfused run on set 0 also records every ConvInteger and MatMulInteger node:
+int_nodes/<node index>/input_<i>.pb holds the node's non-initializer inputs
+(in node order) and output_<i>.pb its outputs, for an exact per-node check.
 
 The ORT timings are the median of 20 runs after 3 warm-ups, on set 0, with
 one intra-op thread and with ORT's default thread count. Outputs come from
@@ -40,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import statistics
 import struct
@@ -74,9 +83,17 @@ def input_shape(value_info, dims: dict) -> list[int]:
     return shape
 
 
+def resolve(path: str) -> Path:
+    """A manifest path with `$VAR`s and a leading `~` expanded."""
+    expanded = os.path.expandvars(path)
+    if "$" in expanded:
+        raise SystemExit(f"{path}: set the environment variable it names (e.g. TURBONNX_MODELS)")
+    return Path(expanded).expanduser()
+
+
 def load_image(spec: dict, height: int, width: int, work: Path) -> np.ndarray:
     """The photo as normalised CHW float, via a sips-written 24-bit BMP."""
-    src = Path(spec["image"]).expanduser()
+    src = resolve(spec["image"])
     bmp = work / f"{src.stem}_{width}x{height}.bmp"
     subprocess.run(
         ["sips", "-s", "format", "bmp", "--resampleHeightWidth", str(height), str(width),
@@ -244,9 +261,46 @@ def session(src: Path, level=None, threads=None) -> ort.InferenceSession:
     return ort.InferenceSession(str(src), opts, providers=["CPUExecutionProvider"])
 
 
+INT_OPS = ("ConvInteger", "MatMulInteger")
+
+
+def write_int_nodes(src: Path, feed: dict, out: Path) -> int:
+    """Records ORT-unfused inputs and outputs of every integer node (see the
+    module doc), by exposing them as extra graph outputs of a scratch copy."""
+    model = onnx.load(str(src))
+    graph = model.graph
+    initializers = {t.name for t in graph.initializer}
+    nodes = [(i, n) for i, n in enumerate(graph.node) if n.op_type in INT_OPS]
+    exposed = {o.name for o in graph.output} | {vi.name for vi in graph.input}
+    for _, node in nodes:
+        for name in [*node.input, *node.output]:
+            if name and name not in initializers and name not in exposed:
+                graph.output.append(onnx.ValueInfoProto(name=name))
+                exposed.add(name)
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    scratch = ort.InferenceSession(
+        model.SerializeToString(), opts, providers=["CPUExecutionProvider"]
+    )
+    names = [o.name for o in scratch.get_outputs()]
+    values = dict(zip(names, scratch.run(None, feed)))
+    values.update(feed)
+    for i, node in nodes:
+        node_dir = out / "int_nodes" / str(i)
+        node_dir.mkdir(parents=True)
+        ins = [n for n in node.input if n and n not in initializers]
+        for k, name in enumerate(ins):
+            tensor = numpy_helper.from_array(np.asarray(values[name]), name)
+            (node_dir / f"input_{k}.pb").write_bytes(tensor.SerializeToString())
+        for k, name in enumerate(node.output):
+            tensor = numpy_helper.from_array(np.asarray(values[name]), name)
+            (node_dir / f"output_{k}.pb").write_bytes(tensor.SerializeToString())
+    return len(nodes)
+
+
 def write_model(entry: dict, out_root: Path) -> int:
     name = entry["name"]
-    src = Path(entry["path"]).expanduser()
+    src = resolve(entry["path"])
     out = out_root / name
     if out.exists():
         shutil.rmtree(out)
@@ -272,7 +326,7 @@ def write_model(entry: dict, out_root: Path) -> int:
     agreement = []
     for k, data_set in enumerate(entry["sets"]):
         feed = {}
-        rng = np.random.default_rng(data_set["seed"])
+        rng = np.random.default_rng(data_set.get("seed"))
         for vi in graph_inputs:
             if vi.name not in specs:
                 raise SystemExit(f"{name}: no inputs.{vi.name} entry")
@@ -302,6 +356,7 @@ def write_model(entry: dict, out_root: Path) -> int:
     }
     if unfused is not None:
         meta.update(semantic_meta(entry, agreement))
+        meta["int_nodes"] = write_int_nodes(src, first_feed, out)
     (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     print(f"{name}: {len(entry['sets'])} sets, {meta}")
     return len(entry["sets"])
@@ -309,16 +364,28 @@ def write_model(entry: dict, out_root: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--only", help="comma-separated model names to (re)write")
     args = parser.parse_args()
 
-    manifest = tomllib.loads(args.manifest.read_text())
+    tools = Path(__file__).resolve().parent
+    manifest_path = args.manifest or next(
+        p for p in (tools / "fixtures.local.toml", tools / "fixtures.toml") if p.exists()
+    )
+    print(f"manifest: {manifest_path}")
+    models = tomllib.loads(manifest_path.read_text())["model"]
+    if args.only:
+        wanted = set(args.only.split(","))
+        unknown = wanted - {m["name"] for m in models}
+        if unknown:
+            raise SystemExit(f"--only: no models named {sorted(unknown)}")
+        models = [m for m in models if m["name"] in wanted]
     args.out.expanduser().mkdir(parents=True, exist_ok=True)
     total = 0
-    for entry in manifest["model"]:
+    for entry in models:
         total += write_model(entry, args.out.expanduser())
-    print(f"{len(manifest['model'])} models, {total} sets")
+    print(f"{len(models)} models, {total} sets")
     return 0
 
 

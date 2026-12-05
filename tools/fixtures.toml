@@ -2,8 +2,14 @@
 # each model through onnxruntime 1.32.0 (CPUExecutionProvider) to write the
 # expected outputs that tests/real_models.rs checks turbonnx against.
 #
+# Model files are not distributed with turbonnx. Put them in one directory,
+# named `<name>.onnx` (plus the `street.jpg` photo), and set TURBONNX_MODELS
+# to it; tools/oracle.py expands `$TURBONNX_MODELS` (and a leading `~`). A
+# gitignored tools/fixtures.local.toml, when present, is used instead of
+# this file.
+#
 # Per model:
-#   path         model file; a leading `~` is expanded.
+#   path         model file.
 #   rtol, atol   element-wise tolerances, copied into meta.json.
 #   parity       "elementwise" (the default): every output element must be
 #                within rtol/atol. "semantic": the dynamic-int8 models, where
@@ -26,7 +32,7 @@
 # frame is fed padded to 320×256, as OpenCV's FaceDetectorYN pads it.
 [[model]]
 name = "yunet"
-path = "~/models/face_detection_yunet_2026may.onnx"
+path = "$TURBONNX_MODELS/yunet.onnx"
 rtol = 1e-3
 atol = 1e-4
 inputs.input = { low = 0.0, high = 255.0 }
@@ -40,7 +46,7 @@ sets = [
 # dim_param is literally named "None" in this model.
 [[model]]
 name = "auraface"
-path = "~/models/glintr100.onnx"
+path = "$TURBONNX_MODELS/auraface.onnx"
 rtol = 1e-3
 atol = 1e-4
 inputs.data = { low = -1.0, high = 1.0 }
@@ -52,7 +58,7 @@ sets = [
 # feeds unnormalised BGR pixels, so uniform 0-255.
 [[model]]
 name = "minifasnet"
-path = "~/models/minifasnet_v2.onnx"
+path = "$TURBONNX_MODELS/minifasnet.onnx"
 rtol = 1e-3
 atol = 1e-4
 inputs.input = { low = 0.0, high = 255.0 }
@@ -64,7 +70,7 @@ sets = [
 # ImageNet mean/std on 0-255 pixels, which spans about -2.1..2.6.
 [[model]]
 name = "rtmpose"
-path = "~/models/rtmpose_t_body7.onnx"
+path = "$TURBONNX_MODELS/rtmpose.onnx"
 rtol = 1e-3
 atol = 1e-4
 inputs.input = { low = -2.1, high = 2.6 }
@@ -76,7 +82,7 @@ sets = [
 # pixels, which spans about -2.1..2.6.
 [[model]]
 name = "rfdetr_nano"
-path = "~/models/rfdetr_nano.onnx"
+path = "$TURBONNX_MODELS/rfdetr_nano.onnx"
 rtol = 1e-3
 atol = 1e-4
 inputs.pixel_values = { low = -2.1, high = 2.6 }
@@ -100,14 +106,14 @@ sets = [
 # output 0; logits are output 1), and the counts must be equal.
 [[model]]
 name = "rfdetr_nano_int8"
-path = "~/models/rfdetr_nano_int8.onnx"
+path = "$TURBONNX_MODELS/rfdetr_nano_int8.onnx"
 rtol = 1e-2
 atol = 1e-2
 parity = "semantic"
 metric = "detection"
 score_threshold = 0.5
 iou_threshold = 0.9
-inputs.pixel_values = { image = "~/images/street.jpg", mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225] }
+inputs.pixel_values = { image = "$TURBONNX_MODELS/street.jpg", mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225] }
 sets = [
   { dims = { batch_size = 1, height = 384, width = 384 } },
 ]
@@ -117,7 +123,7 @@ sets = [
 # Sets: 640×640, and 960×736 (a 960-px long side, short side a multiple of 32).
 [[model]]
 name = "ppocr_v6_det"
-path = "~/models/PP-OCRv6_medium_det.onnx"
+path = "$TURBONNX_MODELS/ppocr_v6_det.onnx"
 rtol = 1e-3
 atol = 1e-4
 inputs.x = { low = -2.1, high = 2.6 }
@@ -129,7 +135,7 @@ sets = [
 # PP-OCRv5 mobile text detector, 640×640. Same normalisation as v6.
 [[model]]
 name = "ppocr_v5_det"
-path = "~/models/PP-OCRv5_mobile_det.onnx"
+path = "$TURBONNX_MODELS/ppocr_v5_det.onnx"
 rtol = 1e-3
 atol = 1e-4
 inputs.x = { low = -2.1, high = 2.6 }
@@ -141,7 +147,7 @@ sets = [
 # recogniser normalises with (pixel / 255 - 0.5) / 0.5, so uniform -1..1.
 [[model]]
 name = "ppocr_v5_rec_deva"
-path = "~/models/devanagari_PP-OCRv5_mobile_rec.onnx"
+path = "$TURBONNX_MODELS/ppocr_v5_rec_deva.onnx"
 rtol = 1e-3
 atol = 1e-4
 inputs.x = { low = -1.0, high = 1.0 }
@@ -149,7 +155,7 @@ sets = [
   { seed = 10, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 320 } },
 ]
 
-# Omnilingual ASR CTC (int8, Nepali fine-tune), 3 s of audio. This model
+# Omnilingual ASR CTC (int8), 3 s of audio. This model
 # takes the raw 16 kHz waveform [N, num_samples], not 80-dim features: its
 # own Conv front-end extracts features. 3 s = 48000 samples.
 # Semantic parity, for the same DynamicQuantizeLinear reason as
@@ -161,14 +167,13 @@ sets = [
 # Checks: (a) per-frame argmax agreement with ORT default is at least ORT
 # unfused's; (b) the greedy CTC sequence (merge repeats, drop the blank)
 # equals ORT default's exactly.
-# blank = 0: the project's tokens.txt (models, served by
-# sherpa-onnx) maps id 0 to `<s>`, and the model itself agrees: token 0 is
-# the argmax on 121 of the 149 frames for this input, every padded silent
-# frame included, and collapsing with blank 0 gives a recognisable (mixed
-# Latin/Devanagari) spelling of the sentence: "ज oपen t डoर aन टuन on t लक".
+# blank = 0: the model's tokens.txt maps id 0 to `<s>`, and the model itself
+# agrees: token 0 is the argmax on 121 of the 149 frames for this input,
+# every padded silent frame included, and collapsing with blank 0 gives a
+# recognisable spelling of the sentence.
 [[model]]
 name = "stt_int8"
-path = "~/models/model.int8.onnx"
+path = "$TURBONNX_MODELS/stt_int8.onnx"
 rtol = 1e-2
 atol = 1e-2
 parity = "semantic"
