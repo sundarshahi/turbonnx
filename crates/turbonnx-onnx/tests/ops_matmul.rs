@@ -124,8 +124,7 @@ fn matmul_batch_broadcast() {
 /// [2,3]x[4,3,5] (A is the fixed weight) -- both checked against a naive
 /// loop. `matmul_batch_broadcast` above already covers the B-is-fixed case
 /// with a leading size-1 batch dim on A ([2,1,2,3]x[3,4]); this covers both
-/// sides with no size-1 dim involved at all, which is what the eager
-/// materialization fix is specifically about: neither operand's
+/// sides with no size-1 dim involved at all, where neither operand's
 /// broadcast batch is ever actually copied.
 #[test]
 fn matmul_weight_broadcast_either_side() {
@@ -249,9 +248,8 @@ fn gemm_trans_alpha_beta_broadcast_c() {
 /// `.broadcast` only pads/matches from the right, and C's leading "2" has
 /// nowhere to align), even though `broadcast_shape`'s own *symmetric* peer
 /// union of C's shape and [m,n] happens to succeed (it would return
-/// `[2,3,4]`) -- that mismatch between "symmetric union succeeds" and
-/// "unidirectional broadcast to the fixed target fails" was exactly the
-/// bug.
+/// `[2,3,4]`). The check must use the unidirectional broadcast to the
+/// fixed target, which fails, not the symmetric union, which succeeds.
 #[test]
 fn gemm_c_broadcast_shape_mismatch_is_err_not_panic() {
     let a = t_f32(&[3, 2], vec![1., 2., 3., 4., 5., 6.]);
