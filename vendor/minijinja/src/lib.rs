@@ -224,6 +224,8 @@ pub mod filters;
 #[cfg_attr(docsrs, doc(cfg(feature = "builtins")))]
 pub mod formatting;
 pub mod functions;
+// turbonnx patch: Python semantics and nesting limits, see `PATCHES.md`.
+pub mod patch;
 pub mod syntax;
 pub mod tests;
 pub mod value;

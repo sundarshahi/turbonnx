@@ -171,9 +171,12 @@ streaming speech-to-text model (CTC).
 ## Chat template limits
 
 `turbonnx_llm::ChatTemplate` renders Hugging Face chat templates byte for byte or fails with
-`Unsupported`; the few known deviations (namespace key order, `~` on floats, tuples and
-namespaces, iterating `none`, `<`/`>` across types) are listed at the top of
-`crates/turbonnx-llm/src/template.rs`.
+`Unsupported`, including for values nested more than 256 levels deep and recursion past
+about 200 levels. The few known deviations (namespace key order, `~` on floats and
+namespaces, `sort`/`min`/`max` across types, range and generator identity, caller input
+nested thousands of levels deep) are listed at the top of
+`crates/turbonnx-llm/src/template.rs`. It uses a patched copy of MiniJinja 3.1.0 in
+`vendor/minijinja/`; the patches are listed in `vendor/minijinja/PATCHES.md`.
 
 ## License
 

@@ -124,40 +124,76 @@ pub(crate) fn read_json(path: &Path) -> Result<Option<Map<String, Value>>> {
     }
 }
 
-/// The named special tokens HF passes to chat templates: every `*_token` string (or
-/// `{"content": ...}`) and every `extra_special_tokens` entry in `tokenizer_config.json`. A legacy
-/// `special_tokens_map.json` overrides them only when the config has no `added_tokens_decoder`.
+/// The named special tokens HF passes to chat templates: every `*_token` and every
+/// `extra_special_tokens` entry in `tokenizer_config.json`. A legacy `special_tokens_map.json`
+/// overrides them only when the config has no `added_tokens_decoder`.
+///
+/// A token is a string or a serialized `AddedToken` (`{"__type": "AddedToken", "content": ...}`;
+/// the legacy file may drop `__type`). Like HF, a standard token (`bos_token`, ...) or an
+/// `extra_special_tokens` entry of any other type is an error, and other `*_token` keys of
+/// another type are ignored.
 pub(crate) fn special_tokens(
     dir: &Path,
     config: &Map<String, Value>,
 ) -> Result<Map<String, Value>> {
-    fn text(v: &Value) -> Option<&str> {
+    const STANDARD: [&str; 7] = [
+        "bos_token",
+        "eos_token",
+        "unk_token",
+        "sep_token",
+        "pad_token",
+        "cls_token",
+        "mask_token",
+    ];
+    fn token(v: &Value, any_dict: bool) -> Option<&str> {
         match v {
             Value::String(s) => Some(s),
-            Value::Object(o) => o.get("content").and_then(Value::as_str),
+            Value::Object(o) if any_dict || o.get("__type") == Some(&"AddedToken".into()) => {
+                o.get("content").and_then(Value::as_str)
+            }
             _ => None,
         }
     }
-    fn add(out: &mut Map<String, Value>, src: &Map<String, Value>) {
-        for (key, value) in src {
-            if let (true, Some(token)) = (key.ends_with("_token"), text(value)) {
-                out.insert(key.clone(), token.into());
+    fn bad(key: &str) -> TurbonnxError {
+        TurbonnxError::Model(format!(
+            "special token {key} must be a string or an AddedToken"
+        ))
+    }
+    fn add(out: &mut Map<String, Value>, src: &Map<String, Value>, legacy: bool) -> Result<()> {
+        for (key, value) in src.iter().filter(|(k, _)| k.ends_with("_token")) {
+            match token(value, legacy) {
+                Some(t) => {
+                    out.insert(key.clone(), t.into());
+                }
+                None if value.is_null() && legacy => {
+                    out.remove(key);
+                }
+                None if value.is_null() || !STANDARD.contains(&key.as_str()) => {}
+                None => return Err(bad(key)),
             }
         }
-        if let Some(Value::Object(named)) = src.get("extra_special_tokens") {
-            for (key, value) in named {
-                if let Some(token) = text(value) {
-                    out.insert(key.clone(), token.into());
+        match src.get("extra_special_tokens") {
+            Some(Value::Object(named)) => {
+                for (key, value) in named {
+                    let t = token(value, false).ok_or_else(|| bad(key))?;
+                    out.insert(key.clone(), t.into());
                 }
             }
+            None | Some(Value::Null | Value::Array(_)) => {}
+            Some(_) => {
+                return Err(TurbonnxError::Model(
+                    "extra_special_tokens must be a list or a dict of named tokens".into(),
+                ));
+            }
         }
+        Ok(())
     }
     let mut out = Map::new();
-    add(&mut out, config);
+    add(&mut out, config, false)?;
     if !config.contains_key("added_tokens_decoder")
         && let Some(legacy) = read_json(&dir.join("special_tokens_map.json"))?
     {
-        add(&mut out, &legacy);
+        add(&mut out, &legacy, true)?;
     }
     Ok(out)
 }

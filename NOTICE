@@ -119,3 +119,11 @@ https://github.com/ctz/graviola
 The `turbonnx fetch` TLS cryptography. Licensed under Apache-2.0 OR ISC OR
 MIT-0; turbonnx uses it under MIT-0, which asks for no notice. Credited here
 as a courtesy.
+
+MiniJinja
+Copyright (c) Armin Ronacher and MiniJinja contributors.
+Licensed under the Apache License, Version 2.0.
+https://github.com/mitsuhiko/minijinja
+`vendor/minijinja/` is minijinja 3.1.0 as published on crates.io, with the
+licence file `vendor/minijinja/LICENSE` and small patches listed in
+`vendor/minijinja/PATCHES.md`; each patched hunk is marked in the source.

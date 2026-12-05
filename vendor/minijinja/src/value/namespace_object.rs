@@ -23,6 +23,11 @@ impl Object for Namespace {
         let keys = data.keys().cloned().map(Value::from);
         Enumerator::Values(keys.collect())
     }
+
+    // turbonnx patch: a Python namespace is true even when empty.
+    fn is_true(self: &Arc<Self>) -> bool {
+        true
+    }
 }
 
 impl Namespace {

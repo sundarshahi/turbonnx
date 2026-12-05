@@ -945,6 +945,11 @@ impl DynObject {
         self.ptr == other.ptr && self.vtable == other.vtable
     }
 
+    // turbonnx patch: identifies an object while walking a value graph.
+    pub(crate) fn addr(&self) -> usize {
+        self.ptr as usize
+    }
+
     /// Checks if the two dyn objects are of the same type.
     pub(crate) fn is_same_object_type(&self, other: &DynObject) -> bool {
         self.type_id() == other.type_id()

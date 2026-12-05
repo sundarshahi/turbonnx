@@ -16,8 +16,13 @@ use minijinja::{Environment, Error, ErrorKind, State, Value as Jv};
 
 type R<T> = std::result::Result<T, Error>;
 
-/// Deepest nesting `str`, `repr` and `tojson` follow before failing, as Python's recursion limit does.
-const MAX_DEPTH: usize = 900;
+/// Deepest nesting `str`, `repr` and `tojson` print. Templates cannot build values deeper than
+/// `minijinja::patch::MAX_NESTING`, so this only stops deeper caller input from overflowing a
+/// 2 MiB stack; Python prints deeper values, so they are unsupported.
+const MAX_DEPTH: usize = 512;
+/// Template recursion (macros, recursive loops) the engine allows. Python fails with
+/// `RecursionError` near 250 nested loop levels; this stops sooner, as unsupported.
+const MAX_RECURSION: usize = 200;
 /// The sandbox's `MAX_RANGE`.
 const MAX_RANGE: i128 = 100_000;
 
@@ -31,8 +36,24 @@ pub(crate) fn unsupported(feature: &str) -> Error {
     )
 }
 
+fn too_deep() -> Error {
+    unsupported(&format!(
+        "printing values nested more than {MAX_DEPTH} levels deep"
+    ))
+}
+
 fn type_error(msg: impl Into<Cow<'static, str>>) -> Error {
     Error::new(ErrorKind::InvalidOperation, msg)
+}
+
+/// Jinja2's `lt`-style tests use Python's operators, which refuse most mixed types.
+fn ordering_test(env: &mut Environment<'static>, names: &[&'static str], op: fn(&Jv, &Jv) -> bool) {
+    for &name in names {
+        env.add_test(name, move |a: Jv, b: Jv| -> R<bool> {
+            minijinja::patch::check_orderable(&a, &b)?;
+            Ok(op(&a, &b))
+        });
+    }
 }
 
 /// Jinja settings and helpers matching `transformers`' sandboxed environment.
@@ -43,6 +64,7 @@ pub(crate) fn environment() -> Environment<'static> {
         .lstrip_blocks(true)
         .build();
     env.set_syntax(syntax.expect("static syntax config is valid"));
+    env.set_recursion_limit(MAX_RECURSION);
     env.set_unknown_method_callback(methods);
     env.set_formatter(|out, _, v| {
         let mut s = String::new();
@@ -62,6 +84,15 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_filter("count", length);
     env.add_filter("last", last);
     env.add_filter("attr", attr);
+    env.add_filter("dictsort", |v: Jv, kwargs: Kwargs| -> R<Jv> {
+        if !is_dict(&v) {
+            return Err(type_error(format!(
+                "dictsort needs a dict, not {}",
+                v.kind()
+            )));
+        }
+        minijinja::filters::dictsort(&v, kwargs)
+    });
     env.add_filter("pprint", |_: Jv| -> R<Jv> {
         Err(unsupported("the pprint filter"))
     });
@@ -80,6 +111,10 @@ pub(crate) fn environment() -> Environment<'static> {
         is_sequence(v.clone()) || v.kind() == ValueKind::Iterable
     });
     env.add_test("mapping", |v: Jv| is_dict(&v));
+    ordering_test(&mut env, &["lt", "lessthan", "<"], |a, b| a < b);
+    ordering_test(&mut env, &["le", "<="], |a, b| a <= b);
+    ordering_test(&mut env, &["gt", "greaterthan", ">"], |a, b| a > b);
+    ordering_test(&mut env, &["ge", ">="], |a, b| a >= b);
     env.add_function("range", range);
     env.add_function("namespace", |defaults: Option<ValueOrKwargs>| -> R<Jv> {
         let ns = minijinja::functions::namespace(defaults)?;
@@ -234,13 +269,13 @@ pub(crate) fn py_str(out: &mut String, v: &Jv) -> R<()> {
             out.push_str(v.as_str().unwrap_or_default());
             Ok(())
         }
-        _ => py_repr(out, v, &mut Vec::new()),
+        _ => py_repr(out, v, 0),
     }
 }
 
-/// Python `repr(value)`. `seen` holds the containers being printed, for Python's `[...]` and
-/// `{...}` markers on self-reference.
-fn py_repr(out: &mut String, v: &Jv, seen: &mut Vec<Jv>) -> R<()> {
+/// Python `repr(value)`. Values never hold themselves (the engine refuses to build them), so
+/// Python's `[...]` and `{...}` markers are never needed.
+fn py_repr(out: &mut String, v: &Jv, depth: usize) -> R<()> {
     match v.kind() {
         ValueKind::Undefined => out.push_str("Undefined"),
         ValueKind::None => out.push_str("None"),
@@ -250,12 +285,12 @@ fn py_repr(out: &mut String, v: &Jv, seen: &mut Vec<Jv>) -> R<()> {
         }
         ValueKind::Number => py_float(out, f64::try_from(v.clone()).unwrap_or(f64::NAN)),
         ValueKind::String => py_str_repr(out, v.as_str().unwrap_or_default()),
-        _ => return py_repr_object(out, v, seen),
+        _ => return py_repr_object(out, v, depth),
     }
     Ok(())
 }
 
-fn py_repr_object(out: &mut String, v: &Jv, seen: &mut Vec<Jv>) -> R<()> {
+fn py_repr_object(out: &mut String, v: &Jv, depth: usize) -> R<()> {
     if let Some(r) = v.downcast_object_ref::<Range>() {
         out.push_str(&r.to_string());
         return Ok(());
@@ -266,54 +301,40 @@ fn py_repr_object(out: &mut String, v: &Jv, seen: &mut Vec<Jv>) -> R<()> {
     if v.downcast_object_ref::<Cycler>().is_some() || v.downcast_object_ref::<Joiner>().is_some() {
         return Err(unsupported("printing a cycler or joiner"));
     }
-    if seen.len() >= MAX_DEPTH {
-        return Err(type_error("value nested too deeply to print"));
+    if depth >= MAX_DEPTH {
+        return Err(too_deep());
+    }
+    let depth = depth + 1;
+    if let Some(view) = v.downcast_object_ref::<DictView>() {
+        return view.py_repr(out, depth);
     }
     let engine = if v.as_object().is_some() && !v.is_tuple() {
         engine_kind(v)
     } else {
         Engine::Other
     };
-    if seen.iter().any(|s| minijinja::tests::is_sameas(s, v)) {
-        out.push_str(match (engine, v.kind()) {
-            (Engine::Namespace, _) => "<Namespace {...}>",
-            (_, ValueKind::Map) => "{...}",
-            _ => "[...]",
-        });
-        return Ok(());
-    }
-    seen.push(v.clone());
-    let r = py_repr_container(out, v, &engine, seen);
-    seen.pop();
-    r
-}
-
-fn py_repr_container(out: &mut String, v: &Jv, engine: &Engine, seen: &mut Vec<Jv>) -> R<()> {
-    if let Some(view) = v.downcast_object_ref::<DictView>() {
-        return view.py_repr(out, seen);
-    }
     match (engine, v.kind()) {
         (Engine::Macro, _) => {
             out.push_str("<Macro ");
-            py_repr(out, &v.get_attr("name")?, seen)?;
+            py_repr(out, &v.get_attr("name")?, depth)?;
             out.push('>');
         }
         (Engine::Namespace, _) => {
             out.push_str("<Namespace ");
-            py_repr_map(out, v, seen)?;
+            py_repr_map(out, v, depth)?;
             out.push('>');
         }
-        (_, ValueKind::Map) => py_repr_map(out, v, seen)?,
+        (_, ValueKind::Map) => py_repr_map(out, v, depth)?,
         (Engine::GroupTuple, _) => {
-            py_repr_items(out, v.try_iter()?, "(", ")", seen)?;
+            py_repr_items(out, v.try_iter()?, "(", ")", depth)?;
         }
         (_, ValueKind::Seq) if v.is_tuple() => {
             let items: Vec<Jv> = v.try_iter()?.collect();
             let close = if items.len() == 1 { ",)" } else { ")" };
-            py_repr_items(out, items.into_iter(), "(", close, seen)?;
+            py_repr_items(out, items.into_iter(), "(", close, depth)?;
         }
         (_, ValueKind::Seq | ValueKind::Iterable) => {
-            py_repr_items(out, v.try_iter()?, "[", "]", seen)?;
+            py_repr_items(out, v.try_iter()?, "[", "]", depth)?;
         }
         _ => return Err(unsupported("printing an engine object")),
     }
@@ -325,28 +346,28 @@ fn py_repr_items(
     items: impl Iterator<Item = Jv>,
     open: &str,
     close: &str,
-    seen: &mut Vec<Jv>,
+    depth: usize,
 ) -> R<()> {
     out.push_str(open);
     for (i, item) in items.enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        py_repr(out, &item, seen)?;
+        py_repr(out, &item, depth)?;
     }
     out.push_str(close);
     Ok(())
 }
 
-fn py_repr_map(out: &mut String, v: &Jv, seen: &mut Vec<Jv>) -> R<()> {
+fn py_repr_map(out: &mut String, v: &Jv, depth: usize) -> R<()> {
     out.push('{');
     for (i, key) in v.try_iter()?.enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        py_repr(out, &key, seen)?;
+        py_repr(out, &key, depth)?;
         out.push_str(": ");
-        py_repr(out, &v.get_item(&key)?, seen)?;
+        py_repr(out, &v.get_item(&key)?, depth)?;
     }
     out.push('}');
     Ok(())
@@ -460,7 +481,7 @@ fn not_serializable(v: &Jv) -> Error {
 
 fn json_dump(out: &mut String, v: &Jv, o: &JsonOpts, depth: usize) -> R<()> {
     if depth >= MAX_DEPTH {
-        return Err(type_error("tojson: value nested too deeply"));
+        return Err(too_deep());
     }
     let newline = |out: &mut String, depth: usize| {
         if let Some(n) = o.indent {
@@ -595,7 +616,7 @@ fn json_str(out: &mut String, s: &str, ensure_ascii: bool) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || (ensure_ascii && !c.is_ascii()) => {
+            c if (c as u32) < 0x20 || (ensure_ascii && !(' '..='~').contains(&c)) => {
                 let mut units = [0u16; 2];
                 for u in c.encode_utf16(&mut units) {
                     let _ = write!(out, "\\u{u:04x}");
@@ -665,7 +686,12 @@ fn int(v: Jv, default: Option<Jv>, base: Option<u32>, kwargs: Kwargs) -> R<Jv> {
         }
         ValueKind::Bool => Some(i128::from(v.is_true())),
         ValueKind::Number if v.is_integer() => i128::try_from(v.clone()).ok(),
-        ValueKind::Number => float_to_int(f64::try_from(v.clone())?)?,
+        ValueKind::Number => match f64::try_from(v.clone())? {
+            f if f.is_infinite() => {
+                return Err(type_error("cannot convert float infinity to integer"));
+            }
+            f => float_to_int(f)?,
+        },
         _ => None,
     };
     Ok(n.map(Jv::from).unwrap_or(default))
@@ -690,7 +716,8 @@ fn float(v: Jv, default: Option<Jv>, kwargs: Kwargs) -> R<Jv> {
     Ok(f.map(Jv::from).unwrap_or(default))
 }
 
-/// Python truncates; `nan` and `inf` have no int.
+/// Python truncates; `nan` and `inf` have no int (Jinja2 falls back to the default for both when
+/// parsing a string, but lets `int(inf)` of a float raise).
 fn float_to_int(f: f64) -> R<Option<i128>> {
     if !f.is_finite() {
         return Ok(None);
@@ -862,17 +889,32 @@ fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
 
 fn generator(v: Jv) -> R<Jv> {
     let items: Vec<Jv> = v.try_iter()?.collect();
+    // the engine cannot look inside a generator, so its items are checked here.
+    minijinja::patch::check_generator_items(&Jv::from(items.clone()))?;
     Ok(Jv::from_object(PyIter {
         items: Mutex::new(Some(items)),
     }))
 }
 
+/// Jinja2's `select`, `reject` and `map` yield nothing for a false value such as `none`.
+fn falsy_is_empty(v: Jv, f: impl FnOnce(Jv) -> R<Jv>) -> R<Jv> {
+    generator(if v.is_true() {
+        f(v)?
+    } else {
+        Jv::from(Vec::<Jv>::new())
+    })
+}
+
 fn select(s: &mut State, v: Jv, test: Option<Cow<'_, str>>, a: Rest<ValueOrKwargs>) -> R<Jv> {
-    generator(Jv::from(minijinja::filters::select(s, v, test, a)?))
+    falsy_is_empty(v, |v| {
+        minijinja::filters::select(s, v, test, a).map(Jv::from)
+    })
 }
 
 fn reject(s: &mut State, v: Jv, test: Option<Cow<'_, str>>, a: Rest<ValueOrKwargs>) -> R<Jv> {
-    generator(Jv::from(minijinja::filters::reject(s, v, test, a)?))
+    falsy_is_empty(v, |v| {
+        minijinja::filters::reject(s, v, test, a).map(Jv::from)
+    })
 }
 
 fn selectattr(
@@ -882,9 +924,9 @@ fn selectattr(
     test: Option<Cow<'_, str>>,
     a: Rest<ValueOrKwargs>,
 ) -> R<Jv> {
-    generator(Jv::from(minijinja::filters::selectattr(
-        s, v, attr, test, a,
-    )?))
+    falsy_is_empty(v, |v| {
+        minijinja::filters::selectattr(s, v, attr, test, a).map(Jv::from)
+    })
 }
 
 fn rejectattr(
@@ -894,13 +936,13 @@ fn rejectattr(
     test: Option<Cow<'_, str>>,
     a: Rest<ValueOrKwargs>,
 ) -> R<Jv> {
-    generator(Jv::from(minijinja::filters::rejectattr(
-        s, v, attr, test, a,
-    )?))
+    falsy_is_empty(v, |v| {
+        minijinja::filters::rejectattr(s, v, attr, test, a).map(Jv::from)
+    })
 }
 
 fn map(s: &mut State, v: Jv, a: Rest<ValueOrKwargs>) -> R<Jv> {
-    generator(Jv::from(minijinja::filters::map(s, v, a)?))
+    falsy_is_empty(v, |v| minijinja::filters::map(s, v, a).map(Jv::from))
 }
 
 fn unique(s: &State, v: Jv, kwargs: Kwargs) -> R<Jv> {
@@ -1005,9 +1047,9 @@ struct DictView {
 }
 
 impl DictView {
-    fn py_repr(&self, out: &mut String, seen: &mut Vec<Jv>) -> R<()> {
+    fn py_repr(&self, out: &mut String, depth: usize) -> R<()> {
         out.push_str(self.name);
-        py_repr_items(out, self.items.iter().cloned(), "([", "])", seen)
+        py_repr_items(out, self.items.iter().cloned(), "([", "])", depth)
     }
 }
 
@@ -1027,7 +1069,7 @@ impl Object for DictView {
 
     fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = String::new();
-        match self.py_repr(&mut s, &mut Vec::new()) {
+        match self.py_repr(&mut s, 0) {
             Ok(()) => f.write_str(&s),
             Err(_) => write!(f, "<{} object>", self.name),
         }

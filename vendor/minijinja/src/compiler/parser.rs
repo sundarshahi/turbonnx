@@ -190,18 +190,22 @@ macro_rules! binop {
         fn $func(&mut self) -> Result<ast::Expr<'a>, Error> {
             let span = self.stream.current_span();
             let mut left = ok!(self.$next());
+            // turbonnx patch: chains nest the tree like recursion does, see `nest`.
+            let mut wraps = 0;
             loop {
                 let op = match ok!(self.stream.current()) {
                     $($tok)*
                     _ => break,
                 };
                 ok!(self.stream.next());
+                ok!(self.nest(&mut wraps));
                 let right = ok!(self.$next());
                 left = ast::Expr::BinOp(Spanned::new(
                     ast::BinOp { op, left, right, },
                     self.stream.expand_span(span),
                 ));
             }
+            self.depth -= wraps;
             Ok(left)
         }
     };
@@ -219,7 +223,8 @@ macro_rules! unaryop {
             Ok(ast::Expr::UnaryOp(Spanned::new(
                 ast::UnaryOp {
                     op,
-                    expr: ok!(self.$func()),
+                    // turbonnx patch: `not not ...` recursed without a limit.
+                    expr: ok!(with_recursion_guard!(self, self.$func())),
                 },
                 self.stream.expand_span(span),
             )))
@@ -298,11 +303,28 @@ impl<'a> Parser<'a> {
         self.stream.tokenizer.filename()
     }
 
+    // turbonnx patch: a loop that wraps each new node around the last one nests the tree as
+    // deeply as recursion would, so each wrap counts toward `MAX_RECURSION` until the loop
+    // ends and releases its `wraps`.
+    fn nest(&mut self, wraps: &mut usize) -> Result<(), Error> {
+        *wraps += 1;
+        self.depth += 1;
+        if self.depth > MAX_RECURSION {
+            return Err(syntax_error(Cow::Borrowed(
+                "template exceeds maximum recursion limits",
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_ifexpr(&mut self) -> Result<ast::Expr<'a>, Error> {
         let mut span = self.stream.last_span();
         let mut expr = ok!(self.parse_or());
+        // turbonnx patch: count wraps, see `nest`.
+        let mut wraps = 0;
         loop {
             if skip_token!(self, Token::Ident("if")) {
+                ok!(self.nest(&mut wraps));
                 let expr2 = ok!(self.parse_or());
                 let expr3 = if skip_token!(self, Token::Ident("else")) {
                     Some(ok!(self.parse_ifexpr()))
@@ -322,6 +344,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.depth -= wraps;
         Ok(expr)
     }
 
@@ -433,7 +456,8 @@ impl<'a> Parser<'a> {
         }
         ok!(self.stream.next());
         let operand_span = self.stream.current_span();
-        let operand = ok!(self.parse_unary_only());
+        // turbonnx patch: `- - ...` recursed without a limit.
+        let operand = ok!(with_recursion_guard!(self, self.parse_unary_only()));
         let operand = ok!(self.parse_postfix(operand, operand_span));
         Ok(ast::Expr::UnaryOp(Spanned::new(
             ast::UnaryOp {
@@ -457,8 +481,13 @@ impl<'a> Parser<'a> {
         mut span: Span,
     ) -> Result<ast::Expr<'a>, Error> {
         let mut expr = expr;
+        // turbonnx patch: count wraps, see `nest`.
+        let mut wraps = 0;
         loop {
             let next_span = self.stream.current_span();
+            if matches_token!(self, Token::Dot | Token::BracketOpen | Token::ParenOpen) {
+                ok!(self.nest(&mut wraps));
+            }
             match ok!(self.stream.current()) {
                 Some((Token::Dot, _)) => {
                     ok!(self.stream.next());
@@ -548,6 +577,7 @@ impl<'a> Parser<'a> {
             }
             span = next_span;
         }
+        self.depth -= wraps;
         Ok(expr)
     }
 
@@ -575,7 +605,12 @@ impl<'a> Parser<'a> {
 
     fn parse_filter_expr(&mut self, expr: ast::Expr<'a>) -> Result<ast::Expr<'a>, Error> {
         let mut expr = expr;
+        // turbonnx patch: count wraps, see `nest`.
+        let mut wraps = 0;
         loop {
+            if matches_token!(self, Token::Pipe | Token::Ident("is")) {
+                ok!(self.nest(&mut wraps));
+            }
             match ok!(self.stream.current()) {
                 Some((Token::Pipe, _)) => {
                     ok!(self.stream.next());
@@ -643,6 +678,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
+        self.depth -= wraps;
         Ok(expr)
     }
 
@@ -1171,8 +1207,11 @@ impl<'a> Parser<'a> {
 
     fn parse_filter_chain(&mut self) -> Result<ast::Expr<'a>, Error> {
         let mut filter = None;
+        // turbonnx patch: count wraps, see `nest`.
+        let mut wraps = 0;
 
         while !matches_token!(self, Token::BlockEnd) {
+            ok!(self.nest(&mut wraps));
             if filter.is_some() {
                 expect_token!(self, Token::Pipe, "`|`");
             }
@@ -1192,6 +1231,7 @@ impl<'a> Parser<'a> {
             )));
         }
 
+        self.depth -= wraps;
         filter.ok_or_else(|| syntax_error(Cow::Borrowed("expected a filter")))
     }
 

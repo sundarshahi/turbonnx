@@ -2,19 +2,25 @@
 //!
 //! Output matches HF byte for byte, or rendering fails with `Unsupported` where HF's output
 //! cannot be reproduced (missing filters and tests, `%` string formatting, printing functions,
-//! generators, cyclers and joiners, platform-specific `strftime_now` directives). Known
-//! deviations, where minijinja 3.1.0 gives no hook:
+//! generators, cyclers and joiners, platform-specific `strftime_now` directives), or where
+//! Python would recurse or nest further than turbonnx allows: values nested more than
+//! `minijinja::patch::MAX_NESTING` levels, a namespace that would hold itself, a generator
+//! (`select`, `map`, `batch`, ...) over items that hold another generator, templates nested
+//! past the parser's limit, and recursion past `MAX_RECURSION` (about 200 loop levels or 40
+//! macro calls; Python stops near 250 and 200). `vendor/minijinja/PATCHES.md` lists the engine
+//! changes behind these. Known deviations:
 //! - Namespace attributes print in sorted key order (Python: insertion order), and
 //!   `{% set ns._x = ... %}` is allowed (HF raises `SecurityError`).
 //! - `~` and minijinja's own string conversions (`format`, string-argument filters) print a
 //!   float like `2.5e20` as `250000000000000000000.0`, a namespace as a dict and a generator as
-//!   `<generator object>` (HF adds an address). A namespace that contains itself recurses
-//!   without limit there and overflows the stack.
-//! - Iterating `none` yields nothing, and `<`/`>` order values of different types; HF raises
-//!   `TypeError` for both.
+//!   `<generator object>` (HF adds an address).
+//! - `sort`, `min` and `max` order values of types Python cannot order (`[1, 'a'] | sort`);
+//!   HF raises `TypeError`.
 //! - Slicing a `range` gives a list, a `range` equals a list of the same items, and namespaces
 //!   and generators compare by content where Python compares by identity.
 //! - A generator read in part (`first`) is used up entirely.
+//! - Caller-built `messages` or `tools` nested thousands of levels deep can overflow the stack
+//!   while being converted; JSON parsed by `serde_json` stops at 128 levels.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -213,6 +219,11 @@ fn template_error(e: Error) -> TurbonnxError {
             if detail.contains("% operator on unsupported types string") {
                 return TurbonnxError::Unsupported(
                     "unsupported: % string formatting in chat template".into(),
+                );
+            }
+            if detail == "recursion limit exceeded" {
+                return TurbonnxError::Unsupported(
+                    "unsupported: recursion this deep in chat template".into(),
                 );
             }
         }

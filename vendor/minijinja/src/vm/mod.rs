@@ -455,7 +455,18 @@ impl<'env> Executor<'env> {
                 ($value:expr) => {{
                     let value = $value;
                     ctx_ok!(state.charge_value(&value));
+                    // turbonnx patch: every value a template builds passes here.
+                    ctx_ok!(crate::patch::check_nesting(&value));
                     value
+                }};
+            }
+
+            // turbonnx patch: Python refuses to order values of most type pairs.
+            macro_rules! ord_binop {
+                ($op:tt) => {{
+                    let pair = stack.get_call_args(Some(2));
+                    ctx_ok!(crate::patch::check_orderable(&pair[0], &pair[1]));
+                    op_binop!($op)
                 }};
             }
 
@@ -542,6 +553,11 @@ impl<'env> Executor<'env> {
                     b = stack.pop();
                     a = stack.pop();
                     if let Some(ns) = b.downcast_object_ref::<Namespace>() {
+                        // turbonnx patch: the value may neither hold `ns` nor nest too deeply.
+                        ctx_ok!(crate::patch::check_nesting_into(
+                            &a,
+                            b.as_object().unwrap()
+                        ));
                         ns.set_value(name, a);
                     } else {
                         bail!(Error::new(
@@ -669,10 +685,10 @@ impl<'env> Executor<'env> {
                 Instruction::Pow => func_binop!(pow),
                 Instruction::Eq => op_binop!(==),
                 Instruction::Ne => op_binop!(!=),
-                Instruction::Gt => op_binop!(>),
-                Instruction::Gte => op_binop!(>=),
-                Instruction::Lt => op_binop!(<),
-                Instruction::Lte => op_binop!(<=),
+                Instruction::Gt => ord_binop!(>),
+                Instruction::Gte => ord_binop!(>=),
+                Instruction::Lt => ord_binop!(<),
+                Instruction::Lte => ord_binop!(<=),
                 Instruction::Not => {
                     a = stack.pop();
                     stack.push(Value::from(!ctx_ok!(undefined_behavior.is_true(&a))));

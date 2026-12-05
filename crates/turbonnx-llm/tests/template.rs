@@ -118,7 +118,7 @@ fn template_dir(source: &str, config: Value) -> tempfile::TempDir {
 fn render_with(source: &str, messages: &[Message]) -> turbonnx_llm::Result<String> {
     let dir = template_dir(
         source,
-        json!({"bos_token": {"content": "<s>"}, "eos_token": "</s>", "pad_token": null}),
+        json!({"bos_token": {"__type": "AddedToken", "content": "<s>"}, "eos_token": "</s>", "pad_token": null}),
     );
     ChatTemplate::from_dir(dir.path())?
         .with_now(fixed_now())
@@ -269,6 +269,10 @@ fn tojson_keys_follow_json_dumps() {
         ),
         ("{{ {1: 'a', 'b': 2} | tojson(sort_keys=true) }}", "!ERR"),
         ("{{ (1, [2]) | tojson }}", "[1, [2]]"),
+        (
+            "{{ 'caf\u{e9}\u{7f}~' | tojson(ensure_ascii=true) }} {{ '\u{7f}' | tojson }}",
+            "\"caf\\u00e9\\u007f~\" \"\u{7f}\"",
+        ),
     ]);
 }
 
@@ -304,37 +308,325 @@ fn namespaces_and_macros_print_like_python() {
 }
 
 #[test]
-fn self_referencing_values_print_like_python() {
+fn a_namespace_that_would_hold_itself_is_unsupported() {
     check(&[
         (
-            "{% set ns = namespace(a=1) %}{% set ns.x = ns %}{{ ns }}",
-            "<Namespace {'a': 1, 'x': <Namespace {...}>}>",
+            "{% set ns = namespace(a=1) %}{% set ns.x = ns %}{{ 'x' ~ ns }}",
+            "!UNSUPPORTED",
         ),
         (
-            "{% set ns = namespace(a=1) %}{% set ns.x = ns %}{{ ns | tojson }}",
-            "!ERR",
+            "{% set ns = namespace(a=1) %}{% set ns.x = {'k': [ns]} %}x",
+            "!UNSUPPORTED",
         ),
         (
-            "{% set ns = namespace(a=1) %}{% set ns.x = [ns] %}{{ ns.x | string }}",
-            "[<Namespace {'a': 1, 'x': [...]}>]",
+            "{% set ns = namespace(a=1) %}{% set ns.x = {ns: 1} %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% set a = namespace() %}{% set a.l = [a] %}{{ 'x' ~ a.l }}",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% set a = namespace(v=1) %}{% set b = namespace(a=a) %}{% set a.b = b %}{{ 'x' ~ a }}",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% set a = namespace(v=1) %}{% set b = namespace(a=[a]) %}{{ b }}",
+            "<Namespace {'a': [<Namespace {'v': 1}>]}>",
         ),
         (
             "{% set ns = namespace(a=[1]) %}{% set ns.b = ns.a %}{{ ns }}",
             "<Namespace {'a': [1], 'b': [1]}>",
         ),
+        (
+            "{% set ns = namespace(v=[]) %}{% for i in range(64) %}{% set ns.v = [ns.v, ns.v] %}{% endfor %}{{ ns.v | length }}",
+            "2",
+        ),
+    ]);
+}
+
+/// Runs `f` on a thread with the 2 MiB stack `cargo test` gives its test threads.
+fn on_small_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The deepest value a template may build is 256 containers.
+const DEPTH: usize = 256;
+
+#[test]
+fn values_nested_past_the_depth_limit_are_unsupported() {
+    on_small_stack(|| {
+        let mut cases = Vec::new();
+        let grow = |wrap: &str, n: usize, tail: &str| {
+            format!(
+                "{{% set ns = namespace(v=[]) %}}{{% for i in range({n}) %}}{{% set ns.v = {wrap} %}}{{% endfor %}}{tail}"
+            )
+        };
+        for wrap in ["[ns.v]", "namespace(p=ns.v)", "{'k': ns.v}"] {
+            for tail in ["x", "{{ ns.v }}", "{{ 'x' ~ ns.v }}", "{{ ns.v == [] }}"] {
+                cases.push((grow(wrap, 100_000, tail), "!UNSUPPORTED".to_string()));
+            }
+            cases.push((grow(wrap, DEPTH, "x"), "!UNSUPPORTED".to_string()));
+        }
+        let lists = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let at_limit = grow("[ns.v]", DEPTH - 1, "");
+        cases.push((
+            format!("{at_limit}{{{{ ns.v }}}}|{{{{ ns.v | tojson }}}}|{{{{ 'x' ~ ns.v }}}}"),
+            format!("{0}|{0}|x{0}", lists(DEPTH)),
+        ));
+        cases.push((
+            format!(
+                "{at_limit}{{{{ ns.v == ns.v[0] }}}} {{{{ ns.v < [[]] }}}} {{{{ ns.v | length }}}}"
+            ),
+            "False False 1".to_string(),
+        ));
+        cases.push((
+            format!("{}{{{{ ns.v }}}}", grow("namespace(p=ns.v)", DEPTH - 1, "")),
+            format!(
+                "{}[]{}",
+                "<Namespace {'p': ".repeat(DEPTH - 1),
+                "}>".repeat(DEPTH - 1)
+            ),
+        ));
+        cases.push((
+            format!("{at_limit}{{{{ [ns.v] }}}}"),
+            "!UNSUPPORTED".to_string(),
+        ));
+        let seq = |n: usize, tail: &str| {
+            format!(
+                "{{% set x = [] %}}{}{tail}",
+                format!("{{% set x = {}x{} %}}", "[".repeat(10), "]".repeat(10)).repeat(n)
+            )
+        };
+        cases.push((seq(25, "{{ x | length }}"), "1".to_string()));
+        cases.push((seq(300, "{{ 'a' ~ x }}"), "!UNSUPPORTED".to_string()));
+        cases.push((
+            format!(
+                "{{% set x = [1] %}}{{{{ 'a' ~ (x{}) }}}}",
+                "|batch(1)|list".repeat(3000)
+            ),
+            "!UNSUPPORTED".to_string(),
+        ));
+        cases.push((
+            format!(
+                "{{% set x = [[1]] %}}{{% for y in x{} %}}{{{{ 'a' ~ y }}}}{{% endfor %}}",
+                "|map('batch', 1)|map('list')".repeat(3000)
+            ),
+            "!UNSUPPORTED".to_string(),
+        ));
+        // each round adds a path 11 levels deeper to a value the walk has already measured.
+        cases.push((
+            grow(
+                &format!("[ns.v, {}ns.v{}]", "[".repeat(10), "]".repeat(10)),
+                60,
+                "x",
+            ),
+            "!UNSUPPORTED".to_string(),
+        ));
+        for tail in ["x", "{{ ns.v | list }}"] {
+            cases.push((
+                grow("[ns.v] | select", 100_000, tail),
+                "!UNSUPPORTED".to_string(),
+            ));
+        }
+        let batches = |n: usize| {
+            format!(
+                "{{% set ns = namespace(v=[1]) %}}{{% for i in range({n}) %}}{{% set ns.v = ns.v | batch(1) %}}\
+                 {{% endfor %}}{{% for y in ns.v %}}{{{{ y }}}}{{% endfor %}}"
+            )
+        };
+        cases.push((
+            batches(DEPTH - 1),
+            format!("{}1{}", "[".repeat(DEPTH - 1), "]".repeat(DEPTH - 1)),
+        ));
+        cases.push((batches(DEPTH + 1), "!UNSUPPORTED".to_string()));
+        cases.push((
+            "{% for g in [[1, 2] | select] %}{{ g | list }}{% endfor %}".to_string(),
+            "[1, 2]".to_string(),
+        ));
+        cases.push((
+            "{% for x in [[]] recursive %}{% if loop.depth < 50 %}{{ loop([[[[[[[[[[[[[x]]]]]]]]]]]]]) }}\
+             {% else %}{{ 'a' ~ x }}{% endif %}{% endfor %}"
+                .to_string(),
+            "!UNSUPPORTED".to_string(),
+        ));
+        let cases: Vec<(&str, &str)> = cases
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        check(&cases);
+    });
+}
+
+#[test]
+fn deep_caller_values_print_or_are_unsupported() {
+    on_small_stack(|| {
+        let nested = |n: usize| {
+            let mut v = serde_json::json!([]);
+            for _ in 0..n {
+                v = serde_json::json!([v]);
+            }
+            let mut m = Message::new("user", "hi");
+            m.0.insert("x".into(), v);
+            m
+        };
+        let lists = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        for src in ["{{ messages[0].x }}", "{{ messages[0].x | tojson }}"] {
+            assert_eq!(render_with(src, &[nested(400)]).unwrap(), lists(401));
+            assert!(
+                matches!(
+                    render_with(src, &[nested(600)]),
+                    Err(TurbonnxError::Unsupported(_))
+                ),
+                "{src}"
+            );
+        }
+    });
+}
+
+#[test]
+fn expressions_nested_past_the_parser_limit_are_unsupported() {
+    on_small_stack(|| {
+        let deep = |s: String| (s, "!UNSUPPORTED".to_string());
+        let n = 5000;
+        let cases = [
+            deep(format!("{{{{ 1{} }}}}", " + 1".repeat(n))),
+            deep(format!("{{{{ 'a'{} }}}}", " ~ 'a'".repeat(n))),
+            deep(format!("{{{{ x{} }}}}", "|trim".repeat(n))),
+            deep(format!("{{{{ x{} }}}}", " is defined".repeat(n))),
+            deep(format!("{{{{ x{} }}}}", ".a".repeat(n))),
+            deep(format!("{{{{ x{} }}}}", "[0]".repeat(n))),
+            deep(format!("{{{{ {}x }}}}", "not ".repeat(n))),
+            deep(format!("{{{{ {}1 }}}}", "- ".repeat(n))),
+            deep(format!("{{{{ 1{} }}}}", " if x else 1".repeat(n))),
+            deep(format!("{{{{ 1{} }}}}", " if x".repeat(n))),
+            deep(format!(
+                "{{% filter {} %}}x{{% endfilter %}}",
+                vec!["trim"; n].join("|")
+            )),
+            (
+                format!("{{{{ 1{} }}}}", " + 1".repeat(100)),
+                "101".to_string(),
+            ),
+            (
+                format!("{{{{ 'x'{} }}}}", "|trim".repeat(100)),
+                "x".to_string(),
+            ),
+        ];
+        let cases: Vec<(&str, &str)> = cases
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        check(&cases);
+    });
+}
+
+#[test]
+fn iterating_none_is_an_error() {
+    check(&[
+        ("{% for t in tools %}{{ t }}{% endfor %}x", "!ERR"),
+        ("{{ none | join }}", "!ERR"),
+        ("{{ none | list }}", "!ERR"),
+        ("{{ none | sort }}", "!ERR"),
+        ("{{ none | unique | list }}", "!ERR"),
+        ("{{ none | batch(2) | list }}", "!ERR"),
+        ("{{ none | min }}", "!ERR"),
+        ("{{ none | sum }}", "!ERR"),
+        (
+            "{{ tools is none }} {{ tools == none }} {% if tools %}y{% else %}n{% endif %} {{ tools is not none }}",
+            "True True n False",
+        ),
+        ("{% for t in nope %}{% endfor %}{{ nope | list }}", "[]"),
+        (
+            "{{ none | select | list }} {{ none | map('x') | list }} {{ none | rejectattr('a') | list }}",
+            "[] [] []",
+        ),
     ]);
 }
 
 #[test]
-fn values_nested_beyond_the_depth_limit_are_errors() {
-    let deep_ns = "{% set ns = namespace(cur=0) %}{% for i in range(3000) %}\
-                   {% set ns.cur = namespace(p=ns.cur) %}{% endfor %}";
-    let deep_list = "{% set ns = namespace(l=[]) %}{% for i in range(3000) %}{% set ns.l = [ns.l] %}{% endfor %}";
+fn ordering_values_python_cannot_order_is_an_error() {
     check(&[
-        (&format!("{deep_ns}{{{{ ns.cur }}}}"), "!ERR"),
-        (&format!("{deep_list}{{{{ ns.l }}}}"), "!ERR"),
-        (&format!("{deep_list}{{{{ ns.l | tojson }}}}"), "!ERR"),
+        ("{{ 'a' < 1 }}", "!ERR"),
+        ("{{ none > 1 }}", "!ERR"),
+        ("{{ [1] < 2 }}", "!ERR"),
+        ("{{ {} < {} }}", "!ERR"),
+        ("{{ none <= none }}", "!ERR"),
+        ("{{ [1, 'a'] < [1, 2] }}", "!ERR"),
+        ("{{ [[1]] >= [['a']] }}", "!ERR"),
+        ("{{ [1] < (1,) }}", "!ERR"),
+        ("{{ range(2) < range(3) }}", "!ERR"),
+        ("{{ 'a' < nope }}", "!ERR"),
+        (
+            "{{ 1 < 2.5 }} {{ true < 2 }} {{ 'a' < 'b' }} {{ 1 >= 1.0 }} {{ [1, 'a'] < [2, 1] }} \
+             {{ [1, 'a'] < [1, 'b'] }} {{ [1, 2] <= [1] }} {{ (1, 2) > (1, 1) }} {{ [{'a': 1}] < [{'a': 1}] }} \
+             {{ [] < [none] }}",
+            "True True True True True True False True False True",
+        ),
+        ("{{ 'a' < 'b' < 1 }}", "!ERR"),
+        ("{% set a = 'a' %}{{ 1 < 2 < a }}", "!ERR"),
+        (
+            "{{ 2 < 1 < 'a' }} {{ 1 < 2 < 3 }} {{ 1 < 2 > 3 }}",
+            "False True False",
+        ),
+        ("{{ 1 is lt('a') }}", "!ERR"),
+        ("{{ none is le(1) }}", "!ERR"),
+        ("{{ 'a' is gt(1) }}", "!ERR"),
+        ("{{ [1] is ge(2) }}", "!ERR"),
+        ("{{ 1 is lessthan('a') }}", "!ERR"),
+        ("{{ 1 is greaterthan('a') }}", "!ERR"),
+        (
+            "{{ 1 is lt 2 }} {{ 'a' is gt 'b' }} {{ 1 is le 1.0 }} {{ 2 is greaterthan 1 }} \
+             {{ 1 is ge true }} {{ 1 is lessthan 0 }}",
+            "True False True True True False",
+        ),
     ]);
+}
+
+#[test]
+fn namespaces_are_always_true() {
+    check(&[(
+        "{% set ns = namespace() %}{{ 'T' if ns else 'F' }}{{ ns is true }}",
+        "TFalse",
+    )]);
+}
+
+#[test]
+fn dictsort_takes_only_dicts() {
+    check(&[
+        ("{{ {'b': 1, 'a': 2} | dictsort }}", "[('a', 2), ('b', 1)]"),
+        ("{% set ns = namespace(a=1) %}{{ ns | dictsort }}", "!ERR"),
+        ("{{ [1] | dictsort }}", "!ERR"),
+    ]);
+}
+
+#[test]
+fn recursion_deeper_than_supported_is_unsupported() {
+    on_small_stack(|| {
+        check(&[
+            (
+                "{% macro f(n) %}{% if n %}{{ f(n-1) }}{% endif %}{% endmacro %}{{ f(20) }}x",
+                "x",
+            ),
+            (
+                "{% for x in [100] recursive %}{% if x %}{{ loop([x-1]) }}{% endif %}{% endfor %}x",
+                "x",
+            ),
+            (
+                "{% macro f(n) %}{% if n %}{{ f(n-1) }}{% endif %}{% endmacro %}{{ f(100) }}x",
+                "!UNSUPPORTED",
+            ),
+            (
+                "{% for x in [240] recursive %}{% if x %}{{ loop([x-1]) }}{% endif %}{% endfor %}x",
+                "!UNSUPPORTED",
+            ),
+        ]);
+    });
 }
 
 #[test]
@@ -529,6 +821,15 @@ fn int_and_float_filters_follow_jinja2() {
             "{{ '1_0.5' | float }} {{ 'Infinity' | float }} {{ '-nan' | float }}",
             "10.5 inf nan",
         ),
+        ("{{ (messages[0].role[:0] ~ 'inf') | float | int }}", "!ERR"),
+        (
+            "{{ (messages[0].role[:0] ~ '-inf') | float | int(7) }}",
+            "!ERR",
+        ),
+        (
+            "{{ (messages[0].role[:0] ~ 'nan') | float | int(7) }} {{ '1e400' | int(7) }}",
+            "7 7",
+        ),
         ("{{ x | int }}", "!ERR"),
         ("{{ x | float }}", "!ERR"),
         ("{{ '\u{663}' | int }}", "!UNSUPPORTED"),
@@ -700,6 +1001,24 @@ fn additional_chat_templates_replace_the_config_templates() {
 }
 
 #[test]
+fn additional_chat_templates_include_dotfiles_as_hf_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = json!({"chat_template": "config"});
+    fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+    fs::create_dir(dir.path().join("additional_chat_templates")).unwrap();
+    fs::write(
+        dir.path().join("additional_chat_templates/.hidden.jinja"),
+        "hidden",
+    )
+    .unwrap();
+    let t = ChatTemplate::from_dir(dir.path()).unwrap();
+    assert!(matches!(
+        t.render(&[], false, None),
+        Err(TurbonnxError::Model(_))
+    ));
+}
+
+#[test]
 fn named_templates_without_default_serve_tool_use_only() {
     let dir = tempfile::tempdir().unwrap();
     let config = json!({"chat_template": [{"name": "tool_use", "template": "tools"}]});
@@ -733,27 +1052,67 @@ fn a_broken_template_fails_only_when_used() {
 fn extra_special_tokens_are_template_variables() {
     let dir = template_dir(
         "{{ image_token }}|{{ audio_token }}|{{ bos_token }}",
-        json!({"bos_token": "<s>", "extra_special_tokens": {"image_token": "<img>", "audio_token": {"content": "<aud>"}}}),
+        json!({"bos_token": "<s>", "extra_special_tokens": {"image_token": "<img>", "audio_token": {"__type": "AddedToken", "content": "<aud>"}}}),
     );
     let t = ChatTemplate::from_dir(dir.path()).unwrap();
     assert_eq!(t.render(&[], false, None).unwrap(), "<img>|<aud>|<s>");
 }
 
 #[test]
+fn special_tokens_must_be_strings_or_added_tokens() {
+    for config in [
+        json!({"extra_special_tokens": {"image_token": {"content": "<img>"}}}),
+        json!({"extra_special_tokens": {"image_token": null}}),
+        json!({"extra_special_tokens": "<img>"}),
+        json!({"bos_token": {"content": "<s>"}}),
+    ] {
+        let dir = template_dir("x", config.clone());
+        assert!(
+            matches!(
+                ChatTemplate::from_dir(dir.path()),
+                Err(TurbonnxError::Model(_))
+            ),
+            "{config}"
+        );
+    }
+    let dir = template_dir(
+        "{{ image_token is defined }} {{ bos_token is defined }}",
+        json!({"image_token": {"content": "<img>"}, "bos_token": null, "extra_special_tokens": ["<x>"]}),
+    );
+    let t = ChatTemplate::from_dir(dir.path()).unwrap();
+    assert_eq!(t.render(&[], false, None).unwrap(), "False False");
+}
+
+#[test]
 fn special_tokens_map_overrides_only_without_added_tokens_decoder() {
-    let src = "{{ bos_token }}|{{ unk_token }}";
-    let dir = template_dir(src, json!({"bos_token": "<s>"}));
+    let src = "{{ bos_token }}|{{ unk_token }}|{{ eos_token is defined }}|{{ image_token }}";
+    let dir = template_dir(src, json!({"bos_token": "<s>", "eos_token": "</s>"}));
+    fs::write(
+        dir.path().join("special_tokens_map.json"),
+        json!({"bos_token": "<B>", "unk_token": {"content": "<U>"}, "eos_token": null, "image_token": {"content": "<I>"}})
+            .to_string(),
+    )
+    .unwrap();
+    let t = ChatTemplate::from_dir(dir.path()).unwrap();
+    assert_eq!(t.render(&[], false, None).unwrap(), "<B>|<U>|False|<I>");
+    fs::write(
+        dir.path().join("special_tokens_map.json"),
+        json!({"extra_special_tokens": {"image_token": {"content": "<I>"}}}).to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        ChatTemplate::from_dir(dir.path()),
+        Err(TurbonnxError::Model(_))
+    ));
     fs::write(
         dir.path().join("special_tokens_map.json"),
         json!({"bos_token": "<B>", "unk_token": {"content": "<U>"}}).to_string(),
     )
     .unwrap();
-    let t = ChatTemplate::from_dir(dir.path()).unwrap();
-    assert_eq!(t.render(&[], false, None).unwrap(), "<B>|<U>");
     let config = json!({"bos_token": "<s>", "added_tokens_decoder": {"0": {"content": "<s>", "special": true}}});
     fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
     let t = ChatTemplate::from_dir(dir.path()).unwrap();
-    assert_eq!(t.render(&[], false, None).unwrap(), "<s>|");
+    assert_eq!(t.render(&[], false, None).unwrap(), "<s>||False|");
 }
 
 #[test]

@@ -259,6 +259,14 @@ fn eval_binop(op: BinOpKind, left: &Value, right: &Value) -> Option<Value> {
             return None;
         }
     }
+    // turbonnx patch: leave orderings Python refuses to the runtime, which raises.
+    if matches!(
+        op,
+        BinOpKind::Lt | BinOpKind::Lte | BinOpKind::Gt | BinOpKind::Gte
+    ) && crate::patch::check_orderable(left, right).is_err()
+    {
+        return None;
+    }
     match op {
         BinOpKind::Add => ops::add(left, right).ok(),
         BinOpKind::Sub => ops::sub(left, right).ok(),
@@ -289,6 +297,14 @@ fn eval_binop(op: BinOpKind, left: &Value, right: &Value) -> Option<Value> {
 }
 
 fn eval_compare(op: CompareOpKind, left: &Value, right: &Value) -> Option<Value> {
+    // turbonnx patch: leave orderings Python refuses to the runtime, which raises.
+    if matches!(
+        op,
+        CompareOpKind::Lt | CompareOpKind::Lte | CompareOpKind::Gt | CompareOpKind::Gte
+    ) && crate::patch::check_orderable(left, right).is_err()
+    {
+        return None;
+    }
     match op {
         CompareOpKind::Eq => Some(Value::from(left == right)),
         CompareOpKind::Ne => Some(Value::from(left != right)),
