@@ -178,7 +178,7 @@ fn bench_json_has_median() {
     assert!(json["warmup"].is_number());
 }
 
-// --- Ruling 3: output-name filesystem safety -------------------------------
+// --- Output-name filesystem safety -----------------------------------------
 
 #[test]
 fn run_maps_hostile_output_name_and_stays_inside_out_dir() {
