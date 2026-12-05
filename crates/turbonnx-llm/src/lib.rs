@@ -1,5 +1,6 @@
 pub mod error;
 pub mod fetch;
+mod pyjinja;
 mod template;
 mod tokenizer;
 mod weights;
@@ -8,3 +9,14 @@ pub use error::{Result, TurbonnxError};
 pub use template::{ChatTemplate, Message};
 pub use tokenizer::Tokenizer;
 pub use weights::Weights;
+
+/// Default model and oracle root under `$HOME` when `TURBONNX_HOME` is unset.
+const DEFAULT_HOME_UNDER_HOME_DIR: &str = ".turbonnx/home";
+
+/// `$TURBONNX_HOME`, else `$HOME/.turbonnx/home`; `None` when neither is set.
+pub fn turbonnx_home() -> Option<std::path::PathBuf> {
+    if let Some(home) = std::env::var_os("TURBONNX_HOME").filter(|h| !h.is_empty()) {
+        return Some(home.into());
+    }
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(DEFAULT_HOME_UNDER_HOME_DIR))
+}

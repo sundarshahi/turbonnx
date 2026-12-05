@@ -168,6 +168,13 @@ variant (object detection), PP-OCRv6 medium det and PP-OCRv5 mobile det
 (text detection), PP-OCRv5 Devanagari rec (text recognition), and an int8
 streaming speech-to-text model (CTC).
 
+## Chat template limits
+
+`turbonnx_llm::ChatTemplate` renders Hugging Face chat templates byte for byte or fails with
+`Unsupported`; the few known deviations (namespace key order, `~` on floats, tuples and
+namespaces, iterating `none`, `<`/`>` across types) are listed at the top of
+`crates/turbonnx-llm/src/template.rs`.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

@@ -5,14 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aho-corasick = "1.1.5"
 base64 = "0.22.1"
 fancy-regex = "0.17.0"
 jiff = "1.1.0"
 memmap2 = { workspace = true }
-minijinja = { version = "3.1.0", features = ["loop_controls", "builtins", "macros", "serde", "preserve_order", "adjacent_loop_items", "std_collections", "multi_template"], default-features = false }
+minijinja = { version = "=3.1.0", features = ["loop_controls", "builtins", "macros", "serde", "preserve_order", "adjacent_loop_items", "std_collections", "multi_template"], default-features = false }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 safetensors = { workspace = true }
-serde_json = { workspace = true, features = ["preserve_order"] }
+serde_json = { workspace = true }
 sha2 = "0.11.3"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 turbonnx-core = { version = "0.1.0", path = "../turbonnx-core" }

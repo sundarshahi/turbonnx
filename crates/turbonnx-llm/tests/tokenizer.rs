@@ -14,9 +14,7 @@ const MODELS: [&str; 5] = [
 ];
 
 fn home() -> PathBuf {
-    std::env::var_os("TURBONNX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~/.turbonnx/home"))
+    turbonnx_llm::turbonnx_home().expect("set TURBONNX_HOME or HOME")
 }
 
 fn tools() -> PathBuf {
@@ -271,6 +269,73 @@ fn eos_ids_prefer_generation_config_and_accept_an_int() {
     )
     .unwrap();
     assert_eq!(Tokenizer::from_dir(dir.path()).unwrap().eos_ids, vec![6, 2]);
+}
+
+#[test]
+fn eos_ids_fall_back_to_eos_token_when_generation_config_has_null() {
+    let dir = tiktoken_dir(Some(r" ?\p{L}+|\s+"));
+    fs::write(
+        dir.path().join("generation_config.json"),
+        r#"{"eos_token_id": null}"#,
+    )
+    .unwrap();
+    assert_eq!(Tokenizer::from_dir(dir.path()).unwrap().eos_ids, vec![6]);
+}
+
+#[test]
+fn tiktoken_rejects_an_empty_added_token() {
+    let dir = tiktoken_dir(None);
+    let config = serde_json::json!({
+        "added_tokens_decoder": {"6": {"content": "", "special": true}},
+        "pat_str": r" ?\p{L}+|\s+",
+    });
+    fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+    assert!(matches!(
+        Tokenizer::from_dir(dir.path()),
+        Err(TurbonnxError::Model(_))
+    ));
+}
+
+#[test]
+fn tiktoken_takes_the_longest_added_token_at_the_earliest_position() {
+    let dir = tiktoken_dir(None);
+    let config = serde_json::json!({
+        "added_tokens_decoder": {
+            "6": {"content": "<|end|>", "special": true},
+            "7": {"content": "<|end|>ab", "special": true},
+            "8": {"content": "b<|end|>ab", "special": true},
+        },
+        "pat_str": r" ?\p{L}+|\s+",
+    });
+    fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    assert_eq!(
+        tok.encode("a<|end|>ab<|end|>b", false).unwrap(),
+        vec![0, 7, 6, 1]
+    );
+    assert_eq!(tok.encode("ab<|end|>ab", false).unwrap(), vec![0, 8]);
+}
+
+#[test]
+fn tokenizer_json_truncation_and_padding_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let json = serde_json::json!({
+        "version": "1.0",
+        "truncation": {"direction": "Right", "max_length": 4, "strategy": "LongestFirst", "stride": 0},
+        "padding": {"strategy": {"Fixed": 8}, "direction": "Right", "pad_to_multiple_of": null,
+                    "pad_id": 1, "pad_type_id": 0, "pad_token": "b"},
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []}
+    });
+    fs::write(dir.path().join("tokenizer.json"), json.to_string()).unwrap();
+    fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    assert_eq!(tok.encode("aaaaaa", false).unwrap(), vec![0; 6]);
+    assert_eq!(tok.encode("a", true).unwrap(), vec![0]);
 }
 
 #[test]

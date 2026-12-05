@@ -39,7 +39,7 @@ CORPUS = TOOLS / "tokenizer_corpus.txt"
 CONVERSATIONS = TOOLS / "template_conversations.json"
 # strftime_now() in templates sees this instant, so renders are reproducible.
 FIXED_NOW = dt.datetime(2026, 3, 14, 9, 26, 53)
-HOME = Path(os.environ.get("TURBONNX_HOME", "~/.turbonnx/home"))
+HOME = Path(os.environ.get("TURBONNX_HOME") or Path.home() / ".turbonnx/home")
 
 
 def sha256(path):

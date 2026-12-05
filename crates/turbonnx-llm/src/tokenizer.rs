@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use base64::Engine;
 use fancy_regex::Regex;
 use serde_json::{Map, Value};
@@ -34,7 +35,12 @@ impl Tokenizer {
             let text = fs::read_to_string(&json_path)?;
             let json: Value = serde_json::from_str(&text).map_err(|e| model(&json_path, e))?;
             check_patterns(&json)?;
-            Inner::Hf(Box::new(text.parse().map_err(|e| model(&json_path, e))?))
+            let mut tok: tokenizers::Tokenizer = text.parse().map_err(|e| model(&json_path, e))?;
+            // transformers turns these off unless a call asks for truncation or padding.
+            tok.with_truncation(None)
+                .map_err(|e| model(&json_path, e))?
+                .with_padding(None);
+            Inner::Hf(Box::new(tok))
         } else if dir.join("tiktoken.model").is_file() {
             Inner::Tiktoken(Box::new(Tiktoken::load(dir, &config)?))
         } else {
@@ -53,6 +59,7 @@ impl Tokenizer {
         let bos_id = id_of("bos_token");
         let eos_ids = match read_json(&dir.join("generation_config.json"))?
             .and_then(|g| g.get("eos_token_id").cloned())
+            .filter(|v| !v.is_null())
         {
             Some(v) => token_ids(&v).ok_or_else(|| {
                 TurbonnxError::Model(format!("generation_config.json: bad eos_token_id {v}"))
@@ -118,22 +125,39 @@ pub(crate) fn read_json(path: &Path) -> Result<Option<Map<String, Value>>> {
 }
 
 /// The named special tokens HF passes to chat templates: every `*_token` string (or
-/// `{"content": ...}`) in `tokenizer_config.json`, then any missing ones from `special_tokens_map.json`.
+/// `{"content": ...}`) and every `extra_special_tokens` entry in `tokenizer_config.json`. A legacy
+/// `special_tokens_map.json` overrides them only when the config has no `added_tokens_decoder`.
 pub(crate) fn special_tokens(
     dir: &Path,
     config: &Map<String, Value>,
 ) -> Result<Map<String, Value>> {
-    let legacy = read_json(&dir.join("special_tokens_map.json"))?.unwrap_or_default();
-    let mut out = Map::new();
-    for (key, value) in config.iter().chain(&legacy) {
-        let token = match value {
-            Value::String(s) => Some(s.as_str()),
+    fn text(v: &Value) -> Option<&str> {
+        match v {
+            Value::String(s) => Some(s),
             Value::Object(o) => o.get("content").and_then(Value::as_str),
             _ => None,
-        };
-        if let Some(token) = token.filter(|_| key.ends_with("_token") && !out.contains_key(key)) {
-            out.insert(key.clone(), Value::from(token));
         }
+    }
+    fn add(out: &mut Map<String, Value>, src: &Map<String, Value>) {
+        for (key, value) in src {
+            if let (true, Some(token)) = (key.ends_with("_token"), text(value)) {
+                out.insert(key.clone(), token.into());
+            }
+        }
+        if let Some(Value::Object(named)) = src.get("extra_special_tokens") {
+            for (key, value) in named {
+                if let Some(token) = text(value) {
+                    out.insert(key.clone(), token.into());
+                }
+            }
+        }
+    }
+    let mut out = Map::new();
+    add(&mut out, config);
+    if !config.contains_key("added_tokens_decoder")
+        && let Some(legacy) = read_json(&dir.join("special_tokens_map.json"))?
+    {
+        add(&mut out, &legacy);
     }
     Ok(out)
 }
@@ -170,6 +194,9 @@ struct Tiktoken {
     ranks: HashMap<Vec<u8>, u32>,
     bytes: HashMap<u32, Vec<u8>>,
     added: HashMap<String, u32>,
+    /// Finds added tokens in text: earliest match, longest at that position.
+    added_matcher: AhoCorasick,
+    added_ids: Vec<u32>,
     special: HashSet<u32>,
     pattern: Regex,
 }
@@ -212,6 +239,12 @@ impl Tiktoken {
             let Some(content) = token.get("content").and_then(Value::as_str) else {
                 continue;
             };
+            if content.is_empty() {
+                return Err(model(
+                    &dir.join("tokenizer_config.json"),
+                    format!("added token {id} is empty"),
+                ));
+            }
             if token
                 .get("special")
                 .and_then(Value::as_bool)
@@ -222,10 +255,17 @@ impl Tiktoken {
             added.insert(content.to_string(), id);
             bytes.insert(id, content.as_bytes().to_vec());
         }
+        let (tokens, added_ids): (Vec<&String>, Vec<u32>) = added.iter().unzip();
+        let added_matcher = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(tokens)
+            .map_err(|e| model(&dir.join("tokenizer_config.json"), e))?;
         Ok(Tiktoken {
             ranks,
             bytes,
             added,
+            added_matcher,
+            added_ids,
             special,
             pattern,
         })
@@ -233,36 +273,29 @@ impl Tiktoken {
 
     fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            // Earliest added token, longest at that position.
-            let next = self
-                .added
-                .iter()
-                .filter_map(|(t, id)| {
-                    rest.find(t.as_str())
-                        .map(|at| (at, std::cmp::Reverse(t.len()), *id))
-                })
-                .min();
-            let plain_end = next.map_or(rest.len(), |(at, ..)| at);
-            for piece in self.pattern.find_iter(&rest[..plain_end]) {
-                let piece =
-                    piece.map_err(|e| TurbonnxError::Model(format!("tokenizer pattern: {e}")))?;
-                self.bpe(piece.as_str().as_bytes(), &mut ids)?;
-            }
-            match next {
-                Some((at, std::cmp::Reverse(len), id)) => {
-                    ids.push(id);
-                    rest = &rest[at + len..];
-                }
-                None => rest = "",
-            }
+        let mut plain_start = 0;
+        for m in self.added_matcher.find_iter(text) {
+            self.encode_plain(&text[plain_start..m.start()], &mut ids)?;
+            ids.push(self.added_ids[m.pattern().as_usize()]);
+            plain_start = m.end();
         }
+        self.encode_plain(&text[plain_start..], &mut ids)?;
         Ok(ids)
     }
 
+    fn encode_plain(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
+        for piece in self.pattern.find_iter(text) {
+            let piece =
+                piece.map_err(|e| TurbonnxError::Model(format!("tokenizer pattern: {e}")))?;
+            self.bpe(piece.as_str().as_bytes(), ids)?;
+        }
+        Ok(())
+    }
+
     /// Merges the adjacent pair with the lowest rank until no pair has one, as tiktoken does.
-    // ponytail: O(n^2) per piece; pieces are regex-split words, so n stays small.
+    // ponytail: O(n^2) rank lookups in the piece's byte length, and the split patterns leave
+    // runs of letters, spaces or punctuation unbounded, so one long run (a 100 KB word) is slow.
+    // A min-heap of pair ranks over a linked list of parts makes it O(n log n) if that matters.
     fn bpe(&self, piece: &[u8], ids: &mut Vec<u32>) -> Result<()> {
         if let Some(&id) = self.ranks.get(piece) {
             ids.push(id);

@@ -8,8 +8,6 @@ use turbonnx_llm::fetch::{DEFAULT_HUB, FetchSelect, HubClient, fetch};
 
 use crate::CliError;
 
-const DEFAULT_HOME_UNDER_HOME_DIR: &str = ".turbonnx/home";
-
 /// `0..N` with `N >= 1`.
 pub(crate) fn parse_layers(arg: &str) -> Result<Range<usize>, String> {
     let (start, end) = arg
@@ -59,10 +57,6 @@ pub(crate) fn fetch_cmd(
 }
 
 fn turbonnx_home() -> Result<PathBuf, CliError> {
-    if let Some(home) = std::env::var_os("TURBONNX_HOME").filter(|h| !h.is_empty()) {
-        return Ok(PathBuf::from(home));
-    }
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(DEFAULT_HOME_UNDER_HOME_DIR))
+    turbonnx_llm::turbonnx_home()
         .ok_or_else(|| CliError::Runtime("set TURBONNX_HOME or HOME".to_string()))
 }

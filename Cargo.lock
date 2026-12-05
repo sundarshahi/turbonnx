@@ -1770,6 +1770,7 @@ dependencies = [
 name = "turbonnx-llm"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "fancy-regex",
  "jiff",

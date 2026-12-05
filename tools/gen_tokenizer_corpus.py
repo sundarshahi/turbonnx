@@ -63,7 +63,10 @@ SPECIALS = [
     "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|box_end|>",
     "<|vision_start|>", "<|image_pad|>", "<tool_call>", "</tool_call>", "<|fim_prefix|>",
     "<|fim_middle|>", "<|fim_suffix|>", "<|repo_name|>", "<|file_sep|>", "<tool_response>",
-    "</tool_response>", "<think>", "</think>",
+    "</tool_response>", "<think>", "</think>", "<|object_ref_end|>", "<|box_start|>",
+    "<|quad_start|>", "<|quad_end|>", "<|vision_end|>", "<|vision_pad|>", "<|video_pad|>",
+    # Qwen3 and granite-4.2 added token that is not special
+    "<|fim_pad|>",
     # gemma-4
     "<pad>", "<eos>", "<bos>", "<unk>", "<mask>", "<|tool>", "<tool|>", "<|tool_call>",
     "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>", "<|think|>",
@@ -136,6 +139,8 @@ def main():
     rng = random.Random(20261204)
     lines = [line(rng, i % 10) for i in range(LINES)]
     assert all("\n" not in x and "\r" not in x for x in lines)
+    missing = [s for s in SPECIALS if not any(s in x for x in lines)]
+    assert not missing, f"no corpus line holds {missing}"
     OUT.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
