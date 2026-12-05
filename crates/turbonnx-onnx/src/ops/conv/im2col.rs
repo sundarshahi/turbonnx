@@ -5,28 +5,36 @@
 //! `im2col`/`col2im`, and the single N-d window walk shared by both of
 //! them and by MaxPool/AveragePool's direct loops.
 //!
-//! `im2col` is `pub(crate)` with the exact signature the Task 8 brief
-//! specifies, so it stays reachable for ConvInteger later, passing its
-//! zero point as `pad_value`. Its `pad_head` is the head pad per spatial
-//! dim only (length = rank): that's all a gather needs to locate the
-//! input relative to the (already-computed) output grid, matching
-//! `math::Im2col`'s own N-d generic overload in `math_cpu.cc`, which
-//! likewise only ever reads `pad[d]` (never the tail half) despite being
-//! handed the full `ConvPadVector`. It is signed (`&[i64]`) because Conv's
-//! `auto_pad` SAME_UPPER/SAME_LOWER can compute a genuinely negative head
-//! pad (see geometry.rs's `conv_compute_pad` doc) that must reach this
-//! gather as a literal negative offset, not be clamped to zero.
+//! `im2col` is `pub(crate)` and fallible, so it stays reachable for
+//! ConvInteger later, passing its zero point as `pad_value`. Its
+//! `pad_head` is the head pad per spatial dim only (length = rank):
+//! that's all a gather needs to locate the input relative to the
+//! (already-computed) output grid, matching `math::Im2col`'s own N-d
+//! generic overload in `math_cpu.cc`, which likewise only ever reads
+//! `pad[d]` (never the tail half) despite being handed the full
+//! `ConvPadVector`. It is signed (`&[i64]`) because Conv's `auto_pad`
+//! SAME_UPPER/SAME_LOWER can compute a genuinely negative head pad (see
+//! geometry.rs's `conv_compute_pad` doc) that must reach this gather as a
+//! literal negative offset, not be clamped to zero -- and ConvInteger
+//! shares the same `ConvAttributes`/`ComputePad` path, so it can produce
+//! one too.
 //!
-//! ponytail: this is a plain gather/scatter double loop over `(channel *
-//! kernel position, output position)`, not ORT's contiguous-run-copy fast
-//! path -- it copies the input once per conv (`O(channels * kernel_size *
-//! output_size)`, the same asymptotic cost ORT's own fallback path pays,
-//! but with a real constant-factor cost: one bounds check and one branch
-//! per output element, where ORT's fast path turns whole contiguous runs
-//! into a single `memcpy`/pad-fill). `window_step`/`odometer_step` below
-//! remove the *allocation* half of that cost (no `Vec` per element); the
-//! remaining per-element bounds check is the ceiling this doesn't lift --
-//! M2 ports MLAS direct/NCHWc conv if that shows up in a profile.
+//! ponytail: this is a gather/scatter double loop over `(channel * kernel
+//! position, output position)`, not ORT's contiguous-run-copy fast path
+//! -- it still costs one bounds check per *outer* (non-innermost) axis
+//! combination, where ORT's fast path recognizes whole runs as padding or
+//! real data up front. `window_step`/`odometer_step` remove the
+//! allocation cost (no `Vec` per element); `inner_dim_range` removes the
+//! per-element branch along the innermost axis (the one most elements
+//! live on), by computing its single contiguous in-bounds `[lo, hi)`
+//! range once per (channel, kernel-position, outer-axes) row and walking
+//! it as a pad-fill plus a strided copy. What's left on the table is the
+//! same trick applied to the *outer* axes too -- a future direct/NCHWc
+//! MLAS-style conv port is the next step up, if profiling ever calls
+//! for it.
+
+use super::geometry::{checked_product, shape_overflow, try_reserved_vec};
+use crate::error::{Result, TurbonnxError};
 
 /// Increments `pos` (row-major, the same digit order `unravel` used to
 /// produce fresh every call) by one flat step against `dims`, carrying
@@ -74,22 +82,63 @@ pub(super) fn window_step(
     Some(idx)
 }
 
+/// Ceiling division for a signed numerator over a positive denominator,
+/// treating any non-positive numerator as `0` -- the two call shapes
+/// `inner_dim_range` needs (`ceil(-base/step)` and `ceil((limit-base)/step)`)
+/// both want "no earlier than index 0" when the raw quotient would be
+/// non-positive.
+fn div_ceil_i64(a: i64, b: i64) -> i64 {
+    if a <= 0 { 0 } else { (a + b - 1) / b }
+}
+
+/// For a linear sequence `coord(i) = i*step + base` (`i` in `[0, n)`,
+/// `step > 0`), returns the single contiguous `[lo, hi)` subrange of `i`
+/// where `coord` falls inside `[0, limit)`. `step > 0` makes `coord`
+/// strictly increasing in `i`, so the two inequalities `coord >= 0` and
+/// `coord < limit` each cut `i` at one point -- the valid set is always
+/// one contiguous range, never a scattered one, which is what lets a
+/// caller replace a per-`i` bounds check with a single pad-fill plus a
+/// single strided copy.
+///
+/// Shared by every window walk in this module that has one axis varying
+/// against a fixed base: im2col/col2im step the innermost *output*
+/// position (`step` = stride, `base` = `k*dilation - pad_head`) and the
+/// pool cores step the innermost *kernel* position (`step` = dilation,
+/// `base` = `o*stride - pad_head`) -- same question, which samples of a
+/// stepped sequence land inside a window, asked with the two roles
+/// swapped.
+pub(super) fn inner_dim_range(n: usize, step: usize, base: i64, limit: usize) -> (usize, usize) {
+    let lo = if base >= 0 {
+        0
+    } else {
+        div_ceil_i64(-base, step as i64)
+    };
+    let hi = div_ceil_i64(limit as i64 - base, step as i64);
+    let lo = lo.clamp(0, n as i64) as usize;
+    let hi = hi.clamp(lo as i64, n as i64) as usize;
+    (lo, hi)
+}
+
 /// Fills `dst` (cleared first, then pushed to length `channels *
 /// kernel_size * out_spatial`, row-major `[channel, kernel-position,
 /// output-position]` -- the layout `sgemm`'s `B` operand needs against
-/// `W` reshaped `[M/group, kernel_dim]`) with padding fallback. Pushing
-/// (rather than pre-filling then overwriting a `&mut [T]`) means no
-/// element is written twice; `dst`'s capacity is reused across calls when
-/// the caller keeps the same `Vec` alive across groups/batches (Conv's
-/// own usage), so this still allocates at most once per `conv()` call,
-/// not once per group.
+/// `W` reshaped `[M/group, kernel_dim]`) with padding fallback. For a
+/// fixed `(channel, kernel-position, outer-axes)` row, the innermost
+/// output axis's in-bounds range is computed once via `inner_dim_range`
+/// and walked as a pad-fill plus a strided copy, instead of one
+/// `window_step` call per element. Pushing (rather than pre-filling then
+/// overwriting a `&mut [T]`) means no element is written twice; `dst`'s
+/// capacity is reused across calls when the caller keeps the same `Vec`
+/// alive across groups/batches (Conv's own usage), so this still
+/// allocates at most once per `conv()` call, not once per group.
 ///
 /// `x` must be at least `channels * in_dims.iter().product()` elements --
 /// every caller here (and every caller in this file) is handed slices
 /// sliced out of an already shape-validated tensor, so this is the one
 /// invariant-violation panic this function is allowed, mirroring
 /// `sgemm`'s own `assert!` for the same reason (a malformed *model* can
-/// never trigger it; only a future caller bug could).
+/// never trigger it; only a future caller bug could). The public
+/// `im2col` wrapper below checks this itself and returns `Err` instead.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn im2col_into<T: Copy>(
     dst: &mut Vec<T>,
@@ -104,9 +153,10 @@ pub(super) fn im2col_into<T: Copy>(
     pad_value: T,
 ) {
     let rank = in_dims.len();
+    let last = rank - 1;
     let kernel_size: usize = kernel.iter().product();
     let in_spatial: usize = in_dims.iter().product();
-    let out_spatial: usize = out_dims.iter().product();
+    let out_outer: usize = out_dims[..last].iter().product();
     assert!(
         x.len() >= channels * in_spatial,
         "im2col_into: x is shorter than channels * product(in_dims)"
@@ -114,8 +164,8 @@ pub(super) fn im2col_into<T: Copy>(
 
     dst.clear();
     let mut k_pos = vec![0usize; rank];
-    let mut o_pos = vec![0usize; rank];
-    let mut scratch = vec![0usize; rank];
+    let mut o_outer = vec![0usize; last];
+    let mut scratch = vec![0usize; last];
 
     for c in 0..channels {
         let x_c = &x[c * in_spatial..(c + 1) * in_spatial];
@@ -124,24 +174,44 @@ pub(super) fn im2col_into<T: Copy>(
             if k > 0 {
                 odometer_step(&mut k_pos, kernel);
             }
-            o_pos.fill(0);
-            for o in 0..out_spatial {
-                if o > 0 {
-                    odometer_step(&mut o_pos, out_dims);
+            let base = (k_pos[last] * dilations[last]) as i64 - pad_head[last];
+            let (lo, hi) = inner_dim_range(out_dims[last], strides[last], base, in_dims[last]);
+
+            o_outer.fill(0);
+            for outer in 0..out_outer {
+                if outer > 0 {
+                    odometer_step(&mut o_outer, &out_dims[..last]);
                 }
-                let v = match window_step(
-                    &o_pos,
-                    &k_pos,
-                    strides,
-                    dilations,
-                    pad_head,
-                    in_dims,
+                let outer_idx = window_step(
+                    &o_outer,
+                    &k_pos[..last],
+                    &strides[..last],
+                    &dilations[..last],
+                    &pad_head[..last],
+                    &in_dims[..last],
                     &mut scratch,
-                ) {
-                    Some(idx) => x_c[idx],
-                    None => pad_value,
-                };
-                dst.push(v);
+                );
+
+                for _ in 0..lo {
+                    dst.push(pad_value);
+                }
+                match outer_idx {
+                    Some(outer_base) => {
+                        let row = &x_c[outer_base * in_dims[last]..];
+                        for o in lo..hi {
+                            let coord = (base + (o * strides[last]) as i64) as usize;
+                            dst.push(row[coord]);
+                        }
+                    }
+                    None => {
+                        for _ in lo..hi {
+                            dst.push(pad_value);
+                        }
+                    }
+                }
+                for _ in hi..out_dims[last] {
+                    dst.push(pad_value);
+                }
             }
         }
     }
@@ -168,12 +238,26 @@ pub(crate) fn im2col<T: Copy>(
     dilations: &[usize],
     out_dims: &[usize],
     pad_value: T,
-) -> Vec<T> {
-    let mut dst = Vec::new();
+) -> Result<Vec<T>> {
+    let in_spatial = checked_product("im2col", in_dims)?;
+    let needed = channels
+        .checked_mul(in_spatial)
+        .ok_or_else(|| shape_overflow("im2col"))?;
+    if x.len() < needed {
+        return Err(TurbonnxError::Shape(format!(
+            "im2col: x has {} elements, need at least channels * product(in_dims) = {needed}",
+            x.len()
+        )));
+    }
+    let kernel_size = checked_product("im2col", kernel)?;
+    let out_spatial = checked_product("im2col", out_dims)?;
+    let len = checked_product("im2col", &[channels, kernel_size, out_spatial])?;
+
+    let mut dst = try_reserved_vec("im2col", len)?;
     im2col_into(
         &mut dst, x, channels, in_dims, kernel, pad_head, strides, dilations, out_dims, pad_value,
     );
-    dst
+    Ok(dst)
 }
 
 /// Scatter-adds `col` (shape `[channels * kernel_size, free_spatial]`,
@@ -201,13 +285,15 @@ pub(super) fn col2im_into(
 ) {
     dst.fill(0.0);
     let rank = out_dims.len();
+    let last = rank - 1;
     let kernel_size: usize = kernel.iter().product();
     let out_spatial: usize = out_dims.iter().product();
     let free_spatial: usize = free_dims.iter().product();
+    let free_outer: usize = free_dims[..last].iter().product();
 
     let mut k_pos = vec![0usize; rank];
-    let mut f_pos = vec![0usize; rank];
-    let mut scratch = vec![0usize; rank];
+    let mut f_outer = vec![0usize; last];
+    let mut scratch = vec![0usize; last];
 
     for c in 0..channels {
         let img_c = &mut dst[c * out_spatial..(c + 1) * out_spatial];
@@ -218,21 +304,31 @@ pub(super) fn col2im_into(
             }
             let row = &col
                 [(c * kernel_size + k) * free_spatial..(c * kernel_size + k + 1) * free_spatial];
-            f_pos.fill(0);
-            for (f, &val) in row.iter().enumerate() {
-                if f > 0 {
-                    odometer_step(&mut f_pos, free_dims);
+
+            let base = (k_pos[last] * dilations[last]) as i64 - pad_head[last];
+            let (lo, hi) = inner_dim_range(free_dims[last], strides[last], base, out_dims[last]);
+
+            f_outer.fill(0);
+            for outer in 0..free_outer {
+                if outer > 0 {
+                    odometer_step(&mut f_outer, &free_dims[..last]);
                 }
-                if let Some(idx) = window_step(
-                    &f_pos,
-                    &k_pos,
-                    strides,
-                    dilations,
-                    pad_head,
-                    out_dims,
+                let Some(outer_base) = window_step(
+                    &f_outer,
+                    &k_pos[..last],
+                    &strides[..last],
+                    &dilations[..last],
+                    &pad_head[..last],
+                    &out_dims[..last],
                     &mut scratch,
-                ) {
-                    img_c[idx] += val;
+                ) else {
+                    continue;
+                };
+                let img_row = &mut img_c[outer_base * out_dims[last]..];
+                let row_base = outer * free_dims[last];
+                for f in lo..hi {
+                    let coord = (base + (f * strides[last]) as i64) as usize;
+                    img_row[coord] += row[row_base + f];
                 }
             }
         }
@@ -262,7 +358,8 @@ mod tests {
             &[1, 1],
             &[2, 2],
             -1.0,
-        );
+        )
+        .unwrap();
         // row k=(0,0): top-left of every 2x2 window -> x[0,0..2), x[1,0..2)
         assert_eq!(
             col,
@@ -290,7 +387,8 @@ mod tests {
             &[1, 1],
             &[1, 1],
             -7.0,
-        );
+        )
+        .unwrap();
         // Single output position, kernel (0,0) hits the real pixel; the
         // other 3 kernel positions fall outside the 1x1 input.
         assert_eq!(col, vec![5.0, -7.0, -7.0, -7.0]);
@@ -303,7 +401,7 @@ mod tests {
     #[test]
     fn im2col_honors_negative_pad_head() {
         let x = [0.0f32, 1.0, 2.0, 3.0, 4.0]; // [1,5]
-        let col = im2col(&x, 1, &[5], &[1], &[-1], &[2], &[1], &[2], -9.0);
+        let col = im2col(&x, 1, &[5], &[1], &[-1], &[2], &[1], &[2], -9.0).unwrap();
         // k=(0,): idx = o*2 - (-1) = o*2 + 1 -> o=0 -> x[1]=1, o=1 -> x[3]=3.
         assert_eq!(col, vec![1.0, 3.0]);
     }

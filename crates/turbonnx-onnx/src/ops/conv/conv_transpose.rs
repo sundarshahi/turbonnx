@@ -7,8 +7,8 @@
 use ndarray::{ArrayD, IxDyn};
 
 use super::geometry::{
-    add_bias, check_sgemm_dims, checked_product, conv_prelude, conv_transpose_pad_and_output,
-    non_negative_dims, parse_auto_pad, parse_group, parse_raw_pads, reject_pads_and_auto_pad,
+    add_bias, check_bias_shape, check_sgemm_dims, checked_product, conv_prelude,
+    conv_transpose_pad_and_output, non_negative_dims, parse_auto_pad_and_raw_pads, parse_group,
     shape_overflow, try_filled_vec,
 };
 use super::im2col::col2im_into;
@@ -23,18 +23,6 @@ use crate::tensor::Tensor;
 /// allocated once and reused across every `(batch, group)` pair.
 pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let p = conv_prelude("ConvTranspose", node, inputs)?;
-
-    // ORT requires every spatial input dim to be positive unconditionally
-    // (M6): without this, an explicit `output_shape` combined with
-    // `output_padding = 0` can make a 0-length input dim pass through
-    // the pad/output-size math below without ever being rejected.
-    for (d, &dim) in p.in_dims.iter().enumerate() {
-        if dim == 0 {
-            return Err(TurbonnxError::Shape(format!(
-                "ConvTranspose: input spatial dimension must be positive, got 0 at dim {d}"
-            )));
-        }
-    }
 
     let x_shape = p.xa.shape().to_vec();
     let w_shape = p.wa.shape().to_vec();
@@ -55,14 +43,7 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
     let m = m_per_group
         .checked_mul(group)
         .ok_or_else(|| shape_overflow("ConvTranspose"))?;
-    if let Some(ba) = p.bias
-        && (ba.ndim() != 1 || ba.len() != m)
-    {
-        return Err(TurbonnxError::Shape(format!(
-            "ConvTranspose: bias must be a 1-D tensor of size {m} (output channels), got {:?}",
-            ba.shape()
-        )));
-    }
+    check_bias_shape("ConvTranspose", p.bias, m)?;
 
     let rank = p.kernel_shape.len();
     let output_padding = non_negative_dims("ConvTranspose", "output_padding", node, rank)?;
@@ -75,16 +56,7 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
         }
     }
 
-    let auto_pad = parse_auto_pad(node)?;
-    reject_pads_and_auto_pad("ConvTranspose", node, auto_pad)?;
-    let raw_pads = parse_raw_pads("ConvTranspose", node, rank)?;
-    for &v in &raw_pads {
-        if v < 0 {
-            return Err(TurbonnxError::Model(format!(
-                "ConvTranspose: negative pad {v}"
-            )));
-        }
-    }
+    let (auto_pad, raw_pads) = parse_auto_pad_and_raw_pads("ConvTranspose", node, rank)?;
     let mut pad_head_i = raw_pads[..rank].to_vec();
     let mut pad_tail_i = raw_pads[rank..].to_vec();
 
@@ -98,6 +70,23 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
             os.len(),
             rank + 2
         )));
+    }
+    // ORT checks a zero spatial input dim ONLY when `output_shape` was
+    // given explicitly (`conv_transpose_attributes.h:316-319`): a crafted
+    // `output_shape` can make the derived-input consistency check below
+    // pass even with `in_dim = 0` (see the regression test's own doc),
+    // so that branch needs its own explicit guard. Without an explicit
+    // `output_shape`, a zero input dim is a legitimate (if degenerate)
+    // input -- ORT runs the ordinary output-size formula and produces an
+    // all-zero output of the size that formula gives.
+    if explicit_output_shape.is_some() {
+        for (d, &dim) in p.in_dims.iter().enumerate() {
+            if dim == 0 {
+                return Err(TurbonnxError::Shape(format!(
+                    "ConvTranspose: input spatial dimension must be positive, got 0 at dim {d}"
+                )));
+            }
+        }
     }
 
     let mut out_dims = vec![0usize; rank];

@@ -68,6 +68,16 @@ pub(super) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<V
     Ok(v)
 }
 
+/// Like `try_filled_vec`, but reserves capacity without writing any
+/// element: for a buffer the caller is about to fill itself (e.g. by
+/// `push`ing), where pre-filling would mean every element is written
+/// twice.
+pub(super) fn try_reserved_vec<T>(op: &str, len: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| shape_overflow(op))?;
+    Ok(v)
+}
+
 pub(super) fn parse_group(op: &str, node: &Node) -> Result<usize> {
     let g = node.attr_i("group").unwrap_or(1);
     match usize::try_from(g) {
@@ -195,9 +205,30 @@ pub(super) fn reject_pads_and_auto_pad(op: &str, node: &Node, auto_pad: AutoPad)
     Ok(())
 }
 
+/// Conv and ConvTranspose's shared pad-attribute prelude: `auto_pad` and
+/// raw `pads` are mutually exclusive, and the raw `pads` a node gives
+/// (before any `auto_pad`-driven override) must be non-negative. Both
+/// ops run exactly this sequence before computing their own (differing)
+/// per-dim output size.
+pub(super) fn parse_auto_pad_and_raw_pads(
+    op: &str,
+    node: &Node,
+    rank: usize,
+) -> Result<(AutoPad, Vec<i64>)> {
+    let auto_pad = parse_auto_pad(node)?;
+    reject_pads_and_auto_pad(op, node, auto_pad)?;
+    let pads = parse_raw_pads(op, node, rank)?;
+    for &v in &pads {
+        if v < 0 {
+            return Err(TurbonnxError::Model(format!("{op}: negative pad {v}")));
+        }
+    }
+    Ok((auto_pad, pads))
+}
+
 /// Only `window_step`'s own unit test below reaches for the unsigned
 /// form directly; production code uses the signed twins below (MaxPool's
-/// `Indices` needs the "-1 sentinel, same formula" behavior from M5, see
+/// `Indices` needs the "-1 sentinel, same formula" behavior, see
 /// `row_major_flat_signed`'s doc).
 #[cfg(test)]
 pub(super) fn row_major_flat(pos: &[usize], dims: &[usize]) -> usize {
@@ -209,8 +240,8 @@ pub(super) fn row_major_flat(pos: &[usize], dims: &[usize]) -> usize {
 }
 
 /// The signed twin of `row_major_flat`/`column_major_flat`, for MaxPool's
-/// `Indices`: when a kernel window has no valid position at all (M5,
-/// reachable with dilation), ORT does not special-case the write -- it
+/// `Indices`: when a kernel window has no valid position at all
+/// (reachable with dilation), ORT does not special-case the write -- it
 /// runs each per-axis index variable, left at its initial `-1` sentinel,
 /// through the *same* flat-index formula it uses for a real position
 /// (`pool_functors.h`). Confirmed against onnxruntime 1.32.0: for a 1-D
@@ -297,10 +328,10 @@ pub(super) fn conv_output_shape(
 /// head/tail per `SAME_LOWER` rounding the extra pad onto the head instead
 /// of the tail. The result can come out negative when the kernel is
 /// smaller than the stride (`stride - kernel >= 2`): ORT runs that case
-/// rather than rejecting it (confirmed against onnxruntime 1.32.0, see
-/// M1 in the task-8 fix-round-1 report), so this returns the pad as
-/// computed, unclamped -- `conv_pads_and_output_shape` is the one that
-/// decides what to do with a negative result.
+/// rather than rejecting it (confirmed against onnxruntime 1.32.0), so
+/// this returns the pad as computed, unclamped --
+/// `conv_pads_and_output_shape` is the one that decides what to do with
+/// a negative result.
 pub(super) fn conv_compute_pad(
     in_dim: i64,
     stride: i64,
@@ -350,9 +381,9 @@ pub(super) fn conv_compute_pad(
 /// or a kernel too large for the padded input -- matching ORT, which
 /// errors in that last case rather than returning a 0-size output
 /// (`output_dim_size <= 0` in `conv_attributes.h`). `pad_head`/`pad_tail`
-/// are returned signed (see M1 above): a negative `auto_pad`-computed
-/// head pad is a real, valid ORT outcome and feeds the gather directly
-/// rather than being clamped or rejected.
+/// are returned signed (see `conv_compute_pad`'s own doc above): a
+/// negative `auto_pad`-computed head pad is a real, valid ORT outcome and
+/// feeds the gather directly rather than being clamped or rejected.
 pub(super) fn conv_pads_and_output_shape(
     op: &str,
     node: &Node,
@@ -362,14 +393,7 @@ pub(super) fn conv_pads_and_output_shape(
     dilations: &[usize],
 ) -> Result<(Vec<i64>, Vec<i64>, Vec<usize>)> {
     let rank = kernel_shape.len();
-    let auto_pad = parse_auto_pad(node)?;
-    reject_pads_and_auto_pad(op, node, auto_pad)?;
-    let mut pads = parse_raw_pads(op, node, rank)?;
-    for &v in &pads {
-        if v < 0 {
-            return Err(TurbonnxError::Model(format!("{op}: negative pad {v}")));
-        }
-    }
+    let (auto_pad, mut pads) = parse_auto_pad_and_raw_pads(op, node, rank)?;
 
     let mut pad_head = vec![0i64; rank];
     let mut pad_tail = vec![0i64; rank];
@@ -585,9 +609,10 @@ pub(super) fn pool_output_size(
 /// `conv_compute_pad`, there's no dilation restriction and no "+1"
 /// legacy-target-size fixup here, matching this file's own (simpler)
 /// switch rather than `common.h`'s `ComputePad`. A negative result is
-/// always an error here (unlike Conv's M1 case): ORT's own Pool rejects
-/// it too (confirmed against onnxruntime 1.32.0), so the caller's
-/// unconditional negative check stays unconditional for Pool.
+/// always an error here (unlike Conv's `auto_pad` SAME case, which can
+/// legitimately go negative): ORT's own Pool rejects it too (confirmed
+/// against onnxruntime 1.32.0), so the caller's unconditional negative
+/// check stays unconditional for Pool.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pool_compute_pad(
     in_dim: i64,
@@ -629,25 +654,26 @@ pub(super) fn pool_compute_pad(
 }
 
 /// `PoolAttributes`'s constructor + `InferOutputSize`: parses
-/// `kernel_shape`/`strides`/`pads`/`dilations`/`auto_pad`, checks the raw
-/// (pre-`auto_pad`) pad is non-negative and smaller than its kernel dim --
-/// but only when `auto_pad` is NOTSET (`pool_attributes.h:85-87`): when
-/// `auto_pad` overrides `pads` anyway (VALID/SAME_*), ORT never looks at
-/// the raw attribute, so checking it here would reject models that ORT
-/// runs fine. Then resolves the final pads/output shape per spatial dim.
+/// `kernel_shape`/`strides`/`pads`/`dilations`/`auto_pad`. The raw
+/// (pre-`auto_pad`) pad's negativity is checked only when `auto_pad` is
+/// NOTSET (`pool_attributes.h:85-87`): when `auto_pad` overrides `pads`
+/// anyway (VALID/SAME_*), ORT never looks at the raw attribute's sign, so
+/// checking it here would reject models that ORT runs fine. The
+/// pad-smaller-than-kernel check is different: ORT enforces it
+/// unconditionally (`pool_attributes.h:88-89`), on whatever raw `pads`
+/// the node gives even under VALID/SAME_*, so it runs regardless of
+/// `auto_pad`. Then resolves the final pads/output shape per spatial dim.
 pub(super) fn resolve_pool_geometry(
     op: &str,
     node: &Node,
     in_dims: &[usize],
     ceil_mode: bool,
 ) -> Result<PoolGeometry> {
-    for (d, &dim) in in_dims.iter().enumerate() {
-        if dim == 0 {
-            return Err(TurbonnxError::Shape(format!(
-                "{op}: input spatial dimension must be positive, got 0 at dim {d}"
-            )));
-        }
-    }
+    // A zero spatial input dim is NOT rejected here: ORT allows it to
+    // flow through to a (possibly zero) output spatial dim; whether the
+    // resulting empty output is legitimate depends on the batch dim N,
+    // which this function never sees -- `check_pool_output_size` is the
+    // one place that rule is enforced, after N is back in scope.
     let kernel = kernel_shape_attr(op, node)?;
     let rank = kernel.len();
     if in_dims.len() != rank {
@@ -668,12 +694,15 @@ pub(super) fn resolve_pool_geometry(
                     "{op}: negative pad ({head}, {tail})"
                 )));
             }
-            if head >= kernel[d] as i64 || tail >= kernel[d] as i64 {
-                return Err(TurbonnxError::Model(format!(
-                    "{op}: pad ({head}, {tail}) must be smaller than kernel_shape[{d}] ({})",
-                    kernel[d]
-                )));
-            }
+        }
+    }
+    for d in 0..rank {
+        let (head, tail) = (pads[d], pads[d + rank]);
+        if head >= kernel[d] as i64 || tail >= kernel[d] as i64 {
+            return Err(TurbonnxError::Model(format!(
+                "{op}: pad ({head}, {tail}) must be smaller than kernel_shape[{d}] ({})",
+                kernel[d]
+            )));
         }
     }
 
@@ -697,6 +726,11 @@ pub(super) fn resolve_pool_geometry(
         }
         pads[d] = head;
         pads[d + rank] = tail;
+        if out < 0 {
+            return Err(TurbonnxError::Shape(format!(
+                "{op}: computed output dimension is negative for spatial dim {d}"
+            )));
+        }
         out_dims[d] = out as usize;
     }
 
@@ -708,6 +742,31 @@ pub(super) fn resolve_pool_geometry(
         dilations,
         out_dims,
     })
+}
+
+/// `PoolBase::Compute`'s own output-size check (`pool_attributes.h:124-125`):
+/// `Size() > 0 || N == 0`. An empty output is legitimate only via a zero
+/// *batch* dim; a zero channel count or a zero spatial output dim with a
+/// non-zero `N` is a model error, not a silently-empty result. Shared by
+/// MaxPool and AveragePool, both of which call this once `N`/`C` and the
+/// resolved `out_dims` are all in scope.
+pub(super) fn check_pool_output_size(
+    op: &str,
+    n: usize,
+    c: usize,
+    out_dims: &[usize],
+) -> Result<()> {
+    let out_spatial = checked_product(op, out_dims)?;
+    let size = n
+        .checked_mul(c)
+        .and_then(|v| v.checked_mul(out_spatial))
+        .ok_or_else(|| shape_overflow(op))?;
+    if size == 0 && n != 0 {
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: output has zero elements (N={n}, C={c}, out_dims={out_dims:?}); only N may be zero"
+        )));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -796,7 +855,7 @@ pub(super) fn conv_prelude<'a>(
 
 /// `sgemm`'s own doc says every caller validates `a`/`b`/`c` lengths
 /// against `m`/`n`/`k` before calling it, returning `Err(Shape)` instead
-/// of reaching its internal `assert!` (I3): Conv's and ConvTranspose's
+/// of reaching its internal `assert!`: Conv's and ConvTranspose's
 /// call sites didn't, relying only on the buffer sizes being correct by
 /// construction. This makes that check explicit and checked, so a future
 /// change to either call site's buffer-size arithmetic fails safely
@@ -824,6 +883,21 @@ pub(super) fn check_sgemm_dims(
 
 /// The per-batch bias-add loop, identical between Conv and ConvTranspose:
 /// `Y[n, m, ...] += B[m]` broadcast over every spatial position.
+/// Conv and ConvTranspose share the same bias-shape rule: an optional
+/// 1-D tensor of exactly `m` (output channels) elements. Checked once
+/// here instead of once per op.
+pub(super) fn check_bias_shape(op: &str, bias: Option<&ArrayD<f32>>, m: usize) -> Result<()> {
+    if let Some(ba) = bias
+        && (ba.ndim() != 1 || ba.len() != m)
+    {
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: bias must be a 1-D tensor of size {m} (output channels), got {:?}",
+            ba.shape()
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn add_bias(
     y: &mut [f32],
     bias: Option<&ArrayD<f32>>,
@@ -849,8 +923,8 @@ pub(super) fn add_bias(
 mod tests {
     use super::{check_sgemm_dims, try_filled_vec};
 
-    /// I3: every `sgemm` call site must reject an undersized operand
-    /// before reaching `sgemm`'s own internal `assert!`.
+    /// Every `sgemm` call site must reject an undersized operand before
+    /// reaching `sgemm`'s own internal `assert!`.
     #[test]
     fn check_sgemm_dims_rejects_undersized_buffers() {
         let a = vec![0.0f32; 6]; // needs m*k = 2*3 = 6: exactly enough.
@@ -867,7 +941,7 @@ mod tests {
         assert!(check_sgemm_dims("Test", 2, 4, 3, &a, &b, &c).is_ok());
     }
 
-    /// I1: an element count that fits `usize` (so `checked_product` alone
+    /// An element count that fits `usize` (so `checked_product` alone
     /// would wave it through) can still be too large to actually allocate.
     #[test]
     fn try_filled_vec_rejects_an_unallocatable_length() {

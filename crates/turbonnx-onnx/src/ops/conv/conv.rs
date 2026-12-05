@@ -6,8 +6,8 @@
 use ndarray::{ArrayD, IxDyn};
 
 use super::geometry::{
-    add_bias, check_sgemm_dims, checked_product, conv_pads_and_output_shape, conv_prelude,
-    parse_group, shape_overflow, try_filled_vec,
+    add_bias, check_bias_shape, check_sgemm_dims, checked_product, conv_pads_and_output_shape,
+    conv_prelude, parse_group, shape_overflow, try_filled_vec,
 };
 use super::im2col::im2col_into;
 use crate::error::{Result, TurbonnxError};
@@ -42,16 +42,9 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
             "Conv: output channels M ({m}) is not divisible by group ({group})"
         )));
     }
-    if let Some(ba) = p.bias
-        && (ba.ndim() != 1 || ba.len() != m)
-    {
-        return Err(TurbonnxError::Shape(format!(
-            "Conv: bias must be a 1-D tensor of size {m} (output channels), got {:?}",
-            ba.shape()
-        )));
-    }
+    check_bias_shape("Conv", p.bias, m)?;
 
-    let (pad_head, _pad_tail, out_dims) = conv_pads_and_output_shape(
+    let (pad_head, pad_tail, out_dims) = conv_pads_and_output_shape(
         "Conv",
         node,
         &p.in_dims,
@@ -79,6 +72,7 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
     let fast_path = kernel_size == 1
         && p.strides.iter().all(|&s| s == 1)
         && pad_head.iter().all(|&ph| ph == 0)
+        && pad_tail.iter().all(|&pt| pt == 0)
         && p.dilations.iter().all(|&d| d == 1);
     let col_len = checked_product("Conv", &[kernel_dim, out_spatial])?;
     let mut col_buffer: Vec<f32> = if fast_path {

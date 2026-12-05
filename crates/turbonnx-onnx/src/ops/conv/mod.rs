@@ -6,10 +6,10 @@
 //! every op here; `conv.rs`/`conv_transpose.rs`/`pool.rs` hold each op's
 //! own `Compute`.
 
-// `conv.rs` inside the `conv/` module is M12's exact requested layout
-// (one sibling file per op, `conv.rs` for the Conv op itself) -- the
-// "same name as its containing module" clippy lint is about the usual
-// case of that being an accident, not this deliberate one.
+// `conv.rs` inside the `conv/` module is deliberate (one sibling file per
+// op, `conv.rs` for the Conv op itself) -- the "same name as its
+// containing module" clippy lint is about the usual case of that being
+// an accident, not this one.
 #[allow(clippy::module_inception)]
 mod conv;
 mod conv_transpose;

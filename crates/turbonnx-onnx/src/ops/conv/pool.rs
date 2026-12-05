@@ -9,10 +9,10 @@
 use ndarray::{ArrayD, IxDyn};
 
 use super::geometry::{
-    PoolGeometry, checked_product, column_major_flat_signed, resolve_pool_geometry,
-    row_major_flat_signed, try_filled_vec,
+    PoolGeometry, check_pool_output_size, checked_product, column_major_flat_signed,
+    resolve_pool_geometry, row_major_flat_signed, try_filled_vec,
 };
-use super::im2col::{odometer_step, window_step};
+use super::im2col::{inner_dim_range, odometer_step, window_step};
 use crate::error::{Result, TurbonnxError};
 use crate::ops::Node;
 use crate::tensor::Tensor;
@@ -29,9 +29,9 @@ use crate::tensor::Tensor;
 /// simply left untouched: each per-axis index variable starts at `-1`
 /// and, found or not, the *same* flat-index formula runs over whatever
 /// those variables ended up as (`pool_functors.h` lines 225, 291, 372).
-/// Confirmed against onnxruntime 1.32.0 (M5 in the task-8 fix-round-1
-/// report): a 1-D `in_dim=1` channel-0 window that never validates writes
-/// `-1`, but channel 1's writes `0` (`1 * in_spatial + (-1)`), so this has
+/// Confirmed against onnxruntime 1.32.0: a 1-D `in_dim=1` channel-0
+/// window that never validates writes `-1`, but channel 1's writes `0`
+/// (`1 * in_spatial + (-1)`), so this has
 /// to run `row_major_flat_signed`/`column_major_flat_signed` over the
 /// per-axis `-1` defaults unconditionally rather than special-casing the
 /// not-found case into a sentinel.
@@ -47,13 +47,30 @@ fn max_pool_core<T: Copy + PartialOrd>(
     storage_order: i64,
 ) {
     let rank = in_dims.len();
+    let last = rank - 1;
     let out_spatial: usize = geom.out_dims.iter().product();
-    let kernel_size: usize = geom.kernel.iter().product();
+    let kernel_outer: usize = geom.kernel[..last].iter().product();
 
     let mut o_pos = vec![0usize; rank];
-    let mut k_pos = vec![0usize; rank];
-    let mut cur_pos = vec![0usize; rank];
+    let mut k_outer = vec![0usize; last];
+    let mut cur_outer = vec![0usize; last];
     let mut best_pos = vec![-1i64; rank];
+
+    // ORT takes two different code paths depending on whether `Indices`
+    // is requested (`MaxPoolV8::ComputeImpl`, `pool.cc`): with no second
+    // output, `storage_order == 0`, and no dilation, it routes to MLAS's
+    // `std::max`-fold kernel (`MLAS_MAXIMUM_POOLING::Reduce`,
+    // `pooling.cpp`), which silently skips a NaN candidate (`v > current`
+    // is false whenever `v` is NaN, so the fold never updates on it,
+    // leaving whatever real value -- or the initial `lowest()` -- it had
+    // before). Otherwise it falls back to a manual first-wins scan
+    // (`MaxPool{1,2,3}DTask`, `pool_functors.h`) where a NaN, once
+    // selected as the first in-bounds value, is never beaten by anything
+    // later (`v > bv` is also false against a NaN `bv`), so it stays the
+    // winner. Both are ported here, selected the same way ORT selects
+    // them, rather than always running the scan.
+    let use_mlas_fold =
+        indices.is_none() && storage_order == 0 && !geom.dilations.iter().any(|&d| d > 1);
 
     for ch in 0..total_channels {
         let x_ch = &x[ch * in_spatial..(ch + 1) * in_spatial];
@@ -63,33 +80,82 @@ fn max_pool_core<T: Copy + PartialOrd>(
             if o > 0 {
                 odometer_step(&mut o_pos, &geom.out_dims);
             }
+
+            // The innermost kernel axis is linear in the kernel index for
+            // a fixed output position, so its in-bounds range is a single
+            // `[lo, hi)` (see `inner_dim_range`); only the outer kernel
+            // axes still need a per-position `window_step` bounds check.
+            let base_last = (o_pos[last] * geom.strides[last]) as i64 - geom.pad_head[last];
+            let (lo, hi) = inner_dim_range(
+                geom.kernel[last],
+                geom.dilations[last],
+                base_last,
+                in_dims[last],
+            );
+
+            if use_mlas_fold {
+                // `y_ch[o]` already holds the `lowest()` fill, a real
+                // (never-NaN) sentinel -- fold directly into it.
+                k_outer.fill(0);
+                for ko in 0..kernel_outer {
+                    if ko > 0 {
+                        odometer_step(&mut k_outer, &geom.kernel[..last]);
+                    }
+                    let Some(outer_flat) = window_step(
+                        &o_pos[..last],
+                        &k_outer,
+                        &geom.strides[..last],
+                        &geom.dilations[..last],
+                        &geom.pad_head[..last],
+                        &in_dims[..last],
+                        &mut cur_outer,
+                    ) else {
+                        continue;
+                    };
+                    let row = &x_ch[outer_flat * in_dims[last]..];
+                    for k_last in lo..hi {
+                        let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
+                        let v = row[coord];
+                        if v > y_ch[o] {
+                            y_ch[o] = v;
+                        }
+                    }
+                }
+                continue;
+            }
+
             let mut best: Option<T> = None;
             best_pos.fill(-1);
-            k_pos.fill(0);
-            for k in 0..kernel_size {
-                if k > 0 {
-                    odometer_step(&mut k_pos, &geom.kernel);
+            k_outer.fill(0);
+            for ko in 0..kernel_outer {
+                if ko > 0 {
+                    odometer_step(&mut k_outer, &geom.kernel[..last]);
                 }
-                let Some(flat) = window_step(
-                    &o_pos,
-                    &k_pos,
-                    &geom.strides,
-                    &geom.dilations,
-                    &geom.pad_head,
-                    in_dims,
-                    &mut cur_pos,
+                let Some(outer_flat) = window_step(
+                    &o_pos[..last],
+                    &k_outer,
+                    &geom.strides[..last],
+                    &geom.dilations[..last],
+                    &geom.pad_head[..last],
+                    &in_dims[..last],
+                    &mut cur_outer,
                 ) else {
                     continue;
                 };
-                let v = x_ch[flat];
-                let better = match best {
-                    None => true,
-                    Some(bv) => v > bv,
-                };
-                if better {
-                    best = Some(v);
-                    for (dst, &src) in best_pos.iter_mut().zip(cur_pos.iter()) {
-                        *dst = src as i64;
+                let row = &x_ch[outer_flat * in_dims[last]..];
+                for k_last in lo..hi {
+                    let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
+                    let v = row[coord];
+                    let better = match best {
+                        None => true,
+                        Some(bv) => v > bv,
+                    };
+                    if better {
+                        best = Some(v);
+                        for (dst, &src) in best_pos[..last].iter_mut().zip(cur_outer.iter()) {
+                            *dst = src as i64;
+                        }
+                        best_pos[last] = coord as i64;
                     }
                 }
             }
@@ -116,7 +182,7 @@ fn max_pool_core<T: Copy + PartialOrd>(
 /// produced only when the node actually declares a *real* second output
 /// name -- `output.len() > 1` alone is also true for an explicitly
 /// skipped optional output (an empty name in that slot), which must not
-/// trigger computing `Indices` (M10).
+/// trigger computing `Indices`.
 pub(crate) fn max_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     if x.shape().len() < 3 {
@@ -143,6 +209,7 @@ pub(crate) fn max_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Te
             let (n, c) = (shape[0], shape[1]);
             let in_dims = shape[2..].to_vec();
             let geom = resolve_pool_geometry("MaxPool", node, &in_dims, ceil_mode)?;
+            check_pool_output_size("MaxPool", n, c, &geom.out_dims)?;
             let total_channels = checked_product("MaxPool", &[n, c])?;
             let in_spatial = checked_product("MaxPool", &in_dims)?;
             let out_spatial = checked_product("MaxPool", &geom.out_dims)?;
@@ -222,12 +289,13 @@ fn average_pool_core(
     count_include_pad: bool,
 ) {
     let rank = in_dims.len();
+    let last = rank - 1;
     let out_spatial: usize = geom.out_dims.iter().product();
-    let kernel_size: usize = geom.kernel.iter().product();
+    let kernel_outer: usize = geom.kernel[..last].iter().product();
 
     let mut o_pos = vec![0usize; rank];
-    let mut k_pos = vec![0usize; rank];
-    let mut cur_pos = vec![0usize; rank];
+    let mut k_outer = vec![0usize; last];
+    let mut cur_outer = vec![0usize; last];
 
     for ch in 0..total_channels {
         let x_ch = &x[ch * in_spatial..(ch + 1) * in_spatial];
@@ -239,21 +307,38 @@ fn average_pool_core(
             }
             let mut sum = 0.0f32;
             let mut counted = 0usize;
-            k_pos.fill(0);
-            for k in 0..kernel_size {
-                if k > 0 {
-                    odometer_step(&mut k_pos, &geom.kernel);
+
+            // See `max_pool_core`: the innermost kernel axis's in-bounds
+            // range is a single `[lo, hi)`, computed once per output
+            // position instead of per kernel element.
+            let base_last = (o_pos[last] * geom.strides[last]) as i64 - geom.pad_head[last];
+            let (lo, hi) = inner_dim_range(
+                geom.kernel[last],
+                geom.dilations[last],
+                base_last,
+                in_dims[last],
+            );
+
+            k_outer.fill(0);
+            for ko in 0..kernel_outer {
+                if ko > 0 {
+                    odometer_step(&mut k_outer, &geom.kernel[..last]);
                 }
-                if let Some(flat) = window_step(
-                    &o_pos,
-                    &k_pos,
-                    &geom.strides,
-                    &geom.dilations,
-                    &geom.pad_head,
-                    in_dims,
-                    &mut cur_pos,
-                ) {
-                    sum += x_ch[flat];
+                let Some(outer_flat) = window_step(
+                    &o_pos[..last],
+                    &k_outer,
+                    &geom.strides[..last],
+                    &geom.dilations[..last],
+                    &geom.pad_head[..last],
+                    &in_dims[..last],
+                    &mut cur_outer,
+                ) else {
+                    continue;
+                };
+                let row = &x_ch[outer_flat * in_dims[last]..];
+                for k_last in lo..hi {
+                    let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
+                    sum += row[coord];
                     counted += 1;
                 }
             }
@@ -309,6 +394,7 @@ pub(crate) fn average_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Ve
     let (n, c) = (shape[0], shape[1]);
     let in_dims = shape[2..].to_vec();
     let geom = resolve_pool_geometry("AveragePool", node, &in_dims, ceil_mode)?;
+    check_pool_output_size("AveragePool", n, c, &geom.out_dims)?;
     let total_channels = checked_product("AveragePool", &[n, c])?;
     let in_spatial = checked_product("AveragePool", &in_dims)?;
     let out_spatial = checked_product("AveragePool", &geom.out_dims)?;

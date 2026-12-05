@@ -4,8 +4,8 @@
 
 //! MatMul (numpy-style batched matrix multiply, `matmul_helper.h`; F32 and
 //! F64) and Gemm (`gemm.cc`; F32 only), both via `sgemm` on the F32 path: a
-//! safe wrapper around the `gemm` crate's single `unsafe` call (Task 8's
-//! Conv im2col reuses it).
+//! safe wrapper around the `gemm` crate's single `unsafe` call (Conv's
+//! im2col path reuses it).
 
 use ndarray::{ArrayD, Axis, IxDyn};
 
@@ -238,7 +238,7 @@ fn matmul_core<T: Copy + Default>(
 /// last two dims of each operand are the `[m,k]`/`[k,n]` matrices multiplied
 /// per batch entry.
 ///
-/// F32 uses `sgemm` per batch entry (the fast path Task 8's Conv also
+/// F32 uses `sgemm` per batch entry (the same path Conv's im2col also
 /// reuses); F64 is a plain per-batch triple loop -- correctness, not a
 /// performance path (no real model or benchmark in this plan uses F64
 /// MatMul), needed only because the vendored node-test suite has one F64
