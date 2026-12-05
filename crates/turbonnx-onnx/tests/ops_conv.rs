@@ -1559,13 +1559,14 @@ fn maxpool_signed_zero_window_gives_positive_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// Pool size products that overflow `usize`/`i64` must be `Err(Shape)`, not
-// a debug-build panic or a release-build wrap. ORT 1.32.0 has no answer
-// to compare against here: it loops over the whole kernel (2^62 or more
-// steps).
+// Huge kernels over a 1-element input. The pool walk visits only the
+// in-bounds kernel positions on every axis, so each of these returns at
+// once, as onnxruntime 1.32.0 does; the values below are its outputs.
 
 /// `count_include_pad`'s divisor is the product of the per-axis clipped
-/// window sizes: 2 * 2^62 here, past `i64::MAX`.
+/// window sizes, 2 * 2^62 here, past `i64::MAX`, so this is `Err(Shape)`.
+/// ORT returns `-5.42e-19` here: its `int64` divisor wraps to `-2^63`.
+/// Returning an error instead of that wrapped average is deliberate.
 #[test]
 fn averagepool_count_include_pad_divisor_overflow_is_err() {
     let k = 1i64 << 62;
@@ -1585,12 +1586,13 @@ fn averagepool_count_include_pad_divisor_overflow_is_err() {
     assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
 }
 
-/// The kernel's outer-axes size, 2^32 * 2^32, overflows `usize`.
+/// Kernel `[2^32, 2^32, 1]`: its size overflows `usize`, but only one
+/// kernel position lands on the input. ORT returns 5.0; so do we.
 #[test]
-fn maxpool_kernel_outer_overflow_is_err() {
+fn maxpool_huge_kernel_over_one_element_matches_oracle() {
     let k = 1i64 << 32;
     let x = t_f32(&[1, 1, 1, 1, 1], vec![5.0]);
-    let err = run_node(
+    let out = run_node(
         "MaxPool",
         12,
         vec![
@@ -1600,15 +1602,23 @@ fn maxpool_kernel_outer_overflow_is_err() {
         vec![x],
         1,
     )
-    .expect_err("an overflowing kernel size must be Err");
-    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+    .expect("a huge kernel over one in-bounds element must run");
+    assert_close(
+        "maxpool kernel [2^32, 2^32, 1]",
+        &out[0],
+        &t_f32(&[1, 1, 1, 1, 1], vec![5.0]),
+        0.0,
+        0.0,
+    );
 }
 
+/// Same input through AveragePool (`count_include_pad = 0`, so the
+/// divisor is the one in-bounds element). ORT returns 5.0; so do we.
 #[test]
-fn averagepool_kernel_outer_overflow_is_err() {
+fn averagepool_huge_kernel_over_one_element_matches_oracle() {
     let k = 1i64 << 32;
     let x = t_f32(&[1, 1, 1, 1, 1], vec![5.0]);
-    let err = run_node(
+    let out = run_node(
         "AveragePool",
         11,
         vec![
@@ -1618,6 +1628,58 @@ fn averagepool_kernel_outer_overflow_is_err() {
         vec![x],
         1,
     )
-    .expect_err("an overflowing kernel size must be Err");
+    .expect("a huge kernel over one in-bounds element must run");
+    assert_close(
+        "averagepool kernel [2^32, 2^32, 1]",
+        &out[0],
+        &t_f32(&[1, 1, 1, 1, 1], vec![5.0]),
+        0.0,
+        0.0,
+    );
+}
+
+/// Kernel `[2^31, 2^31, 1]`: its size, 2^62, fits `usize`, so a walk over
+/// every kernel position would take about 2^62 steps. Only one position
+/// lands on the input, so this must return at once. ORT returns 5.0.
+#[test]
+fn maxpool_2_pow_62_kernel_returns_at_once() {
+    let k = 1i64 << 31;
+    let x = t_f32(&[1, 1, 1, 1, 1], vec![5.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![k, k, 1]),
+            attr_ints("pads", vec![k - 1, k - 1, 0, 0, 0, 0]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect("a huge kernel over one in-bounds element must run");
+    assert_close(
+        "maxpool kernel [2^31, 2^31, 1]",
+        &out[0],
+        &t_f32(&[1, 1, 1, 1, 1], vec![5.0]),
+        0.0,
+        0.0,
+    );
+}
+
+/// `ceil_mode` on a spatial dim of `i64::MAX - 1` with k=1: the `f32`
+/// quotient rounds up to 2^63, past `i64::MAX`, so the output size's
+/// `+ 1` must be `Err(Shape)`, not an overflow panic. `N = 0` keeps the
+/// input empty, so the shape is real. The helper itself is unit-tested
+/// in geometry.rs (`pool_output_size_ceil_mode_near_i64_max_is_err`).
+#[test]
+fn maxpool_ceil_mode_near_i64_max_dim_is_err() {
+    let x = t_f32(&[0, 1, (i64::MAX - 1) as usize], vec![]);
+    let err = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![1]), attr_i("ceil_mode", 1)],
+        vec![x],
+        1,
+    )
+    .expect_err("an overflowing ceil_mode output size must be Err");
     assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
 }
