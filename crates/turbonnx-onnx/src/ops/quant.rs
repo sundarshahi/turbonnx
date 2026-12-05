@@ -265,6 +265,10 @@ fn is_zero_point_supported(zp: &[usize], operand: &[usize], k_from_end: usize) -
         // Bounded: `k_from_end` is 1 or 2, so the index is 0 or 1.
         return operand.len() == 2 && zp[0] == operand[k_from_end - 1];
     }
+    // Bounded: the `is_scalar_or_1_element_vector` check and the `rank == 1`
+    // branch above both return early, so by here `rank >= 2`; `k_from_end`
+    // is 1 or 2 (1 for A, 2 for B), so `rank - k_from_end` falls in
+    // `0..rank` -- a valid index into `zp`, whose length is `rank`.
     rank == operand.len()
         && zp[rank - k_from_end] == 1
         && (0..rank).all(|d| d == rank - k_from_end || zp[d] == operand[d])
