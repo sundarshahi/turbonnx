@@ -174,9 +174,10 @@ fn cpp_max(a: f32, b: f32) -> f32 {
 /// scalar `std::min`/`std::max` tail that skips a NaN.
 ///
 /// ponytail: one min/max pass over the whole input, which is ORT's
-/// result with one intra-op thread; ORT's thread pool splits very large
-/// inputs (millions of elements) into blocks and drops a block holding a
-/// NaN, so its result there differs only when such an input holds a NaN.
+/// result with one intra-op thread; ORT's thread pool splits inputs above
+/// roughly 10^5 elements (with default intra-op threads) into blocks and
+/// drops a block holding a NaN, so its result there differs only when
+/// such an input holds a NaN.
 /// Port the block split if a real model ever feeds DynamicQuantizeLinear
 /// a NaN.
 fn quantization_parameter(x: &ArrayD<f32>) -> (f32, u8) {
