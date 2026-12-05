@@ -1,19 +1,22 @@
 //! `turbonnx`: the M1 CLI over `turbonnx-onnx`.
 //!
-//! Three subcommands: `info` (inspect a model, never errors on an
+//! Four subcommands: `info` (inspect a model, never errors on an
 //! unsupported op -- it's the one place to go look for them), `run` (feed
-//! `.pb` tensors through the model, write its outputs as `.pb` files), and
-//! `bench` (time the model against seeded random inputs). Every failure
-//! prints `error: <message>` to stderr and exits non-zero; nothing in this
-//! file panics.
+//! `.pb` tensors through the model, write its outputs as `.pb` files),
+//! `bench` (time the model against seeded random inputs), and `fetch`
+//! (download a safetensors model, or a slice of its first layers, from the
+//! Hugging Face hub). Every failure prints `error: <message>` to stderr and
+//! exits non-zero; nothing in this file panics.
 //!
 //! Exit codes: 0 ok; 1 a runtime or model error (for `info` too, when the
-//! model can't be read or decoded); 2 a usage error, which clap reports
-//! itself (an unknown flag, a malformed `--input` or `--dims`); 3 an
-//! unsupported op, for `run` and `bench` only -- `info` lists unsupported
-//! ops instead of failing on them.
+//! model can't be read or decoded; for `fetch`, any network, disk or repo
+//! error); 2 a usage error, which clap reports itself (an unknown flag, a
+//! malformed `--input`, `--dims` or `--layers`); 3 an unsupported op, for
+//! `run` and `bench` only -- `info` lists unsupported ops instead of failing
+//! on them.
 
 mod bench;
+mod fetch;
 mod info;
 mod run;
 
@@ -65,6 +68,24 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Download a safetensors model from the Hugging Face hub into
+    /// `$TURBONNX_HOME/models/<repo>`, or `<repo>-L<N>` with `--layers`.
+    /// Interrupted downloads resume on the next run. Reads `HF_TOKEN`.
+    Fetch {
+        /// `owner/name`, e.g. `Qwen/Qwen3-0.6B`.
+        repo: String,
+        #[arg(long, default_value = "main")]
+        revision: String,
+        /// Keep only decoder layers `0..N` (plus embeddings, norms and head).
+        #[arg(long, value_name = "0..N", value_parser = fetch::parse_layers, conflicts_with = "no_weights")]
+        layers: Option<std::ops::Range<usize>>,
+        /// Only the config, generation config and tokenizer files.
+        #[arg(long)]
+        no_weights: bool,
+        /// Destination directory (default under `$TURBONNX_HOME/models`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 /// This crate's own error type: just enough to pick the right exit code.
@@ -101,6 +122,13 @@ fn main() {
             seed,
             json,
         } => bench::bench_cmd(&model, dims.unwrap_or_default(), iters, warmup, seed, json),
+        Command::Fetch {
+            repo,
+            revision,
+            layers,
+            no_weights,
+            out,
+        } => fetch::fetch_cmd(&repo, &revision, layers, no_weights, out),
     };
     match result {
         Ok(()) => {}

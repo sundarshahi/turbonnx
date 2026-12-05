@@ -553,3 +553,38 @@ fn max_tensor_bytes_env_overrides_the_cap() {
         stderr(&output)
     );
 }
+
+#[test]
+fn fetch_bad_layer_ranges_are_usage_errors() {
+    for layers in ["1..3", "0..0", "0..x", "3", "-1..2"] {
+        let output = turbonnx(&["fetch", "acme/x", "--layers", layers]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{layers}: {}",
+            stderr(&output)
+        );
+    }
+    let output = turbonnx(&["fetch", "acme/x", "--layers", "0..2", "--no-weights"]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn fetch_refuses_a_bad_repo_id_before_touching_disk() {
+    let tmp = TempDir::new("fetch_bad_repo");
+    let home = tmp.path().to_str().unwrap();
+    for repo in ["../evil", "/etc", "acme/../../x"] {
+        let output = turbonnx_in(
+            &["fetch", repo, "--layers", "0..1"],
+            &[("TURBONNX_HOME", home)],
+            None,
+        );
+        assert_eq!(output.status.code(), Some(1), "{repo}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("invalid repo id"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert!(!tmp.path().join("models").exists());
+}

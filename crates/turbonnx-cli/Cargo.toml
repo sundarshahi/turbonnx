@@ -11,4 +11,5 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 serde_json = { workspace = true }
+turbonnx-llm = { version = "0.1.0", path = "../turbonnx-llm" }
 turbonnx-onnx = { version = "0.1.0", path = "../turbonnx-onnx" }

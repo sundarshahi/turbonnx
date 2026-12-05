@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc = "0.2.191"
 memmap2 = { workspace = true }
+rustls-rustcrypto = "0.1.0-pre.0"
 safetensors = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.11.3"
 turbonnx-core = { version = "0.1.0", path = "../turbonnx-core" }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
