@@ -1641,21 +1641,38 @@ fn averagepool_huge_kernel_over_one_element_matches_oracle() {
 /// Kernel `[2^31, 2^31, 1]`: its size, 2^62, fits `usize`, so a walk over
 /// every kernel position would take about 2^62 steps. Only one position
 /// lands on the input, so this must return at once. ORT returns 5.0.
+///
+/// Runs on a spawned thread with a 30s deadline: if a future regression
+/// turns the pool walk back into a loop over every kernel position, this
+/// fails the suite instead of hanging it.
 #[test]
 fn maxpool_2_pow_62_kernel_returns_at_once() {
     let k = 1i64 << 31;
     let x = t_f32(&[1, 1, 1, 1, 1], vec![5.0]);
-    let out = run_node(
-        "MaxPool",
-        12,
-        vec![
-            attr_ints("kernel_shape", vec![k, k, 1]),
-            attr_ints("pads", vec![k - 1, k - 1, 0, 0, 0, 0]),
-        ],
-        vec![x],
-        1,
-    )
-    .expect("a huge kernel over one in-bounds element must run");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let out = run_node(
+            "MaxPool",
+            12,
+            vec![
+                attr_ints("kernel_shape", vec![k, k, 1]),
+                attr_ints("pads", vec![k - 1, k - 1, 0, 0, 0, 0]),
+            ],
+            vec![x],
+            1,
+        );
+        // The receiver may already be gone if it timed out; ignore that.
+        let _ = tx.send(out);
+    });
+
+    let out = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect(
+            "MaxPool over a [2^31, 2^31, 1] kernel did not return within 30s: \
+             the pool walk likely regressed into visiting every kernel position",
+        )
+        .expect("a huge kernel over one in-bounds element must run");
     assert_close(
         "maxpool kernel [2^31, 2^31, 1]",
         &out[0],
@@ -1664,6 +1681,11 @@ fn maxpool_2_pow_62_kernel_returns_at_once() {
         0.0,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Output-size overflow near i64::MAX. No oracle value here: a tensor with a
+// dim this large can't be allocated to run through onnxruntime, so this
+// only checks that turbonnx rejects the overflow with `Err`, not a panic.
 
 /// `ceil_mode` on a spatial dim of `i64::MAX - 1` with k=1: the `f32`
 /// quotient rounds up to 2^63, past `i64::MAX`, so the output size's
