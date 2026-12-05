@@ -192,7 +192,7 @@ fn only_ops_with_unsupported_op_inside_it_is_inactive() {
 
     let summary = run_node_tests_in(dir.path(), &HashSet::new(), Some(&["FakeOp"]));
 
-    assert_eq!(summary.inactive, vec![test_name.to_string()]);
+    assert_eq!(summary.inactive, vec![format!("{test_name}: FakeOp")]);
     assert!(summary.blocked.is_empty());
 }
 
@@ -206,4 +206,40 @@ fn only_ops_with_unsupported_op_outside_it_is_blocked() {
 
     assert_eq!(summary.blocked, vec![test_name.to_string()]);
     assert!(summary.inactive.is_empty());
+}
+
+/// `SUPPORTED` is the single source of truth for "M1 implements this op";
+/// `tools/m1_ops.txt` is the plan's list of the 61 ops M1 commits to. They
+/// must name exactly the same set, or one of them is stale.
+#[test]
+fn supported_matches_m1_ops() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m1_ops.txt");
+    let content = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+    let want: HashSet<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let got: HashSet<&str> = turbonnx_onnx::ops::SUPPORTED.iter().copied().collect();
+
+    let missing: Vec<&&str> = want.iter().filter(|op| !got.contains(*op)).collect();
+    let extra: Vec<&&str> = got.iter().filter(|op| !want.contains(*op)).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "SUPPORTED vs tools/m1_ops.txt mismatch -- missing from SUPPORTED: {missing:?}, extra in SUPPORTED: {extra:?}"
+    );
+}
+
+/// Every vendored node test whose ops are all in `SUPPORTED` must actually
+/// run and pass (or be an approved `node_known_gaps.txt` entry); none may be
+/// silently skipped. See ruling R2: with `only_ops: None`, `inactive` lists
+/// every non-active test and `blocked` stays empty.
+#[test]
+fn no_inactive_node_tests() {
+    let summary = run_node_tests(None);
+    assert!(
+        summary.inactive.is_empty(),
+        "inactive node tests (test: unsupported op(s)):\n{}",
+        summary.inactive.join("\n")
+    );
 }

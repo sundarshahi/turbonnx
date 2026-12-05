@@ -219,6 +219,9 @@ pub struct NodeSummary {
     pub passed: usize,
     pub failed: Vec<String>,
     pub known_gap: usize,
+    /// `"{test_name}: {unsupported ops, comma-separated}"` for each
+    /// candidate test that isn't active, so a caller can report exactly
+    /// which op(s) are missing without re-deriving it.
     pub inactive: Vec<String>,
     pub blocked: Vec<String>,
 }
@@ -239,6 +242,16 @@ fn load_known_gaps() -> HashSet<String> {
             }
         })
         .collect()
+}
+
+/// Formats one `inactive` entry: the test name followed by its sorted,
+/// deduplicated unsupported op names, so a failure message naming `inactive`
+/// tests doesn't need to re-derive which op(s) are missing.
+fn inactive_entry(test_name: &str, unsupported: &[&(String, String)]) -> String {
+    let mut ops: Vec<&str> = unsupported.iter().map(|(_, op)| op.as_str()).collect();
+    ops.sort_unstable();
+    ops.dedup();
+    format!("{test_name}: {}", ops.join(", "))
 }
 
 fn vendored_node_tests(root: &Path) -> Vec<PathBuf> {
@@ -374,11 +387,15 @@ pub fn run_node_tests_in(
 
         if !unsupported.is_empty() {
             match only_ops {
-                None => summary.inactive.push(test_name),
+                None => summary
+                    .inactive
+                    .push(inactive_entry(&test_name, &unsupported)),
                 Some(ops) => {
                     let all_within = unsupported.iter().all(|(_, op)| ops.contains(&op.as_str()));
                     if all_within {
-                        summary.inactive.push(test_name);
+                        summary
+                            .inactive
+                            .push(inactive_entry(&test_name, &unsupported));
                     } else {
                         summary.blocked.push(test_name);
                     }
