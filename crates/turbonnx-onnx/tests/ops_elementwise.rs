@@ -8,8 +8,7 @@ use common::{
 use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::AttributeProto;
 
-/// Every op this task adds (plus Clip and Add, already active from earlier
-/// tasks), per the task brief.
+/// The ops this file covers.
 const OPS: &[&str] = &[
     "Add",
     "Sub",
@@ -264,4 +263,36 @@ fn broadcast_incompatible_is_shape_error() {
     let b = t_f32(&[4], vec![0.; 4]);
     let err = run_node("Add", 14, vec![], vec![a, b], 1).expect_err("shapes do not broadcast");
     assert!(matches!(err, TurbonnxError::Shape(_)));
+}
+
+/// Opset 14 added int8 and int32 Relu.
+#[test]
+fn relu_runs_on_int8_and_int32_from_opset_14() {
+    let y = run_node(
+        "Relu",
+        14,
+        vec![],
+        vec![common::t_i8(&[4], vec![-128, -1, 0, 127])],
+        1,
+    )
+    .expect("int8 Relu");
+    assert_close(
+        "i8",
+        &y[0],
+        &common::t_i8(&[4], vec![0, 0, 0, 127]),
+        0.0,
+        0.0,
+    );
+    let y = run_node(
+        "Relu",
+        14,
+        vec![],
+        vec![common::t_i32(&[3], vec![i32::MIN, -7, 9])],
+        1,
+    )
+    .expect("int32 Relu");
+    assert_close("i32", &y[0], &common::t_i32(&[3], vec![0, 0, 9]), 0.0, 0.0);
+    let err = run_node("Relu", 13, vec![], vec![common::t_i8(&[1], vec![1])], 1)
+        .expect_err("int8 Relu needs opset 14");
+    assert!(matches!(err, TurbonnxError::Type(_)), "{err:?}");
 }

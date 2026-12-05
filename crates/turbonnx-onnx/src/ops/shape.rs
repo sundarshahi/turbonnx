@@ -13,7 +13,7 @@
 use ndarray::{ArrayD, Axis, IxDyn, concatenate};
 
 use super::elementwise::broadcast_shape;
-use super::{Node, norm_axis};
+use super::{Node, check_out, norm_axis};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -101,15 +101,6 @@ fn to_usize_dims(dims: &[i64], op: &str) -> Result<Vec<usize>> {
                 .map_err(|_| TurbonnxError::Model(format!("{op}: negative dimension {d}")))
         })
         .collect()
-}
-
-/// Checked total element count of `shape`: `Err(Shape)` instead of a
-/// capacity-overflow panic on the later allocation.
-fn checked_size(shape: &[usize], op: &str) -> Result<usize> {
-    shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| TurbonnxError::Shape(format!("{op}: output size overflows")))
 }
 
 /// Reshapes `a` to `shape` (same total element count), copying if `a`'s
@@ -381,7 +372,7 @@ pub(crate) fn squeeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
 
 // ---------------------------------------------------------------------------
 // Unsqueeze (opset 13's axes-as-input; axes normalize against the *output*
-// rank, per the controller's ruling).
+// rank, as the ONNX spec defines them).
 
 pub(crate) fn unsqueeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
@@ -438,7 +429,11 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
     let tensors: Vec<&Tensor> = (0..inputs.len())
         .map(|i| Node::input(inputs, i))
         .collect::<Result<_>>()?;
-    let first = tensors[0];
+    let Some(&first) = tensors.first() else {
+        return Err(TurbonnxError::Model(
+            "Concat requires at least one input".to_string(),
+        ));
+    };
     let rank = first.shape().len();
     let axis_attr = node
         .attr_i("axis")
@@ -471,7 +466,13 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         }
     }
 
+    let mut out_shape = first.shape().to_vec();
+    out_shape[axis] = tensors
+        .iter()
+        .try_fold(0usize, |acc, t| acc.checked_add(t.shape()[axis]))
+        .ok_or_else(|| super::shape_overflow("Concat"))?;
     let out = dispatch!(first, |a| {
+        check_out(a, "Concat", &out_shape)?;
         let mut views = vec![a.view()];
         for &t in &tensors[1..] {
             views.push(as_elem(t, "Concat")?.view());
@@ -748,10 +749,11 @@ fn gather_generic<T: Clone>(
     resolved: &[usize],
     idx_shape: &[usize],
 ) -> Result<ArrayD<T>> {
-    let selected = a.select(Axis(axis), resolved);
     let mut out_shape = a.shape()[..axis].to_vec();
     out_shape.extend_from_slice(idx_shape);
     out_shape.extend_from_slice(&a.shape()[axis + 1..]);
+    check_out(a, "Gather", &out_shape)?;
+    let selected = a.select(Axis(axis), resolved);
     reshape_to(&selected, &out_shape)
 }
 
@@ -831,8 +833,8 @@ pub(crate) fn expand(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
     let x = Node::input(inputs, 0)?;
     let shape_in = to_usize_dims(&Node::input(inputs, 1)?.as_i64_vec()?, "Expand")?;
     let out_shape = broadcast_shape(x.shape(), &shape_in)?;
-    checked_size(&out_shape, "Expand")?;
     let out = dispatch!(x, |a| {
+        check_out(a, "Expand", &out_shape)?;
         a.broadcast(IxDyn(&out_shape))
             .ok_or_else(|| {
                 TurbonnxError::Shape(format!(
@@ -864,8 +866,10 @@ pub(crate) fn tile(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
                 .ok_or_else(|| TurbonnxError::Shape("Tile: output size overflows".to_string()))?,
         );
     }
-    checked_size(&out_shape, "Tile")?;
-    let out = dispatch!(x, |a| tile_generic(a, &out_shape));
+    let out = dispatch!(x, |a| {
+        check_out(a, "Tile", &out_shape)?;
+        tile_generic(a, &out_shape)
+    });
     Ok(vec![out])
 }
 
@@ -934,7 +938,7 @@ pub(crate) fn range(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
                 return Err(TurbonnxError::Model("Range: delta cannot be 0".to_string()));
             }
             let n = count(s as f64, l as f64, d as f64)?;
-            let mut data: Vec<$T> = Vec::with_capacity(n);
+            let mut data: Vec<$T> = super::try_reserved_vec("Range", n)?;
             let mut cur = s;
             for i in 0..n {
                 data.push(cur);
@@ -976,7 +980,6 @@ fn fill_value<T: Clone>(a: &ArrayD<T>) -> Result<T> {
 pub(crate) fn constant_of_shape(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let shape_t = Node::input(inputs, 0)?;
     let shape = to_usize_dims(&shape_t.as_i64_vec()?, "ConstantOfShape")?;
-    checked_size(&shape, "ConstantOfShape")?;
     // Default (no `value` attribute): a 0-valued F32 scalar, per spec.
     let value = match node.attr_t("value") {
         Some(t) => t?,
@@ -984,6 +987,7 @@ pub(crate) fn constant_of_shape(node: &Node, inputs: &[Option<&Tensor>]) -> Resu
     };
     let out = dispatch!(&value, |a| {
         let v = fill_value(a)?;
+        check_out(a, "ConstantOfShape", &shape)?;
         ArrayD::from_elem(IxDyn(&shape), v)
     });
     Ok(vec![out])

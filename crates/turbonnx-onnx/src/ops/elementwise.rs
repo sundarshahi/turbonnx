@@ -7,13 +7,13 @@
 //! `cast.rs`.
 
 use crate::error::{Result, TurbonnxError};
-use crate::ops::Node;
+use crate::ops::{Node, check_out, checked_alloc};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
 
 /// Numpy multidirectional broadcasting: aligns shapes from the right,
-/// treating a missing or `1` dimension as stretchable. Later tasks use this
-/// for their own elementwise ops.
+/// treating a missing or `1` dimension as stretchable. Shared by every op
+/// that broadcasts.
 pub(crate) fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     let n = a.len().max(b.len());
     let mut out = vec![0usize; n];
@@ -46,6 +46,7 @@ fn broadcast_zip<T1: Copy, T2: Copy, O>(
     shape: &[usize],
     op: impl Fn(T1, T2) -> O,
 ) -> Result<ArrayD<O>> {
+    checked_alloc::<O>("broadcast", shape)?;
     let av = a.broadcast(IxDyn(shape)).ok_or_else(|| {
         TurbonnxError::Shape(format!("cannot broadcast {:?} to {shape:?}", a.shape()))
     })?;
@@ -401,7 +402,17 @@ unary_op!(sqrt, "Sqrt", f32::sqrt, f64::sqrt);
 unary_op!(exp, "Exp", f32::exp, f64::exp);
 unary_op!(sin, "Sin", f32::sin, f64::sin);
 unary_op!(cos, "Cos", f32::cos, f64::cos);
-unary_op!(relu, "Relu", |v: f32| v.max(0.0), |v: f64| v.max(0.0));
+
+/// Relu: F32/F64 throughout; ORT also registers int8 and int32 from opset
+/// 14, the version that added them to the type constraint.
+pub(crate) fn relu(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    Ok(vec![match x {
+        Tensor::I8(a) if node.opset >= 14 => Tensor::I8(a.mapv(|v| v.max(0))),
+        Tensor::I32(a) if node.opset >= 14 => Tensor::I32(a.mapv(|v| v.max(0))),
+        _ => unary_float("Relu", x, |v: f32| v.max(0.0), |v: f64| v.max(0.0))?,
+    }])
+}
 unary_op!(
     sigmoid,
     "Sigmoid",
@@ -693,6 +704,7 @@ pub(crate) fn where_op(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
             let (Tensor::$Variant(xa), Tensor::$Variant(ya)) = (x, y) else {
                 unreachable!("dtype equality already checked above")
             };
+            check_out(xa, "Where", &shape)?;
             let cv = broadcast_to(cond_arr, &shape)?;
             let xv = broadcast_to(xa, &shape)?;
             let yv = broadcast_to(ya, &shape)?;

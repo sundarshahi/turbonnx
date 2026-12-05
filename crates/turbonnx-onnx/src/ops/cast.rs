@@ -11,7 +11,7 @@
 //! `cast_tensor` below for the oracle evidence.
 
 use crate::error::{Result, TurbonnxError};
-use crate::ops::Node;
+use crate::ops::{Node, check_tensor_bytes};
 use crate::tensor::{DType, Tensor};
 
 /// Cast: reads the `to` attribute (an ONNX dtype code) and converts
@@ -26,6 +26,13 @@ pub(crate) fn cast(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
         .ok_or_else(|| TurbonnxError::Model("Cast requires a 'to' attribute".to_string()))?;
     let to = DType::from_onnx(to_code as i32)?;
     let x = Node::input(inputs, 0)?;
+    // A widening cast (u8 -> f64) can need 8x its input's bytes.
+    let elem_size = match to {
+        DType::F64 | DType::I64 => 8,
+        DType::F32 | DType::I32 => 4,
+        DType::I8 | DType::U8 | DType::Bool => 1,
+    };
+    check_tensor_bytes("Cast", x.len(), elem_size)?;
     Ok(vec![cast_tensor(x, to)])
 }
 
@@ -45,13 +52,20 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
     }
     match x {
         Tensor::F32(a) => match to {
-            // onnxruntime 1.32.0 does not saturate a float straight into the
-            // 8-bit range; it first converts to a 32-bit int (saturating,
-            // NaN -> 0) and only then truncates to the narrower width.
-            // Verified against the oracle, F32 [300, -1.7, 3e9, -300, 127.9,
-            // NaN] -> I8 [44, -1, -1, -44, 127, 0], -> U8 [44, 255, 255, 212,
-            // 127, 0]; both match `v as i32 as i8`/`as u8`, not `v as i8`/`as
-            // u8` directly (which would saturate 300 to 127, not wrap to 44).
+            // One documented rule for an out-of-range value: convert to a
+            // 32-bit int (saturating, NaN -> 0), then truncate to the
+            // narrower width -- F32 [300, -1.7, 3e9, -300, 127.9, NaN] ->
+            // I8 [44, -1, -1, -44, 127, 0], -> U8 [44, 255, 255, 212, 127,
+            // 0]. In-range values convert exactly as ORT does.
+            //
+            // Known divergence: an out-of-range float -> uint8 cast is
+            // undefined behaviour in ORT's C++, and onnxruntime 1.32.0 has
+            // no single answer for it -- the result depends on the array's
+            // length and the element's position (its 8/16-lane SIMD
+            // chunks vs. the scalar tail). That sample happens to match
+            // this rule; other lengths and positions don't. turbonnx keeps
+            // the one rule for every element, and a parity check must not
+            // treat out-of-range F32 -> U8 as a failure.
             DType::I8 => Tensor::I8(a.mapv(|v| v as i32 as i8)),
             DType::U8 => Tensor::U8(a.mapv(|v| v as i32 as u8)),
             _ => numeric_to_all!(a),

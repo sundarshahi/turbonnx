@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 
 use ndarray::{ArrayD, Axis, IxDyn};
 
-use super::{Node, norm_axis};
+use super::{Node, checked_alloc, norm_axis};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -123,6 +123,8 @@ pub(crate) fn top_k(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
 
     let mut out_shape = x.shape().to_vec();
     out_shape[axis] = k;
+    // The i64 indices output is the wider of the two (8x a u8 input).
+    checked_alloc::<i64>("TopK", &out_shape)?;
 
     macro_rules! arm {
         ($Variant:ident, $T:ty) => {{

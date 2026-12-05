@@ -76,8 +76,7 @@ impl<'a> Node<'a> {
     }
 }
 
-/// Ops with a working implementation. Later tasks append to this list; Task
-/// 11 makes it equal `tools/m1_ops.txt`.
+/// Ops with a working implementation; equal to `tools/m1_ops.txt`.
 pub const SUPPORTED: &[&str] = &[
     "Identity",
     "Constant",
@@ -144,7 +143,7 @@ pub const SUPPORTED: &[&str] = &[
 
 /// Normalizes a (possibly negative) ONNX axis against `rank`, the number of
 /// valid positions: `axis` in `[-rank, rank)` maps to `[0, rank)`; anything
-/// else is `Err(Model)`. Later tasks (reduce, softmax, conv, resize) reuse
+/// else is `Err(Model)`. Reduce, softmax, conv and resize reuse
 /// this -- callers whose op allows an axis equal to the input rank
 /// (Unsqueeze, which works on the *output* rank) must pass that rank
 /// instead, rather than a second normalizer.
@@ -165,27 +164,94 @@ pub(crate) fn shape_overflow(op: &str) -> TurbonnxError {
 
 /// Checked total element count of `dims`: guards the `usize` multiply
 /// itself against overflow (`Err(Shape)` instead of silently wrapping),
-/// nothing more. An element count that fits `usize` can still be too
-/// large to actually allocate (e.g. a crafted model's pads turning a
-/// single spatial dim into 2^62), so this alone does NOT make a later
-/// `vec![val; n]` safe -- see `try_filled_vec`, which every buffer
-/// allocation sized from a model goes through instead.
+/// nothing more. An element count that fits `usize` can still be far too
+/// large to allocate, so a buffer sized from a model goes through
+/// `checked_alloc` (or `try_filled_vec`/`try_reserved_vec`) instead.
 pub(crate) fn checked_product(op: &str, dims: &[usize]) -> Result<usize> {
     dims.iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
         .ok_or_else(|| shape_overflow(op))
 }
 
-/// Allocates a `Vec<T>` of `len` elements set to `val`, turning the
-/// "capacity overflow" panic a plain `vec![val; len]` would raise -- when
-/// `len` fits `usize` (already checked, e.g. by `checked_product`) but the
-/// actual byte count doesn't fit in an allocation -- into `Err(Shape)`
-/// instead. `Vec::try_reserve_exact` is the one entry point that reports
-/// both that case and genuine allocator failure as `Err` rather than
-/// panicking or aborting.
+/// The environment variable that overrides the per-tensor byte cap.
+pub const MAX_TENSOR_BYTES_ENV: &str = "TURBONNX_MAX_TENSOR_BYTES";
+
+/// Default per-tensor byte cap: 4 GiB, the same limit ORT's Tile kernel
+/// enforces on its output.
+const DEFAULT_MAX_TENSOR_BYTES: usize = 4 << 30;
+
+/// Parses a `TURBONNX_MAX_TENSOR_BYTES` value: unset means the default, and
+/// anything set must be a plain positive byte count.
+fn parse_max_tensor_bytes(raw: Option<&str>) -> std::result::Result<usize, String> {
+    match raw {
+        None => Ok(DEFAULT_MAX_TENSOR_BYTES),
+        Some(s) => match s.trim().parse::<usize>() {
+            Ok(v) if v > 0 => Ok(v),
+            _ => Err(format!(
+                "{MAX_TENSOR_BYTES_ENV} must be a positive byte count, got {s:?}"
+            )),
+        },
+    }
+}
+
+/// The per-tensor byte cap, read from the environment once per process.
+fn max_tensor_bytes() -> Result<usize> {
+    static CAP: std::sync::OnceLock<std::result::Result<usize, String>> =
+        std::sync::OnceLock::new();
+    CAP.get_or_init(|| parse_max_tensor_bytes(std::env::var(MAX_TENSOR_BYTES_ENV).ok().as_deref()))
+        .clone()
+        .map_err(TurbonnxError::Shape)
+}
+
+/// The one gate every tensor-sized allocation passes: `len` elements of
+/// `elem_size` bytes each must fit both `isize::MAX` bytes and the
+/// per-tensor cap (default 4 GiB, `TURBONNX_MAX_TENSOR_BYTES` overrides
+/// it). Checked before allocating, because the allocator on macOS grants
+/// reservations of many terabytes and the failure only shows up as swap
+/// once the buffer is written.
+pub fn check_tensor_bytes(op: &str, len: usize, elem_size: usize) -> Result<()> {
+    let cap = max_tensor_bytes()?;
+    let bytes = len.checked_mul(elem_size);
+    match bytes {
+        Some(b) if b <= cap && b <= isize::MAX as usize => Ok(()),
+        _ => {
+            let size = match bytes {
+                Some(b) => format!("{b} bytes"),
+                None => format!("{len} elements of {elem_size} bytes"),
+            };
+            Err(TurbonnxError::Shape(format!(
+                "{op}: a tensor of {size} exceeds the per-tensor limit of {cap} bytes \
+                 (set {MAX_TENSOR_BYTES_ENV} to raise it)"
+            )))
+        }
+    }
+}
+
+/// `check_tensor_bytes` for `len` elements of `T`.
+pub(crate) fn check_alloc<T>(op: &str, len: usize) -> Result<()> {
+    check_tensor_bytes(op, len, std::mem::size_of::<T>())
+}
+
+/// `checked_product` of `dims`, then `check_alloc::<T>` on it: for an
+/// output built through ndarray (`from_elem`, `from_shape_fn`, a broadcast
+/// `to_owned`, a `collect`) rather than through `try_filled_vec`.
+pub(crate) fn checked_alloc<T>(op: &str, dims: &[usize]) -> Result<usize> {
+    let len = checked_product(op, dims)?;
+    check_alloc::<T>(op, len)?;
+    Ok(len)
+}
+
+/// `checked_alloc` for an output of `dims` with `like`'s element type, for
+/// a generic body where `T` is only known through an array.
+pub(crate) fn check_out<T>(_like: &ArrayD<T>, op: &str, dims: &[usize]) -> Result<()> {
+    checked_alloc::<T>(op, dims).map(|_| ())
+}
+
+/// Allocates a `Vec<T>` of `len` elements set to `val`, after the
+/// `check_alloc` byte cap. `Vec::try_reserve_exact` then turns genuine
+/// allocator failure into `Err` rather than a panic or abort.
 pub(crate) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<Vec<T>> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| shape_overflow(op))?;
+    let mut v = try_reserved_vec(op, len)?;
     v.resize(len, val);
     Ok(v)
 }
@@ -195,6 +261,7 @@ pub(crate) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<V
 /// `push`ing), where pre-filling would mean every element is written
 /// twice.
 pub(crate) fn try_reserved_vec<T>(op: &str, len: usize) -> Result<Vec<T>> {
+    check_alloc::<T>(op, len)?;
     let mut v = Vec::new();
     v.try_reserve_exact(len).map_err(|_| shape_overflow(op))?;
     Ok(v)
@@ -218,12 +285,54 @@ pub(crate) fn odometer_step(pos: &mut [usize], dims: &[usize]) {
 /// An empty domain and `"ai.onnx"` are the same domain (the ONNX built-in
 /// op set); every other domain is unsupported in M1. `Session` reuses this
 /// to resolve a node's opset and to decide whether a node is supported.
-pub(crate) fn is_onnx_domain(domain: &str) -> bool {
+pub fn is_onnx_domain(domain: &str) -> bool {
     domain.is_empty() || domain == "ai.onnx"
 }
 
 pub fn is_supported(domain: &str, op_type: &str) -> bool {
     is_onnx_domain(domain) && SUPPORTED.contains(&op_type)
+}
+
+/// The attributes `Constant` can take its value from that turbonnx
+/// implements.
+const CONSTANT_VALUE_ATTRS: &[&str] = &[
+    "value",
+    "value_float",
+    "value_floats",
+    "value_int",
+    "value_ints",
+];
+
+/// `Err(Unsupported)` when this build can't run `proto` at `opset`, decided
+/// from the node alone: an op it doesn't implement, or an implemented op
+/// with an attribute (or opset) it doesn't. `Session::new` stops at the
+/// first such node; `turbonnx info` lists them all. Limits that depend on
+/// input shapes (GridSample 5-D, cubic Resize on a channels-last layout)
+/// only show up at run time.
+pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
+    let unsupported = |op: &str| TurbonnxError::Unsupported {
+        op: op.to_string(),
+        domain: proto.domain.clone(),
+        opset,
+    };
+    if !is_supported(&proto.domain, &proto.op_type) {
+        return Err(unsupported(&proto.op_type));
+    }
+    let node = Node {
+        op_type: &proto.op_type,
+        opset,
+        proto,
+    };
+    let err = match node.op_type {
+        "Resize" => resize::static_unsupported(&node),
+        "GridSample" => resize::grid_sample_static_unsupported(&node),
+        "Slice" if opset < 10 => Some(unsupported("Slice")),
+        "Constant" if !CONSTANT_VALUE_ATTRS.iter().any(|a| node.attr(a).is_some()) => {
+            Some(unsupported("Constant"))
+        }
+        _ => None,
+    };
+    err.map_or(Ok(()), Err)
 }
 
 /// Dispatches a single node to its implementation. `inputs[i]` is `None`
@@ -327,7 +436,7 @@ fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         )]);
     }
     // `sparse_value`, `value_string` and `value_strings` are real Constant
-    // attributes this task doesn't implement: fall through to Unsupported
+    // attributes turbonnx doesn't implement: fall through to Unsupported
     // rather than panic.
     Err(TurbonnxError::Unsupported {
         op: "Constant".to_string(),
@@ -338,7 +447,10 @@ fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{odometer_step, try_filled_vec};
+    use super::{
+        MAX_TENSOR_BYTES_ENV, check_alloc, odometer_step, parse_max_tensor_bytes, try_filled_vec,
+        try_reserved_vec,
+    };
 
     #[test]
     fn odometer_step_walks_row_major_and_wraps() {
@@ -375,5 +487,32 @@ mod tests {
     #[test]
     fn try_filled_vec_accepts_a_small_length() {
         assert_eq!(try_filled_vec("Test", 3, 7i32).unwrap(), vec![7, 7, 7]);
+    }
+
+    /// 2^38 f32 elements is 1 TiB: far past the 4 GiB default cap, but an
+    /// allocation macOS would grant. The cap must refuse it before any
+    /// reservation, naming the size, the cap and the override variable.
+    #[test]
+    fn a_terabyte_request_is_refused_by_the_byte_cap() {
+        let err = try_reserved_vec::<f32>("Test", 1usize << 38).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("1099511627776 bytes"), "{msg}");
+        assert!(msg.contains("4294967296 bytes"), "{msg}");
+        assert!(msg.contains(MAX_TENSOR_BYTES_ENV), "{msg}");
+    }
+
+    #[test]
+    fn the_byte_cap_counts_bytes_not_elements() {
+        // 2^30 elements: within the cap as u8 (1 GiB), past it as f64 (8 GiB).
+        assert!(check_alloc::<u8>("Test", 1 << 30).is_ok());
+        assert!(check_alloc::<f64>("Test", 1 << 30).is_err());
+    }
+
+    #[test]
+    fn max_tensor_bytes_parses_the_override() {
+        assert_eq!(parse_max_tensor_bytes(None), Ok(4 << 30));
+        assert_eq!(parse_max_tensor_bytes(Some("1024")), Ok(1024));
+        assert!(parse_max_tensor_bytes(Some("0")).is_err());
+        assert!(parse_max_tensor_bytes(Some("4G")).is_err());
     }
 }

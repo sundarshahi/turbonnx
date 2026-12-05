@@ -189,3 +189,53 @@ fn truncated_file_is_an_error() {
     let result = load_model(&model_path);
     assert!(result.is_err());
 }
+
+/// Writes a one-initializer model whose external data is `target` (made by
+/// `make`) and loads it.
+fn load_with_external_target(make: impl FnOnce(&std::path::Path)) -> TurbonnxError {
+    let dir = tempfile::tempdir().unwrap();
+    make(&dir.path().join("weights.bin"));
+    let model = model_with_one_external_initializer("weights.bin");
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    load_model(&model_path).expect_err("a non-regular external data file must be rejected")
+}
+
+#[test]
+fn rejects_a_directory_as_external_data() {
+    let err = load_with_external_target(|p| std::fs::create_dir(p).unwrap());
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("not a regular file")),
+        "{err:?}"
+    );
+}
+
+/// A FIFO would block the reader forever; it must be refused before any
+/// read. Made with the system `mkfifo` (std has no binding); skipped where
+/// that tool is missing.
+#[cfg(unix)]
+#[test]
+fn rejects_a_fifo_as_external_data_without_blocking() {
+    let probe = tempfile::tempdir().unwrap();
+    if std::process::Command::new("mkfifo")
+        .arg(probe.path().join("p"))
+        .status()
+        .map_or(true, |s| !s.success())
+    {
+        eprintln!("mkfifo unavailable; skipping");
+        return;
+    }
+    let err = load_with_external_target(|p| {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    });
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("not a regular file")),
+        "{err:?}"
+    );
+}

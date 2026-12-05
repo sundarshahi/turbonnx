@@ -354,7 +354,7 @@ pub(crate) fn gemm(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
     // `effective_beta` forces beta's contribution to zero -- and so `C`
     // unread inside `sgemm` -- whenever `C` is absent, regardless of the
     // `beta` attribute's own value: there is no C term to scale.
-    let mut c_buf = vec![0.0f32; m * n];
+    let mut c_buf = try_filled_vec("Gemm", checked_product("Gemm", &[m, n])?, 0.0f32)?;
     let effective_beta = match c {
         None => 0.0,
         Some(c) => {
@@ -378,7 +378,9 @@ pub(crate) fn gemm(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
                     ca.shape()
                 ))
             })?;
-            c_buf = view.iter().cloned().collect();
+            for (dst, &v) in c_buf.iter_mut().zip(view.iter()) {
+                *dst = v;
+            }
             beta
         }
     };

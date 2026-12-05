@@ -578,7 +578,7 @@ fn constant_value_float_is_a_scalar_f32() {
 
 #[test]
 fn constant_without_a_supported_value_attr_is_unsupported() {
-    // `sparse_value` is a real Constant attribute this task does not
+    // `sparse_value` is a real Constant attribute turbonnx does not
     // implement: it must error, never panic.
     let attrs = vec![AttributeProto {
         name: "sparse_value".to_string(),
@@ -686,4 +686,220 @@ fn add_i8_wraps_on_overflow_without_panicking() {
         turbonnx_onnx::Tensor::I8(arr) => assert_eq!(arr[[0]], 120i8.wrapping_add(10)),
         other => panic!("expected I8, got {other:?}"),
     }
+}
+
+fn identity(input: &str, output: &str) -> NodeProto {
+    NodeProto {
+        input: vec![input.to_string()],
+        output: vec![output.to_string()],
+        op_type: "Identity".to_string(),
+        ..Default::default()
+    }
+}
+
+fn model_of(
+    nodes: Vec<NodeProto>,
+    inputs: &[&str],
+    outputs: &[&str],
+    inits: Vec<TensorProto>,
+) -> ModelProto {
+    ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(GraphProto {
+            node: nodes,
+            input: inputs.iter().map(|n| value_info(n)).collect(),
+            output: outputs.iter().map(|n| value_info(n)).collect(),
+            initializer: inits,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn f32_init(name: &str, v: f32) -> TensorProto {
+    TensorProto {
+        name: name.to_string(),
+        data_type: 1,
+        dims: vec![1],
+        float_data: vec![v],
+        ..Default::default()
+    }
+}
+
+fn model_err(model: ModelProto) -> String {
+    match Session::new(model) {
+        Err(TurbonnxError::Model(m)) => m,
+        other => panic!("expected Err(Model), got {:?}", other.map(|_| "a session")),
+    }
+}
+
+/// The graph must be SSA, as ORT requires: a node output may not reuse an
+/// initializer's, a graph input's or another node's name.
+#[test]
+fn a_node_output_that_redefines_a_name_is_rejected() {
+    let m = model_of(
+        vec![identity("x", "w")],
+        &["x"],
+        &["w"],
+        vec![f32_init("w", 1.0)],
+    );
+    assert!(model_err(m).contains("redefines a graph input or initializer"));
+
+    let m = model_of(
+        vec![identity("w", "x")],
+        &["x"],
+        &["x"],
+        vec![f32_init("w", 1.0)],
+    );
+    assert!(model_err(m).contains("redefines a graph input or initializer"));
+
+    let m = model_of(
+        vec![identity("x", "y"), identity("x", "y")],
+        &["x"],
+        &["y"],
+        vec![],
+    );
+    assert!(model_err(m).contains("duplicate output name 'y'"));
+}
+
+fn one_f32(v: f32) -> turbonnx_onnx::Tensor {
+    t_f32(&[1], vec![v])
+}
+
+#[test]
+fn feeds_are_checked_against_the_graph_inputs() {
+    let model = || {
+        model_of(
+            vec![identity("x", "y")],
+            &["x"],
+            &["y"],
+            vec![f32_init("w", 1.0)],
+        )
+    };
+    let session = Session::new(model()).expect("valid model");
+    let run_err = |feed: Vec<(&str, f32)>| {
+        let feed = feed
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), one_f32(v)))
+            .collect();
+        match session.run(feed) {
+            Err(TurbonnxError::Model(m)) => m,
+            other => panic!("expected Err(Model), got {other:?}"),
+        }
+    };
+    assert_eq!(
+        run_err(vec![("x", 1.0), ("z", 2.0)]),
+        "invalid input name: z"
+    );
+    // An initializer is not a graph input, so it can't be replaced by a feed.
+    assert_eq!(
+        run_err(vec![("x", 1.0), ("w", 2.0)]),
+        "invalid input name: w"
+    );
+    assert_eq!(
+        run_err(vec![("x", 1.0), ("x", 2.0)]),
+        "input 'x' is fed more than once"
+    );
+    assert_eq!(run_err(vec![]), "missing input: x");
+}
+
+/// 50,000 Identity nodes in reverse dependency order: the sort is linear,
+/// so building the session is fast.
+#[test]
+fn a_long_reversed_chain_sorts_quickly() {
+    const N: usize = 50_000;
+    let name = |i: usize| {
+        if i == 0 {
+            "x".to_string()
+        } else {
+            format!("v{i}")
+        }
+    };
+    let nodes: Vec<NodeProto> = (1..=N)
+        .rev()
+        .map(|i| identity(&name(i - 1), &name(i)))
+        .collect();
+    let last = name(N);
+    let model = model_of(nodes, &["x"], &[&last], vec![]);
+    let start = std::time::Instant::now();
+    let session = Session::new(model).expect("a valid chain");
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs_f64() < 1.0, "Session::new took {elapsed:?}");
+    let out = session
+        .run(vec![("x".to_string(), one_f32(3.0))])
+        .expect("runs");
+    assert_close("chain", &out[0].1, &one_f32(3.0), 0.0, 0.0);
+}
+
+/// `turbonnx info` and `Session::new` share one per-node check, which
+/// refuses attributes turbonnx doesn't implement up front.
+#[test]
+fn unsupported_attributes_are_refused_at_session_new() {
+    let attr_i = |name: &str, i: i64| AttributeProto {
+        name: name.to_string(),
+        i,
+        ..Default::default()
+    };
+    let attr_s = |name: &str, s: &str| AttributeProto {
+        name: name.to_string(),
+        s: s.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let node = |op: &str, inputs: &[&str], attrs: Vec<AttributeProto>| NodeProto {
+        input: inputs.iter().map(|s| s.to_string()).collect(),
+        output: vec!["y".to_string()],
+        op_type: op.to_string(),
+        attribute: attrs,
+        ..Default::default()
+    };
+    let cases = [
+        (
+            node(
+                "Resize",
+                &["x", "", "s"],
+                vec![attr_s("mode", "linear"), attr_i("antialias", 1)],
+            ),
+            "Resize (antialias)",
+        ),
+        (
+            node(
+                "Resize",
+                &["x", "", "", "s"],
+                vec![attr_s("keep_aspect_ratio_policy", "not_larger")],
+            ),
+            "Resize (keep_aspect_ratio_policy)",
+        ),
+        (
+            node("GridSample", &["x", "s"], vec![attr_s("mode", "cubic")]),
+            "GridSample (cubic)",
+        ),
+        (
+            node("Constant", &[], vec![attr_s("value_string", "a")]),
+            "Constant",
+        ),
+    ];
+    for (n, want) in cases {
+        let mut m = model_of(vec![n], &["x", "s"], &["y"], vec![]);
+        m.opset_import[0].version = 20;
+        match Session::new(m) {
+            Err(TurbonnxError::Unsupported { op, .. }) => assert_eq!(op, want),
+            other => panic!(
+                "{want}: expected Unsupported, got {:?}",
+                other.map(|_| "a session")
+            ),
+        }
+    }
+    // The policy only matters with `sizes`; with `scales` the node runs.
+    let n = node(
+        "Resize",
+        &["x", "", "s"],
+        vec![attr_s("keep_aspect_ratio_policy", "not_larger")],
+    );
+    let mut m = model_of(vec![n], &["x", "s"], &["y"], vec![]);
+    m.opset_import[0].version = 20;
+    Session::new(m).expect("keep_aspect_ratio_policy without sizes is accepted");
 }

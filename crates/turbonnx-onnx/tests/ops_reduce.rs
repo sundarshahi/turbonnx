@@ -6,7 +6,7 @@ use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_f64, t_i32
 use turbonnx_onnx::onnx::AttributeProto;
 use turbonnx_onnx::{DType, TurbonnxError};
 
-/// Every op this task adds, per the task brief.
+/// The ops this file covers.
 const OPS: &[&str] = &[
     "ReduceSum",
     "ReduceMean",
@@ -285,31 +285,54 @@ fn topk_rejects_bool() {
 }
 
 #[test]
-fn reduce_max_nan_matches_ort_first_element_seeding() {
-    // ORT's `ReduceAggregatorMax` seeds each reduced row with its own first
-    // element and updates with `v > acc`, not a commutative `max`: a NaN
-    // *first* element makes the whole row NaN (nothing ever compares
-    // greater than NaN), while a NaN elsewhere is silently dropped.
-    // Confirmed against the oracle (onnxruntime 1.32.0,
-    // tools/.venv/bin/python -I): output [NaN, 2.0].
+fn reduce_max_nan_propagates_on_the_last_axis_and_reduce_all() {
+    // A NaN anywhere in a group makes it NaN. ORT 1.32.0 agrees on
+    // reduce-all and on `[2,3,4]` over axis 2 (`[[3,7,nan],[15,nan,23]]`
+    // with NaN at [0,2,0] and [1,1,2]) but gives `[nan, 2]` for this
+    // `[2,3]` over axis 1: turbonnx returns NaN on every path.
     let nan = f32::NAN;
     let x = t_f32(&[2, 3], vec![nan, 1., 2., 1., nan, 2.]);
-    let axes = t_i64(&[1], vec![1]);
     let outputs = run_node(
         "ReduceMax",
         18,
         vec![attr_i("keepdims", 0)],
-        vec![x, axes],
+        vec![x.clone(), t_i64(&[1], vec![1])],
         1,
     )
     .expect("ReduceMax on F32 is supported");
     assert_close(
-        "reduce_max_nan",
+        "last axis",
         &outputs[0],
-        &t_f32(&[2], vec![nan, 2.]),
+        &t_f32(&[2], vec![nan, nan]),
         0.0,
         0.0,
     );
+
+    let mut v: Vec<f32> = (0..24).map(|i| i as f32).collect();
+    v[8] = nan; // [0, 2, 0]
+    v[18] = nan; // [1, 1, 2]
+    let x4 = t_f32(&[2, 3, 4], v);
+    let outputs = run_node(
+        "ReduceMax",
+        18,
+        vec![attr_i("keepdims", 0)],
+        vec![x4.clone(), t_i64(&[1], vec![2])],
+        1,
+    )
+    .expect("ReduceMax on F32 is supported");
+    assert_close(
+        "last axis, ORT 1.32.0 values",
+        &outputs[0],
+        &t_f32(&[2, 3], vec![3., 7., nan, 15., nan, 23.]),
+        0.0,
+        0.0,
+    );
+
+    for input in [x, x4] {
+        let outputs = run_node("ReduceMax", 18, vec![attr_i("keepdims", 0)], vec![input], 1)
+            .expect("ReduceMax on F32 is supported");
+        assert_close("reduce all", &outputs[0], &t_f32(&[], vec![nan]), 0.0, 0.0);
+    }
 }
 
 #[test]
@@ -343,18 +366,11 @@ fn layer_norm_mean_and_inv_std_dev_are_always_f32() {
 }
 
 #[test]
-fn reduce_max_nan_multi_axis_seeds_on_the_true_first_element() {
-    // ORT's NoTransposePrepareForReduce builds one flat projection over all
-    // reduced axes together and seeds the accumulator with the single
-    // element at reduced-indices-all-zero; it never re-seeds per axis. A
-    // naive per-axis nested fold (reduce axis 2 first, then axis 0) instead
-    // re-seeds at each axis, which mis-poisons the result when a NaN sits
-    // at a *sub*-seed position that isn't the true first element.
-    //
-    // Oracle-confirmed (onnxruntime 1.32.0, tools/.venv/bin/python -I),
-    // ReduceMax over axes {0,2} of a [2,2,2] tensor, keepdims=0:
-    //   NaN at [0,0,0] (the true first element) -> [NaN, 8.0]
-    //   NaN at [1,0,0] (not the true first element) -> [4.0, 8.0]
+fn reduce_max_nan_multi_axis_propagates_from_any_position() {
+    // ReduceMax over axes {0,2} of a [2,2,2] tensor, keepdims=0: a NaN in
+    // a group makes it NaN wherever it sits. ORT 1.32.0 agrees when the
+    // NaN is the group's first element ([0,0,0] -> [NaN, 8]) and drops it
+    // otherwise ([1,0,0] -> [4, 8]); see `reduce_max_core`'s doc.
     let nan = f32::NAN;
     let axes = t_i64(&[2], vec![0, 2]);
 
@@ -387,7 +403,7 @@ fn reduce_max_nan_multi_axis_seeds_on_the_true_first_element() {
     assert_close(
         "reduce_max_multi_axis_nan_not_first",
         &outputs[0],
-        &t_f32(&[2], vec![4., 8.]),
+        &t_f32(&[2], vec![nan, 8.]),
         0.0,
         0.0,
     );
@@ -513,5 +529,260 @@ fn layer_norm_matches_ort_bit_for_bit() {
         &t_f32(&[1, 1], vec![0.40972134]),
         0.0,
         0.0,
+    );
+}
+
+/// ReduceMax on the integer types ORT registers: int32/int64 always,
+/// int8/uint8 from opset 12. Exact.
+#[test]
+fn reduce_max_runs_on_integers() {
+    let axes = || t_i64(&[1], vec![1]);
+    let keep0 = || vec![attr_i("keepdims", 0)];
+    let y = run_node(
+        "ReduceMax",
+        18,
+        keep0(),
+        vec![
+            t_i64(&[2, 3], vec![i64::MIN, -1, 5, 7, i64::MAX, 0]),
+            axes(),
+        ],
+        1,
+    )
+    .expect("i64");
+    assert_close("i64", &y[0], &t_i64(&[2], vec![5, i64::MAX]), 0.0, 0.0);
+    let y = run_node(
+        "ReduceMax",
+        18,
+        keep0(),
+        vec![t_i32(&[2, 2], vec![-3, -9, 4, 2]), axes()],
+        1,
+    )
+    .expect("i32");
+    assert_close("i32", &y[0], &t_i32(&[2], vec![-3, 4]), 0.0, 0.0);
+    let y = run_node(
+        "ReduceMax",
+        18,
+        keep0(),
+        vec![common::t_i8(&[2, 2], vec![-128, -100, 3, 127]), axes()],
+        1,
+    )
+    .expect("i8");
+    assert_close("i8", &y[0], &common::t_i8(&[2], vec![-100, 127]), 0.0, 0.0);
+    let y = run_node(
+        "ReduceMax",
+        18,
+        keep0(),
+        vec![common::t_u8(&[2, 2], vec![0, 255, 9, 8]), axes()],
+        1,
+    )
+    .expect("u8");
+    assert_close("u8", &y[0], &common::t_u8(&[2], vec![255, 9]), 0.0, 0.0);
+    let err = run_node(
+        "ReduceMax",
+        11,
+        keep0(),
+        vec![common::t_u8(&[2], vec![1, 2])],
+        1,
+    )
+    .expect_err("uint8 ReduceMax needs opset 12");
+    assert!(matches!(err, TurbonnxError::Type(_)), "{err:?}");
+}
+
+/// Integer ReduceSum/ReduceMean as ORT 1.32.0 computes them: summed in
+/// f64 (Kahan-compensated for int64), divided in f64 for the mean, then
+/// converted back with saturation. Every expected value is ORT's.
+#[test]
+fn integer_sum_and_mean_match_ort() {
+    let b: i64 = 1 << 61;
+    let x = || t_i64(&[2, 4], vec![b + 1, b + 3, 1, 7, b + 5, -b + 9, 3, b + 511]);
+    let run = |op: &str, x: turbonnx_onnx::Tensor, axes: Option<Vec<i64>>| {
+        let mut inputs = vec![x];
+        if let Some(a) = axes {
+            inputs.push(t_i64(&[a.len()], a));
+        }
+        run_node(op, 18, vec![attr_i("keepdims", 0)], inputs, 1)
+            .expect(op)
+            .remove(0)
+    };
+    type Case = (&'static str, Option<Vec<i64>>, Vec<usize>, Vec<i64>);
+    let cases: Vec<Case> = vec![
+        ("ReduceSum", None, vec![], vec![6917529027641081856]),
+        (
+            "ReduceSum",
+            Some(vec![1]),
+            vec![2],
+            vec![4611686018427387904, 2305843009213694464],
+        ),
+        (
+            "ReduceSum",
+            Some(vec![0]),
+            vec![4],
+            vec![4611686018427387904, 0, 4, 2305843009213694464],
+        ),
+        ("ReduceMean", None, vec![], vec![864691128455135232]),
+        (
+            "ReduceMean",
+            Some(vec![1]),
+            vec![2],
+            vec![1152921504606846976, 576460752303423616],
+        ),
+        (
+            "ReduceMean",
+            Some(vec![0]),
+            vec![4],
+            vec![2305843009213693952, 0, 2, 1152921504606847232],
+        ),
+    ];
+    for (op, axes, shape, want) in cases {
+        let label = format!("{op} {axes:?}");
+        assert_close(&label, &run(op, x(), axes), &t_i64(&shape, want), 0.0, 0.0);
+    }
+    // Kahan keeps the small terms next to 2^53.
+    let k: i64 = 1 << 53;
+    let x5 = t_i64(&[2, 5], vec![k, 1, 1, 1, 1, 1, 1, 1, 1, k]);
+    assert_close(
+        "kahan",
+        &run("ReduceSum", x5, None),
+        &t_i64(&[], vec![18014398509481992]),
+        0.0,
+        0.0,
+    );
+    // Saturates instead of wrapping.
+    let over = t_i64(&[5], vec![b; 5]);
+    assert_close(
+        "saturate",
+        &run("ReduceSum", over, None),
+        &t_i64(&[], vec![i64::MAX]),
+        0.0,
+        0.0,
+    );
+    let x32 = || t_i32(&[3], vec![i32::MAX, i32::MAX, -5]);
+    assert_close(
+        "i32 sum",
+        &run("ReduceSum", x32(), None),
+        &t_i32(&[], vec![i32::MAX]),
+        0.0,
+        0.0,
+    );
+    assert_close(
+        "i32 mean",
+        &run("ReduceMean", x32(), None),
+        &t_i32(&[], vec![1431655763]),
+        0.0,
+        0.0,
+    );
+    let m = run("ReduceMean", t_i64(&[3], vec![7, 8, -3]), None);
+    assert_close("mean truncates", &m, &t_i64(&[], vec![4]), 0.0, 0.0);
+}
+
+#[test]
+fn layer_norm_with_an_empty_normalized_shape_is_err() {
+    let err = run_node(
+        "LayerNormalization",
+        17,
+        vec![attr_i("axis", -1)],
+        vec![t_f32(&[2, 0], vec![]), t_f32(&[0], vec![])],
+        1,
+    )
+    .expect_err("ORT: Size of X.shape[axis:] must be at least 1");
+    assert!(
+        matches!(&err, TurbonnxError::Shape(m) if m.contains("must be at least 1")),
+        "{err:?}"
+    );
+}
+
+/// Scale and bias that broadcast to the normalized shape. Expected values
+/// are ORT 1.32.0's (epsilon 1e-5).
+#[test]
+fn layer_norm_broadcasts_scale_and_bias() {
+    let x = || t_f32(&[2, 3], vec![1., 2., 4., -1., 0.5, 3.]);
+    let ln = |inputs: Vec<turbonnx_onnx::Tensor>, axis: i64| {
+        run_node(
+            "LayerNormalization",
+            17,
+            vec![attr_i("axis", axis)],
+            inputs,
+            1,
+        )
+        .expect("LayerNormalization")
+        .remove(0)
+    };
+    let cases = [
+        (
+            t_f32(&[1], vec![1.5]),
+            t_f32(&[1], vec![0.25]),
+            vec![
+                -1.353562355,
+                -0.150890574,
+                2.254452943,
+                -1.416748643,
+                -0.053045206,
+                2.219793797,
+            ],
+        ),
+        (
+            t_f32(&[1], vec![1.5]),
+            t_f32(&[3], vec![0.25, -1., 2.]),
+            vec![
+                -1.353562355,
+                -1.400890589,
+                4.004452705,
+                -1.416748643,
+                -1.303045154,
+                3.969793797,
+            ],
+        ),
+        (
+            t_f32(&[3], vec![1.5, 2., -1.]),
+            t_f32(&[1], vec![0.5]),
+            vec![
+                -1.103562355,
+                -0.034520764,
+                -0.836301923,
+                -1.166748643,
+                0.095939726,
+                -0.813195884,
+            ],
+        ),
+    ];
+    for (i, (s, b, want)) in cases.into_iter().enumerate() {
+        let want: Vec<f32> = want.into_iter().map(|v| v as f32).collect();
+        assert_close(
+            &format!("case {i}"),
+            &ln(vec![x(), s, b], -1),
+            &t_f32(&[2, 3], want),
+            1e-6,
+            1e-6,
+        );
+    }
+    let x3 = t_f32(&[2, 2, 3], (0..12).map(|i| i as f32 * 0.7 - 2.).collect());
+    let y = ln(
+        vec![
+            x3,
+            t_f32(&[1, 3], vec![1.5, 2., -1.]),
+            t_f32(&[3], vec![0.5, 0., 1.]),
+        ],
+        1,
+    );
+    let want: [f64; 12] = [
+        -1.695767522,
+        -1.756613851,
+        1.292768955,
+        0.939153433,
+        1.756613970,
+        -0.463845015,
+        -1.695767641,
+        -1.756613731,
+        1.292768955,
+        0.939153314,
+        1.756614208,
+        -0.463844955,
+    ];
+    assert_close(
+        "3-D axis 1",
+        &y,
+        &t_f32(&[2, 2, 3], want.iter().map(|&v| v as f32).collect()),
+        1e-6,
+        1e-6,
     );
 }

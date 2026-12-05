@@ -1962,3 +1962,138 @@ fn gridsample_cubic_and_volumetric_are_unsupported() {
         "got {r:?}"
     );
 }
+
+// Integer linear Resize truncates its float blend, so the blend's
+// rounding must match ORT's arm64 build exactly (fused multiply-adds, see
+// `linear.rs`'s `fma_blend`). Each case below is one where a plain
+// multiply-then-add order is off by one from ORT 1.32.0.
+
+#[test]
+fn resize_linear_int8_2d_matches_ort_fma_order() {
+    let x = t_i8(&[1, 1, 2, 3], vec![-49, -127, -118, -77, 14, 117]);
+    let y = resize(
+        19,
+        vec![
+            attr_s("mode", "linear"),
+            attr_s("coordinate_transformation_mode", "half_pixel"),
+        ],
+        &[Some(&x), None, Some(&scales(&[1.0, 1.0, 0.75, 2.0]))],
+    )
+    .expect("integer linear Resize");
+    let want = t_i8(&[1, 1, 1, 6], vec![-53, -66, -91, -97, -85, -78]);
+    check_exact("2d", &y, &want);
+}
+
+#[test]
+fn resize_linear_int8_trilinear_matches_ort_fma_order() {
+    let x = t_i8(
+        &[1, 1, 2, 2, 3],
+        vec![14, 126, 77, 18, 76, -6, 0, 76, 108, -28, -38, -95],
+    );
+    let y = resize(
+        19,
+        vec![
+            attr_s("mode", "linear"),
+            attr_s("coordinate_transformation_mode", "align_corners"),
+        ],
+        &[Some(&x), None, Some(&scales(&[1.0, 1.0, 1.5, 1.5, 1.5]))],
+    )
+    .expect("integer linear Resize");
+    let want = t_i8(
+        &[1, 1, 3, 3, 4],
+        vec![
+            14, 88, 109, 77, 16, 72, 79, 35, 18, 56, 48, -6, 7, 69, 98, 92, 1, 40, 46, 21, -5, 10,
+            -4, -50, 0, 50, 86, 108, -14, 8, 14, 6, -28, -34, -57, -95,
+        ],
+    );
+    check_exact("tri", &y, &want);
+}
+
+#[test]
+fn resize_linear_int32_channels_last_matches_ort_fma_order() {
+    let x = t_i32(
+        &[1, 2, 4, 2],
+        vec![
+            -76, 52, 39, -69, 66, 7, 57, 47, -116, 86, 61, -53, -14, 2, 124, -112,
+        ],
+    );
+    let y = resize(
+        19,
+        vec![
+            attr_s("mode", "linear"),
+            attr_s("coordinate_transformation_mode", "pytorch_half_pixel"),
+        ],
+        &[Some(&x), None, Some(&scales(&[1.0, 2.5, 2.0, 1.0]))],
+    )
+    .expect("integer linear Resize");
+    let want = t_i32(
+        &[1, 5, 8, 2],
+        vec![
+            -76, 52, -47, 21, 10, -38, 45, -50, 59, -12, 63, 17, 59, 37, 57, 47, -80, 55, -49, 24,
+            10, -36, 45, -48, 53, -11, 59, 12, 62, 24, 63, 31, -96, 69, -59, 36, 13, -28, 44, -44,
+            32, -11, 42, -4, 74, -23, 90, -32, -112, 82, -69, 48, 16, -20, 42, -40, 10, -11, 24,
+            -22, 86, -71, 117, -96, -116, 86, -71, 51, 16, -18, 42, -39, 4, -11, 20, -26, 89, -83,
+            124, -112,
+        ],
+    );
+    check_exact("nhwc", &y, &want);
+}
+
+#[test]
+fn resize_linear_int8_tf_crop_and_resize_matches_ort_fma_order() {
+    let x = t_i8(
+        &[1, 4, 2, 2],
+        vec![
+            -5, -102, 54, 100, -115, 101, -110, 93, 79, 62, -16, -96, 122, 101, 88, 115,
+        ],
+    );
+    let roi = t_f32(&[8], vec![0.0, 0.1, 0.2, 0.0, 1.0, 0.9, 0.8, 1.0]);
+    let y = resize(
+        19,
+        tf_crop("linear"),
+        &[Some(&x), Some(&roi), Some(&scales(&[1.0, 0.75, 1.5, 1.0]))],
+    )
+    .expect("integer linear Resize");
+    let want = t_i8(
+        &[1, 3, 3, 2],
+        vec![
+            -29, -13, -16, 28, -3, 70, -27, 65, -40, 40, -54, 15, 98, 81, 82, 70, 67, 59,
+        ],
+    );
+    check_exact("tfcrop", &y, &want);
+}
+
+/// `B/repro.py`'s case: opset 13, sizes [2, 4], asymmetric.
+#[test]
+fn resize_linear_uint8_sizes_matches_ort_fma_order() {
+    let x = t_u8(&[2, 7], [0, 10, 20, 30, 40, 50, 60].repeat(2));
+    let y = resize(
+        13,
+        vec![
+            attr_s("mode", "linear"),
+            attr_s("coordinate_transformation_mode", "asymmetric"),
+        ],
+        &[Some(&x), None, None, Some(&sizes(&[2, 4]))],
+    )
+    .expect("integer linear Resize");
+    check_exact("u8 sizes", &y, &t_u8(&[2, 4], [0, 17, 34, 52].repeat(2)));
+}
+
+/// A 1 TiB output from a 1-element input is refused by the per-tensor
+/// byte cap before anything is allocated.
+#[test]
+fn resize_to_a_terabyte_is_refused_by_the_byte_cap() {
+    let x = t_f32(&[1, 1, 1, 1], vec![1.0]);
+    let start = std::time::Instant::now();
+    let err = resize(
+        13,
+        mode("linear"),
+        &[Some(&x), None, None, Some(&sizes(&[1, 1, 524288, 524288]))],
+    )
+    .expect_err("a 1 TiB Resize output must be refused");
+    assert!(
+        matches!(&err, TurbonnxError::Shape(m) if m.contains("TURBONNX_MAX_TENSOR_BYTES")),
+        "{err:?}"
+    );
+    assert!(start.elapsed().as_secs() < 2, "took {:?}", start.elapsed());
+}

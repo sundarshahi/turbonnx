@@ -461,8 +461,9 @@ fn average_pool_core(
                         .unwrap_or(i64::MAX);
                     let mut end = start.saturating_add(extent);
                     // Bounded: `pool_output_size` already computed `in +
-                    // pad_head + pad_tail` checked, with both pads >= 0.
-                    let tail_bound = in_dims[d] as i64 + geom.pad_tail[d] as i64;
+                    // pad_head + pad_tail` checked. A negative SAME pad
+                    // (kernel < stride) clips the window the same way.
+                    let tail_bound = in_dims[d] as i64 + geom.pad_tail[d];
                     end = end.min(tail_bound);
                     // Bounded: `start >= -pad_head` and `end <= in +
                     // pad_tail`, so `end - start` fits the same checked sum.

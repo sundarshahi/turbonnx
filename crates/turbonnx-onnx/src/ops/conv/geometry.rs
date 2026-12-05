@@ -73,7 +73,14 @@ pub(super) fn kernel_shape_from(op: &str, node: &Node, w_shape: &[usize]) -> Res
                 })
                 .collect()
         }
-        None => Ok(w_shape[2..].to_vec()),
+        None => {
+            if w_shape[2..].contains(&0) {
+                return Err(TurbonnxError::Shape(format!(
+                    "{op}: kernel_shape inferred from W {w_shape:?} has a zero dimension"
+                )));
+            }
+            Ok(w_shape[2..].to_vec())
+        }
     }
 }
 
@@ -494,7 +501,7 @@ pub(super) fn conv_transpose_pad_and_output(
 pub(super) struct PoolGeometry {
     pub(super) kernel: Vec<usize>,
     pub(super) pad_head: Vec<i64>,
-    pub(super) pad_tail: Vec<usize>,
+    pub(super) pad_tail: Vec<i64>,
     pub(super) strides: Vec<usize>,
     pub(super) dilations: Vec<usize>,
     pub(super) out_dims: Vec<usize>,
@@ -577,11 +584,13 @@ pub(super) fn pool_output_size(
 /// pad until the output is `ceil(in_dim / stride)` -- unlike Conv's
 /// `conv_compute_pad`, there's no dilation restriction and no "+1"
 /// legacy-target-size fixup here, matching this file's own (simpler)
-/// switch rather than `common.h`'s `ComputePad`. A negative result is
-/// always an error here (unlike Conv's `auto_pad` SAME case, which can
-/// legitimately go negative): ORT's own Pool rejects it too (confirmed
-/// against onnxruntime 1.32.0), so the caller's unconditional negative
-/// check stays unconditional for Pool.
+/// switch rather than `common.h`'s `ComputePad`. When the kernel is
+/// smaller than the stride, SAME padding comes out negative (e.g.
+/// `in=6, k=1, s=3` gives `(-1, -1)`): that shifts each window into the
+/// input instead of padding it, and is accepted on every pool path.
+/// ORT runs it on AveragePool, MaxPool with dilations or `Indices`, and
+/// integer MaxPool; only its float single-output MaxPool (MLAS) refuses
+/// it, so this is a superset there.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pool_compute_pad(
     in_dim: i64,
@@ -691,11 +700,6 @@ pub(super) fn resolve_pool_geometry(
         let out = pool_compute_pad(
             in_d, stride, k, dilation, auto_pad, ceil_mode, &mut head, &mut tail,
         )?;
-        if head < 0 || tail < 0 {
-            return Err(TurbonnxError::Model(format!(
-                "{op}: negative pad ({head}, {tail})"
-            )));
-        }
         pads[d] = head;
         pads[d + rank] = tail;
         // `out` can never be negative here: `pool_compute_pad` always
@@ -707,7 +711,7 @@ pub(super) fn resolve_pool_geometry(
     Ok(PoolGeometry {
         kernel,
         pad_head: pads[..rank].to_vec(),
-        pad_tail: pads[rank..].iter().map(|&v| v as usize).collect(),
+        pad_tail: pads[rank..].to_vec(),
         strides,
         dilations,
         out_dims,

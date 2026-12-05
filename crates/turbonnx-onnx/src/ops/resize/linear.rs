@@ -147,14 +147,24 @@ fn bilinear<T: Elem>(
     Ok(y)
 }
 
-/// `X11, X21, X12, X22` (column-then-row naming) blended in `f32`.
+/// Sums `coef[i] * x[i]` the way ORT's arm64 build evaluates its blend
+/// expression `c0 * X0 + c1 * X1 + c2 * X2 + ...`: the compiler contracts
+/// it into `fma(c0, X0, c1 * X1)`, then one `fma(ci, Xi, acc)` per later
+/// term. The float result can land 1 ulp below a whole number, which the
+/// integer types then truncate, so the order matters for exact integers.
+fn fma_blend(coef: &[f32], x: &[f32]) -> f32 {
+    let mut acc = coef[0].mul_add(x[0], coef[1] * x[1]);
+    for (c, v) in coef.iter().zip(x).skip(2) {
+        acc = c.mul_add(*v, acc);
+    }
+    acc
+}
+
+/// `X11, X21, X12, X22` (column-then-row naming) blended in `f32`, with the
+/// coefficients formed first (`dx2 * dy2`, ...) as in `upsample.h`.
 fn float_blend<T: Elem>(p: [T; 4], tx: &Tap, ty: &Tap) -> T {
-    T::from_f32(
-        tx.d2 * ty.d2 * p[0].to_f32()
-            + tx.d1 * ty.d2 * p[1].to_f32()
-            + tx.d2 * ty.d1 * p[2].to_f32()
-            + tx.d1 * ty.d1 * p[3].to_f32(),
-    )
+    let coef = [tx.d2 * ty.d2, tx.d1 * ty.d2, tx.d2 * ty.d1, tx.d1 * ty.d1];
+    T::from_f32(fma_blend(&coef, &p.map(Elem::to_f32)))
 }
 
 /// `NhwcUpsampleBilinearInteger`: 2^-20 fixed point, truncating.
@@ -196,15 +206,27 @@ fn trilinear<T: Elem>(x: &[T], g: &Geometry) -> Result<Vec<T>> {
                     // Bounded: every tap index is inside its axis.
                     let at =
                         |z: usize, r: usize, c: usize| plane[(z * in_h + r) * in_w + c].to_f32();
-                    let v = tx.d2 * ty.d2 * tz.d2 * at(tz.lo, ty.lo, tx.lo)
-                        + tx.d1 * ty.d2 * tz.d2 * at(tz.lo, ty.lo, tx.hi)
-                        + tx.d2 * ty.d1 * tz.d2 * at(tz.lo, ty.hi, tx.lo)
-                        + tx.d1 * ty.d1 * tz.d2 * at(tz.lo, ty.hi, tx.hi)
-                        + tx.d2 * ty.d2 * tz.d1 * at(tz.hi, ty.lo, tx.lo)
-                        + tx.d1 * ty.d2 * tz.d1 * at(tz.hi, ty.lo, tx.hi)
-                        + tx.d2 * ty.d1 * tz.d1 * at(tz.hi, ty.hi, tx.lo)
-                        + tx.d1 * ty.d1 * tz.d1 * at(tz.hi, ty.hi, tx.hi);
-                    y.push(T::from_f32(v));
+                    let coef = [
+                        tx.d2 * ty.d2 * tz.d2,
+                        tx.d1 * ty.d2 * tz.d2,
+                        tx.d2 * ty.d1 * tz.d2,
+                        tx.d1 * ty.d1 * tz.d2,
+                        tx.d2 * ty.d2 * tz.d1,
+                        tx.d1 * ty.d2 * tz.d1,
+                        tx.d2 * ty.d1 * tz.d1,
+                        tx.d1 * ty.d1 * tz.d1,
+                    ];
+                    let vals = [
+                        at(tz.lo, ty.lo, tx.lo),
+                        at(tz.lo, ty.lo, tx.hi),
+                        at(tz.lo, ty.hi, tx.lo),
+                        at(tz.lo, ty.hi, tx.hi),
+                        at(tz.hi, ty.lo, tx.lo),
+                        at(tz.hi, ty.lo, tx.hi),
+                        at(tz.hi, ty.hi, tx.lo),
+                        at(tz.hi, ty.hi, tx.hi),
+                    ];
+                    y.push(T::from_f32(fma_blend(&coef, &vals)));
                 }
             }
         }

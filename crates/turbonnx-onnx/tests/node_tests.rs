@@ -36,6 +36,36 @@ fn all_active_node_tests_pass() {
         summary.failed
     );
     assert!(summary.active > 0, "expected at least one active node test");
+
+    // Pinned, so a test that silently stops running (or a new vendored one)
+    // shows up here.
+    assert_eq!(
+        (
+            summary.active,
+            summary.passed,
+            summary.known_gap,
+            summary.inactive.len(),
+            summary.blocked.len()
+        ),
+        (485, 468, 17, 0, 0),
+        "node test counts changed; inactive: {:#?}",
+        summary.inactive
+    );
+
+    // A known gap must be refused as unsupported, never answered with wrong
+    // numbers -- except the two align_corners tests where ORT 1.32.0 (which
+    // turbonnx matches) differs from the ONNX reference.
+    const REFERENCE_DIFFERS: &[&str] = &[
+        "test_resize_downsample_scales_cubic_align_corners",
+        "test_resize_downsample_scales_linear_align_corners",
+    ];
+    for (name, msg) in &summary.known_gap_errors {
+        if REFERENCE_DIFFERS.contains(&name.as_str()) {
+            assert!(msg.contains("mismatch"), "{name}: {msg}");
+        } else {
+            assert!(msg.contains("unsupported op"), "{name}: {msg}");
+        }
+    }
 }
 
 fn value_info(name: &str) -> ValueInfoProto {

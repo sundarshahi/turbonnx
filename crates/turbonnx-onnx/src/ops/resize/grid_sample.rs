@@ -246,6 +246,29 @@ fn unsupported(node: &Node, what: &str) -> TurbonnxError {
     }
 }
 
+/// `(default, linear, cubic)` mode names: opset 20 renamed them.
+fn mode_names(opset: i64) -> (&'static str, &'static str, &'static str) {
+    if opset >= 20 {
+        ("linear", "linear", "cubic")
+    } else {
+        ("bilinear", "bilinear", "bicubic")
+    }
+}
+
+/// The `Unsupported` cases `grid_sample` would hit that the node alone
+/// decides (see `ops::check_node`).
+pub(crate) fn grid_sample_static_unsupported(node: &Node) -> Option<TurbonnxError> {
+    if node.opset < 16 {
+        return Some(TurbonnxError::Unsupported {
+            op: "GridSample".to_string(),
+            domain: node.proto.domain.clone(),
+            opset: node.opset,
+        });
+    }
+    let (_, _, cubic_name) = mode_names(node.opset);
+    (node.attr_s("mode").as_deref() == Some(cubic_name)).then(|| unsupported(node, "cubic"))
+}
+
 pub(crate) fn grid_sample(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     if node.opset < 16 {
         return Err(TurbonnxError::Unsupported {
@@ -273,11 +296,7 @@ pub(crate) fn grid_sample(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec
         _ => return Err(type_err()),
     }
 
-    let (default_mode, linear_name, cubic_name) = if node.opset >= 20 {
-        ("linear", "linear", "cubic")
-    } else {
-        ("bilinear", "bilinear", "bicubic")
-    };
+    let (default_mode, linear_name, cubic_name) = mode_names(node.opset);
     let mode = node
         .attr_s("mode")
         .unwrap_or_else(|| default_mode.to_string());

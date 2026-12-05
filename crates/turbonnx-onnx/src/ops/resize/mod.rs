@@ -16,7 +16,7 @@ mod grid_sample;
 mod linear;
 mod nearest;
 
-pub(crate) use grid_sample::grid_sample;
+pub(crate) use grid_sample::{grid_sample, grid_sample_static_unsupported};
 
 use std::borrow::Cow;
 
@@ -94,7 +94,12 @@ impl Transform {
             Transform::Asymmetric => x / scale,
             Transform::TfCropAndResize => {
                 if len_out > 1.0 {
-                    start * (len_in - 1.0) + (x * (end - start) * (len_in - 1.0)) / (len_out - 1.0)
+                    // arm64 ORT contracts `start * (len_in - 1) + q` into
+                    // one fused multiply-add.
+                    start.mul_add(
+                        len_in - 1.0,
+                        (x * (end - start) * (len_in - 1.0)) / (len_out - 1.0),
+                    )
                 } else {
                     (0.5 * f64::from(start + end) * f64::from(len_in - 1.0)) as f32
                 }
@@ -605,6 +610,28 @@ fn dim_from_i64(d: i64) -> Result<usize> {
 /// `out_dims`.
 fn shaped<T>(out_dims: &[usize], data: Vec<T>) -> ArrayD<T> {
     ArrayD::from_shape_vec(IxDyn(out_dims), data).expect("kernel fills every output element")
+}
+
+/// The `Unsupported` cases `resize` would hit that the node alone decides
+/// (see `ops::check_node`). A malformed attribute is left to `resize`'s
+/// own `Err(Model)`.
+pub(crate) fn static_unsupported(node: &Node) -> Option<TurbonnxError> {
+    if node.opset < 10 {
+        return Some(TurbonnxError::Unsupported {
+            op: "Resize".to_string(),
+            domain: node.proto.domain.clone(),
+            opset: node.opset,
+        });
+    }
+    let attrs = parse_attrs(node).ok()?;
+    if attrs.antialias {
+        return Some(unsupported(node, "antialias"));
+    }
+    // The policy only applies when `sizes` (input 3) is given.
+    if attrs.keeps_aspect && node.proto.input.get(3).is_some_and(|s| !s.is_empty()) {
+        return Some(unsupported(node, "keep_aspect_ratio_policy"));
+    }
+    None
 }
 
 pub(crate) fn resize(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {

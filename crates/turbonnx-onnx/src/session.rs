@@ -4,7 +4,8 @@
 //! `Session`: validates a loaded `ModelProto`, computes an execution order,
 //! and runs it by dispatching each node to `crate::ops::run_op`.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use ndarray::{ArrayD, IxDyn};
 
@@ -68,7 +69,6 @@ fn resolve_opset(imports: &[OperatorSetIdProto], domain: &str) -> Result<i64> {
     Ok(1)
 }
 
-// see module header
 /// Densifies one `sparse_initializer` entry into a (name, dense `Tensor`)
 /// pair, the way ORT does: `indices` is either `[NNZ]` (linear indices into
 /// the dense tensor) or `[NNZ, rank]` (per-dimension coordinates), and
@@ -219,7 +219,7 @@ fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Ten
             let Tensor::$variant(arr) = &values else {
                 unreachable!("values dtype already matched")
             };
-            let mut dense = vec![$zero; dense_len];
+            let mut dense = ops::try_filled_vec("sparse_initializer", dense_len, $zero)?;
             for (flat, &lin) in arr.iter().zip(linear_indices.iter()) {
                 dense[lin] = *flat;
             }
@@ -246,15 +246,35 @@ fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Ten
     Ok((name, dense))
 }
 
+/// Every node of `model` that `Session::new` would refuse as unsupported
+/// (`ops::check_node`), in file order, so a tool can list them all instead
+/// of stopping at the first. A node whose domain has no opset import is
+/// skipped: that's a model error, not an unsupported op.
+pub fn unsupported_nodes(model: &ModelProto) -> Vec<TurbonnxError> {
+    let Some(graph) = model.graph.as_ref() else {
+        return Vec::new();
+    };
+    graph
+        .node
+        .iter()
+        .filter_map(|node| {
+            let opset = resolve_opset(&model.opset_import, &node.domain).ok()?;
+            ops::check_node(node, opset).err()
+        })
+        .collect()
+}
+
 impl Session {
     /// Validates `model` and builds a ready-to-run `Session`.
     ///
     /// Fails with `Err(Unsupported{..})` naming the first node (in file
-    /// order) whose domain isn't `ai.onnx` or whose op isn't implemented,
+    /// order) whose domain isn't `ai.onnx`, whose op isn't implemented, or
+    /// whose attributes ask for something turbonnx doesn't implement,
     /// and with `Err(Model)` when a node reads a value that no input,
-    /// initializer, or any node produces, when two nodes share an output
-    /// name, when the graph has a cycle, or when an initializer's
-    /// `TensorProto` itself fails to decode.
+    /// initializer, or any node produces, when a node output reuses the
+    /// name of another node's output, an initializer or a graph input (the
+    /// graph must be SSA, as ORT requires), when the graph has a cycle, or
+    /// when an initializer's `TensorProto` itself fails to decode.
     pub fn new(mut model: ModelProto) -> Result<Session> {
         let mut graph = model
             .graph
@@ -268,28 +288,8 @@ impl Session {
         let mut node_opset = Vec::with_capacity(graph.node.len());
         for node in &graph.node {
             let opset = resolve_opset(&model.opset_import, &node.domain)?;
-            if !ops::is_supported(&node.domain, &node.op_type) {
-                return Err(TurbonnxError::Unsupported {
-                    op: node.op_type.clone(),
-                    domain: node.domain.clone(),
-                    opset,
-                });
-            }
+            ops::check_node(node, opset)?;
             node_opset.push(opset);
-        }
-
-        let mut seen_outputs: HashSet<&str> = HashSet::new();
-        for node in &graph.node {
-            for out in &node.output {
-                if out.is_empty() {
-                    continue;
-                }
-                if !seen_outputs.insert(out.as_str()) {
-                    return Err(TurbonnxError::Model(format!(
-                        "duplicate output name '{out}'"
-                    )));
-                }
-            }
         }
 
         let mut known: HashSet<&str> = HashSet::new();
@@ -301,6 +301,25 @@ impl Session {
                 .filter_map(|s| s.values.as_ref().map(|v| v.name.as_str())),
         );
         known.extend(graph.input.iter().map(|vi| vi.name.as_str()));
+        let mut seen_outputs: HashSet<&str> = HashSet::new();
+        for node in &graph.node {
+            for out in &node.output {
+                if out.is_empty() {
+                    continue;
+                }
+                if known.contains(out.as_str()) {
+                    return Err(TurbonnxError::Model(format!(
+                        "node '{}' output '{out}' redefines a graph input or initializer",
+                        node.name
+                    )));
+                }
+                if !seen_outputs.insert(out.as_str()) {
+                    return Err(TurbonnxError::Model(format!(
+                        "duplicate output name '{out}'"
+                    )));
+                }
+            }
+        }
         known.extend(seen_outputs.iter().copied());
         for node in &graph.node {
             for name in &node.input {
@@ -358,10 +377,27 @@ impl Session {
     /// order. Each intermediate value is dropped after its last consumer
     /// (per the precomputed `drop_at` plan); initializers are never
     /// dropped and are never re-decoded.
+    ///
+    /// Every feed must name a graph input, at most once (an initializer
+    /// that is also listed as a graph input may be fed, overriding it, as
+    /// in ORT); every graph input without an initializer must be fed.
     pub fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<(String, Tensor)>> {
         let mut values: HashMap<String, Tensor> = HashMap::new();
         for (name, tensor) in inputs {
+            if !self.graph.input.iter().any(|vi| vi.name == name) {
+                return Err(TurbonnxError::Model(format!("invalid input name: {name}")));
+            }
+            if values.contains_key(&name) {
+                return Err(TurbonnxError::Model(format!(
+                    "input '{name}' is fed more than once"
+                )));
+            }
             values.insert(name, tensor);
+        }
+        for name in self.input_names() {
+            if !values.contains_key(&name) {
+                return Err(TurbonnxError::Model(format!("missing input: {name}")));
+            }
         }
 
         for (pos, &idx) in self.order.iter().enumerate() {
@@ -410,49 +446,42 @@ impl Session {
     }
 }
 
-/// Kahn's algorithm, but scanning left-to-right each pass instead of a
-/// queue: an already-sorted ONNX file (the common case) comes out in the
-/// same order. Every input has already been checked against `known`
-/// (initializers/graph inputs/some node's output), so failing to place
-/// every node here means a cycle, not a dangling reference.
+/// Kahn's algorithm with a min-heap on file position: of the nodes ready
+/// at each step, the earliest in the file runs first, so an already-sorted
+/// ONNX file (the common case) keeps its own order. O((n + edges) log n).
+/// Every input has already been checked against `known` and outputs are
+/// SSA, so failing to place every node here means a cycle, not a dangling
+/// reference.
 fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
     let n = graph.node.len();
-    let mut produced: HashSet<&str> = HashSet::new();
-    produced.extend(graph.initializer.iter().map(|t| t.name.as_str()));
-    produced.extend(
-        graph
-            .sparse_initializer
-            .iter()
-            .filter_map(|s| s.values.as_ref().map(|v| v.name.as_str())),
-    );
-    produced.extend(graph.input.iter().map(|vi| vi.name.as_str()));
+    let mut producer: HashMap<&str, usize> = HashMap::new();
+    for (i, node) in graph.node.iter().enumerate() {
+        for out in node.output.iter().filter(|o| !o.is_empty()) {
+            producer.insert(out.as_str(), i);
+        }
+    }
 
-    let mut done = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    loop {
-        let mut progressed = false;
-        for (i, node) in graph.node.iter().enumerate() {
-            if done[i] {
-                continue;
-            }
-            let ready = node
-                .input
-                .iter()
-                .all(|name| name.is_empty() || produced.contains(name.as_str()));
-            if ready {
-                done[i] = true;
-                order.push(i);
-                produced.extend(
-                    node.output
-                        .iter()
-                        .filter(|o| !o.is_empty())
-                        .map(String::as_str),
-                );
-                progressed = true;
+    let mut in_degree = vec![0usize; n];
+    let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, node) in graph.node.iter().enumerate() {
+        for name in &node.input {
+            if let Some(&p) = producer.get(name.as_str()) {
+                in_degree[i] += 1;
+                consumers[p].push(i);
             }
         }
-        if order.len() == n || !progressed {
-            break;
+    }
+
+    let mut ready: BinaryHeap<Reverse<usize>> =
+        (0..n).filter(|&i| in_degree[i] == 0).map(Reverse).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(i)) = ready.pop() {
+        order.push(i);
+        for &c in &consumers[i] {
+            in_degree[c] -= 1;
+            if in_degree[c] == 0 {
+                ready.push(Reverse(c));
+            }
         }
     }
 

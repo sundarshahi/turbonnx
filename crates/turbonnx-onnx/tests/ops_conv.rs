@@ -6,7 +6,7 @@ use common::{assert_close, run_node, run_node_tests, t_f32};
 use turbonnx_onnx::Tensor;
 use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
 
-/// Every op this task adds, per the task brief.
+/// The ops this file covers.
 const OPS: &[&str] = &["Conv", "ConvTranspose", "MaxPool", "AveragePool"];
 
 #[test]
@@ -1707,4 +1707,140 @@ fn maxpool_ceil_mode_near_i64_max_dim_is_err() {
     )
     .expect_err("an overflowing ceil_mode output size must be Err");
     assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+// ---------------------------------------------------------------------------
+// SAME padding with a kernel smaller than the stride: the pad comes out
+// negative (here (-1, -1)), which shifts each window into the input. Every
+// expected value is ORT 1.32.0's.
+
+fn same_k1_s3(extra: Vec<AttributeProto>) -> Vec<AttributeProto> {
+    let mut a = vec![
+        attr_ints("kernel_shape", vec![1]),
+        attr_ints("strides", vec![3]),
+        attr_s("auto_pad", "SAME_UPPER"),
+    ];
+    a.extend(extra);
+    a
+}
+
+fn one_to_six() -> Vec<f32> {
+    (1..=6).map(|v| v as f32).collect()
+}
+
+#[test]
+fn pools_accept_a_negative_same_pad() {
+    let x = t_f32(&[1, 1, 6], one_to_six());
+    let want = t_f32(&[1, 1, 2], vec![2., 5.]);
+
+    let y =
+        run_node("AveragePool", 22, same_k1_s3(vec![]), vec![x.clone()], 1).expect("AveragePool");
+    assert_close("AveragePool", &y[0], &want, 0.0, 0.0);
+
+    let y = run_node(
+        "MaxPool",
+        22,
+        same_k1_s3(vec![attr_ints("dilations", vec![2])]),
+        vec![x.clone()],
+        1,
+    )
+    .expect("MaxPool with dilations");
+    assert_close("MaxPool dilations", &y[0], &want, 0.0, 0.0);
+
+    let y = run_node("MaxPool", 22, same_k1_s3(vec![]), vec![x.clone()], 2)
+        .expect("MaxPool with Indices");
+    assert_close("MaxPool Y", &y[0], &want, 0.0, 0.0);
+    assert_close(
+        "MaxPool Indices",
+        &y[1],
+        &common::t_i64(&[1, 1, 2], vec![1, 4]),
+        0.0,
+        0.0,
+    );
+
+    let xu = common::t_u8(&[1, 1, 6], (1..=6).collect());
+    let y = run_node("MaxPool", 22, same_k1_s3(vec![]), vec![xu], 1).expect("uint8 MaxPool");
+    assert_close(
+        "uint8 MaxPool",
+        &y[0],
+        &common::t_u8(&[1, 1, 2], vec![2, 5]),
+        0.0,
+        0.0,
+    );
+
+    // Single-output float MaxPool: ORT refuses this one; turbonnx runs it
+    // like the other paths.
+    let y = run_node("MaxPool", 22, same_k1_s3(vec![]), vec![x], 1).expect("float MaxPool");
+    assert_close("float MaxPool", &y[0], &want, 0.0, 0.0);
+}
+
+#[test]
+fn average_pool_negative_same_pad_clips_the_include_pad_divisor() {
+    // x = 1..7, kernel 2, stride 4: SAME pad (0, -1) upper, (-1, 0) lower.
+    let x = t_f32(&[1, 1, 7], (1..=7).map(|v| v as f32).collect());
+    for auto_pad in ["SAME_UPPER", "SAME_LOWER"] {
+        let y = run_node(
+            "AveragePool",
+            22,
+            vec![
+                attr_ints("kernel_shape", vec![2]),
+                attr_ints("strides", vec![4]),
+                attr_s("auto_pad", auto_pad),
+                attr_i("count_include_pad", 1),
+            ],
+            vec![x.clone()],
+            1,
+        )
+        .expect("AveragePool");
+        assert_close(
+            auto_pad,
+            &y[0],
+            &t_f32(&[1, 1, 2], vec![1.5, 5.5]),
+            0.0,
+            0.0,
+        );
+    }
+
+    let x = t_f32(&[1, 1, 5, 5], (0..25).map(|v| v as f32).collect());
+    let y = run_node(
+        "AveragePool",
+        22,
+        vec![
+            attr_ints("kernel_shape", vec![1, 2]),
+            attr_ints("strides", vec![3, 4]),
+            attr_s("auto_pad", "SAME_LOWER"),
+        ],
+        vec![x],
+        1,
+    )
+    .expect("2-D AveragePool");
+    assert_close(
+        "2-D",
+        &y[0],
+        &t_f32(&[1, 1, 2, 2], vec![0., 3.5, 15., 18.5]),
+        0.0,
+        0.0,
+    );
+}
+
+/// A kernel shape inferred from W gets the same "positive" check as an
+/// explicit `kernel_shape`: a zero spatial dim is an error, not a
+/// bias-filled output.
+#[test]
+fn conv_w_with_a_zero_spatial_dim_is_err() {
+    let x = t_f32(&[1, 2, 5, 5], vec![1.0; 50]);
+    let w = t_f32(&[4, 2, 0, 3], vec![]);
+    let b = t_f32(&[4], vec![0., 1., 2., 3.]);
+    let err = run_node("Conv", 21, vec![], vec![x.clone(), w, b], 1).expect_err("zero kernel dim");
+    assert!(
+        matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)),
+        "{err:?}"
+    );
+
+    let w = t_f32(&[2, 4, 3, 0], vec![]);
+    let err = run_node("ConvTranspose", 21, vec![], vec![x, w], 1).expect_err("zero kernel dim");
+    assert!(
+        matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)),
+        "{err:?}"
+    );
 }

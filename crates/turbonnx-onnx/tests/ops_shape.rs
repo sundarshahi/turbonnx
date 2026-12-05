@@ -6,7 +6,7 @@ use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_i64};
 use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::AttributeProto;
 
-/// Every op this task adds, per the task brief.
+/// The ops this file covers.
 const OPS: &[&str] = &[
     "Shape",
     "Reshape",
@@ -270,6 +270,75 @@ fn scatter_nd_bool_max_min_still_rejected() {
         assert!(
             matches!(err, TurbonnxError::Type(_)),
             "expected Err(Type), got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn concat_with_no_inputs_is_err() {
+    let err = run_node("Concat", 13, vec![attr_i("axis", 0)], vec![], 1)
+        .expect_err("Concat needs at least one input");
+    assert!(matches!(err, TurbonnxError::Model(_)), "{err:?}");
+}
+
+/// Small models that ask for terabyte outputs are refused by the
+/// per-tensor byte cap in milliseconds, before anything is allocated.
+#[test]
+fn model_sized_outputs_are_refused_by_the_byte_cap() {
+    const M: usize = 1 << 20;
+    let big = vec![M as i64, M as i64];
+    let col = t_f32(&[M, 1], vec![1.0; M]);
+    let row = t_f32(&[1, M], vec![1.0; M]);
+    let cases: Vec<(&str, Vec<AttributeProto>, Vec<turbonnx_onnx::Tensor>)> = vec![
+        ("ConstantOfShape", vec![], vec![t_i64(&[2], big.clone())]),
+        (
+            "Expand",
+            vec![],
+            vec![t_f32(&[1], vec![1.0]), t_i64(&[2], big.clone())],
+        ),
+        (
+            "Tile",
+            vec![],
+            vec![t_f32(&[1, 1], vec![1.0]), t_i64(&[2], big.clone())],
+        ),
+        (
+            "Range",
+            vec![],
+            vec![
+                t_f32(&[], vec![0.0]),
+                t_f32(&[], vec![1e12]),
+                t_f32(&[], vec![1.0]),
+            ],
+        ),
+        (
+            "Range",
+            vec![],
+            vec![
+                t_i64(&[], vec![0]),
+                t_i64(&[], vec![1 << 40]),
+                t_i64(&[], vec![1]),
+            ],
+        ),
+        ("MatMul", vec![], vec![col.clone(), row.clone()]),
+        ("Gemm", vec![], vec![col.clone(), row.clone()]),
+        ("Add", vec![], vec![col.clone(), row.clone()]),
+        (
+            "Where",
+            vec![],
+            vec![t_bool(&[M, 1], vec![true; M]), row, t_f32(&[1], vec![0.0])],
+        ),
+    ];
+    for (op, attrs, inputs) in cases {
+        let start = std::time::Instant::now();
+        let err = run_node(op, 13, attrs, inputs, 1).expect_err(op);
+        assert!(
+            matches!(&err, TurbonnxError::Shape(m) if m.contains("TURBONNX_MAX_TENSOR_BYTES")),
+            "{op}: {err:?}"
+        );
+        assert!(
+            start.elapsed().as_secs() < 2,
+            "{op} took {:?}",
+            start.elapsed()
         );
     }
 }

@@ -9,7 +9,7 @@
 
 use ndarray::{ArrayD, Axis, IxDyn, indices};
 
-use super::{Node, norm_axis};
+use super::{Node, checked_alloc, norm_axis};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -116,41 +116,25 @@ fn reduce_core<T: Clone>(
     acc
 }
 
-/// `ReduceMax`'s own fold, matching ORT's `ReduceAggregatorMax` exactly
-/// (`reduction_ops.h`): seeded with its own first element (not a
-/// `-inf`/lowest identity) and then updated with
-/// `if v > acc { v } else { acc }`. This -- not a commutative `max` -- is
-/// why a NaN *first* element makes the whole reduced group NaN (comparing
-/// anything to the NaN accumulator is always false, so it never updates
-/// away), while a NaN *elsewhere* is silently dropped (`NaN > acc` is also
-/// always false).
-///
-/// With several reduced axes, "first" must be the single element at
-/// reduced-indices-all-zero for the whole group at once (ORT's
-/// `NoTransposePrepareForReduce` builds one flat projection over every
-/// reduced axis together and seeds from its first entry, which is always
-/// index 0 in that projection) -- not a per-axis re-seed from a nested
-/// nested fold, which would seed on a different, intermediate element
-/// whenever a NaN sits at a non-outermost axis's own index-0 position.
-/// Fixing the non-reduced axes and taking a view over just the reduced
-/// axes (in their original relative order) gives exactly that flat
-/// projection: its `.iter()` -- row-major over the view's own axes --
-/// visits reduced-indices-all-zero first and increments the
-/// original-order-last reduced axis fastest, matching ORT's own
-/// cumulative-shape flattening.
+/// Applies `f` to every reduced group of `x` and collects the results into
+/// the reduced shape (size-1 axes reinserted if `keepdims`). A group is a
+/// view over just the reduced axes, in their original relative order, so
+/// its `.iter()` walks the group in row-major order: reduced-indices-all-zero
+/// first, the original-order-last reduced axis fastest. That is ORT's own
+/// flat projection of the reduced axes (`NoTransposePrepareForReduce`).
 ///
 /// Assumes `x` is non-empty: callers handle the empty-input case
 /// themselves via `empty_reduce_output_shape` -- that's ORT's separate
-/// `fill_for_empty_set` pre-check, run before this aggregation ever starts.
+/// `fill_for_empty_set` pre-check, run before any aggregation starts.
 // ponytail: one index_axis_move view per output position (O(outputs) view
 // setup), not a vectorized fold; permute the reduced axes to the end and
-// fold contiguous lanes if ReduceMax over several axes on large tensors
-// ever gets hot.
-fn reduce_max_core<T: Clone + PartialOrd>(
+// fold contiguous lanes if a reduction over large tensors ever gets hot.
+fn reduce_groups<T, O>(
     x: &ArrayD<T>,
     axes: &[usize],
     keepdims: bool,
-) -> ArrayD<T> {
+    f: impl Fn(ndarray::ArrayViewD<T>) -> O,
+) -> ArrayD<O> {
     let rank = x.ndim();
     let out_shape: Vec<usize> = x
         .shape()
@@ -166,7 +150,7 @@ fn reduce_max_core<T: Clone + PartialOrd>(
     let mut non_reduced_desc = non_reduced.clone();
     non_reduced_desc.sort_unstable_by(|a, b| b.cmp(a));
 
-    let mut out_data: Vec<T> = Vec::with_capacity(out_shape.iter().product());
+    let mut out_data: Vec<O> = Vec::with_capacity(out_shape.iter().product());
     let mut full_idx = vec![0usize; rank];
     for out_idx in indices(IxDyn(&out_shape)) {
         for (pos, &ax) in non_reduced.iter().enumerate() {
@@ -176,17 +160,7 @@ fn reduce_max_core<T: Clone + PartialOrd>(
         for &ax in &non_reduced_desc {
             group = group.index_axis_move(Axis(ax), full_idx[ax]);
         }
-        let mut it = group.iter();
-        let mut acc = it
-            .next()
-            .expect("each reduced group has >= 1 element -- x is non-empty")
-            .clone();
-        for v in it {
-            if *v > acc {
-                acc = v.clone();
-            }
-        }
-        out_data.push(acc);
+        out_data.push(f(group));
     }
 
     let mut acc = ArrayD::from_shape_vec(IxDyn(&out_shape), out_data)
@@ -199,6 +173,98 @@ fn reduce_max_core<T: Clone + PartialOrd>(
         }
     }
     acc
+}
+
+/// A ReduceMax element: floats report NaN so it can propagate.
+trait MaxElem: Clone + PartialOrd {
+    fn is_nan(&self) -> bool {
+        false
+    }
+}
+impl MaxElem for f32 {
+    fn is_nan(&self) -> bool {
+        f32::is_nan(*self)
+    }
+}
+impl MaxElem for f64 {
+    fn is_nan(&self) -> bool {
+        f64::is_nan(*self)
+    }
+}
+impl MaxElem for i64 {}
+impl MaxElem for i32 {}
+impl MaxElem for i8 {}
+impl MaxElem for u8 {}
+impl MaxElem for bool {}
+
+/// ReduceMax over each group, seeded with its first element and updated
+/// with `v > acc` like ORT's `ReduceAggregatorMax`, except that a NaN
+/// anywhere in a group makes the result NaN, as IEEE/numpy `max` and the
+/// ONNX reference do. ORT 1.32.0 is not consistent here: reduce-all and
+/// some last-axis shapes (`[2,3,4]` over axis 2) propagate NaN, while its
+/// generic `v > acc` path (middle axes, and other last-axis shapes such
+/// as `[2,3]` over axis 1) drops a NaN that isn't the group's first
+/// element. turbonnx returns NaN on every path; that is the divergence.
+fn reduce_max_core<T: MaxElem>(x: &ArrayD<T>, axes: &[usize], keepdims: bool) -> ArrayD<T> {
+    reduce_groups(x, axes, keepdims, |group| {
+        let mut it = group.iter();
+        let mut acc = it
+            .next()
+            .expect("each reduced group has >= 1 element -- x is non-empty")
+            .clone();
+        for v in it {
+            if acc.is_nan() {
+                break;
+            }
+            if v.is_nan() || *v > acc {
+                acc = v.clone();
+            }
+        }
+        acc
+    })
+}
+
+/// An integer ReduceSum/ReduceMean element. ORT (`ReduceAggregatorSum`/
+/// `ReduceAggregatorMean`) sums integers in f64 -- with Kahan compensation
+/// for int64 -- then divides (Mean) and saturates back to the type, so an
+/// overflowing sum clamps instead of wrapping.
+trait IntSum: Copy {
+    const KAHAN: bool;
+    fn to_f64(self) -> f64;
+    /// Saturating, truncating conversion back (`f64 as` does exactly
+    /// ORT's `>= max` / `<= min` checks followed by `static_cast<T>`).
+    fn from_f64(v: f64) -> Self;
+}
+macro_rules! int_sum {
+    ($t:ty, $kahan:expr) => {
+        impl IntSum for $t {
+            const KAHAN: bool = $kahan;
+            fn to_f64(self) -> f64 {
+                self as f64
+            }
+            fn from_f64(v: f64) -> Self {
+                v as $t
+            }
+        }
+    };
+}
+int_sum!(i64, true);
+int_sum!(i32, false);
+
+/// The f64 sum of `values`, compensated (Kahan) when `T::KAHAN`.
+fn int_group_sum<'a, T: IntSum + 'a>(values: impl Iterator<Item = &'a T>) -> f64 {
+    let (mut sum, mut comp) = (0.0f64, 0.0f64);
+    for &v in values {
+        if T::KAHAN {
+            let y = v.to_f64() - comp;
+            let t = sum + y;
+            comp = (t - sum) - y;
+            sum = t;
+        } else {
+            sum += v.to_f64();
+        }
+    }
+    sum
 }
 
 fn reduce_sum_or_mean(
@@ -220,6 +286,7 @@ fn reduce_sum_or_mean(
                 None => Tensor::$Variant(xa.clone()),
                 Some(axes) if xa.is_empty() => {
                     let shape = empty_reduce_output_shape(xa.shape(), axes, keepdims);
+                    checked_alloc::<$T>(op_name, &shape)?;
                     Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0.0 as $T))
                 }
                 Some(axes) => Tensor::$Variant(reduce_core(
@@ -234,13 +301,11 @@ fn reduce_sum_or_mean(
         }};
     }
 
-    // ORT's integer aggregators sum in f64 and convert back saturating, so
-    // an overflowing sum clamps to the type's range instead of wrapping.
-    // Rust's `f64 as` cast truncates toward zero and saturates exactly like
-    // ORT's `>= max` / `<= min` checks followed by `static_cast<T>`.
-    // ponytail: plain f64 sum, exact while partial sums stay under 2^53; ORT
-    // adds Kahan compensation for int64 on some reduce paths, which only
-    // differs past that, so port it if such sums ever matter.
+    // ponytail: ORT picks among several fast paths by shape, and only some
+    // of them use Kahan for int64; past 2^53 its own answer depends on that
+    // choice. This always sums each group in row-major order (Kahan for
+    // int64), which is ORT's reduce-all and generic-aggregator answer. Port
+    // `OptimizeShapeForFastReduce` if int64 sums that large ever matter.
     macro_rules! int_arm {
         ($xa:expr, $Variant:ident, $T:ty) => {{
             let xa = $xa;
@@ -248,22 +313,14 @@ fn reduce_sum_or_mean(
                 None => Tensor::$Variant(xa.clone()),
                 Some(axes) if xa.is_empty() => {
                     let shape = empty_reduce_output_shape(xa.shape(), axes, keepdims);
+                    checked_alloc::<$T>(op_name, &shape)?;
                     Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0))
                 }
-                Some(axes) => {
-                    // `mapv` already allocates a fresh owned f64 array, so
-                    // passing it straight through (rather than `&...`) is
-                    // the only copy of `xa`'s data this path makes.
-                    let sums = reduce_core(
-                        xa.mapv(|v| v as f64),
-                        axes,
-                        keepdims,
-                        || 0.0,
-                        |a, b| a + b,
-                        |a, count| if is_mean { a / count as f64 } else { a },
-                    );
-                    Tensor::$Variant(sums.mapv(|v| v as $T))
-                }
+                Some(axes) => Tensor::$Variant(reduce_groups(xa, axes, keepdims, |group| {
+                    let count = group.len() as f64;
+                    let sum = int_group_sum::<$T>(group.iter());
+                    <$T>::from_f64(if is_mean { sum / count } else { sum })
+                })),
             }
         }};
     }
@@ -297,40 +354,43 @@ pub(crate) fn reduce_max(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<
     let axes_spec = resolve_reduce_axes(node, inputs, 18, rank)?;
     let keepdims = node.attr_i("keepdims").unwrap_or(1) != 0;
 
-    macro_rules! float_arm {
-        ($xa:expr, $Variant:ident, $T:ty) => {{
+    // `empty` is ORT's `fill_for_empty_set`: -inf for floats, the type's
+    // lowest value for integers.
+    macro_rules! arm {
+        ($xa:expr, $Variant:ident, $T:ty, $empty:expr) => {{
             let xa = $xa;
             match &axes_spec {
                 None => Tensor::$Variant(xa.clone()),
                 Some(axes) if xa.is_empty() => {
                     let shape = empty_reduce_output_shape(xa.shape(), axes, keepdims);
-                    Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), <$T>::NEG_INFINITY))
+                    checked_alloc::<$T>("ReduceMax", &shape)?;
+                    Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), $empty))
                 }
                 Some(axes) => Tensor::$Variant(reduce_max_core(xa, axes, keepdims)),
             }
         }};
     }
 
+    // ORT registers int8/uint8 ReduceMax from opset 12; f32/f64/i32/i64
+    // throughout.
     let out = match x {
-        Tensor::F32(xa) => float_arm!(xa, F32, f32),
-        Tensor::F64(xa) => float_arm!(xa, F64, f64),
-        Tensor::Bool(xa) => match &axes_spec {
-            None => Tensor::Bool(xa.clone()),
-            Some(axes) if xa.is_empty() => {
-                // ORT's own CPU kernel throws here (`fill_for_empty_set` is
-                // `ORT_NOT_IMPLEMENTED` for bool), but the vendored
-                // `test_reduce_max_empty_set_bool` fixture expects a plain
-                // `false` fill (the ONNX reference implementation's answer,
-                // not ORT's) -- ruling: follow the vendored test.
-                let shape = empty_reduce_output_shape(xa.shape(), axes, keepdims);
-                Tensor::Bool(ArrayD::from_elem(IxDyn(&shape), false))
-            }
-            Some(axes) => Tensor::Bool(reduce_max_core(xa, axes, keepdims)),
-        },
+        Tensor::F32(xa) => arm!(xa, F32, f32, f32::NEG_INFINITY),
+        Tensor::F64(xa) => arm!(xa, F64, f64, f64::NEG_INFINITY),
+        Tensor::I64(xa) => arm!(xa, I64, i64, i64::MIN),
+        Tensor::I32(xa) => arm!(xa, I32, i32, i32::MIN),
+        Tensor::I8(xa) if node.opset >= 12 => arm!(xa, I8, i8, i8::MIN),
+        Tensor::U8(xa) if node.opset >= 12 => arm!(xa, U8, u8, u8::MIN),
+        // ORT's own CPU kernel throws on an empty bool input
+        // (`fill_for_empty_set` is `ORT_NOT_IMPLEMENTED` for bool). The ONNX
+        // reference implementation, and the vendored
+        // `test_reduce_max_empty_set_bool` fixture, fill with `false`, the
+        // identity of a boolean max, so this does too.
+        Tensor::Bool(xa) => arm!(xa, Bool, bool, false),
         other => {
             return Err(TurbonnxError::Type(format!(
-                "ReduceMax does not support {:?}",
-                other.dtype()
+                "ReduceMax does not support {:?} at opset {}",
+                other.dtype(),
+                node.opset
             )));
         }
     };
@@ -357,6 +417,7 @@ pub(crate) fn global_average_pool(_node: &Node, inputs: &[Option<&Tensor>]) -> R
             let xa = $xa;
             if xa.is_empty() {
                 let shape = empty_reduce_output_shape(xa.shape(), &axes, true);
+                checked_alloc::<$T>("GlobalAveragePool", &shape)?;
                 Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0.0 as $T))
             } else {
                 Tensor::$Variant(reduce_core(

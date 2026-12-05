@@ -6,7 +6,7 @@ use common::{assert_close, run_node, run_node_tests, t_f32};
 use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::AttributeProto;
 
-/// Every op this task adds, per the task brief.
+/// The ops this file covers.
 const OPS: &[&str] = &["MatMul", "Gemm"];
 
 #[test]

@@ -235,6 +235,9 @@ pub struct NodeSummary {
     pub passed: usize,
     pub failed: Vec<String>,
     pub known_gap: usize,
+    /// `(test_name, error)` for each known gap, so a caller can check how
+    /// it fails.
+    pub known_gap_errors: Vec<(String, String)>,
     /// `"{test_name}: {unsupported ops, comma-separated}"` for each
     /// candidate test that isn't active, so a caller can report exactly
     /// which op(s) are missing without re-deriving it.
@@ -342,8 +345,8 @@ fn run_one_node_test(
 
 /// Runs the vendored `tests/data/node` suite.
 ///
-/// `only_ops` narrows which tests are even candidates (an op-family task
-/// passes its own ops); `None` means every vendored test is a candidate. A
+/// `only_ops` narrows which tests are even candidates (an op-family test
+/// file passes its own ops); `None` means every vendored test is a candidate. A
 /// candidate not active because of an op outside `only_ops` is `blocked`
 /// (someone else's work to add later, reported but not failed); with
 /// `only_ops: None` there is no "outside", so every non-active candidate
@@ -441,6 +444,7 @@ pub fn run_node_tests_in(
             Err(msg) => {
                 if known_gaps.contains(&test_name) {
                     summary.known_gap += 1;
+                    summary.known_gap_errors.push((test_name, msg));
                 } else {
                     summary.failed.push(format!("{test_name}: {msg}"));
                 }

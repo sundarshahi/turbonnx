@@ -23,9 +23,64 @@ use crate::tensor::Tensor;
 // `+fma` in the target features, `mul_add` is not a single instruction but
 // a per-element call into libm's `fmaf`/`fma`. Port a SIMD kernel (M2) if
 // that per-element call overhead ever matters.
-// `scale`/`bias` must match the normalized dims exactly (no generic
-// broadcasting): every vendored test, and every ordinary model, uses that
-// shape.
+//
+// `scale`/`bias` that only broadcast to the normalized dims (e.g. a `[1]`
+// scale) take ORT's other path, `ComputeJobGenericShared`: mean and mean of
+// squares summed in f64, `y = ((x - mean) / denom) * s + b` in f64, stored
+// back as X's type.
+
+/// `scale`/`bias` right-aligned against X (`LayerNormHelper::CheckInputs`):
+/// rank at most X's, each dim 1 or X's own. Returns the dims over the
+/// normalized axes only. A dim above `axis` that is not 1 makes the
+/// parameter vary per row, which ORT supports and turbonnx does not yet.
+fn param_norm_dims(
+    node: &Node,
+    what: &str,
+    p: &[usize],
+    x: &[usize],
+    axis: usize,
+) -> Result<Vec<usize>> {
+    let (xr, pr) = (x.len(), p.len());
+    let mismatch = || {
+        TurbonnxError::Shape(format!(
+            "LayerNormalization: '{what}' shape {p:?} does not broadcast to X shape {x:?}"
+        ))
+    };
+    if pr > xr {
+        return Err(mismatch());
+    }
+    let aligned: Vec<usize> = std::iter::repeat_n(1, xr - pr)
+        .chain(p.iter().copied())
+        .collect();
+    if aligned.iter().zip(x).any(|(&a, &d)| a != 1 && a != d) {
+        return Err(mismatch());
+    }
+    if aligned[..axis].iter().any(|&a| a != 1) {
+        // ponytail: per-row scale/bias (ORT's outer-dependent broadcast) is
+        // not ported; no M1 model uses it. Add an outer offset per row to
+        // add it.
+        return Err(TurbonnxError::Unsupported {
+            op: format!("LayerNormalization ('{what}' varying over the dims before axis)"),
+            domain: node.proto.domain.clone(),
+            opset: node.opset,
+        });
+    }
+    Ok(aligned[axis..].to_vec())
+}
+
+/// `a` (a parameter whose normalized-axes dims are `dims`) broadcast out to
+/// one flat row of `norm_shape`.
+fn broadcast_row<T: Clone>(a: &ArrayD<T>, dims: &[usize], norm_shape: &[usize]) -> Result<Vec<T>> {
+    let reshaped = a
+        .to_shape(IxDyn(dims))
+        .map_err(|e| TurbonnxError::Shape(format!("LayerNormalization: {e}")))?;
+    let view = reshaped.broadcast(IxDyn(norm_shape)).ok_or_else(|| {
+        TurbonnxError::Shape(format!(
+            "LayerNormalization: {dims:?} does not broadcast to {norm_shape:?}"
+        ))
+    })?;
+    Ok(view.iter().cloned().collect())
+}
 
 pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
@@ -33,25 +88,24 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
     let bias = inputs.get(2).copied().flatten();
     let rank = x.shape().len();
     let axis = norm_axis(node.attr_i("axis").unwrap_or(-1), rank)?;
-    let epsilon = f64::from(node.attr_f("epsilon").unwrap_or(1e-5));
+    let epsilon_f32 = node.attr_f("epsilon").unwrap_or(1e-5);
+    let epsilon = f64::from(epsilon_f32);
 
     let norm_shape = &x.shape()[axis..];
-    if scale.shape() != norm_shape {
+    let norm_size: usize = norm_shape.iter().product();
+    if norm_size == 0 {
         return Err(TurbonnxError::Shape(format!(
-            "LayerNormalization: 'scale' shape {:?} must equal the normalized dims {:?}",
-            scale.shape(),
-            norm_shape
+            "LayerNormalization: Size of X.shape[axis:] must be at least 1, got 0 (X shape {:?}, axis {axis})",
+            x.shape()
         )));
     }
-    if let Some(b) = bias
-        && b.shape() != norm_shape
-    {
-        return Err(TurbonnxError::Shape(format!(
-            "LayerNormalization: 'B' shape {:?} must equal the normalized dims {:?}",
-            b.shape(),
-            norm_shape
-        )));
-    }
+    let scale_dims = param_norm_dims(node, "scale", scale.shape(), x.shape(), axis)?;
+    let bias_dims = match bias {
+        Some(b) => Some(param_norm_dims(node, "B", b.shape(), x.shape(), axis)?),
+        None => None,
+    };
+    // ORT's own test for its fast path: element counts, not shapes.
+    let generic = scale.len() != norm_size || bias.is_some_and(|b| b.len() != scale.len());
 
     let stats_shape: Vec<usize> = x
         .shape()
@@ -59,7 +113,6 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
         .enumerate()
         .map(|(i, &d)| if i < axis { d } else { 1 })
         .collect();
-    let norm_size: usize = norm_shape.iter().product::<usize>().max(1);
     let n_out = node.proto.output.len();
 
     macro_rules! arm {
@@ -82,8 +135,11 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
 
             let num_rows = xa.len() / norm_size;
             let x_flat: Vec<$T> = xa.iter().cloned().collect();
-            let s_flat: Vec<$T> = sa.iter().cloned().collect();
-            let b_flat: Option<Vec<$T>> = ba.map(|b| b.iter().cloned().collect());
+            let s_flat: Vec<$T> = broadcast_row(sa, &scale_dims, norm_shape)?;
+            let b_flat: Option<Vec<$T>> = match (ba, &bias_dims) {
+                (Some(b), Some(dims)) => Some(broadcast_row(b, dims, norm_shape)?),
+                _ => None,
+            };
 
             let mut y = vec![0.0 as $T; x_flat.len()];
             // ORT's `layer_norm.cc` registers `U` (Mean/InvStdDev's type) as
@@ -97,6 +153,25 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
                 .zip(y.chunks_exact_mut(norm_size))
                 .enumerate()
             {
+                if generic {
+                    let (mut mean, mut mean_sq) = (0.0f64, 0.0f64);
+                    for &v in row {
+                        let v = f64::from(v);
+                        mean += v;
+                        mean_sq += v * v;
+                    }
+                    mean /= norm_size as f64;
+                    let denom =
+                        (mean_sq / norm_size as f64 - mean * mean + f64::from(epsilon_f32)).sqrt();
+                    for (i, out) in y_row.iter_mut().enumerate() {
+                        let b = b_flat.as_ref().map_or(0.0, |b| f64::from(b[i]));
+                        *out =
+                            (((f64::from(row[i]) - mean) / denom) * f64::from(s_flat[i]) + b) as $T;
+                    }
+                    means[r] = mean as f32;
+                    inv_std[r] = (1.0 / denom) as f32;
+                    continue;
+                }
                 let mut mean: $T = 0.0;
                 let mut m2: $T = 0.0;
                 for (h, &v) in row.iter().enumerate() {
@@ -154,7 +229,7 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
 
 // ---------------------------------------------------------------------------
 // BatchNormalization (spatial; `batch_norm.h`). Inference mode applies the
-// given `mean`/`var` directly. Training mode (ruling: implement it, matching
+// given `mean`/`var` directly. Training mode (as in
 // ORT's `batch_norm.h`) computes the batch's own (biased/population) mean
 // and variance, normalizes with those, and also returns the momentum-blended
 // running mean/var as outputs 1 and 2.

@@ -24,7 +24,11 @@ pub fn load_model(path: &Path) -> Result<ModelProto> {
     let mut model = ModelProto::decode(bytes.as_slice())
         .map_err(|e| TurbonnxError::Model(format!("invalid ONNX model: {e}")))?;
 
-    let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // A bare file name has an empty parent, which `canonicalize` rejects.
+    let model_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let canonical_model_dir = model_dir.canonicalize()?;
 
     if let Some(graph) = model.graph.as_mut() {
@@ -145,6 +149,13 @@ fn resolve_external_data_path(
     if !canonical_target.starts_with(canonical_model_dir) {
         return Err(TurbonnxError::Model(format!(
             "external_data location '{location}' is outside the model directory"
+        )));
+    }
+    // Reading a FIFO would block forever, and a directory or device is
+    // never tensor data.
+    if !canonical_target.metadata()?.is_file() {
+        return Err(TurbonnxError::Model(format!(
+            "external_data location '{location}' is not a regular file"
         )));
     }
 
