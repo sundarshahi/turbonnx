@@ -10,16 +10,14 @@ use crate::CliError;
 
 pub(crate) fn run_cmd(
     model_path: &Path,
-    input_args: &[String],
+    feeds: &[(String, PathBuf)],
     out: &Path,
 ) -> Result<(), CliError> {
-    let feeds = parse_inputs(input_args)?;
-
     let model = onnx::load_model(model_path)?;
     let session = Session::new(model)?;
 
     let mut feed = Vec::with_capacity(feeds.len());
-    for (name, file) in &feeds {
+    for (name, file) in feeds {
         let bytes = std::fs::read(file)
             .map_err(|e| CliError::Runtime(format!("reading input {file:?}: {e}")))?;
         let tensor = Tensor::from_pb_bytes(&bytes)
@@ -49,9 +47,11 @@ pub(crate) fn run_cmd(
         .iter()
         .map(|(name, _)| map_output_filename(name))
         .collect();
-    let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    // Keyed case-insensitively: on a case-insensitive filesystem (macOS
+    // APFS, Windows NTFS) `Y.pb` and `y.pb` are the same file.
+    let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
     for ((name, _), mapped) in outputs.iter().zip(&mapped_names) {
-        if let Some(first_name) = seen.insert(mapped.as_str(), name.as_str()) {
+        if let Some(first_name) = seen.insert(mapped.to_ascii_lowercase(), name.as_str()) {
             return Err(CliError::Runtime(format!(
                 "outputs '{first_name}' and '{name}' both map to the file name '{mapped}.pb'"
             )));
@@ -84,14 +84,9 @@ fn map_output_filename(name: &str) -> String {
         .collect()
 }
 
-fn parse_inputs(args: &[String]) -> Result<Vec<(String, PathBuf)>, CliError> {
-    args.iter()
-        .map(|arg| {
-            arg.split_once('=')
-                .map(|(name, file)| (name.to_string(), PathBuf::from(file)))
-                .ok_or_else(|| {
-                    CliError::Runtime(format!("--input '{arg}' is not NAME=FILE (missing '=')"))
-                })
-        })
-        .collect()
+/// clap's `--input` parser: a malformed value is a usage error (exit 2).
+pub(crate) fn parse_input(arg: &str) -> Result<(String, PathBuf), String> {
+    arg.split_once('=')
+        .map(|(name, file)| (name.to_string(), PathBuf::from(file)))
+        .ok_or_else(|| format!("'{arg}' is not NAME=FILE (missing '=')"))
 }

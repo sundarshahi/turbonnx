@@ -59,6 +59,18 @@ fn turbonnx(args: &[&str]) -> Output {
         .unwrap_or_else(|e| panic!("spawning turbonnx {args:?}: {e}"))
 }
 
+/// `turbonnx` with extra environment variables and, optionally, a working
+/// directory.
+fn turbonnx_in(args: &[&str], env: &[(&str, &str)], cwd: Option<&Path>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_turbonnx"));
+    cmd.args(args).envs(env.iter().copied());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.output()
+        .unwrap_or_else(|e| panic!("spawning turbonnx {args:?}: {e}"))
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -359,5 +371,185 @@ fn run_rejects_empty_output_name() {
     assert!(
         entries.is_empty(),
         "expected no output written for an empty output name, found {entries:?}"
+    );
+}
+
+#[test]
+fn run_errors_on_output_names_differing_only_in_case() {
+    let tmp = TempDir::new("run_errors_on_output_names_differing_only_in_case");
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/case_colliding_output_names.onnx"
+    );
+    // Generated once with:
+    //   tools/.venv/bin/python -I -c "
+    //   import onnx
+    //   from onnx import helper, TensorProto
+    //   n1 = helper.make_node('Identity', ['x'], ['Y'])
+    //   n2 = helper.make_node('Relu', ['x'], ['y'])
+    //   graph = helper.make_graph(
+    //       [n1, n2], 'case_colliding_graph',
+    //       [helper.make_tensor_value_info('x', TensorProto.FLOAT, [1])],
+    //       [helper.make_tensor_value_info('Y', TensorProto.FLOAT, [1]),
+    //        helper.make_tensor_value_info('y', TensorProto.FLOAT, [1])],
+    //   )
+    //   model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 14)])
+    //   model.ir_version = 10
+    //   onnx.save(model, 'crates/turbonnx-cli/tests/data/case_colliding_output_names.onnx')
+    //   "
+    // `Y.pb` and `y.pb` are one file on a case-insensitive filesystem
+    // (macOS APFS by default), so this must error on every platform.
+    let input = format!(
+        "x={}",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/scalar_input.pb")
+    );
+    let out_arg = tmp.path().display().to_string();
+    let output = turbonnx(&["run", model, "--input", &input, "--out", &out_arg]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("'Y' and 'y'"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        std::fs::read_dir(tmp.path())
+            .map(|rd| rd.count())
+            .unwrap_or(0),
+        0
+    );
+}
+
+#[test]
+fn info_lists_unsupported_attributes_and_custom_domains() {
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/unsupported_attrs.onnx"
+    );
+    // Generated once with:
+    //   tools/.venv/bin/python -I -c "
+    //   import onnx
+    //   from onnx import helper, TensorProto
+    //   r = helper.make_node('Resize', ['x', '', 's'], ['r'], mode='linear', antialias=1)
+    //   g = helper.make_node('GridSample', ['x', 'g'], ['q'], mode='cubic')
+    //   e = helper.make_node('Gelu', ['x'], ['e'], domain='com.microsoft')
+    //   graph = helper.make_graph(
+    //       [r, g, e], 'unsupported_attrs_graph',
+    //       [helper.make_tensor_value_info('x', TensorProto.FLOAT, [1, 1, 2, 2]),
+    //        helper.make_tensor_value_info('s', TensorProto.FLOAT, [4]),
+    //        helper.make_tensor_value_info('g', TensorProto.FLOAT, [1, 2, 2, 2])],
+    //       [helper.make_tensor_value_info(n, TensorProto.FLOAT, None) for n in ['r', 'q', 'e']],
+    //   )
+    //   model = helper.make_model(graph, opset_imports=[
+    //       helper.make_opsetid('', 20), helper.make_opsetid('com.microsoft', 1)])
+    //   model.ir_version = 10
+    //   onnx.save(model, 'crates/turbonnx-cli/tests/data/unsupported_attrs.onnx')
+    //   "
+    let output = turbonnx(&["info", model, "--json"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
+    assert_eq!(
+        json["unsupported"],
+        serde_json::json!([
+            "Resize (antialias)",
+            "GridSample (cubic)",
+            "com.microsoft::Gelu"
+        ])
+    );
+    assert_eq!(
+        json["ops"],
+        serde_json::json!({"GridSample": 1, "Resize": 1, "com.microsoft::Gelu": 1})
+    );
+    // `run` refuses the same model as unsupported.
+    let output = turbonnx(&["run", model]);
+    assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn info_on_a_missing_model_exits_1() {
+    let output = turbonnx(&["info", "/nonexistent/turbonnx/model.onnx"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn a_bare_model_file_name_resolves_against_the_working_directory() {
+    let tmp = TempDir::new("a_bare_model_file_name");
+    std::fs::copy(TEST_ADD_MODEL, tmp.path().join("model.onnx")).expect("copy model");
+    let output = turbonnx_in(&["info", "model.onnx"], &[], Some(tmp.path()));
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn malformed_input_and_dims_values_are_usage_errors() {
+    let output = turbonnx(&["run", TEST_ADD_MODEL, "--input", "x"]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    let output = turbonnx(&["bench", TEST_ADD_MODEL, "--dims", "batch"]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    let output = turbonnx(&["bench", TEST_ADD_MODEL, "--dims", "batch=two"]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn run_checks_input_names() {
+    let x = format!("x={}", test_add_input(0).display());
+    let y = format!("y={}", test_add_input(1).display());
+    let z = format!("z={}", test_add_input(1).display());
+    let cases: [(&[&str], &str); 3] = [
+        (
+            &["--input", &x, "--input", &y, "--input", &z],
+            "invalid input name: z",
+        ),
+        (
+            &["--input", &x, "--input", &x, "--input", &y],
+            "input 'x' is fed more than once",
+        ),
+        (&["--input", &x], "missing input: y"),
+    ];
+    for (inputs, want) in cases {
+        let tmp = TempDir::new("run_checks_input_names");
+        let out_arg = tmp.path().display().to_string();
+        let mut args = vec!["run", TEST_ADD_MODEL, "--out", &out_arg];
+        args.extend_from_slice(inputs);
+        let output = turbonnx(&args);
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(want),
+            "want {want:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn max_tensor_bytes_env_overrides_the_cap() {
+    let tmp = TempDir::new("max_tensor_bytes_env");
+    let x = format!("x={}", test_add_input(0).display());
+    let y = format!("y={}", test_add_input(1).display());
+    let out_arg = tmp.path().display().to_string();
+    let args = [
+        "run",
+        TEST_ADD_MODEL,
+        "--input",
+        &x,
+        "--input",
+        &y,
+        "--out",
+        &out_arg,
+    ];
+    // test_add's output is 3x4x5 f32 = 240 bytes.
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "64")], None);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("240 bytes exceeds the per-tensor limit of 64 bytes"),
+        "{}",
+        stderr(&output)
+    );
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "240")], None);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "lots")], None);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("positive byte count"),
+        "{}",
+        stderr(&output)
     );
 }

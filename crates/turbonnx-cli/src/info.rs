@@ -1,13 +1,14 @@
 //! `turbonnx info`: inspect a model without running it -- IR version,
-//! opsets, every input/output, an op histogram, and any op the model uses
-//! that this build of turbonnx doesn't support. Always exits 0 (`main`
-//! never maps a `CliError` from this command to exit 3): `info` is where
-//! to look for unsupported ops *before* `run` or `bench` reject them.
+//! opsets, every input/output, an op histogram, and every node this build
+//! of turbonnx can't run (an op it doesn't implement, or an attribute it
+//! doesn't). An unsupported op never fails `info` (exit 0): it is where to
+//! look for them *before* `run` or `bench` reject them. A model that can't
+//! be read or decoded exits 1.
 
 use std::path::Path;
 
-use turbonnx_onnx::DType;
 use turbonnx_onnx::onnx::{self, tensor_shape_proto, type_proto};
+use turbonnx_onnx::{DType, TurbonnxError};
 
 use crate::CliError;
 
@@ -25,13 +26,18 @@ pub(crate) fn info_cmd(model_path: &Path, json: bool) -> Result<(), CliError> {
         .collect();
 
     let mut ops: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    let mut unsupported: Vec<String> = Vec::new();
     for node in &graph.node {
-        *ops.entry(node.op_type.clone()).or_insert(0) += 1;
-        if !turbonnx_onnx::ops::is_supported(&node.domain, &node.op_type)
-            && !unsupported.contains(&node.op_type)
-        {
-            unsupported.push(node.op_type.clone());
+        *ops.entry(op_key(&node.domain, &node.op_type)).or_insert(0) += 1;
+    }
+    // The same per-node check `Session::new` makes, over every node rather
+    // than stopping at the first, so `info` agrees with `run`/`bench`.
+    let mut unsupported: Vec<String> = Vec::new();
+    for e in turbonnx_onnx::session::unsupported_nodes(&model) {
+        if let TurbonnxError::Unsupported { op, domain, .. } = e {
+            let key = op_key(&domain, &op);
+            if !unsupported.contains(&key) {
+                unsupported.push(key);
+            }
         }
     }
 
@@ -85,6 +91,16 @@ pub(crate) fn info_cmd(model_path: &Path, json: bool) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// An op's name, prefixed `domain::` outside the default ONNX domain, so
+/// `com.microsoft::Gelu` and `Gelu` are counted apart.
+fn op_key(domain: &str, op: &str) -> String {
+    if turbonnx_onnx::ops::is_onnx_domain(domain) {
+        op.to_string()
+    } else {
+        format!("{domain}::{op}")
+    }
 }
 
 /// `(dtype name, dims)` for an input/output's declared tensor type; `dims`

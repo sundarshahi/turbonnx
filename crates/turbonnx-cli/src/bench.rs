@@ -11,14 +11,12 @@ use crate::CliError;
 
 pub(crate) fn bench_cmd(
     model_path: &Path,
-    dims_arg: Option<&str>,
+    dims_map: HashMap<String, i64>,
     iters: u32,
     warmup: u32,
     seed: u64,
     json: bool,
 ) -> Result<(), CliError> {
-    let dims_map = parse_dims(dims_arg)?;
-
     let model = onnx::load_model(model_path)?;
     let graph_inputs: Vec<onnx::ValueInfoProto> = model
         .graph
@@ -52,12 +50,12 @@ pub(crate) fn bench_cmd(
         session.run(feed)?;
         samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    // ponytail: single-threaded, no CPU pinning -- turbonnx itself never
-    // spawns threads in M1, but nothing here pins this process to a core
-    // either, so a noisy neighbour can still skew a sample. Ceiling: wall
-    // clock on whatever core the OS scheduled this on. Upgrade path: M2,
-    // if bench variance on a loaded machine becomes a real problem, pins
-    // the process and/or reports a trimmed mean instead of raw samples.
+    // ponytail: no CPU pinning. In M1 only MatMul and Gemm run in parallel
+    // (the gemm crate's Rayon pool, one thread per core unless
+    // RAYON_NUM_THREADS says otherwise); every other op runs on the calling
+    // thread. Nothing pins this process to cores, so a noisy neighbour can
+    // still skew a sample. Pin the process or report a trimmed mean if
+    // bench variance on a loaded machine becomes a real problem.
     samples_ms.sort_by(f64::total_cmp);
 
     let median_ms = median(&samples_ms);
@@ -112,19 +110,18 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn parse_dims(arg: Option<&str>) -> Result<HashMap<String, i64>, CliError> {
-    let Some(arg) = arg else {
-        return Ok(HashMap::new());
-    };
+/// clap's `--dims` parser: a malformed value is a usage error (exit 2).
+pub(crate) fn parse_dims(arg: &str) -> Result<HashMap<String, i64>, String> {
     arg.split(',')
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
-            let (name, value) = entry.split_once('=').ok_or_else(|| {
-                CliError::Runtime(format!("--dims entry '{entry}' is not NAME=VALUE"))
-            })?;
-            let value: i64 = value.trim().parse().map_err(|_| {
-                CliError::Runtime(format!("--dims '{name}' value '{value}' is not an integer"))
-            })?;
+            let (name, value) = entry
+                .split_once('=')
+                .ok_or_else(|| format!("entry '{entry}' is not NAME=VALUE"))?;
+            let value: i64 = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("'{name}' value '{value}' is not an integer"))?;
             Ok((name.to_string(), value))
         })
         .collect()
@@ -215,6 +212,7 @@ fn build_uniform_tensor(
     rng: &mut SplitMix64,
 ) -> Result<Tensor, CliError> {
     let elem_size = dtype_elem_size(dtype);
+    turbonnx_onnx::ops::check_tensor_bytes("bench input", len, elem_size)?;
     let total_bytes = len
         .checked_mul(elem_size)
         .ok_or_else(|| CliError::Runtime(format!("shape {shape:?}: the byte size overflows")))?;

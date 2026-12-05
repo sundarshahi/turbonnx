@@ -7,14 +7,17 @@
 //! prints `error: <message>` to stderr and exits non-zero; nothing in this
 //! file panics.
 //!
-//! Exit codes: 0 ok; 1 a runtime or model error; 2 a clap usage error
-//! (handled by clap itself); 3 an unsupported op, for `run` and `bench`
-//! only -- `info` lists unsupported ops instead of failing on them.
+//! Exit codes: 0 ok; 1 a runtime or model error (for `info` too, when the
+//! model can't be read or decoded); 2 a usage error, which clap reports
+//! itself (an unknown flag, a malformed `--input` or `--dims`); 3 an
+//! unsupported op, for `run` and `bench` only -- `info` lists unsupported
+//! ops instead of failing on them.
 
 mod bench;
 mod info;
 mod run;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -30,7 +33,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Inspect a model: IR version, opsets, inputs/outputs, op histogram,
-    /// and any unsupported ops. Always exits 0.
+    /// and any unsupported ops. An unsupported op is listed, not an error.
     Info {
         model: PathBuf,
         #[arg(long)]
@@ -41,8 +44,8 @@ enum Command {
     Run {
         model: PathBuf,
         /// `name=file.pb`, repeatable.
-        #[arg(long = "input", value_name = "NAME=FILE")]
-        inputs: Vec<String>,
+        #[arg(long = "input", value_name = "NAME=FILE", value_parser = run::parse_input)]
+        inputs: Vec<(String, PathBuf)>,
         #[arg(long, default_value = ".")]
         out: PathBuf,
     },
@@ -51,8 +54,8 @@ enum Command {
         model: PathBuf,
         /// `dim_param=value,...`, required for every dynamic dim the
         /// model has.
-        #[arg(long)]
-        dims: Option<String>,
+        #[arg(long, value_parser = bench::parse_dims)]
+        dims: Option<HashMap<String, i64>>,
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         iters: u32,
         #[arg(long, default_value_t = 3)]
@@ -66,8 +69,8 @@ enum Command {
 
 /// This crate's own error type: just enough to pick the right exit code.
 /// A `TurbonnxError::Unsupported` becomes `Unsupported` (exit 3, `run`/
-/// `bench` only); everything else -- I/O, a malformed model, a bad
-/// `--input`/`--dims` argument -- becomes `Runtime` (exit 1).
+/// `bench` only); everything else -- I/O, a malformed model, a dim the
+/// model needs that `--dims` doesn't give -- becomes `Runtime` (exit 1).
 pub(crate) enum CliError {
     Runtime(String),
     Unsupported(String),
@@ -97,7 +100,7 @@ fn main() {
             warmup,
             seed,
             json,
-        } => bench::bench_cmd(&model, dims.as_deref(), iters, warmup, seed, json),
+        } => bench::bench_cmd(&model, dims.unwrap_or_default(), iters, warmup, seed, json),
     };
     match result {
         Ok(()) => {}
