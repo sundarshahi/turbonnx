@@ -5,8 +5,7 @@
 
 use super::{Elem, Geometry, NearestMode};
 use crate::error::Result;
-use crate::ops::conv::odometer_step;
-use crate::ops::{checked_product, try_reserved_vec};
+use crate::ops::{checked_product, odometer_step, try_reserved_vec};
 
 /// Per-axis input offsets (`index * stride`) for every output index;
 /// `None` where tf_crop_and_resize extrapolates.

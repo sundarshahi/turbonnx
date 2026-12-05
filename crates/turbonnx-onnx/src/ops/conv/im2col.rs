@@ -34,24 +34,7 @@
 //! for it.
 
 use crate::error::{Result, TurbonnxError};
-use crate::ops::{checked_product, shape_overflow, try_reserved_vec};
-
-/// Increments `pos` (row-major, the same digit order `unravel` used to
-/// produce fresh every call) by one flat step against `dims`, carrying
-/// between axes like an odometer -- call once per loop iteration after
-/// the first instead of materializing a new `Vec` from scratch each time.
-/// `dims` must have every entry `>= 1` (guaranteed here: kernel/out/free
-/// dims are always validated positive before any loop using this runs).
-pub(crate) fn odometer_step(pos: &mut [usize], dims: &[usize]) {
-    for d in (0..dims.len()).rev() {
-        // Bounded: `pos[d] < dims[d] <= usize::MAX` before the step.
-        pos[d] += 1;
-        if pos[d] < dims[d] {
-            return;
-        }
-        pos[d] = 0;
-    }
-}
+use crate::ops::{checked_product, odometer_step, shape_overflow, try_reserved_vec};
 
 /// The gather/scatter window-walk core used by im2col and col2im: writes
 /// the (dilated, strided, padded) coordinate for
@@ -415,7 +398,6 @@ pub(super) fn col2im_into(
 mod tests {
     use super::im2col;
     use crate::error::TurbonnxError;
-    use crate::ops::conv::geometry::row_major_flat;
 
     /// A 1-channel 3x3 input, kernel 2x2, stride 1, no padding: the column
     /// matrix is `[kernel_size=4, out_spatial=4]`, each row the input
@@ -481,22 +463,6 @@ mod tests {
         let col = im2col(&x, 1, &[5], &[1], &[-1], &[2], &[1], &[2], -9.0).unwrap();
         // k=(0,): idx = o*2 - (-1) = o*2 + 1 -> o=0 -> x[1]=1, o=1 -> x[3]=3.
         assert_eq!(col, vec![1.0, 3.0]);
-    }
-
-    /// `window_step`'s row-major decoding of `pos` matches `row_major_flat`
-    /// directly (the odometer's digit order), independent of im2col.
-    #[test]
-    fn odometer_step_matches_row_major_order() {
-        let dims = [2usize, 3];
-        let mut pos = vec![0usize; 2];
-        let mut seen = Vec::new();
-        for i in 0..6 {
-            if i > 0 {
-                super::odometer_step(&mut pos, &dims);
-            }
-            seen.push(row_major_flat(&pos, &dims));
-        }
-        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
     }
 
     /// `inner_dim_range` must not overflow when `step` (stride/dilation)

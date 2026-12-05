@@ -196,6 +196,21 @@ pub(crate) fn try_reserved_vec<T>(op: &str, len: usize) -> Result<Vec<T>> {
     Ok(v)
 }
 
+/// Advances `pos` to the next row-major position in `dims` (last axis
+/// fastest), carrying into earlier axes like an odometer; past the last
+/// position it wraps to all zeros. `pos` must be a position in `dims`
+/// (`pos[d] < dims[d]` on every axis), so every dim is at least 1.
+pub(crate) fn odometer_step(pos: &mut [usize], dims: &[usize]) {
+    for d in (0..dims.len()).rev() {
+        // Bounded: `pos[d] < dims[d] <= usize::MAX` before the step.
+        pos[d] += 1;
+        if pos[d] < dims[d] {
+            return;
+        }
+        pos[d] = 0;
+    }
+}
+
 /// An empty domain and `"ai.onnx"` are the same domain (the ONNX built-in
 /// op set); every other domain is unsupported in M1. `Session` reuses this
 /// to resolve a node's opset and to decide whether a node is supported.
@@ -316,7 +331,28 @@ fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
 
 #[cfg(test)]
 mod tests {
-    use super::try_filled_vec;
+    use super::{odometer_step, try_filled_vec};
+
+    #[test]
+    fn odometer_step_walks_row_major_and_wraps() {
+        let dims = [2usize, 3];
+        let mut pos = vec![0usize; 2];
+        let mut seen = vec![pos.clone()];
+        for _ in 0..6 {
+            odometer_step(&mut pos, &dims);
+            seen.push(pos.clone());
+        }
+        let want: Vec<Vec<usize>> = vec![
+            vec![0, 0],
+            vec![0, 1],
+            vec![0, 2],
+            vec![1, 0],
+            vec![1, 1],
+            vec![1, 2],
+            vec![0, 0],
+        ];
+        assert_eq!(seen, want);
+    }
 
     /// An element count that fits `usize` (so `checked_product` alone
     /// would wave it through) can still be too large to actually allocate.

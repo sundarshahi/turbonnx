@@ -189,21 +189,7 @@ pub(super) fn parse_auto_pad_and_raw_pads(
     Ok((auto_pad, pads))
 }
 
-/// Only `window_step`'s own unit test below reaches for the unsigned
-/// form directly; production code uses the signed twins below (MaxPool's
-/// `Indices` needs the "-1 sentinel, same formula" behavior, see
-/// `row_major_flat_signed`'s doc).
-#[cfg(test)]
-pub(super) fn row_major_flat(pos: &[usize], dims: &[usize]) -> usize {
-    let mut idx = 0usize;
-    for d in 0..pos.len() {
-        // Bounded: test-only, called with `pos < dims` on small dims.
-        idx = idx * dims[d] + pos[d];
-    }
-    idx
-}
-
-/// The signed twin of `row_major_flat`/`column_major_flat`, for MaxPool's
+/// A row- or column-major flat index in signed arithmetic, for MaxPool's
 /// `Indices`: when a kernel window has no valid position at all
 /// (reachable with dilation), ORT does not special-case the write -- it
 /// runs each per-axis index variable, left at its initial `-1` sentinel,
