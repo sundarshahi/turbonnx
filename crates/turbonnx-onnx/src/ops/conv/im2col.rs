@@ -2,8 +2,8 @@
 // onnxruntime/core/util/math_cpu.cc. Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! `im2col`/`col2im`, and the single N-d window walk shared by both of
-//! them and by MaxPool/AveragePool's direct loops.
+//! `im2col`/`col2im`, and the N-d window-walk helpers they share with
+//! MaxPool/AveragePool's direct loops.
 //!
 //! `im2col` is `pub(crate)` and fallible, so it stays reachable for
 //! ConvInteger later, passing its zero point as `pad_value`. Its
@@ -53,8 +53,8 @@ pub(super) fn odometer_step(pos: &mut [usize], dims: &[usize]) {
     }
 }
 
-/// The shared gather/scatter window-walk core used by im2col, col2im and
-/// both pool cores: writes the (dilated, strided, padded) coordinate for
+/// The gather/scatter window-walk core used by im2col and col2im: writes
+/// the (dilated, strided, padded) coordinate for
 /// each spatial axis into `pos` (reused across every call -- the non-
 /// allocating replacement for materializing a fresh position `Vec` per
 /// kernel/output pair) and returns its row-major flat index into `dims`,
@@ -127,10 +127,10 @@ fn div_ceil_i64(a: i64, b: i64) -> i64 {
 /// Shared by every window walk in this module that has one axis varying
 /// against a fixed base: im2col/col2im step the innermost *output*
 /// position (`step` = stride, `base` = `k*dilation - pad_head`) and the
-/// pool cores step the innermost *kernel* position (`step` = dilation,
-/// `base` = `o*stride - pad_head`) -- same question, which samples of a
-/// stepped sequence land inside a window, asked with the two roles
-/// swapped.
+/// pool walk steps the *kernel* position on every axis (`step` =
+/// dilation, `base` = `o*stride - pad_head`) -- same question, which
+/// samples of a stepped sequence land inside a window, asked with the
+/// two roles swapped.
 pub(super) fn inner_dim_range(n: usize, step: usize, base: i64, limit: usize) -> (usize, usize) {
     // `base` can be `i64::MIN` (saturated by `axis_coord`'s callers), so
     // negating or subtracting it directly could overflow; `checked_neg`/

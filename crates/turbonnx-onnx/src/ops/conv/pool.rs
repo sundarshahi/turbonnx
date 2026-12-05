@@ -12,7 +12,7 @@ use super::geometry::{
     PoolGeometry, check_pool_input_size, checked_product, column_major_flat_signed,
     resolve_pool_geometry, row_major_flat_signed, shape_overflow, try_filled_vec,
 };
-use super::im2col::{axis_coord, inner_dim_range, odometer_step, window_step};
+use super::im2col::{axis_coord, inner_dim_range, odometer_step};
 use crate::error::{Result, TurbonnxError};
 use crate::ops::Node;
 use crate::tensor::Tensor;
@@ -90,6 +90,85 @@ fn nan_propagating_max<T: PoolElement>(a: T, b: T) -> T {
     }
 }
 
+/// The per-output kernel window walk both pool cores share. Each axis's
+/// in-bounds kernel indices form one contiguous range
+/// (`inner_dim_range`), so only their product is visited, in row-major
+/// kernel order (MaxPool's first-wins ties rely on that order). The cost
+/// per output is the number of in-bounds elements, never the kernel
+/// size: a `2^32`-wide kernel over a 1-element input is one step.
+struct PoolWindow {
+    base: Vec<i64>,
+    lo: Vec<usize>,
+    len: Vec<usize>,
+    step: Vec<usize>,
+    pos: Vec<usize>,
+}
+
+impl PoolWindow {
+    fn new(rank: usize) -> Self {
+        PoolWindow {
+            base: vec![0; rank],
+            lo: vec![0; rank],
+            len: vec![0; rank],
+            step: vec![0; rank],
+            pos: vec![0; rank],
+        }
+    }
+
+    /// Calls `visit(pos, flat)` once per in-bounds kernel position of the
+    /// output at `o_pos`: `pos` is its input coordinate per spatial axis,
+    /// `flat` its row-major index within one channel of `x`.
+    fn walk(
+        &mut self,
+        o_pos: &[usize],
+        geom: &PoolGeometry,
+        in_dims: &[usize],
+        mut visit: impl FnMut(&[usize], usize),
+    ) {
+        let PoolWindow {
+            base,
+            lo,
+            len,
+            step,
+            pos,
+        } = self;
+        let last = in_dims.len() - 1;
+        for d in 0..in_dims.len() {
+            base[d] = axis_coord(o_pos[d], geom.strides[d], 0, 0, geom.pad_head[d]);
+            let (l, h) = inner_dim_range(geom.kernel[d], geom.dilations[d], base[d], in_dims[d]);
+            if l == h {
+                return;
+            }
+            lo[d] = l;
+            len[d] = h - l;
+        }
+        // Bounded: `coord` is in `[0, in_dims[d])` for every kernel index
+        // in `[lo[d], lo[d] + len[d])` (`inner_dim_range`'s contract).
+        let coord = |d: usize, k: usize| (base[d] + (k * geom.dilations[d]) as i64) as usize;
+        // Bounded: each `len[d]` counts distinct in-bounds coordinates, so
+        // it is at most `in_dims[d]`, and this is at most
+        // `product(in_dims[..last])`, which the caller already took with
+        // `checked_product`. The same bound covers `row` below.
+        let outer: usize = len[..last].iter().product();
+        step.fill(0);
+        for i in 0..outer {
+            if i > 0 {
+                odometer_step(&mut step[..last], &len[..last]);
+            }
+            let mut row = 0usize;
+            for d in 0..last {
+                pos[d] = coord(d, lo[d] + step[d]);
+                row = row * in_dims[d] + pos[d];
+            }
+            row *= in_dims[last];
+            for k in lo[last]..lo[last] + len[last] {
+                pos[last] = coord(last, k);
+                visit(pos, row + pos[last]);
+            }
+        }
+    }
+}
+
 /// `MaxPool{1,2,3}DTask` (`pool_functors.h`), generalized to N-d: for each
 /// output position, the max over the (dilated, padded) kernel window --
 /// ties keep the first-visited position (row-major over the kernel), and
@@ -121,13 +200,10 @@ fn max_pool_core<T: PoolElement>(
     declares_one_output: bool,
 ) -> Result<()> {
     let rank = in_dims.len();
-    let last = rank - 1;
     let out_spatial = checked_product("MaxPool", &geom.out_dims)?;
-    let kernel_outer = checked_product("MaxPool", &geom.kernel[..last])?;
 
     let mut o_pos = vec![0usize; rank];
-    let mut k_outer = vec![0usize; last];
-    let mut cur_outer = vec![0usize; last];
+    let mut window = PoolWindow::new(rank);
     let mut best_pos = vec![-1i64; rank];
 
     // ORT takes two different code paths depending on the node, not on
@@ -139,34 +215,21 @@ fn max_pool_core<T: PoolElement>(
     // first-wins scan (`MaxPool{1,2,3}DTask`, `pool_functors.h`) where a
     // NaN, once selected as the first in-bounds value, is never beaten by
     // anything later (`v > bv` is false against a NaN `bv`), so it stays
-    // the winner -- this scan path matches ORT exactly, and is unchanged
-    // here.
+    // the winner. This scan path matches ORT exactly.
     //
-    // ponytail: the MLAS path itself has no single rule to port -- which
-    // of MLAS's several pooling kernels (global, 2-D/3-D vector, 1-D
-    // sliding, generic) ORT's own kernel-selection logic picks depends on
-    // the shape, and its NaN and signed-zero behaviour then also depends
-    // on the CPU's SIMD max (arm64 propagates NaN, x86 drops it). Below
-    // uses ONE fixed, CPU-independent rule instead: IEEE 754-2019
-    // `maximum` (NaN propagates, `-0 < +0`, seeded at `-inf`, padding
-    // never counted). On arm64 that matches ORT's global kernel for a
-    // window of 4+ elements and its 2-D vector kernel at stride 2, the
-    // shapes the pinned tests in tests/ops_conv.rs cover. Known
-    // divergences from ORT 1.32.0 on arm64, none of them pinned:
-    // - 1-D `[NaN, 1]`, k=2: ORT gives 1 (a global window under 4
-    //   elements keeps the first value, so `[-0, +0]` gives `-0` too).
-    // - 6x6 arange with `x[0] = NaN`, k=2 s=3: ORT's generic kernel
-    //   gives `[7, 10, 25, 28]`.
-    // - 3x3 with a centre NaN, k=2 s=1: ORT gives `[3, 5, NaN, NaN]`.
-    // - all-`-inf` windows that overlap padding: ORT gives `-FLT_MAX`
-    //   (its padding value) for some of them, we give `-inf`.
-    // - signed zeros: ORT's 2-D vector kernel at stride 1 (e.g. 3x3 k=2)
-    //   and its generic kernel (e.g. 1-D k=2 s=2, 6x6 k=2 s=3) can return
-    //   `-0` for a window that holds a `+0`, giving mixed signs where
-    //   this rule gives `+0`.
-    // Upgrade path for M2: port the MLAS pool kernels per CPU, with
-    // MLAS's own kernel dispatch, so NaN and signed-zero results then
-    // follow each CPU the way ORT does.
+    // ponytail: the 1-output path uses ONE fixed, CPU-independent rule:
+    // IEEE 754-2019 `maximum` over the in-bounds positions (NaN
+    // propagates, `-0 < +0`, seeded at `-inf`). ORT's MLAS kernels agree
+    // with it only inside their 4-lane SIMD max (`vmaxq_f32` on arm64;
+    // x86 `maxps` differs again). Elements MLAS folds one at a time with
+    // scalar `std::max` (`pooling.cpp:79-81`) can diverge, since it
+    // drops a NaN that isn't already the running max and keeps the
+    // earlier of two equal zeros: the global kernel's tail past a
+    // multiple of 4 (`:1126-1129`), the vector kernels' remainder
+    // columns when the width isn't a multiple of 4 (`:605`, `:968`) and
+    // the generic kernels throughout. MLAS also seeds at `-FLT_MAX`
+    // (`:71`), which an all-`-inf` window can return. Upgrade path for
+    // M2: port the MLAS pool kernels per CPU, with MLAS's own dispatch.
     let use_mlas_fold =
         declares_one_output && storage_order == 0 && !geom.dilations.iter().any(|&d| d > 1);
 
@@ -181,18 +244,6 @@ fn max_pool_core<T: PoolElement>(
                 odometer_step(&mut o_pos, &geom.out_dims);
             }
 
-            // The innermost kernel axis is linear in the kernel index for
-            // a fixed output position, so its in-bounds range is a single
-            // `[lo, hi)` (see `inner_dim_range`); only the outer kernel
-            // axes still need a per-position `window_step` bounds check.
-            let base_last = axis_coord(o_pos[last], geom.strides[last], 0, 0, geom.pad_head[last]);
-            let (lo, hi) = inner_dim_range(
-                geom.kernel[last],
-                geom.dilations[last],
-                base_last,
-                in_dims[last],
-            );
-
             if use_mlas_fold {
                 // Seeded at `-inf` (not `y_ch[o]`'s `lowest()` fill), so
                 // an all-`-inf` window still folds to `-inf` rather than
@@ -206,32 +257,10 @@ fn max_pool_core<T: PoolElement>(
                 // skip it entirely, see the doc above).
                 let mut acc = T::mlas_seed();
                 let mut found = false;
-                k_outer.fill(0);
-                for ko in 0..kernel_outer {
-                    if ko > 0 {
-                        odometer_step(&mut k_outer, &geom.kernel[..last]);
-                    }
-                    let Some(outer_flat) = window_step(
-                        &o_pos[..last],
-                        &k_outer,
-                        &geom.strides[..last],
-                        &geom.dilations[..last],
-                        &geom.pad_head[..last],
-                        &in_dims[..last],
-                        &mut cur_outer,
-                    ) else {
-                        continue;
-                    };
-                    // Bounded: `outer_flat < product(in_dims[..last])`.
-                    let row = &x_ch[outer_flat * in_dims[last]..];
-                    for k_last in lo..hi {
-                        // Bounded: `k_last` in `[lo, hi)` means `0 <= coord
-                        // < in_dims[last]` (`inner_dim_range`'s contract).
-                        let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
-                        acc = nan_propagating_max(acc, row[coord]);
-                        found = true;
-                    }
-                }
+                window.walk(&o_pos, geom, in_dims, |_, i| {
+                    acc = nan_propagating_max(acc, x_ch[i]);
+                    found = true;
+                });
                 if found {
                     y_ch[o] = acc;
                 }
@@ -240,41 +269,19 @@ fn max_pool_core<T: PoolElement>(
 
             let mut best: Option<T> = None;
             best_pos.fill(-1);
-            k_outer.fill(0);
-            for ko in 0..kernel_outer {
-                if ko > 0 {
-                    odometer_step(&mut k_outer, &geom.kernel[..last]);
-                }
-                let Some(outer_flat) = window_step(
-                    &o_pos[..last],
-                    &k_outer,
-                    &geom.strides[..last],
-                    &geom.dilations[..last],
-                    &geom.pad_head[..last],
-                    &in_dims[..last],
-                    &mut cur_outer,
-                ) else {
-                    continue;
+            window.walk(&o_pos, geom, in_dims, |pos, i| {
+                let v = x_ch[i];
+                let better = match best {
+                    None => true,
+                    Some(bv) => v > bv,
                 };
-                // Bounded: `outer_flat < product(in_dims[..last])`.
-                let row = &x_ch[outer_flat * in_dims[last]..];
-                for k_last in lo..hi {
-                    // Bounded, as in the fold above.
-                    let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
-                    let v = row[coord];
-                    let better = match best {
-                        None => true,
-                        Some(bv) => v > bv,
-                    };
-                    if better {
-                        best = Some(v);
-                        for (dst, &src) in best_pos[..last].iter_mut().zip(cur_outer.iter()) {
-                            *dst = src as i64;
-                        }
-                        best_pos[last] = coord as i64;
+                if better {
+                    best = Some(v);
+                    for (dst, &src) in best_pos.iter_mut().zip(pos) {
+                        *dst = src as i64;
                     }
                 }
-            }
+            });
             // `Y` only changes when a real position was found (otherwise
             // it keeps its `lowest()` fill); `Indices`, when requested,
             // always writes -- found or not -- per the doc above.
@@ -417,13 +424,10 @@ fn average_pool_core(
     count_include_pad: bool,
 ) -> Result<()> {
     let rank = in_dims.len();
-    let last = rank - 1;
     let out_spatial = checked_product("AveragePool", &geom.out_dims)?;
-    let kernel_outer = checked_product("AveragePool", &geom.kernel[..last])?;
 
     let mut o_pos = vec![0usize; rank];
-    let mut k_outer = vec![0usize; last];
-    let mut cur_outer = vec![0usize; last];
+    let mut window = PoolWindow::new(rank);
 
     for ch in 0..total_channels {
         // Bounded: `(ch + 1) * in_spatial <= x.len()` and `(ch + 1) *
@@ -437,45 +441,11 @@ fn average_pool_core(
             }
             let mut sum = 0.0f32;
             let mut counted = 0usize;
-
-            // See `max_pool_core`: the innermost kernel axis's in-bounds
-            // range is a single `[lo, hi)`, computed once per output
-            // position instead of per kernel element.
-            let base_last = axis_coord(o_pos[last], geom.strides[last], 0, 0, geom.pad_head[last]);
-            let (lo, hi) = inner_dim_range(
-                geom.kernel[last],
-                geom.dilations[last],
-                base_last,
-                in_dims[last],
-            );
-
-            k_outer.fill(0);
-            for ko in 0..kernel_outer {
-                if ko > 0 {
-                    odometer_step(&mut k_outer, &geom.kernel[..last]);
-                }
-                let Some(outer_flat) = window_step(
-                    &o_pos[..last],
-                    &k_outer,
-                    &geom.strides[..last],
-                    &geom.dilations[..last],
-                    &geom.pad_head[..last],
-                    &in_dims[..last],
-                    &mut cur_outer,
-                ) else {
-                    continue;
-                };
-                // Bounded: `outer_flat < product(in_dims[..last])`.
-                let row = &x_ch[outer_flat * in_dims[last]..];
-                for k_last in lo..hi {
-                    // Bounded: `k_last` in `[lo, hi)` means `0 <= coord <
-                    // in_dims[last]` (`inner_dim_range`'s contract).
-                    let coord = (base_last + (k_last * geom.dilations[last]) as i64) as usize;
-                    sum += row[coord];
-                    // Bounded: one step per loop iteration.
-                    counted += 1;
-                }
-            }
+            window.walk(&o_pos, geom, in_dims, |_, i| {
+                sum += x_ch[i];
+                // Bounded: one step per in-bounds element.
+                counted += 1;
+            });
 
             if counted == 0 {
                 y_ch[o] = 0.0;
