@@ -411,9 +411,8 @@ fn maxpool_unsupported_dtype_is_err_not_panic() {
 /// `x=[1,1,1]`, `w=[1,1,1]`, `pads=[2^61, 2^61]`: every shape/overflow check
 /// on the element *count* passes (`out_dims` comes out as `2^62`, which
 /// fits `usize`), but the resulting `f32` buffer needs ~4.6e18 * 4 bytes --
-/// past what any allocator can give out. Before the fix this was
-/// `vec![0.0f32; y_len]` panicking with "capacity overflow"; now it must be
-/// `Err(Shape)`.
+/// past what any allocator can give out. A plain `vec![0.0f32; y_len]`
+/// panics with "capacity overflow" here; Conv must return `Err(Shape)`.
 #[test]
 fn conv_huge_pad_is_err_not_panic() {
     let huge = 1i64 << 61;
@@ -432,7 +431,7 @@ fn conv_huge_pad_is_err_not_panic() {
 
 /// `x=[1,1,3]`, `w=[1,1,1]`, `strides=[2^61]`: `out_size = (in-1)*stride +
 /// kernel = 2*2^61 + 1`, same "fits `usize`, doesn't fit an allocation"
-/// shape as the Conv repro above.
+/// shape as `conv_huge_pad_is_err_not_panic` above.
 #[test]
 fn conv_transpose_huge_stride_is_err_not_panic() {
     let huge = 1i64 << 61;
@@ -477,17 +476,16 @@ fn conv_near_max_stride_is_not_overflow() {
 }
 
 /// Pools route the same step-overflow risk through `dilations` instead
-/// of `strides`. Oracle note: ORT's own result for this exact shape is
-/// `f32::MIN` (confirmed against onnxruntime 1.32.0), but that isn't
-/// pinned here -- it isn't one of the 3 repro shapes this overflow fix
-/// specifically needs to cover, and matching it would mean reproducing
-/// whatever ORT's own computation does with an equally extreme
-/// `dilation`, not verifying our overflow fix. The only thing this test asserts is that resolving the geometry
-/// and running the window walk doesn't panic.
+/// of `strides`. The single window holds only `x[0]` (the second tap is
+/// `i64::MAX - 1` positions away), so the max is 1.0. ORT 1.32.0 returns
+/// `f32::MIN` here because of its own `int64` overflow in
+/// `pool_functors.h` (`hend = hstart + kernel_shape[0] * dilation_h`
+/// wraps negative, so its window loop never runs). 1.0 is the
+/// mathematically correct value; this is a deliberate divergence.
 #[test]
 fn maxpool_near_max_dilation_and_stride_is_not_overflow() {
     let x = t_f32(&[1, 1, 4], vec![1.0, 2.0, 3.0, 4.0]);
-    run_node(
+    let out = run_node(
         "MaxPool",
         12,
         vec![
@@ -499,6 +497,13 @@ fn maxpool_near_max_dilation_and_stride_is_not_overflow() {
         1,
     )
     .expect("a near-i64::MAX dilation/stride must run, not panic");
+    assert_close(
+        "maxpool near-i64::MAX dilation",
+        &out[0],
+        &t_f32(&[1, 1, 1], vec![1.0]),
+        1e-6,
+        1e-6,
+    );
 }
 
 #[test]
@@ -562,8 +567,8 @@ fn conv_same_upper_kernel_smaller_than_stride_matches_oracle() {
 // `pad_head` from one clamped to 0: with `in=7` its own `pad_head` happens
 // to land on exactly 0 (only `pad_tail` goes negative, and the gather
 // never reads `pad_tail`). These three use a genuinely negative
-// `pad_head` (`in=8` instead of `7`), so a clamp-to-0 regression shows up
-// as a wrong gathered value, not just a wrong output shape. Oracle:
+// `pad_head` (`in=8` instead of `7`), so clamping it to 0 shows up as a
+// wrong gathered value, not just a wrong output shape. Oracle:
 // `tools/.venv/bin/python -I` running onnxruntime 1.32.0.
 
 /// `in=[0..8)`, kernel 1, stride 4, `SAME_UPPER`: `pad_head=-1` (unlike
@@ -1143,10 +1148,13 @@ fn conv_transpose_channel_mismatch_is_err_not_panic() {
     assert!(matches!(err, turbonnx_onnx::TurbonnxError::Model(_)));
 }
 
-/// No panics: a pool kernel larger than the (padded) input is a shape
-/// error, not a crash or a silently-empty output.
+/// No panics: a pool kernel so large that the computed output dim goes
+/// negative (kernel 5 on a 2x2 input; any kernel past `in + 1`) is a
+/// shape error, matching ORT 1.32.0's "Calculated output dimension is
+/// negative". A kernel of exactly `in + 1` gives an empty output instead,
+/// see `averagepool_kernel_larger_than_input_is_empty_not_err`.
 #[test]
-fn averagepool_kernel_larger_than_input_is_err_not_panic() {
+fn averagepool_negative_output_dim_is_err_not_panic() {
     let x = t_f32(&[1, 1, 2, 2], vec![0.0; 4]);
     let err = run_node(
         "AveragePool",
@@ -1155,7 +1163,7 @@ fn averagepool_kernel_larger_than_input_is_err_not_panic() {
         vec![x],
         1,
     )
-    .expect_err("kernel larger than input must be Err, not a panic");
+    .expect_err("a negative output dim must be Err, not a panic");
     assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
 }
 
@@ -1476,4 +1484,140 @@ fn maxpool_nan_with_indices_matches_oracle_scan_path() {
         panic!("Indices must be I64");
     };
     assert_eq!(idx.iter().copied().collect::<Vec<_>>(), vec![0]);
+}
+
+// ---------------------------------------------------------------------------
+// MaxPool's path gate is the node's declared output count. Both cases use
+// a 2x2 `[1, NaN, 2, 3]` window, where the two paths disagree: the scan
+// path seeds with the first value (1), and `NaN > 1` is false, so it drops
+// a NaN that isn't first; the 1-output path propagates it. Both confirmed
+// against onnxruntime 1.32.0.
+
+#[test]
+fn maxpool_empty_named_second_output_drops_a_later_nan() {
+    let x = t_f32(&[1, 1, 2, 2], vec![1.0, f32::NAN, 2.0, 3.0]);
+    let node_proto = NodeProto {
+        input: vec!["in0".to_string()],
+        output: vec!["out0".to_string(), String::new()],
+        op_type: "MaxPool".to_string(),
+        attribute: vec![attr_ints("kernel_shape", vec![2, 2])],
+        ..Default::default()
+    };
+    let node = turbonnx_onnx::ops::Node {
+        op_type: "MaxPool",
+        opset: 12,
+        proto: &node_proto,
+    };
+    let outs = turbonnx_onnx::ops::run_op(&node, &[Some(&x)])
+        .expect("MaxPool with an empty-named 2nd output");
+    assert_close(
+        "maxpool [Y, ''] later NaN",
+        &outs[0],
+        &t_f32(&[1, 1, 1, 1], vec![3.0]),
+        1e-6,
+        1e-6,
+    );
+}
+
+#[test]
+fn maxpool_one_output_propagates_a_later_nan() {
+    let x = t_f32(&[1, 1, 2, 2], vec![1.0, f32::NAN, 2.0, 3.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![2, 2])],
+        vec![x],
+        1,
+    )
+    .expect("MaxPool, 1 declared output");
+    let Tensor::F32(y) = &out[0] else {
+        panic!("Y must be F32");
+    };
+    assert!(y.iter().next().unwrap().is_nan());
+}
+
+/// The 1-output path orders `-0` below `+0`, so a window holding both
+/// gives `+0` whichever comes first. ORT 1.32.0's global kernel on arm64
+/// gives `+0` for this window too.
+#[test]
+fn maxpool_signed_zero_window_gives_positive_zero() {
+    let x = t_f32(&[1, 1, 2, 2], vec![-0.0, 0.0, -0.0, -0.0]);
+    let out = run_node(
+        "MaxPool",
+        12,
+        vec![attr_ints("kernel_shape", vec![2, 2])],
+        vec![x],
+        1,
+    )
+    .expect("MaxPool, 1 declared output");
+    let Tensor::F32(y) = &out[0] else {
+        panic!("Y must be F32");
+    };
+    let v = *y.iter().next().unwrap();
+    assert_eq!(v, 0.0);
+    assert!(v.is_sign_positive(), "expected +0, got -0");
+}
+
+// ---------------------------------------------------------------------------
+// Pool size products that overflow `usize`/`i64` must be `Err(Shape)`, not
+// a debug-build panic or a release-build wrap. ORT 1.32.0 has no answer
+// to compare against here: it loops over the whole kernel (2^62 or more
+// steps).
+
+/// `count_include_pad`'s divisor is the product of the per-axis clipped
+/// window sizes: 2 * 2^62 here, past `i64::MAX`.
+#[test]
+fn averagepool_count_include_pad_divisor_overflow_is_err() {
+    let k = 1i64 << 62;
+    let x = t_f32(&[1, 1, 1, 1], vec![5.0]);
+    let err = run_node(
+        "AveragePool",
+        11,
+        vec![
+            attr_ints("kernel_shape", vec![2, k]),
+            attr_ints("pads", vec![1, k - 1, 0, 0]),
+            attr_i("count_include_pad", 1),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("an overflowing count_include_pad divisor must be Err");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+/// The kernel's outer-axes size, 2^32 * 2^32, overflows `usize`.
+#[test]
+fn maxpool_kernel_outer_overflow_is_err() {
+    let k = 1i64 << 32;
+    let x = t_f32(&[1, 1, 1, 1, 1], vec![5.0]);
+    let err = run_node(
+        "MaxPool",
+        12,
+        vec![
+            attr_ints("kernel_shape", vec![k, k, 1]),
+            attr_ints("pads", vec![k - 1, k - 1, 0, 0, 0, 0]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("an overflowing kernel size must be Err");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+}
+
+#[test]
+fn averagepool_kernel_outer_overflow_is_err() {
+    let k = 1i64 << 32;
+    let x = t_f32(&[1, 1, 1, 1, 1], vec![5.0]);
+    let err = run_node(
+        "AveragePool",
+        11,
+        vec![
+            attr_ints("kernel_shape", vec![k, k, 1]),
+            attr_ints("pads", vec![k - 1, k - 1, 0, 0, 0, 0]),
+        ],
+        vec![x],
+        1,
+    )
+    .expect_err("an overflowing kernel size must be Err");
+    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
 }
