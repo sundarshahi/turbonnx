@@ -1,0 +1,283 @@
+//! Downloads safetensors models from the Hugging Face hub: a whole repo, its
+//! config and tokenizer files only, or the first `N` decoder layers cut out
+//! of the shards with HTTP range requests.
+//!
+//! Only files named in [`NON_WEIGHT_FILES`], the safetensors index and the
+//! safetensors shards at the repo root are ever requested. Every name the
+//! server lists must be a plain relative path, or the fetch fails before
+//! anything is written.
+
+mod config;
+mod hub;
+mod paths;
+mod slice;
+
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use turbonnx_core::{Result, TurbonnxError};
+
+pub use hub::HubClient;
+
+use config::check_layer_range;
+use hub::copy_exact;
+use paths::{check_free_space, check_repo_id, prepare_dest};
+
+pub const DEFAULT_HUB: &str = "https://huggingface.co";
+
+/// Config, generation and tokenizer files, fetched whenever the repo has them.
+pub const NON_WEIGHT_FILES: [&str; 8] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "tiktoken.model",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "special_tokens_map.json",
+];
+
+const INDEX_FILE: &str = "model.safetensors.index.json";
+const COPY_BUF_LEN: usize = 1 << 20;
+
+pub enum FetchSelect {
+    /// Every safetensors shard, the index, and the non-weight files.
+    All,
+    /// Layers `0..N` sliced into one `model.safetensors`, a rewritten
+    /// `config.json`, and the other non-weight files.
+    Layers(Range<usize>),
+    /// Only the non-weight files.
+    NoWeights,
+}
+
+#[derive(Debug)]
+pub struct FetchSummary {
+    pub dir: PathBuf,
+    /// Files now in `dir` from this fetch, downloaded or already verified.
+    pub files: Vec<String>,
+    /// Bytes written to disk by this call.
+    pub downloaded_bytes: u64,
+}
+
+#[derive(Clone)]
+struct RemoteFile {
+    path: String,
+    size: u64,
+    sha256: Option<String>,
+}
+
+pub fn fetch(
+    repo: &str,
+    revision: &str,
+    dest: &Path,
+    select: FetchSelect,
+    client: &HubClient,
+) -> Result<FetchSummary> {
+    check_repo_id(repo)?;
+    let layers = match &select {
+        FetchSelect::Layers(range) => Some(check_layer_range(range)?),
+        _ => None,
+    };
+    let listing = client.list_files(repo, revision)?;
+    let non_weights: Vec<RemoteFile> = NON_WEIGHT_FILES
+        .iter()
+        .filter_map(|name| listing.iter().find(|f| f.path == *name).cloned())
+        .collect();
+
+    match (select, layers) {
+        (FetchSelect::Layers(_), Some(n)) => {
+            slice::fetch_slice(repo, revision, dest, n, &listing, &non_weights, client)
+        }
+        (FetchSelect::NoWeights, _) => download_all(repo, revision, dest, &non_weights, client),
+        _ => {
+            let mut files = non_weights;
+            if let Some(index) = listing.iter().find(|f| f.path == INDEX_FILE) {
+                files.push(index.clone());
+            }
+            files.extend(weight_files(repo, revision, &listing, client)?);
+            download_all(repo, revision, dest, &files, client)
+        }
+    }
+}
+
+fn download_all(
+    repo: &str,
+    revision: &str,
+    dest: &Path,
+    files: &[RemoteFile],
+    client: &HubClient,
+) -> Result<FetchSummary> {
+    let dest = prepare_dest(dest)?;
+    let planned = checked_sum(
+        files
+            .iter()
+            .filter(|f| fs::metadata(dest.join(&f.path)).map(|m| m.len()).ok() != Some(f.size))
+            .map(|f| f.size),
+    )?;
+    check_free_space(&dest, planned, client.min_free_bytes)?;
+
+    let mut downloaded_bytes = 0u64;
+    for file in files {
+        downloaded_bytes =
+            downloaded_bytes.saturating_add(download(repo, revision, &dest, file, client)?);
+    }
+    Ok(FetchSummary {
+        dir: dest,
+        files: files.iter().map(|f| f.path.clone()).collect(),
+        downloaded_bytes,
+    })
+}
+
+/// Downloads one file into `dest`, resuming a `.part` through Range, and
+/// renames it into place only once its size and sha256 match. A file
+/// already present and verified is skipped; returns the bytes written.
+fn download(
+    repo: &str,
+    revision: &str,
+    dest: &Path,
+    file: &RemoteFile,
+    client: &HubClient,
+) -> Result<u64> {
+    let target = dest.join(&file.path);
+    if target.is_file() {
+        if mismatch(&target, file)?.is_none() {
+            return Ok(0);
+        }
+        fs::remove_file(&target)?;
+    }
+    let part = dest.join(format!("{}.part", file.path));
+    let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if have > file.size {
+        fs::remove_file(&part)?;
+        have = 0;
+    }
+
+    let mut written = 0;
+    if !(part.is_file() && have == file.size) {
+        let url = client.file_url(repo, revision, &file.path);
+        let range = (have > 0).then(|| (have, file.size - 1, file.size));
+        let mut reader = client.open(&url, range)?;
+        let mut out = OpenOptions::new().create(true).append(true).open(&part)?;
+        written = file.size - have;
+        copy_exact(&mut reader, &mut out, written, &url)?;
+        out.sync_all()?;
+    }
+
+    if let Some(problem) = mismatch(&part, file)? {
+        fs::remove_file(&part)?;
+        return Err(TurbonnxError::Model(format!("{}: {problem}", file.path)));
+    }
+    fs::rename(&part, &target)?;
+    Ok(written)
+}
+
+/// The safetensors shards to fetch: those named by the index when there is
+/// one, otherwise every `*.safetensors` at the repo root.
+fn weight_files(
+    repo: &str,
+    revision: &str,
+    listing: &[RemoteFile],
+    client: &HubClient,
+) -> Result<Vec<RemoteFile>> {
+    let listed = |name: &str| listing.iter().find(|f| f.path == name);
+    let shards: Vec<RemoteFile> = if let Some(index) = listed(INDEX_FILE) {
+        let raw = client.small_file(&client.file_url(repo, revision, INDEX_FILE), index.size)?;
+        let index: Value = serde_json::from_slice(&raw)
+            .map_err(|e| TurbonnxError::Model(format!("invalid {INDEX_FILE} in {repo}: {e}")))?;
+        let weight_map = index
+            .get("weight_map")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                TurbonnxError::Model(format!("{INDEX_FILE} in {repo} has no weight_map"))
+            })?;
+        let mut names: Vec<&str> = Vec::new();
+        for shard in weight_map.values() {
+            let shard = shard.as_str().ok_or_else(|| {
+                TurbonnxError::Model(format!("{INDEX_FILE} in {repo} has a non-string shard"))
+            })?;
+            if !names.contains(&shard) {
+                names.push(shard);
+            }
+        }
+        names.sort_unstable();
+        names
+            .into_iter()
+            .map(|name| match listed(name) {
+                Some(f) if is_root_safetensors(name) => Ok(f.clone()),
+                _ => Err(TurbonnxError::Model(format!(
+                    "{INDEX_FILE} in {repo} names {name:?}, which is not a listed root safetensors file"
+                ))),
+            })
+            .collect::<Result<_>>()?
+    } else {
+        listing
+            .iter()
+            .filter(|f| is_root_safetensors(&f.path))
+            .cloned()
+            .collect()
+    };
+
+    if shards.is_empty() {
+        let pickle = listing.iter().any(|f| {
+            !f.path.contains('/')
+                && [".bin", ".pt", ".pth"]
+                    .iter()
+                    .any(|ext| f.path.ends_with(ext))
+        });
+        return Err(TurbonnxError::Model(if pickle {
+            "pickle checkpoints are not supported".to_string()
+        } else {
+            format!("{repo} has no safetensors weights")
+        }));
+    }
+    Ok(shards)
+}
+
+fn is_root_safetensors(path: &str) -> bool {
+    !path.contains('/') && path.ends_with(".safetensors")
+}
+
+/// `None` when `path` has the listed size and, for LFS files, sha256.
+fn mismatch(path: &Path, file: &RemoteFile) -> Result<Option<String>> {
+    let len = fs::metadata(path)?.len();
+    if len != file.size {
+        return Ok(Some(format!("size {len}, expected {}", file.size)));
+    }
+    if let Some(want) = &file.sha256 {
+        let got = sha256_file(path)?;
+        if got != *want {
+            return Ok(Some(format!("sha256 {got}, expected {want}")));
+        }
+    }
+    Ok(None)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; COPY_BUF_LEN];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in hasher.finalize() {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn checked_sum(sizes: impl IntoIterator<Item = u64>) -> Result<u64> {
+    sizes
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or_else(|| TurbonnxError::Model("file sizes from the server overflow".to_string()))
+}
