@@ -225,11 +225,12 @@ fn reduce_max_core<T: MaxElem>(x: &ArrayD<T>, axes: &[usize], keepdims: bool) ->
 }
 
 /// An integer ReduceSum/ReduceMean element. ORT (`ReduceAggregatorSum`/
-/// `ReduceAggregatorMean`) sums integers in f64 -- with Kahan compensation
-/// for int64 -- then divides (Mean) and saturates back to the type, so an
-/// overflowing sum clamps instead of wrapping.
+/// `ReduceAggregatorMean`) sums integers in f64, then divides (Mean) and
+/// saturates back to the type, so an overflowing sum clamps instead of
+/// wrapping. Only int64 may use Kahan compensation, and only on some paths
+/// (`int64_uses_kahan`).
 trait IntSum: Copy {
-    const KAHAN: bool;
+    const MAY_KAHAN: bool;
     fn to_f64(self) -> f64;
     /// Saturating, truncating conversion back (`f64 as` does exactly
     /// ORT's `>= max` / `<= min` checks followed by `static_cast<T>`).
@@ -238,7 +239,7 @@ trait IntSum: Copy {
 macro_rules! int_sum {
     ($t:ty, $kahan:expr) => {
         impl IntSum for $t {
-            const KAHAN: bool = $kahan;
+            const MAY_KAHAN: bool = $kahan;
             fn to_f64(self) -> f64 {
                 self as f64
             }
@@ -251,11 +252,45 @@ macro_rules! int_sum {
 int_sum!(i64, true);
 int_sum!(i32, false);
 
-/// The f64 sum of `values`, compensated (Kahan) when `T::KAHAN`.
-fn int_group_sum<'a, T: IntSum + 'a>(values: impl Iterator<Item = &'a T>) -> f64 {
+/// ORT's `ThreadPool::DegreeOfParallelism` in its path choice below. ORT's
+/// own value follows its intra-op pool: 1 single-threaded, 20 with default
+/// threads on the 10-core Apple M the parity oracle runs on (measured at
+/// the KRK, RKR and RK thresholds). This fixes it at the oracle's value so
+/// a result never depends on the machine turbonnx runs on.
+const ORT_DOP: usize = 20;
+
+/// Whether ORT 1.32.0 sums an int64 ReduceSum/ReduceMean group with Kahan
+/// compensation. `OptimizeShapeForFastReduce` merges adjacent axes with the
+/// same reduced/kept flag; `CommonFastReduceSwitch` then picks a fast path,
+/// which sums in plain f64 -- except Sum's KR path, which calls the Kahan
+/// `aggall` -- or falls back to the generic aggregator and reduce-all
+/// `aggall`, which use Kahan. Every path sums a group in the same row-major
+/// order, so the path only decides Kahan or not.
+fn int64_uses_kahan(shape: &[usize], axes: &[usize], is_mean: bool) -> bool {
+    let mut runs: Vec<(bool, usize)> = Vec::new();
+    for (i, &d) in shape.iter().enumerate() {
+        let reduced = axes.contains(&i);
+        match runs.last_mut() {
+            Some((r, n)) if *r == reduced => *n *= d,
+            _ => runs.push((reduced, d)),
+        }
+    }
+    let fast_plain = match runs.as_slice() {
+        [(false, _), (true, _)] => is_mean,
+        [(true, r), (false, k)] => *r > ORT_DOP * 16 && (*r).max(*k) > ORT_DOP * 256,
+        [(false, k), (true, _), (false, _)] | [(true, _), (false, k), (true, _)] => {
+            *k >= ORT_DOP.max(2)
+        }
+        _ => false,
+    };
+    !fast_plain
+}
+
+/// The f64 sum of `values`, compensated (Kahan) when `kahan`.
+fn int_group_sum<'a, T: IntSum + 'a>(values: impl Iterator<Item = &'a T>, kahan: bool) -> f64 {
     let (mut sum, mut comp) = (0.0f64, 0.0f64);
     for &v in values {
-        if T::KAHAN {
+        if kahan {
             let y = v.to_f64() - comp;
             let t = sum + y;
             comp = (t - sum) - y;
@@ -301,11 +336,12 @@ fn reduce_sum_or_mean(
         }};
     }
 
-    // ponytail: ORT picks among several fast paths by shape, and only some
-    // of them use Kahan for int64; past 2^53 its own answer depends on that
-    // choice. This always sums each group in row-major order (Kahan for
-    // int64), which is ORT's reduce-all and generic-aggregator answer. Port
-    // `OptimizeShapeForFastReduce` if int64 sums that large ever matter.
+    // ponytail: ORT's int64 answer past 2^53 depends on its path, and its
+    // RK/KRK/RKR choice on its thread count; `int64_uses_kahan` mirrors ORT
+    // at default threads on the oracle machine (ORT_DOP = 20), so a
+    // single-threaded ORT, or one on another machine, can differ past 2^53
+    // on a mid-sized KRK/RKR/RK shape. Make ORT_DOP a session option if
+    // parity with those ever matters.
     macro_rules! int_arm {
         ($xa:expr, $Variant:ident, $T:ty) => {{
             let xa = $xa;
@@ -316,11 +352,14 @@ fn reduce_sum_or_mean(
                     checked_alloc::<$T>(op_name, &shape)?;
                     Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0))
                 }
-                Some(axes) => Tensor::$Variant(reduce_groups(xa, axes, keepdims, |group| {
-                    let count = group.len() as f64;
-                    let sum = int_group_sum::<$T>(group.iter());
-                    <$T>::from_f64(if is_mean { sum / count } else { sum })
-                })),
+                Some(axes) => {
+                    let kahan = <$T>::MAY_KAHAN && int64_uses_kahan(xa.shape(), axes, is_mean);
+                    Tensor::$Variant(reduce_groups(xa, axes, keepdims, |group| {
+                        let count = group.len() as f64;
+                        let sum = int_group_sum::<$T>(group.iter(), kahan);
+                        <$T>::from_f64(if is_mean { sum / count } else { sum })
+                    }))
+                }
             }
         }};
     }

@@ -675,6 +675,192 @@ fn integer_sum_and_mean_match_ort() {
     assert_close("mean truncates", &m, &t_i64(&[], vec![4]), 0.0, 0.0);
 }
 
+/// int64 ReduceSum/ReduceMean past 2^53, one case per ORT path. Each group
+/// holds 2^53 followed by small terms, so Kahan and plain f64 sums differ:
+/// ORT's KR Sum, generic and reduce-all paths use Kahan; its KR Mean and
+/// its RK/KRK/RKR fast paths (taken above a size threshold) do not.
+/// Expected values are ORT 1.32.0's with default threads; the first nine
+/// cases give the same answer single-threaded.
+#[test]
+fn int64_sum_and_mean_follow_ort_path_choice() {
+    const K: i64 = 1 << 53;
+    // A tensor of ones with 2^53 wherever `is_k(index)` holds.
+    let x = |shape: &[usize], is_k: &dyn Fn(&[usize]) -> bool| {
+        let n: usize = shape.iter().product();
+        let data = (0..n)
+            .map(|mut flat| {
+                let mut idx = vec![0; shape.len()];
+                for d in (0..shape.len()).rev() {
+                    idx[d] = flat % shape[d];
+                    flat /= shape[d];
+                }
+                if is_k(&idx) { K } else { 1 }
+            })
+            .collect();
+        t_i64(shape, data)
+    };
+    let run = |op: &str, x: turbonnx_onnx::Tensor, axes: Option<&[i64]>| {
+        let mut inputs = vec![x];
+        if let Some(a) = axes {
+            inputs.push(t_i64(&[a.len()], a.to_vec()));
+        }
+        run_node(op, 18, vec![attr_i("keepdims", 0)], inputs, 1)
+            .expect(op)
+            .remove(0)
+    };
+    let kr = |i: &[usize]| (i[0] == 0 && i[1] == 0) || (i[0] == 1 && i[1] == 2);
+    let first_row = |i: &[usize]| i[0] == 0;
+    let krk = |i: &[usize]| i[1] == 0;
+    let rkr = |i: &[usize]| i[0] == 0 && i[2] == 0;
+    let generic = |i: &[usize]| i[1] == 0 && i[3] == 0;
+    let corner = |i: &[usize]| i.iter().all(|&v| v == 0);
+    type Case<'a> = (
+        &'a str,
+        Vec<usize>,
+        Option<&'a [i64]>,
+        &'a dyn Fn(&[usize]) -> bool,
+        Vec<i64>,
+        Vec<i64>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "KR",
+            vec![2, 3],
+            Some(&[1]),
+            &kr,
+            vec![K + 2; 2],
+            vec![3002399751580330, 3002399751580331],
+        ),
+        (
+            "RK small: generic",
+            vec![3, 2],
+            Some(&[0]),
+            &first_row,
+            vec![K + 2; 2],
+            vec![3002399751580331; 2],
+        ),
+        (
+            "RK large: fast",
+            vec![12000, 1],
+            Some(&[0]),
+            &first_row,
+            vec![K],
+            vec![750599937895],
+        ),
+        (
+            "KRK k=1: generic",
+            vec![1, 3, 2],
+            Some(&[1]),
+            &krk,
+            vec![K + 2; 2],
+            vec![3002399751580331; 2],
+        ),
+        (
+            "KRK k=64: fast",
+            vec![64, 3, 2],
+            Some(&[1]),
+            &krk,
+            vec![K; 128],
+            vec![3002399751580330; 128],
+        ),
+        (
+            "RKR k=1: generic",
+            vec![3, 1, 2],
+            Some(&[0, 2]),
+            &rkr,
+            vec![K + 4],
+            vec![1501199875790166],
+        ),
+        (
+            "RKR k=64: fast",
+            vec![3, 64, 2],
+            Some(&[0, 2]),
+            &rkr,
+            vec![K; 64],
+            vec![1501199875790165; 64],
+        ),
+        (
+            "reduce-all",
+            vec![2, 3],
+            None,
+            &corner,
+            vec![K + 4],
+            vec![1501199875790166],
+        ),
+        (
+            "generic KRKR",
+            vec![2, 2, 2, 2],
+            Some(&[1, 3]),
+            &generic,
+            vec![K + 4; 4],
+            vec![2251799813685249; 4],
+        ),
+        // The thresholds at ORT's default-thread degree of parallelism (20):
+        // KRK/RKR go fast from a kept size of 20, RK above 16*20 reduced
+        // rows and 256*20 for the larger side. Single-threaded ORT takes
+        // the fast path for all six.
+        (
+            "KRK k=19: generic",
+            vec![19, 3, 2],
+            Some(&[1]),
+            &krk,
+            vec![K + 2; 38],
+            vec![3002399751580331; 38],
+        ),
+        (
+            "KRK k=20: fast",
+            vec![20, 3, 2],
+            Some(&[1]),
+            &krk,
+            vec![K; 40],
+            vec![3002399751580330; 40],
+        ),
+        (
+            "RKR k=19: generic",
+            vec![3, 19, 2],
+            Some(&[0, 2]),
+            &rkr,
+            vec![K + 4; 19],
+            vec![1501199875790166; 19],
+        ),
+        (
+            "RKR k=20: fast",
+            vec![3, 20, 2],
+            Some(&[0, 2]),
+            &rkr,
+            vec![K; 20],
+            vec![1501199875790165; 20],
+        ),
+        (
+            "RK 5120 rows: generic",
+            vec![5120, 1],
+            Some(&[0]),
+            &first_row,
+            vec![K + 5120],
+            vec![1759218604442],
+        ),
+        (
+            "RK 5121 rows: fast",
+            vec![5121, 1],
+            Some(&[0]),
+            &first_row,
+            vec![K],
+            vec![1758875074153],
+        ),
+    ];
+    for (name, shape, axes, is_k, sum, mean) in cases {
+        for (op, want) in [("ReduceSum", sum), ("ReduceMean", mean)] {
+            let got = run(op, x(&shape, is_k), axes);
+            let out_shape: Vec<usize> = (0..shape.len())
+                .filter(|&d| axes.is_some_and(|a| !a.contains(&(d as i64))))
+                .map(|d| shape[d])
+                .collect();
+            let label = format!("{name} {op}");
+            assert_close(&label, &got, &t_i64(&out_shape, want), 0.0, 0.0);
+        }
+    }
+}
+
 #[test]
 fn layer_norm_with_an_empty_normalized_shape_is_err() {
     let err = run_node(
