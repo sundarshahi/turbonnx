@@ -655,14 +655,16 @@ pub(super) fn pool_compute_pad(
 
 /// `PoolAttributes`'s constructor + `InferOutputSize`: parses
 /// `kernel_shape`/`strides`/`pads`/`dilations`/`auto_pad`. The raw
-/// (pre-`auto_pad`) pad's negativity is checked only when `auto_pad` is
-/// NOTSET (`pool_attributes.h:85-87`): when `auto_pad` overrides `pads`
-/// anyway (VALID/SAME_*), ORT never looks at the raw attribute's sign, so
-/// checking it here would reject models that ORT runs fine. The
-/// pad-smaller-than-kernel check is different: ORT enforces it
-/// unconditionally (`pool_attributes.h:88-89`), on whatever raw `pads`
-/// the node gives even under VALID/SAME_*, so it runs regardless of
-/// `auto_pad`. Then resolves the final pads/output shape per spatial dim.
+/// (pre-`auto_pad`) pad's negativity is rejected unconditionally, even
+/// under VALID/SAME_*: ORT's own op-level constructor only checks this
+/// when `auto_pad` is NOTSET (`pool_attributes.h:85-87`), but end to end
+/// ORT rejects a negative `pads` attribute at ONNX shape-inference time,
+/// before the op's own constructor ever runs ("Attribute pads must not
+/// contain negative values") -- confirmed against onnxruntime 1.32.0
+/// under both VALID and SAME_UPPER. The pad-smaller-than-kernel check is
+/// also unconditional (`pool_attributes.h:88-89`), on whatever raw `pads`
+/// the node gives even under VALID/SAME_*. Then resolves the final
+/// pads/output shape per spatial dim.
 pub(super) fn resolve_pool_geometry(
     op: &str,
     node: &Node,
@@ -672,8 +674,8 @@ pub(super) fn resolve_pool_geometry(
     // A zero spatial input dim is NOT rejected here: ORT allows it to
     // flow through to a (possibly zero) output spatial dim; whether the
     // resulting empty output is legitimate depends on the batch dim N,
-    // which this function never sees -- `check_pool_output_size` is the
-    // one place that rule is enforced, after N is back in scope.
+    // which this function never sees -- the caller checks the *input*
+    // shape for that, before ever calling this function.
     let kernel = kernel_shape_attr(op, node)?;
     let rank = kernel.len();
     if in_dims.len() != rank {
@@ -686,14 +688,12 @@ pub(super) fn resolve_pool_geometry(
     let dilations = positive_dims(op, "dilations", node, rank)?;
     let auto_pad = parse_auto_pad(node)?;
     let mut pads = parse_raw_pads(op, node, rank)?;
-    if auto_pad == AutoPad::NotSet {
-        for d in 0..rank {
-            let (head, tail) = (pads[d], pads[d + rank]);
-            if head < 0 || tail < 0 {
-                return Err(TurbonnxError::Model(format!(
-                    "{op}: negative pad ({head}, {tail})"
-                )));
-            }
+    for d in 0..rank {
+        let (head, tail) = (pads[d], pads[d + rank]);
+        if head < 0 || tail < 0 {
+            return Err(TurbonnxError::Model(format!(
+                "{op}: negative pad ({head}, {tail})"
+            )));
         }
     }
     for d in 0..rank {
@@ -726,11 +726,9 @@ pub(super) fn resolve_pool_geometry(
         }
         pads[d] = head;
         pads[d + rank] = tail;
-        if out < 0 {
-            return Err(TurbonnxError::Shape(format!(
-                "{op}: computed output dimension is negative for spatial dim {d}"
-            )));
-        }
+        // `out` can never be negative here: `pool_compute_pad` always
+        // returns through `pool_output_size`, which already errors on a
+        // negative result (see its own doc above) before this ever runs.
         out_dims[d] = out as usize;
     }
 
@@ -744,26 +742,19 @@ pub(super) fn resolve_pool_geometry(
     })
 }
 
-/// `PoolBase::Compute`'s own output-size check (`pool_attributes.h:124-125`):
-/// `Size() > 0 || N == 0`. An empty output is legitimate only via a zero
-/// *batch* dim; a zero channel count or a zero spatial output dim with a
-/// non-zero `N` is a model error, not a silently-empty result. Shared by
-/// MaxPool and AveragePool, both of which call this once `N`/`C` and the
-/// resolved `out_dims` are all in scope.
-pub(super) fn check_pool_output_size(
-    op: &str,
-    n: usize,
-    c: usize,
-    out_dims: &[usize],
-) -> Result<()> {
-    let out_spatial = checked_product(op, out_dims)?;
-    let size = n
-        .checked_mul(c)
-        .and_then(|v| v.checked_mul(out_spatial))
-        .ok_or_else(|| shape_overflow(op))?;
-    if size == 0 && n != 0 {
+/// `PoolBase::Compute`'s own zero-size check (`pool_attributes.h:124`):
+/// `input_shape.Size() > 0 || input_shape[0] == 0`, checked on the
+/// **input** shape, before `InferOutputSize` ever runs -- not on the
+/// resolved output size. An empty *input* is legitimate only via a zero
+/// *batch* dim (`N == 0`); a zero channel or spatial input dim with a
+/// non-zero `N` is a model error ("Only N can be zero"), regardless of
+/// what `kernel_shape`/`pads`/`ceil_mode` would have produced. Shared by
+/// MaxPool and AveragePool, both of which call this before resolving the
+/// pool geometry at all.
+pub(super) fn check_pool_input_size(op: &str, n: usize, in_size: usize) -> Result<()> {
+    if in_size == 0 && n != 0 {
         return Err(TurbonnxError::Shape(format!(
-            "{op}: output has zero elements (N={n}, C={c}, out_dims={out_dims:?}); only N may be zero"
+            "{op}: input has zero elements (N={n}); Only N can be zero"
         )));
     }
     Ok(())
@@ -881,8 +872,6 @@ pub(super) fn check_sgemm_dims(
     Ok(())
 }
 
-/// The per-batch bias-add loop, identical between Conv and ConvTranspose:
-/// `Y[n, m, ...] += B[m]` broadcast over every spatial position.
 /// Conv and ConvTranspose share the same bias-shape rule: an optional
 /// 1-D tensor of exactly `m` (output channels) elements. Checked once
 /// here instead of once per op.
@@ -898,6 +887,8 @@ pub(super) fn check_bias_shape(op: &str, bias: Option<&ArrayD<f32>>, m: usize) -
     Ok(())
 }
 
+/// The per-batch bias-add loop, identical between Conv and ConvTranspose:
+/// `Y[n, m, ...] += B[m]` broadcast over every spatial position.
 pub(super) fn add_bias(
     y: &mut [f32],
     bias: Option<&ArrayD<f32>>,

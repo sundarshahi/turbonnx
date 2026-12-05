@@ -71,7 +71,7 @@ pub(super) fn window_step(
 ) -> Option<usize> {
     let mut idx = 0usize;
     for d in 0..dims.len() {
-        let coord = (o_pos[d] * strides[d] + k_pos[d] * dilations[d]) as i64 - pad_head[d];
+        let coord = axis_coord(o_pos[d], strides[d], k_pos[d], dilations[d], pad_head[d]);
         if coord < 0 || coord as usize >= dims[d] {
             return None;
         }
@@ -82,13 +82,31 @@ pub(super) fn window_step(
     Some(idx)
 }
 
+/// `o*stride + k*dilation - pad_head` as `i64`, saturating instead of
+/// overflowing. `o`/`k` are bounded by a real, allocated output/kernel
+/// dimension, but `stride`/`dilation` come straight from a model attribute
+/// and can be as large as `i64::MAX`, so the product can
+/// overflow `usize` before the cast to `i64` ever runs. Saturating is safe
+/// here: a coordinate this far outside the input is already out of range
+/// by any realistic `dims[d]`, so clamping it to `i64::MAX`/`i64::MIN`
+/// still trips the caller's own out-of-bounds check.
+pub(super) fn axis_coord(o: usize, stride: usize, k: usize, dilation: usize, pad_head: i64) -> i64 {
+    let o_term = i64::try_from(o.saturating_mul(stride)).unwrap_or(i64::MAX);
+    let k_term = i64::try_from(k.saturating_mul(dilation)).unwrap_or(i64::MAX);
+    o_term.saturating_add(k_term).saturating_sub(pad_head)
+}
+
 /// Ceiling division for a signed numerator over a positive denominator,
 /// treating any non-positive numerator as `0` -- the two call shapes
 /// `inner_dim_range` needs (`ceil(-base/step)` and `ceil((limit-base)/step)`)
 /// both want "no earlier than index 0" when the raw quotient would be
-/// non-positive.
+/// non-positive. Written as `(a - 1) / b + 1` rather than the more common
+/// `(a + b - 1) / b` because `a + b` can overflow `i64` even when `a`
+/// itself is small, whenever `b` (the stride or dilation) is near
+/// `i64::MAX`; `a - 1` can't underflow (`a > 0` here) and the quotient is
+/// at most `a - 1`, so the final `+ 1` can't overflow either.
 fn div_ceil_i64(a: i64, b: i64) -> i64 {
-    if a <= 0 { 0 } else { (a + b - 1) / b }
+    if a <= 0 { 0 } else { (a - 1) / b + 1 }
 }
 
 /// For a linear sequence `coord(i) = i*step + base` (`i` in `[0, n)`,
@@ -108,12 +126,16 @@ fn div_ceil_i64(a: i64, b: i64) -> i64 {
 /// stepped sequence land inside a window, asked with the two roles
 /// swapped.
 pub(super) fn inner_dim_range(n: usize, step: usize, base: i64, limit: usize) -> (usize, usize) {
+    // `base` can be `i64::MIN` (saturated by `axis_coord`'s callers), so
+    // negating or subtracting it directly could overflow; `checked_neg`/
+    // `saturating_sub` turn that into "no valid position" instead of a
+    // panic or a wrapped value.
     let lo = if base >= 0 {
         0
     } else {
-        div_ceil_i64(-base, step as i64)
+        div_ceil_i64(base.checked_neg().unwrap_or(i64::MAX), step as i64)
     };
-    let hi = div_ceil_i64(limit as i64 - base, step as i64);
+    let hi = div_ceil_i64((limit as i64).saturating_sub(base), step as i64);
     let lo = lo.clamp(0, n as i64) as usize;
     let hi = hi.clamp(lo as i64, n as i64) as usize;
     (lo, hi)
@@ -174,7 +196,7 @@ pub(super) fn im2col_into<T: Copy>(
             if k > 0 {
                 odometer_step(&mut k_pos, kernel);
             }
-            let base = (k_pos[last] * dilations[last]) as i64 - pad_head[last];
+            let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
             let (lo, hi) = inner_dim_range(out_dims[last], strides[last], base, in_dims[last]);
 
             o_outer.fill(0);
@@ -239,6 +261,25 @@ pub(crate) fn im2col<T: Copy>(
     out_dims: &[usize],
     pad_value: T,
 ) -> Result<Vec<T>> {
+    // `im2col_into` computes `rank - 1` unconditionally and indexes every
+    // other slice by rank; an empty `in_dims` (rank 0) would underflow
+    // that subtraction, and a length mismatch between the dim/kernel
+    // slices would index out of bounds. Reject both up front instead.
+    let rank = in_dims.len();
+    if rank == 0
+        || kernel.len() != rank
+        || pad_head.len() != rank
+        || strides.len() != rank
+        || dilations.len() != rank
+        || out_dims.len() != rank
+    {
+        return Err(TurbonnxError::Shape(format!(
+            "im2col: in_dims/kernel/pad_head/strides/dilations/out_dims must all share one \
+             non-zero rank, got in_dims rank {rank}, kernel rank {}, out_dims rank {}",
+            kernel.len(),
+            out_dims.len()
+        )));
+    }
     let in_spatial = checked_product("im2col", in_dims)?;
     let needed = channels
         .checked_mul(in_spatial)
@@ -305,7 +346,7 @@ pub(super) fn col2im_into(
             let row = &col
                 [(c * kernel_size + k) * free_spatial..(c * kernel_size + k + 1) * free_spatial];
 
-            let base = (k_pos[last] * dilations[last]) as i64 - pad_head[last];
+            let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
             let (lo, hi) = inner_dim_range(free_dims[last], strides[last], base, out_dims[last]);
 
             f_outer.fill(0);
@@ -420,5 +461,22 @@ mod tests {
             seen.push(row_major_flat(&pos, &dims));
         }
         assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// `inner_dim_range` must not overflow when `step` (stride/dilation)
+    /// is near `i64::MAX`: `(a + b - 1) / b` panics in debug and gives the
+    /// wrong range in release here; the fixed `(a - 1) / b + 1` form gives
+    /// the correct single valid position.
+    #[test]
+    fn inner_dim_range_handles_near_max_step() {
+        assert_eq!(super::inner_dim_range(1, i64::MAX as usize, 0, 4), (0, 1));
+    }
+
+    /// Rank 0 (`in_dims` empty) must be a shape error, not an underflow
+    /// on `rank - 1` inside `im2col_into`.
+    #[test]
+    fn im2col_rejects_rank_zero() {
+        let x = [1.0f32];
+        assert!(im2col(&x, 1, &[], &[], &[], &[], &[], &[], 0.0).is_err());
     }
 }
