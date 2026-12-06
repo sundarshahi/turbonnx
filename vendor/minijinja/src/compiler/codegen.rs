@@ -394,13 +394,11 @@ impl<'source> CodeGenerator<'source> {
             }
             ast::Stmt::AutoEscape(auto_escape) => {
                 self.set_line_from_span(auto_escape.span());
-                self.with_soft(false, |g| {
-                    g.compile_expr(&auto_escape.enabled);
-                    g.add(Instruction::PushAutoEscape);
-                    for node in &auto_escape.body {
-                        g.compile_stmt(node);
-                    }
-                });
+                self.compile_expr(&auto_escape.enabled);
+                self.add(Instruction::PushAutoEscape);
+                for node in &auto_escape.body {
+                    self.compile_stmt(node);
+                }
                 self.add(Instruction::PopAutoEscape);
             }
             ast::Stmt::FilterBlock(filter_block) => {

@@ -777,6 +777,13 @@ impl<'a> Parser<'a> {
             Token::Ident("true" | "True") => Ok(const_val!(true)),
             Token::Ident("false" | "False") => Ok(const_val!(false)),
             Token::Ident("none" | "None") => Ok(const_val!(())),
+            // turbonnx patch: Jinja2 defines `self` everywhere, and `varargs` and `kwargs` in
+            // a macro that names them. The engine defines none of them.
+            Token::Ident("self") => syntax_error!("self is not supported"),
+            #[cfg(all(feature = "macros", feature = "multi_template"))]
+            Token::Ident(name @ ("varargs" | "kwargs")) if self.in_macro => {
+                syntax_error!("{} in a macro is not supported", name)
+            }
             Token::Ident(name) => Ok(ast::Expr::Var(Spanned::new(ast::Var { id: name }, span))),
             Token::Str(val)
                 if !matches!(
@@ -910,6 +917,15 @@ impl<'a> Parser<'a> {
             Token::Ident(ident) => ident,
             token => syntax_error!("unknown {}, expected statement", token),
         };
+
+        // turbonnx patch: tags transformers does not render. It has no `do` tag and no template
+        // loader, and turbonnx prints without autoescaping.
+        if matches!(
+            ident,
+            "do" | "autoescape" | "extends" | "include" | "import" | "from"
+        ) {
+            syntax_error!("the {} tag is not supported", ident);
+        }
 
         Ok(match ident {
             "for" => ast::Stmt::ForLoop(respan!(ok!(self.parse_for_stmt()))),
@@ -1349,6 +1365,10 @@ impl<'a> Parser<'a> {
                 }
             }
             args.push(ok!(self.parse_assign_name(false)));
+            // turbonnx patch: Jinja2 gives an argument named `caller` its own rules.
+            if matches!(args.last(), Some(ast::Expr::Var(v)) if v.id == "caller") {
+                syntax_error!("a caller argument is not supported");
+            }
             if skip_token!(self, Token::Assign) {
                 defaults.push(ok!(self.parse_expr()));
             } else if !defaults.is_empty() {

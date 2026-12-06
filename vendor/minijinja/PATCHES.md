@@ -137,6 +137,12 @@ built with `panic = "abort"` are covered too.
 - Output is charged through `FuelTracker::consume_output`, which also caps it, at both places
   it was charged.
 
+## `src/vm/macro_object.rs`
+
+- A macro is not enumerable (it listed `name`, `arguments`, `caller` as keys; a Jinja2 macro
+  is not iterable), and reading `arguments`, `catch_kwargs`, `catch_varargs` or
+  `explicit_caller` fails: Jinja2 has them as a tuple and three booleans.
+
 ## `src/vm/fuel.rs`
 
 - `FuelTracker::ensure`, the check before every allocation of known size, and the new
@@ -184,3 +190,8 @@ built with `panic = "abort"` are covered too.
   1,000.
 - `unaryop!` and `parse_unary_only`: `not not ...` and `- - ...` recurse; they now go
   through `with_recursion_guard!` like the rest of the parser.
+- Tags and names transformers does not render are syntax errors: the `do`, `autoescape`,
+  `extends`, `include`, `import` and `from` tags (transformers has no `do` tag and no loader,
+  and turbonnx prints without autoescaping), `self`, `varargs` and `kwargs` inside a macro or
+  call block, and a macro argument named `caller`. Jinja2 defines `self` everywhere and the
+  other names inside macros; the engine defines none of them, so they printed as undefined.

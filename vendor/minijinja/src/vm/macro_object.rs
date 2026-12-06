@@ -101,13 +101,20 @@ impl Macro {
 
 impl Object for Macro {
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        Enumerator::Str(&["name", "arguments", "caller"])
+        // turbonnx patch: a Jinja2 macro is not iterable.
+        Enumerator::NonEnumerable
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         Some(match some!(key.as_str()) {
             "name" => self.name.clone(),
-            "arguments" => Value::from_iter(self.arg_spec.iter().cloned()),
+            // turbonnx patch: Jinja2 has these as a tuple and three booleans; reading one fails.
+            "arguments" | "catch_kwargs" | "catch_varargs" | "explicit_caller" => {
+                Value::from(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "this macro attribute is not supported",
+                ))
+            }
             "caller" => Value::from(self.caller_reference),
             _ => return None,
         })

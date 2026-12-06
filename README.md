@@ -188,11 +188,17 @@ Comparing two such values, or sorting, hashing or searching for one, walks every
 does not finish, exactly as in Python; the work ceiling does not count it. Printing one stops
 at the size limit.
 
+Every error from the template engine is `Unsupported`, because `transformers` may render
+where the engine fails. The one `Model` error a template can cause is the one it raises itself
+with `raise_exception`.
+
 A template can name only the filters, tests and functions Jinja2 and `transformers` have.
 MiniJinja's own (`split`, `lines`, `bool`, `chain`, `zip`, `is startingwith`, `is endingwith`,
 `is int`, `is safe`, `debug()`) are removed, and an unknown filter or test fails where Jinja2
 refuses to compile it, so a template that does not load in `transformers` does not render
-here.
+here. Syntax `transformers` refuses or renders differently is refused when the template
+loads: the `do`, `include`, `import`, `from`, `extends` and `autoescape` tags, `self`, and
+`varargs`, `kwargs` or a `caller` argument in a macro.
 
 The known deviations (recursive loops nest deeper than in Python, namespace key order, `~` on
 floats, namespaces, generators and cyclers, `sort`/`min`/`max`/`groupby` across types, range

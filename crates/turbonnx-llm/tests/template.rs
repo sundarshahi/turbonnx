@@ -1482,13 +1482,95 @@ fn attr_and_pprint_follow_jinja2_or_are_unsupported() {
     ]);
 }
 
+/// What the template raises itself is the model's error, wherever it raises it.
 #[test]
 fn raise_exception_is_an_error_with_its_message() {
-    let err = render_with("{{ raise_exception('bad role') }}", &[]).unwrap_err();
-    assert!(
-        matches!(&err, TurbonnxError::Model(m) if m.contains("bad role")),
-        "{err:?}"
-    );
+    for src in [
+        "{{ raise_exception('bad role') }}",
+        "{% macro m() %}{{ raise_exception('bad role') }}{% endmacro %}{% set x %}{{ m() }}{% endset %}",
+    ] {
+        let err = render_with(src, &[]).unwrap_err();
+        assert!(
+            matches!(&err, TurbonnxError::Model(m) if m.contains("bad role")),
+            "{src}\n    got {err:?}"
+        );
+    }
+}
+
+/// HF may render where the engine fails, and nothing here can tell, so every other error is
+/// `Unsupported`.
+#[test]
+fn engine_errors_are_unsupported() {
+    check(&[
+        ("{{ 1 / 0 }}", "!UNSUPPORTED"),
+        ("{{ 'a' + 1 }}", "!UNSUPPORTED"),
+        ("{{ 1 | length }}", "!UNSUPPORTED"),
+        ("{{ [1] | first(2) }}", "!UNSUPPORTED"),
+        ("{% if %}", "!UNSUPPORTED"),
+    ]);
+}
+
+/// Syntax transformers refuses or renders differently fails when the template loads, so
+/// nothing renders, even from a branch that never runs.
+#[test]
+fn syntax_hf_renders_differently_is_refused() {
+    let at_load = [
+        "{% do range(1) %}x",
+        "{% if false %}{% do 1 %}{% endif %}x",
+        "{% autoescape true %}{{ '<' }}{% endautoescape %}",
+        "{% if false %}{% autoescape false %}{% endautoescape %}{% endif %}x",
+        "{% include 'x' ignore missing %}x",
+        "{% if false %}{% include 'x' %}{% endif %}x",
+        "{% if false %}{% import 'x' as y %}{% endif %}x",
+        "{% if false %}{% from 'x' import y %}{% endif %}x",
+        "{% if false %}{% extends 'x' %}{% endif %}x",
+        "{{ self is defined }}",
+        "{% if false %}{{ self }}{% endif %}x",
+        "{% if false %}{% macro m() %}{{ varargs }}{% endmacro %}{% endif %}x",
+        "{% if false %}{% macro m() %}{{ kwargs }}{% endmacro %}{% endif %}x",
+        "{% if false %}{% macro m(caller) %}{% endmacro %}{% endif %}x",
+    ];
+    let when_run = [
+        "{{ m.arguments }}",
+        "{{ m.catch_kwargs }}",
+        "{{ m.catch_varargs }}",
+        "{{ m(1, 2) }}",
+        "{{ m(1, z=2) }}",
+        "{% for k in m %}{{ k }}{% endfor %}",
+        "{% for i in [1] %}{{ loop }}{% endfor %}",
+    ];
+    let m = "{% macro m(a) %}{{ a }}{% endmacro %}";
+    let cases: Vec<(String, String)> = at_load
+        .iter()
+        .map(|src| src.to_string())
+        .chain(when_run.iter().map(|src| format!("{m}{src}")))
+        .map(|src| (src, "!UNSUPPORTED".to_string()))
+        .collect();
+    check(&owned(&cases));
+    // what HF renders the same way still renders.
+    check(&[
+        (
+            "{% macro m() %}{% endmacro %}{{ m.name }} {{ m.caller }}",
+            "m False",
+        ),
+        (
+            "{% macro m() %}[{{ caller() }}]{% endmacro %}{% call m() %}x{% endcall %}",
+            "[x]",
+        ),
+        (
+            "{% macro m() %}[{{ caller(1) }}]{% endmacro %}{% call(a) m() %}{{ a }}{% endcall %}",
+            "[1]",
+        ),
+        (
+            "{% set kwargs = 1 %}{{ kwargs }}{{ {'self': 2}.self }}",
+            "12",
+        ),
+        ("{% block b %}a{% endblock %}", "a"),
+        (
+            "{% for i in [1] %}{{ loop.index }}{{ loop.last }}{% endfor %}",
+            "1True",
+        ),
+    ]);
 }
 
 #[test]

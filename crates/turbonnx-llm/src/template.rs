@@ -4,12 +4,21 @@
 //! cannot be reproduced (missing filters and tests, `%` string formatting, printing functions,
 //! generators, cyclers and joiners, platform-specific `strftime_now` directives).
 //!
+//! Every error from the engine, when a template loads or renders, is `Unsupported`: HF may
+//! render where the engine fails (Jinja2 runs `map` and `select` lazily, accepts extra macro
+//! arguments, and so on), and nothing here can tell. The one `Model` error from a template is
+//! the one it raises itself through `raise_exception`.
+//!
 //! The filters, tests and functions a template can name are Jinja2's and HF's. The engine's own
 //! (`split`, `lines`, `bool`, `chain`, `zip`, `is startingwith`, `is endingwith`, `is int`,
 //! `is safe`, `debug()`) are removed, and a template that names an unknown filter or test fails
-//! to load where Jinja2 fails to compile it: anywhere but directly inside an `if`. An error
-//! inside `map`, `select`, `reject`, `selectattr`, `rejectattr`, `unique`, `batch`, `slice` or
-//! `items` is `Unsupported`: Jinja2 runs these lazily and raises only if the result is read.
+//! to load where Jinja2 fails to compile it: anywhere but directly inside an `if`.
+//!
+//! Syntax HF refuses or renders differently fails when the template loads, even in a branch
+//! that never runs: the `do`, `include`, `import`, `from`, `extends` and `autoescape` tags
+//! (HF has no `do` tag and no loader, and nothing here escapes), `self`, `varargs` and `kwargs`
+//! inside a macro, and a macro argument named `caller`. A macro's `arguments`, `catch_kwargs`,
+//! `catch_varargs` and `explicit_caller`, iterating a macro and printing `loop` fail when run.
 //!
 //! Untrusted templates cannot crash the process, in debug or release, whatever the caller's
 //! stack, and with `panic = "abort"`: parsing and rendering run on a thread with their own
@@ -67,7 +76,7 @@ use std::path::Path;
 use minijinja::{Environment, Error, ErrorKind, Value as Jv};
 use serde_json::{Map, Value};
 
-use crate::pyjinja::{UNSUPPORTED_PREFIX, environment, set_clock};
+use crate::pyjinja::{Raised, UNSUPPORTED_PREFIX, environment, set_clock};
 use crate::tokenizer::{read_json, special_tokens};
 use crate::{Result, TurbonnxError};
 
@@ -91,7 +100,7 @@ pub struct ChatTemplate {
     specials: Map<String, Value>,
     names: Vec<String>,
     /// Templates that failed to compile, reported when selected, as HF compiles on use.
-    broken: HashMap<String, (bool, String)>,
+    broken: HashMap<String, String>,
 }
 
 const DEFAULT: &str = "default";
@@ -164,11 +173,7 @@ impl ChatTemplate {
                 let added = env.add_template_owned(name.clone(), src);
                 let checked = added.and_then(|()| env.get_template(&name)?.check_names());
                 if let Err(e) = checked {
-                    let e = template_error(e);
-                    broken.insert(
-                        name,
-                        (matches!(e, TurbonnxError::Unsupported(_)), e.to_string()),
-                    );
+                    broken.insert(name, template_error(e).to_string());
                 }
             }
             (env, broken)
@@ -202,12 +207,8 @@ impl ChatTemplate {
         ctx.insert("documents".into(), Value::Null);
         ctx.insert("add_generation_prompt".into(), add_generation_prompt.into());
         let name = self.select(tools.is_some())?;
-        if let Some((unsupported, msg)) = self.broken.get(name) {
-            return Err(if *unsupported {
-                TurbonnxError::Unsupported(msg.clone())
-            } else {
-                TurbonnxError::Model(msg.clone())
-            });
+        if let Some(msg) = self.broken.get(name) {
+            return Err(TurbonnxError::Unsupported(msg.clone()));
         }
         let mut env = self.env.clone();
         env.set_fuel(Some(FUEL));
@@ -296,48 +297,27 @@ fn on_render_stack<T: Send>(job: impl FnOnce() -> T + Send) -> Result<T> {
     })
 }
 
+/// An engine error is `Unsupported`: HF may render where the engine fails, and nothing here can
+/// tell. Only an error the template raises itself, through `raise_exception`, is the model's.
 fn template_error(e: Error) -> TurbonnxError {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
     while let Some(c) = cause {
-        if let Some(detail) = c.downcast_ref::<Error>().and_then(Error::detail) {
-            if detail.starts_with(UNSUPPORTED_PREFIX) {
-                return TurbonnxError::Unsupported(detail.to_string());
-            }
-            if detail.contains("% operator on unsupported types string") {
-                return TurbonnxError::Unsupported(
-                    "unsupported: % string formatting in chat template".into(),
-                );
-            }
-            if detail == "recursion limit exceeded" {
-                return TurbonnxError::Unsupported(
-                    "unsupported: recursion this deep in chat template".into(),
-                );
-            }
-            // minijinja's own caps on `*`, below what Python allows.
-            if matches!(
-                detail,
-                "repeated string is too large" | "repeated sequence is too large"
-            ) {
-                return TurbonnxError::Unsupported(
-                    "unsupported: chat template value is too large".into(),
-                );
-            }
+        if c.is::<Raised>() {
+            return TurbonnxError::Model(format!("chat template: {e}"));
+        }
+        if let Some(detail) = c.downcast_ref::<Error>().and_then(Error::detail)
+            && detail.starts_with(UNSUPPORTED_PREFIX)
+        {
+            return TurbonnxError::Unsupported(detail.to_string());
         }
         cause = c.source();
     }
-    match e.kind() {
-        ErrorKind::OutOfFuel => {
-            TurbonnxError::Unsupported("unsupported: chat template exceeds its work limit".into())
-        }
-        ErrorKind::SyntaxError
-        | ErrorKind::UnknownFilter
-        | ErrorKind::UnknownTest
-        | ErrorKind::UnknownFunction
-        | ErrorKind::UnknownMethod => TurbonnxError::Unsupported(format!(
-            "unsupported: chat template feature in config ({e})"
-        )),
-        _ => TurbonnxError::Model(format!("chat template: {e}")),
+    if e.kind() == ErrorKind::OutOfFuel {
+        return TurbonnxError::Unsupported(
+            "unsupported: chat template exceeds its work limit".into(),
+        );
     }
+    TurbonnxError::Unsupported(format!("unsupported: chat template ({e})"))
 }
 
 #[cfg(test)]
