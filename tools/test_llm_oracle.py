@@ -31,6 +31,9 @@ import llm_oracle  # noqa: E402
 VOCAB, HIDDEN, EOS, GENERATE = 128, 64, 1, 64
 # sqrt(48) is not exact in f32, so the embed check pins how Gemma's scale is rounded.
 GEMMA_HIDDEN = 48
+# Text-only vs full multimodal Gemma, both eager: the same ops on the same weights.
+GEMMA_FULL_TOL = 0.0
+GEMMA_FULL_DIFF = []
 PROMPT = " ".join(f"w{i}" for i in range(1, 12))  # 11 tokens, longer than the sliding windows
 SPECIAL = dict(vocab_size=VOCAB, pad_token_id=0, eos_token_id=EOS, bos_token_id=2)
 DECODER = dict(hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
@@ -129,6 +132,7 @@ def check_family(family, tmp, prompt):
     assert meta["model_class"] == TEXT_CLASS[family], meta
     assert meta["prompt_tokens"] == n and meta["dtype"] == "float32" and meta["generated"] == generated, meta
     assert meta["transformers"] and meta["torch"] and meta["attn_implementation"] == "eager", meta
+    assert "plain argmax" in meta["greedy"] and "not applied" in meta["greedy"], meta
 
     # embed is the hidden state entering layer 0: the embedding rows times any scale.
     weights = load_file(model_dir / "model.safetensors")
@@ -144,11 +148,16 @@ def check_family(family, tmp, prompt):
         assert run_dump(model_dir, prompt, again).returncode == 0
         assert out.read_bytes() == again.read_bytes(), "dump is not deterministic"
     if family == "gemma4_unified":
-        # The text-only model gives the full multimodal model's text logits, so every text weight
-        # (layer_scalar included) loaded under the remapped prefix.
-        with torch.no_grad():
-            full = model(input_ids=ids[None]).logits[0, -1]
-        assert torch.allclose(t["logits"], full, atol=1e-5), (t["logits"] - full).abs().max()
+        # The text-only model matches the full multimodal model, both eager, layer by layer, so
+        # every text weight (layer_scalar included) loaded under the remapped prefix.
+        full = Gemma4UnifiedForConditionalGeneration.from_pretrained(
+            model_dir, dtype=torch.float32, attn_implementation="eager").eval()
+        assert full.config.get_text_config()._attn_implementation == "eager"
+        ref = llm_oracle.capture(full, ids[None])
+        assert sorted(ref) == sorted(k for k in t if k not in ("ids", "greedy_ids")), list(ref)
+        diff = max((t[k] - v).abs().max().item() for k, v in ref.items())
+        assert diff <= GEMMA_FULL_TOL, diff
+        GEMMA_FULL_DIFF.append(diff)
         assert not any(k.startswith(("vision", "audio")) for k in t)
         again = tmp / "gemma-again.safetensors"
         assert run_dump(model_dir, prompt, again).returncode == 0
@@ -166,6 +175,18 @@ def argmax_decode(model_dir, ids):
             if seq[-1] == EOS:
                 break
     return seq
+
+
+def check_pickle_refused(tmp, model_dir, prompt):
+    pickled = tmp / "qwen3-pickle"
+    pickled.mkdir()
+    for f in model_dir.iterdir():
+        if f.name != "model.safetensors":
+            (pickled / f.name).write_bytes(f.read_bytes())
+    torch.save(load_file(model_dir / "model.safetensors"), pickled / "pytorch_model.bin")
+    run = run_dump(pickled, prompt, tmp / "pickled.safetensors", generate=0)
+    assert run.returncode != 0 and "pickle checkpoints are not supported" in run.stderr, run.stderr
+    assert not (tmp / "pickled.safetensors").exists()
 
 
 def check_missing_weight_refused(tmp, model_dir, prompt):
@@ -188,6 +209,9 @@ def main():
     assert llm_oracle.first_hidden((torch.ones(3), None)).shape == (3,)
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
+        crlf = tmp / "crlf.txt"
+        crlf.write_bytes(b"w1 w2\r\nw3\r")
+        assert llm_oracle.read_prompt(crlf) == "w1 w2\r\nw3\r", repr(llm_oracle.read_prompt(crlf))
         prompt = tmp / "prompt.txt"
         prompt.write_text(PROMPT, encoding="utf-8")
         shapes = {}
@@ -195,8 +219,10 @@ def main():
             model_dir, shapes[family] = check_family(family, tmp, prompt)
             if family == "qwen3":
                 check_missing_weight_refused(tmp, model_dir, prompt)
+                check_pickle_refused(tmp, model_dir, prompt)
     for family, s in shapes.items():
         print(f"{family}: {s}")
+    print(f"gemma4_unified text-only vs full model, both eager: max |diff| {GEMMA_FULL_DIFF[0]:.3g}")
     print("llm oracle dump test: ok")
 
 

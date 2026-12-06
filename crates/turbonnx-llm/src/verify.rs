@@ -9,17 +9,27 @@ use safetensors::{Dtype, SafeTensors};
 
 use crate::{Result, TurbonnxError};
 
-/// A layer passes when its cosine similarity to the reference is at least this...
+/// A layer passes when, for every row (token), the cosine similarity to the reference is at
+/// least this...
 pub const MIN_COSINE: f64 = 0.9999;
-/// ...and `max|a-b| / max|b|` is at most this.
+/// ...and `max|a-b| / max|b|` over that row is at most this.
 pub const MAX_NORM_MAX_ABS: f64 = 1e-3;
 
+/// A compared tensor is judged row by row: a row is the oracle shape's last dimension (one
+/// token's hidden state; the whole `[V]` logits vector is one row). Judging the flattened
+/// tensor would let a first-token "massive activation" set max|b| and dominate |b|², hiding
+/// large errors on every other token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerDiff {
     pub name: String,
+    /// Cosine of the worst row.
     pub cosine: f64,
+    /// max|a-b| over the whole tensor.
     pub max_abs: f64,
+    /// `max|a-b| / max|b|` of the worst row.
     pub norm_max_abs: f64,
+    /// Index of the worst row: a failing row whenever any row fails.
+    pub worst_row: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,18 +91,64 @@ pub fn compare_layers(captured: &[(String, Vec<f32>)], oracle: &Path) -> Result<
                 want.len()
             )));
         }
-        layers.push(diff(name, got, &want));
+        if want.is_empty() {
+            return Err(TurbonnxError::Model(format!(
+                "oracle tensor {name} is empty"
+            )));
+        }
+        // Not empty, so the last dimension is at least 1.
+        let row_len = view.shape().last().copied().unwrap_or(1);
+        layers.push(diff(name, got, &want, row_len));
     }
     if let Some(name) = expected.keys().next() {
         return Err(TurbonnxError::Model(format!(
             "oracle tensor {name} was not captured"
         )));
     }
+    if layers.is_empty() {
+        return Err(TurbonnxError::Model(format!(
+            "oracle file {} has no tensors to compare",
+            oracle.display()
+        )));
+    }
     let pass = layers.iter().all(LayerDiff::passes);
     Ok(VerifyReport { layers, pass })
 }
 
-fn diff(name: &str, got: &[f32], want: &[f32]) -> LayerDiff {
+fn diff(name: &str, got: &[f32], want: &[f32], row_len: usize) -> LayerDiff {
+    let mut max_abs = 0f64;
+    // (fails, badness, row, cosine, norm_max_abs) of the worst row so far.
+    let mut worst = (false, f64::NEG_INFINITY, 0, 1.0, 0.0);
+    for (row, (g, w)) in got.chunks(row_len).zip(want.chunks(row_len)).enumerate() {
+        let (cosine, row_max_abs, norm_max_abs) = row_diff(g, w);
+        max_abs = nan_max(max_abs, row_max_abs);
+        let fails = !within_bar(cosine, norm_max_abs);
+        let badness = badness(cosine, norm_max_abs);
+        if (fails, badness) > (worst.0, worst.1) {
+            worst = (fails, badness, row, cosine, norm_max_abs);
+        }
+    }
+    LayerDiff {
+        name: name.to_string(),
+        cosine: worst.3,
+        max_abs,
+        norm_max_abs: worst.4,
+        worst_row: worst.2,
+    }
+}
+
+/// How far a row is from the bar, as a multiple of it (1.0 is on the bar); NaN is +inf.
+fn badness(cosine: f64, norm_max_abs: f64) -> f64 {
+    let b = ((1.0 - cosine) / (1.0 - MIN_COSINE)).max(norm_max_abs / MAX_NORM_MAX_ABS);
+    if b.is_nan() || cosine.is_nan() || norm_max_abs.is_nan() {
+        f64::INFINITY
+    } else {
+        b
+    }
+}
+
+/// (cosine, max|a-b|, max|a-b| / max|b|) of one row.
+fn row_diff(got: &[f32], want: &[f32]) -> (f64, f64, f64) {
     let (mut dot, mut got_sq, mut want_sq) = (0f64, 0f64, 0f64);
     let (mut max_abs, mut max_ref) = (0f64, 0f64);
     for (&a, &b) in got.iter().zip(want) {
@@ -113,12 +169,7 @@ fn diff(name: &str, got: &[f32], want: &[f32]) -> LayerDiff {
     } else {
         max_abs / max_ref
     };
-    LayerDiff {
-        name: name.to_string(),
-        cosine,
-        max_abs,
-        norm_max_abs,
-    }
+    (cosine, max_abs, norm_max_abs)
 }
 
 /// `f64::max` drops NaN; this keeps it, so a NaN element shows in the report.
@@ -130,19 +181,22 @@ fn nan_max(max: f64, x: f64) -> f64 {
 mod tests {
     use super::*;
 
+    /// A named f32 oracle tensor: its stored shape and its values.
+    type Layer = (&'static str, Vec<usize>, Vec<f32>);
+
     /// Writes an oracle file holding `layers` as f32 tensors plus integer `ids` and
     /// `greedy_ids`, which compare_layers must skip.
-    fn oracle(dir: &tempfile::TempDir, layers: &[(&str, Vec<f32>)]) -> std::path::PathBuf {
+    fn oracle(dir: &tempfile::TempDir, layers: &[Layer]) -> std::path::PathBuf {
         let ids: Vec<u8> = [1i64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
         let greedy: Vec<u8> = [1i64, 2, 3, 4]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        let bytes: Vec<(String, Vec<u8>, usize)> = layers
+        let bytes: Vec<(String, Vec<u8>, Vec<usize>)> = layers
             .iter()
-            .map(|(name, v)| {
+            .map(|(name, shape, v)| {
                 let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                (name.to_string(), b, v.len())
+                (name.to_string(), b, shape.clone())
             })
             .collect();
         let mut views = vec![
@@ -155,10 +209,10 @@ mod tests {
                 TensorView::new(Dtype::I64, vec![4], &greedy).unwrap(),
             ),
         ];
-        for (name, b, n) in &bytes {
+        for (name, b, shape) in &bytes {
             views.push((
                 name.clone(),
-                TensorView::new(Dtype::F32, vec![*n], b).unwrap(),
+                TensorView::new(Dtype::F32, shape.clone(), b).unwrap(),
             ));
         }
         let path = dir.path().join("oracle.safetensors");
@@ -170,26 +224,38 @@ mod tests {
         (0..n).map(|i| scale * ((i as f32) * 0.37).sin()).collect()
     }
 
-    fn captured(layers: &[(&str, Vec<f32>)]) -> Vec<(String, Vec<f32>)> {
+    fn captured(layers: &[Layer]) -> Vec<(String, Vec<f32>)> {
         layers
             .iter()
-            .map(|(n, v)| (n.to_string(), v.clone()))
+            .map(|(n, _, v)| (n.to_string(), v.clone()))
             .collect()
     }
 
-    fn standard() -> Vec<(&'static str, Vec<f32>)> {
+    /// Four tokens of hidden size 16, and one row of logits.
+    fn standard() -> Vec<Layer> {
         vec![
-            ("embed", ramp(64, 0.5)),
-            ("layer.0", ramp(64, 2.0)),
-            ("layer.1", ramp(64, 3.0)),
-            ("final_norm", ramp(64, 1.0)),
-            ("logits", ramp(32, 8.0)),
+            ("embed", vec![4, 16], ramp(64, 0.5)),
+            ("layer.0", vec![4, 16], ramp(64, 2.0)),
+            ("layer.1", vec![4, 16], ramp(64, 3.0)),
+            ("final_norm", vec![4, 16], ramp(64, 1.0)),
+            ("logits", vec![32], ramp(32, 8.0)),
         ]
+    }
+
+    /// One `layer.0` tensor of the given shape, compared on its own.
+    fn shaped(shape: Vec<usize>, got: Vec<f32>, want: Vec<f32>) -> LayerDiff {
+        let dir = tempfile::tempdir().unwrap();
+        let path = oracle(&dir, &[("layer.0", shape, want)]);
+        let report = compare_layers(&[("layer.0".to_string(), got)], &path).unwrap();
+        assert_eq!(report.layers.len(), 1);
+        assert_eq!(report.pass, report.layers[0].passes());
+        report.layers[0].clone()
     }
 
     fn one(got: Vec<f32>, want: Vec<f32>) -> LayerDiff {
         let dir = tempfile::tempdir().unwrap();
-        let path = oracle(&dir, &[("layer.0", want)]);
+        let shape = vec![want.len()];
+        let path = oracle(&dir, &[("layer.0", shape, want)]);
         let report = compare_layers(&[("layer.0".to_string(), got)], &path).unwrap();
         assert_eq!(report.layers.len(), 1);
         assert_eq!(report.pass, report.layers[0].passes());
@@ -221,8 +287,8 @@ mod tests {
         let layers = standard();
         let path = oracle(&dir, &layers);
         let mut got = captured(&layers);
-        // layer.1: one element off by 1% of the layer's largest magnitude.
-        let max = got[2].1.iter().fold(0f32, |m, x| m.max(x.abs()));
+        // layer.1: one element of token 0 off by 1% of that token's largest magnitude.
+        let max = got[2].1[..16].iter().fold(0f32, |m, x| m.max(x.abs()));
         got[2].1[5] += 0.01 * max;
         let report = compare_layers(&got, &path).unwrap();
         assert!(!report.pass);
@@ -236,6 +302,54 @@ mod tests {
         let l = &report.layers[2];
         assert!((l.norm_max_abs - 0.01).abs() < 1e-6, "{l:?}");
         assert!(l.cosine > MIN_COSINE, "the norm bar alone fails it: {l:?}");
+        assert_eq!(l.worst_row, 0, "{l:?}");
+    }
+
+    /// `[tokens, hidden]` values of rms about 0.5, different on every token.
+    fn tokens(t: usize, h: usize) -> Vec<f32> {
+        (0..t * h)
+            .map(|k| 0.7 * ((k % h) as f32 * 0.37 + (k / h) as f32 * 1.3).sin())
+            .collect()
+    }
+
+    #[test]
+    fn sink_token_does_not_hide_scaled_tokens() {
+        // Massive activations on the first token set max|b| and dominate |b|² for the whole
+        // tensor; a 25% error on every other token must still fail, row by row.
+        let (t, h) = (20, 4096);
+        let mut want = tokens(t, h);
+        want[7] = 2600.0;
+        want[4000] = -2100.0;
+        let mut got = want.clone();
+        for x in &mut got[h..] {
+            *x *= 1.25;
+        }
+        let l = shaped(vec![t, h], got, want);
+        assert!(!l.passes(), "{l:?}");
+        assert!(l.worst_row >= 1, "{l:?}");
+        assert!((l.norm_max_abs - 0.25).abs() < 1e-6, "{l:?}");
+        assert!(
+            l.cosine > MIN_COSINE,
+            "a scaled row keeps its direction: {l:?}"
+        );
+    }
+
+    #[test]
+    fn one_negated_token_fails_and_is_named() {
+        let (t, h) = (11, 64);
+        let mut want = tokens(t, h);
+        want[3] = 2000.0;
+        let mut got = want.clone();
+        for x in &mut got[5 * h..6 * h] {
+            *x = -*x;
+        }
+        let max_row5 = want[5 * h..6 * h].iter().fold(0f32, |m, x| m.max(x.abs()));
+        let l = shaped(vec![t, h], got, want);
+        assert!(!l.passes(), "{l:?}");
+        assert_eq!(l.worst_row, 5, "{l:?}");
+        assert!((l.cosine + 1.0).abs() < 1e-9, "{l:?}");
+        assert!((l.norm_max_abs - 2.0).abs() < 1e-6, "{l:?}");
+        assert_eq!(l.max_abs, 2.0 * f64::from(max_row5), "{l:?}");
     }
 
     #[test]
@@ -295,6 +409,38 @@ mod tests {
         let mut got = vec![0.0; 8];
         got[2] = 1e-30;
         assert!(!one(got, vec![0.0; 8]).passes());
+
+        // Per row: an all-zero token next to a large one is judged against its own zeros.
+        let mut want = vec![0.0; 8];
+        want[..4].copy_from_slice(&[100.0, -50.0, 3.0, 1.0]);
+        assert!(shaped(vec![2, 4], want.clone(), want.clone()).passes());
+        let mut got = want.clone();
+        got[6] = 1e-30;
+        let l = shaped(vec![2, 4], got, want);
+        assert!(!l.passes(), "{l:?}");
+        assert_eq!(l.worst_row, 1, "{l:?}");
+    }
+
+    #[test]
+    fn nothing_compared_is_model_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = oracle(&dir, &[]);
+        assert!(matches!(
+            compare_layers(&[], &path),
+            Err(TurbonnxError::Model(_))
+        ));
+    }
+
+    #[test]
+    fn empty_tensor_is_model_error() {
+        for shape in [vec![0, 64], vec![5, 0], vec![0]] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = oracle(&dir, &[("layer.0", shape.clone(), vec![])]);
+            match compare_layers(&[("layer.0".to_string(), vec![])], &path) {
+                Err(TurbonnxError::Model(m)) => assert!(m.contains("layer.0"), "{m}"),
+                other => panic!("{shape:?}: expected Model error, got {other:?}"),
+            }
+        }
     }
 
     #[test]

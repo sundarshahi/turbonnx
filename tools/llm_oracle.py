@@ -326,6 +326,9 @@ def kernels():
 # multimodal globals, which the text-only model does not use.
 MULTIMODAL_PREFIXES = ("model.vision_embedder.", "model.embed_vision.", "model.embed_audio.")
 DUMP_SEED = 0
+GREEDY = ("plain argmax of the last position, stopping at EOS; generation_config extras "
+          "(suppress_tokens, begin_suppress_tokens, bad_words_ids, repetition_penalty, "
+          "no_repeat_ngram_size, min_new_tokens, sampling) are not applied")
 
 
 def first_hidden(output):
@@ -333,49 +336,27 @@ def first_hidden(output):
     return output[0] if isinstance(output, tuple) else output
 
 
-def dump(model_dir, prompt_file, out, generate):
-    """Per-layer reference activations for one prompt: f32, CPU, eager attention.
-
-    Tensors (batch dimension dropped): ids [T] int64; embed [T, H], the hidden state entering
-    layer 0, so it includes any embedding scale (Gemma's sqrt(hidden_size), Granite's
-    embedding_multiplier); layer.<i> [T, H], decoder layer i's output; final_norm [T, H];
-    logits [V] for the last position, after any final softcapping or logits scaling; and with
-    --generate N, greedy_ids [T + n], the prompt plus n <= N plain argmax tokens (stops at EOS).
-    """
-    import safetensors.torch
-    import torch
-    from transformers import AutoConfig, AutoModelForCausalLM
-
-    torch.manual_seed(DUMP_SEED)
-    torch.use_deterministic_algorithms(True)
-    config = AutoConfig.from_pretrained(model_dir, local_files_only=True)
-    extra = {}
-    if config.model_type == "gemma4_unified":
-        config = config.get_text_config()
-        extra["key_mapping"] = {r"^model\.language_model\.": "model."}
-    verbosity = transformers.logging.get_verbosity()
-    transformers.logging.set_verbosity_error()  # the load report; checked below instead
-    transformers.utils.logging.disable_progress_bar()
+def read_prompt(path):
+    """The prompt file's exact text: decoded bytes, no newline translation, so CRLF survives."""
     try:
-        model, info = AutoModelForCausalLM.from_pretrained(
-            model_dir, config=config, dtype=torch.float32, attn_implementation="eager",
-            local_files_only=True, output_loading_info=True, **extra)
-    finally:
-        transformers.logging.set_verbosity(verbosity)
-        transformers.utils.logging.enable_progress_bar()
-    # A missing weight would be randomly initialised and give a plausible but wrong reference.
-    unexpected = sorted(k for k in info["unexpected_keys"] if not ("key_mapping" in extra
-                                                                    and k.startswith(MULTIMODAL_PREFIXES)))
-    problems = {"missing": sorted(info["missing_keys"]), "unexpected": unexpected,
-                "mismatched": sorted(map(str, info["mismatched_keys"])), "errors": info["error_msgs"]}
-    if any(problems.values()):
-        sys.exit(f"{model_dir}: weights do not match {type(model).__name__}: {problems}")
-    model.eval()
+        return Path(path).read_bytes().decode("utf-8")
+    except UnicodeDecodeError as e:
+        sys.exit(f"{path}: prompt is not UTF-8: {e}")
 
-    tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
-    ids = tok(Path(prompt_file).read_text(encoding="utf-8"), return_tensors="pt").input_ids
-    if ids.shape[1] == 0:
-        sys.exit(f"{prompt_file}: prompt has no tokens")
+
+def require_safetensors(model_dir):
+    suffixes = {f.suffix for f in Path(model_dir).iterdir()}
+    if ".safetensors" in suffixes:
+        return
+    if suffixes & {".bin", ".pt", ".pth"}:
+        sys.exit(f"{model_dir}: pickle checkpoints are not supported")
+    sys.exit(f"{model_dir}: no safetensors weights")
+
+
+def capture(model, ids):
+    """One forward pass over ids [1, T]: embed (the hidden state entering layer 0), layer.<i>,
+    final_norm (each [T, H]) and the last position's logits [V]."""
+    import torch
 
     decoder = model.get_decoder()
     layers, norm = getattr(decoder, "layers", None), getattr(decoder, "norm", None)
@@ -402,8 +383,55 @@ def dump(model_dir, prompt_file, out, generate):
     want = ["embed", *(f"layer.{i}" for i in range(len(layers))), "final_norm"]
     if list(captured) != want:
         sys.exit(f"hooks captured {list(captured)}, expected {want}")
+    return {**captured, "logits": logits.clone()}
 
-    tensors = {"ids": ids[0].clone(), **captured, "logits": logits.clone()}
+
+def dump(model_dir, prompt_file, out, generate):
+    """Per-layer reference activations for one prompt: f32, CPU, eager attention.
+
+    Tensors (batch dimension dropped): ids [T] int64; embed [T, H], the hidden state entering
+    layer 0, so it includes any embedding scale (Gemma's sqrt(hidden_size), Granite's
+    embedding_multiplier); layer.<i> [T, H], decoder layer i's output; final_norm [T, H];
+    logits [V] for the last position, after any final softcapping or logits scaling; and with
+    --generate N, greedy_ids [T + n], the prompt plus n <= N plain argmax tokens (stops at EOS).
+    """
+    import safetensors.torch
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    torch.manual_seed(DUMP_SEED)
+    torch.use_deterministic_algorithms(True)
+    require_safetensors(model_dir)
+    config = AutoConfig.from_pretrained(model_dir, local_files_only=True)
+    extra = {}
+    if config.model_type == "gemma4_unified":
+        config = config.get_text_config()
+        extra["key_mapping"] = {r"^model\.language_model\.": "model."}
+    verbosity = transformers.logging.get_verbosity()
+    transformers.logging.set_verbosity_error()  # the load report; checked below instead
+    transformers.utils.logging.disable_progress_bar()
+    try:
+        model, info = AutoModelForCausalLM.from_pretrained(
+            model_dir, config=config, dtype=torch.float32, attn_implementation="eager",
+            local_files_only=True, use_safetensors=True, output_loading_info=True, **extra)
+    finally:
+        transformers.logging.set_verbosity(verbosity)
+        transformers.utils.logging.enable_progress_bar()
+    # A missing weight would be randomly initialised and give a plausible but wrong reference.
+    unexpected = sorted(k for k in info["unexpected_keys"] if not ("key_mapping" in extra
+                                                                    and k.startswith(MULTIMODAL_PREFIXES)))
+    problems = {"missing": sorted(info["missing_keys"]), "unexpected": unexpected,
+                "mismatched": sorted(map(str, info["mismatched_keys"])), "errors": info["error_msgs"]}
+    if any(problems.values()):
+        sys.exit(f"{model_dir}: weights do not match {type(model).__name__}: {problems}")
+    model.eval()
+
+    tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    ids = tok(read_prompt(prompt_file), return_tensors="pt").input_ids
+    if ids.shape[1] == 0:
+        sys.exit(f"{prompt_file}: prompt has no tokens")
+
+    tensors = {"ids": ids[0].clone(), **capture(model, ids)}
     gen = model.generation_config
     eos = gen.eos_token_id if gen.eos_token_id is not None else model.config.eos_token_id
     meta = {
@@ -420,10 +448,13 @@ def dump(model_dir, prompt_file, out, generate):
         "add_special_tokens": True,
         "prompt_tokens": ids.shape[1],
         "seed": DUMP_SEED,
+        "greedy": GREEDY,
     }
     if generate:
-        # Replaces the checkpoint's generation_config, whose sampling or repetition settings
-        # generate() would otherwise merge in: this is plain argmax, stopping at EOS.
+        # Replaces the checkpoint's generation_config, whose settings generate() would otherwise
+        # merge in. Greedy is plain argmax stopping at EOS: none of the checkpoint's
+        # generation_config extras (suppress_tokens, begin_suppress_tokens, bad_words_ids,
+        # repetition_penalty, no_repeat_ngram_size, min_new_tokens, sampling) are applied.
         pad = gen.pad_token_id if gen.pad_token_id is not None else eos
         model.generation_config = GenerationConfig(
             do_sample=False, num_beams=1, max_new_tokens=generate, eos_token_id=eos, pad_token_id=pad)
