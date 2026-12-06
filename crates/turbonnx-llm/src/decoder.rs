@@ -1,0 +1,666 @@
+//! The config-driven decoder for the L1 dense families: embeddings, pre-norm attention and
+//! gated MLP blocks with each family's extras (q/k/v norms, k = v, sandwich norms, multipliers,
+//! layer scalars, softcapping), a KV cache, and greedy or sampled generation.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use turbonnx_core::{DType, Tensor};
+use turbonnx_cpu::{
+    AttnOpts, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, matmul_f32, rms_norm,
+    rope_apply, silu,
+};
+
+use crate::config::{Activation, LayerSpec, ModelSpec, spec_from_config};
+use crate::{ChatTemplate, Result, Sampler, Tokenizer, TurbonnxError, Weights};
+
+/// Rows of the output head widened to f32 at a time.
+const HEAD_CHUNK: usize = 4096;
+
+/// Called with each oracle capture point: `embed`, `layer.<i>`, `final_norm` (each token-major
+/// `[T, hidden]`) and `logits` (`[vocab]` for the last position).
+pub type Hook<'a> = &'a mut dyn FnMut(&str, &[f32]);
+
+fn shape_err(msg: String) -> TurbonnxError {
+    TurbonnxError::Shape(msg)
+}
+
+fn zeros(a: usize, b: usize) -> Result<Vec<f32>> {
+    let n = a
+        .checked_mul(b)
+        .ok_or_else(|| shape_err(format!("{a} x {b} values overflow")))?;
+    Ok(vec![0f32; n])
+}
+
+struct Linear {
+    w: Vec<f32>,
+    b: Option<Vec<f32>>,
+    n_out: usize,
+    n_in: usize,
+}
+
+impl Linear {
+    fn apply(&self, x: &[f32], rows: usize) -> Result<Vec<f32>> {
+        let mut out = zeros(rows, self.n_out)?;
+        matmul_f32(x, &self.w, rows, self.n_in, self.n_out, &mut out)?;
+        if let Some(b) = &self.b {
+            for row in out.chunks_exact_mut(self.n_out) {
+                for (o, &bias) in row.iter_mut().zip(b) {
+                    *o += bias;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Splits a fused `[sum(rows), n_in]` projection into consecutive row blocks.
+    fn split(w: Vec<f32>, n_in: usize, rows: &[usize]) -> Vec<Linear> {
+        let mut rest = w.as_slice();
+        rows.iter()
+            .map(|&n_out| {
+                let (head, tail) = rest.split_at(n_out * n_in);
+                rest = tail;
+                Linear {
+                    w: head.to_vec(),
+                    b: None,
+                    n_out,
+                    n_in,
+                }
+            })
+            .collect()
+    }
+}
+
+struct Layer {
+    spec: LayerSpec,
+    rope: RopeTable,
+    input_norm: Vec<f32>,
+    /// Gemma 4's post_attention_layernorm, on the attention output.
+    attn_out_norm: Option<Vec<f32>>,
+    /// The norm before the MLP: post_attention_layernorm (Llama style) or
+    /// pre_feedforward_layernorm (Gemma 4).
+    mlp_in_norm: Vec<f32>,
+    /// Gemma 4's post_feedforward_layernorm, on the MLP output.
+    mlp_out_norm: Option<Vec<f32>>,
+    q: Linear,
+    k: Linear,
+    /// `None` when v is k_proj's output (k = v).
+    v: Option<Linear>,
+    o: Linear,
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+    scalar: Option<f32>,
+}
+
+pub struct Decoder {
+    spec: ModelSpec,
+    tokenizer: Tokenizer,
+    chat_template: Option<ChatTemplate>,
+    // ponytail: the embeddings and an untied head stay in their stored dtype (mmapped) and are
+    // widened per use: one row per token for the lookup, HEAD_CHUNK rows at a time for the
+    // logits, so a large vocabulary costs its bf16 bytes, not 2x. That widening is redone per
+    // token (V x H conversions beside the V x H matvec); K1's bf16 kernels drop it.
+    embed: Tensor,
+    /// `None` when tied to the embeddings.
+    lm_head: Option<Tensor>,
+    norm: Vec<f32>,
+    layers: Vec<Layer>,
+}
+
+/// Contiguous `[positions, kv_heads, head_dim]` keys and values per layer. Sliding-window
+/// layers keep every position; the window is applied when attending.
+pub struct KvCache {
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    row: Vec<usize>,
+    len: usize,
+}
+
+impl KvCache {
+    pub fn new(model: &Decoder) -> KvCache {
+        let row: Vec<usize> = model
+            .layers
+            .iter()
+            .map(|l| l.spec.n_kv_heads * l.spec.head_dim)
+            .collect();
+        KvCache {
+            k: vec![Vec::new(); row.len()],
+            v: vec![Vec::new(); row.len()],
+            row,
+            len: 0,
+        }
+    }
+
+    /// Positions held.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn truncate(&mut self, len: usize) {
+        for ((k, v), &row) in self.k.iter_mut().zip(&mut self.v).zip(&self.row) {
+            k.truncate(len * row);
+            v.truncate(len * row);
+        }
+        self.len = len;
+    }
+}
+
+/// Generated tokens (without the prompt) and whether an end-of-sequence id ended them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Generation {
+    pub ids: Vec<u32>,
+    pub stopped_at_eos: bool,
+}
+
+fn is_float(d: DType) -> bool {
+    matches!(d, DType::F32 | DType::F16 | DType::BF16 | DType::F64)
+}
+
+/// `layer <n>` for a tensor under `<prefix>layers.<n>.`, else `config`.
+fn place(name: &str, prefix: &str) -> String {
+    name.strip_prefix(prefix)
+        .and_then(|r| r.strip_prefix("layers."))
+        .and_then(|r| r.split('.').next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .map_or_else(|| "config".to_string(), |n| format!("layer {n}"))
+}
+
+struct Loader<'a> {
+    weights: &'a Weights,
+    prefix: &'static str,
+    used: BTreeSet<String>,
+}
+
+impl Loader<'_> {
+    /// A float tensor of exactly `shape`, marked as consumed.
+    fn tensor(&mut self, name: &str, shape: &[usize]) -> Result<Tensor> {
+        let t = self.weights.get(name)?;
+        if !is_float(t.dtype()) {
+            return Err(TurbonnxError::Unsupported(format!(
+                "unsupported: dtype {:?} of tensor {name} in {}",
+                t.dtype(),
+                place(name, self.prefix)
+            )));
+        }
+        if t.shape() != shape {
+            return Err(shape_err(format!(
+                "tensor {name} has shape {:?}, expected {shape:?}",
+                t.shape()
+            )));
+        }
+        self.used.insert(name.to_string());
+        Ok(t)
+    }
+
+    // ponytail: every other weight is widened to f32 at load: bf16/f16 checkpoints take 2x their
+    // stored bytes (4x a future int8 one) and the whole model stays resident; K1 adds bf16/quant
+    // kernels that read stored dtypes.
+    fn f32(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        self.tensor(name, shape)?.to_f32_vec()
+    }
+
+    fn linear(&mut self, base: &str, n_out: usize, n_in: usize, bias: bool) -> Result<Linear> {
+        Ok(Linear {
+            w: self.f32(&format!("{base}.weight"), &[n_out, n_in])?,
+            b: if bias {
+                Some(self.f32(&format!("{base}.bias"), &[n_out])?)
+            } else {
+                None
+            },
+            n_out,
+            n_in,
+        })
+    }
+}
+
+/// Widens `out.len()` elements of `t`, starting at element `start`, to f32.
+fn widen(t: &Tensor, start: usize, out: &mut [f32]) -> Result<()> {
+    let size = t.dtype().size_of();
+    let range = start.checked_mul(size).zip(
+        start
+            .checked_add(out.len())
+            .and_then(|e| e.checked_mul(size)),
+    );
+    let bytes = range
+        .and_then(|(a, b)| t.bytes().get(a..b))
+        .ok_or_else(|| shape_err(format!("rows past the end of a {:?} tensor", t.shape())))?;
+    match t.dtype() {
+        DType::F32 => {
+            for (o, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*b);
+            }
+        }
+        DType::BF16 => {
+            for (o, b) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *o = half::bf16::from_le_bytes(*b).to_f32();
+            }
+        }
+        DType::F16 => {
+            for (o, b) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                *o = half::f16::from_le_bytes(*b).to_f32();
+            }
+        }
+        DType::F64 => {
+            for (o, b) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
+                *o = f64::from_le_bytes(*b) as f32;
+            }
+        }
+        other => {
+            return Err(TurbonnxError::Unsupported(format!(
+                "unsupported: dtype {other:?} in config"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl Decoder {
+    /// Reads `config.json`, the safetensors weights, the tokenizer and (when the model has one)
+    /// the chat template. Every tensor must be consumed by the spec, except the multimodal
+    /// globals a text-only decoder skips on purpose.
+    pub fn load(dir: &Path) -> Result<Decoder> {
+        let text = std::fs::read_to_string(dir.join("config.json"))?;
+        let config: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| TurbonnxError::Model(format!("config.json: {e}")))?;
+        let spec = spec_from_config(&config)?;
+        let weights = Weights::open(dir)?;
+        let tokenizer = Tokenizer::from_dir(dir)?;
+        let chat_template = match ChatTemplate::from_dir(dir) {
+            Ok(t) => Some(t),
+            Err(TurbonnxError::Model(m)) if m.starts_with("no chat template") => None,
+            Err(e) => return Err(e),
+        };
+
+        let p = spec.prefix;
+        let (h, v) = (spec.hidden_size, spec.vocab_size);
+        let mut ld = Loader {
+            weights: &weights,
+            prefix: p,
+            used: BTreeSet::new(),
+        };
+        let embed = ld.tensor(&format!("{p}embed_tokens.weight"), &[v, h])?;
+        let norm = ld.f32(&format!("{p}norm.weight"), &[h])?;
+        let lm_head = if spec.tie_word_embeddings {
+            // A tied checkpoint may still store the head; it must then be the embeddings.
+            if let Ok(head) = weights.get("lm_head.weight") {
+                if head.dtype() != embed.dtype()
+                    || head.shape() != embed.shape()
+                    || head.bytes() != embed.bytes()
+                {
+                    return Err(TurbonnxError::Unsupported(
+                        "unsupported: tensor lm_head.weight that differs from the tied embeddings in config"
+                            .to_string(),
+                    ));
+                }
+                ld.used.insert("lm_head.weight".to_string());
+            }
+            None
+        } else {
+            Some(ld.tensor("lm_head.weight", &[v, h])?)
+        };
+        let layers = spec
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, ls)| load_layer(&mut ld, &spec, i, ls))
+            .collect::<Result<Vec<_>>>()?;
+
+        for name in weights.names() {
+            if !ld.used.contains(name) && !spec.skipped_prefixes.iter().any(|s| name.starts_with(s))
+            {
+                return Err(TurbonnxError::Unsupported(format!(
+                    "unsupported: tensor {name} in {}",
+                    place(name, p)
+                )));
+            }
+        }
+        Ok(Decoder {
+            spec,
+            tokenizer,
+            chat_template,
+            embed,
+            lm_head,
+            norm,
+            layers,
+        })
+    }
+
+    pub fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    /// `None` when the model ships no chat template.
+    pub fn chat_template(&self) -> Option<&ChatTemplate> {
+        self.chat_template.as_ref()
+    }
+
+    /// Runs `ids` at the positions after what `cache` holds, appends their keys and values,
+    /// and returns the logits of the last position. On error the cache is left as it was.
+    pub fn forward(
+        &self,
+        ids: &[u32],
+        cache: &mut KvCache,
+        mut hooks: Option<Hook>,
+    ) -> Result<Vec<f32>> {
+        if ids.is_empty() {
+            return Err(shape_err("forward needs at least one token".into()));
+        }
+        if cache.k.len() != self.layers.len() {
+            return Err(shape_err(format!(
+                "the KV cache has {} layers, the model {}",
+                cache.k.len(),
+                self.layers.len()
+            )));
+        }
+        if let Some(bad) = ids.iter().find(|&&id| id as usize >= self.spec.vocab_size) {
+            return Err(TurbonnxError::Model(format!(
+                "token id {bad} is outside the vocabulary of {}",
+                self.spec.vocab_size
+            )));
+        }
+        let pos = cache.len;
+        let end = pos
+            .checked_add(ids.len())
+            .filter(|&e| e <= self.spec.max_position_embeddings)
+            .ok_or_else(|| {
+                shape_err(format!(
+                    "{} tokens after {pos} exceed max_position_embeddings {}",
+                    ids.len(),
+                    self.spec.max_position_embeddings
+                ))
+            })?;
+        match self.run(ids, cache, pos, &mut hooks) {
+            Ok(logits) => {
+                cache.len = end;
+                Ok(logits)
+            }
+            Err(e) => {
+                cache.truncate(pos);
+                Err(e)
+            }
+        }
+    }
+
+    fn run(
+        &self,
+        ids: &[u32],
+        cache: &mut KvCache,
+        pos: usize,
+        hooks: &mut Option<Hook>,
+    ) -> Result<Vec<f32>> {
+        let mut emit = |name: &str, v: &[f32]| {
+            if let Some(h) = hooks {
+                h(name, v);
+            }
+        };
+        let (t, h) = (ids.len(), self.spec.hidden_size);
+        let eps = self.spec.rms_norm_eps;
+        let mut x = zeros(t, h)?;
+        for (row, &id) in x.chunks_exact_mut(h).zip(ids) {
+            widen(&self.embed, id as usize * h, row)?;
+        }
+        if let Some(s) = self.spec.embed_scale {
+            x.iter_mut().for_each(|v| *v *= s);
+        }
+        emit("embed", &x);
+        let positions: Vec<usize> = (pos..pos + t).collect();
+        for (i, layer) in self.layers.iter().enumerate() {
+            x = self.layer(layer, i, x, &positions, cache)?;
+            emit(&format!("layer.{i}"), &x);
+        }
+        let mut normed = zeros(t, h)?;
+        rms_norm(&x, &self.norm, eps, false, &mut normed)?;
+        emit("final_norm", &normed);
+        let mut logits = self.head(&normed[(t - 1) * h..])?;
+        if let Some(s) = self.spec.logits_scaling {
+            logits.iter_mut().for_each(|v| *v /= s);
+        }
+        if let Some(cap) = self.spec.final_logit_softcap {
+            logits.iter_mut().for_each(|v| *v = (*v / cap).tanh() * cap);
+        }
+        emit("logits", &logits);
+        Ok(logits)
+    }
+
+    fn norm(&self, x: &[f32], w: &[f32]) -> Result<Vec<f32>> {
+        let mut out = vec![0f32; x.len()];
+        rms_norm(x, w, self.spec.rms_norm_eps, false, &mut out)?;
+        Ok(out)
+    }
+
+    fn residual(&self, x: &mut [f32], y: &[f32]) {
+        match self.spec.residual_multiplier {
+            Some(m) => x.iter_mut().zip(y).for_each(|(a, &b)| *a += b * m),
+            None => x.iter_mut().zip(y).for_each(|(a, &b)| *a += b),
+        }
+    }
+
+    fn layer(
+        &self,
+        l: &Layer,
+        i: usize,
+        mut x: Vec<f32>,
+        positions: &[usize],
+        cache: &mut KvCache,
+    ) -> Result<Vec<f32>> {
+        let t = positions.len();
+        let normed = self.norm(&x, &l.input_norm)?;
+        let mut a = self.attention(l, i, &normed, positions, cache)?;
+        if let Some(w) = &l.attn_out_norm {
+            a = self.norm(&a, w)?;
+        }
+        self.residual(&mut x, &a);
+
+        let normed = self.norm(&x, &l.mlp_in_norm)?;
+        let mut gate = l.gate.apply(&normed, t)?;
+        let up = l.up.apply(&normed, t)?;
+        match self.spec.activation {
+            Activation::Silu => silu(&mut gate),
+            Activation::GeluTanh => gelu_tanh(&mut gate),
+            Activation::GeluErf => gelu_erf(&mut gate),
+        }
+        gate.iter_mut().zip(&up).for_each(|(g, &u)| *g *= u);
+        let mut m = l.down.apply(&gate, t)?;
+        if let Some(w) = &l.mlp_out_norm {
+            m = self.norm(&m, w)?;
+        }
+        self.residual(&mut x, &m);
+        if let Some(s) = l.scalar {
+            x.iter_mut().for_each(|v| *v *= s);
+        }
+        Ok(x)
+    }
+
+    fn attention(
+        &self,
+        l: &Layer,
+        i: usize,
+        x: &[f32],
+        positions: &[usize],
+        cache: &mut KvCache,
+    ) -> Result<Vec<f32>> {
+        let (t, s) = (positions.len(), &l.spec);
+        let mut q = l.q.apply(x, t)?;
+        let mut k = l.k.apply(x, t)?;
+        let mut v = match &l.v {
+            Some(v) => v.apply(x, t)?,
+            None => k.clone(),
+        };
+        if let Some(w) = &l.q_norm {
+            q = self.norm(&q, w)?;
+        }
+        if let Some(w) = &l.k_norm {
+            k = self.norm(&k, w)?;
+        }
+        if s.v_norm {
+            v = self.norm(&v, &vec![1.0; s.head_dim])?;
+        }
+        rope_apply(&mut q, positions, &l.rope)?;
+        rope_apply(&mut k, positions, &l.rope)?;
+        cache.k[i].extend_from_slice(&k);
+        cache.v[i].extend_from_slice(&v);
+        let o = attention(
+            &q,
+            &cache.k[i],
+            &cache.v[i],
+            positions[0],
+            &AttnOpts {
+                n_heads: self.spec.n_heads,
+                n_kv_heads: s.n_kv_heads,
+                head_dim: s.head_dim,
+                scale: s.attn_scale,
+                window: s.window,
+                softcap: None,
+                sinks: None,
+            },
+        )?;
+        l.o.apply(&o, t)
+    }
+
+    fn head(&self, x: &[f32]) -> Result<Vec<f32>> {
+        let table = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let h = self.spec.hidden_size;
+        let mut logits = vec![0f32; self.spec.vocab_size];
+        let mut rows = Vec::new();
+        for (c, out) in logits.chunks_mut(HEAD_CHUNK).enumerate() {
+            rows.resize(out.len() * h, 0.0);
+            widen(table, c * HEAD_CHUNK * h, &mut rows)?;
+            matmul_f32(x, &rows, 1, h, out.len(), out)?;
+        }
+        Ok(logits)
+    }
+
+    /// Generates up to `max_new_tokens` after `prompt`, stopping after any end-of-sequence id
+    /// (which is kept). `on_token` sees each token as it is chosen.
+    pub fn generate(
+        &self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        mut on_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<Generation> {
+        let mut out = Generation {
+            ids: Vec::new(),
+            stopped_at_eos: false,
+        };
+        if max_new_tokens == 0 {
+            return Ok(out);
+        }
+        let mut cache = KvCache::new(self);
+        let mut history = prompt.to_vec();
+        let mut logits = self.forward(prompt, &mut cache, None)?;
+        loop {
+            let token = sampler.sample(&logits, &history);
+            history.push(token);
+            out.ids.push(token);
+            on_token(token)?;
+            if self.tokenizer.eos_ids.contains(&token) {
+                out.stopped_at_eos = true;
+                return Ok(out);
+            }
+            if out.ids.len() == max_new_tokens {
+                return Ok(out);
+            }
+            logits = self.forward(&[token], &mut cache, None)?;
+        }
+    }
+}
+
+fn load_layer(ld: &mut Loader, spec: &ModelSpec, i: usize, ls: &LayerSpec) -> Result<Layer> {
+    let base = format!("{}layers.{i}.", spec.prefix);
+    let (h, inter) = (spec.hidden_size, spec.intermediate_size);
+    let q_out = spec.n_heads * ls.head_dim;
+    let kv_out = ls.n_kv_heads * ls.head_dim;
+    let attn = format!("{base}self_attn.");
+    let mlp = format!("{base}mlp.");
+
+    let (q, k, v, gate, up) = if spec.fused_qkv_gate_up {
+        let qkv = ld.f32(&format!("{attn}qkv_proj.weight"), &[q_out + 2 * kv_out, h])?;
+        let [q, k, v] = <[Linear; 3]>::try_from(Linear::split(qkv, h, &[q_out, kv_out, kv_out]))
+            .map_err(|_| shape_err("qkv split".into()))?;
+        let gate_up = ld.f32(&format!("{mlp}gate_up_proj.weight"), &[2 * inter, h])?;
+        let [gate, up] = <[Linear; 2]>::try_from(Linear::split(gate_up, h, &[inter, inter]))
+            .map_err(|_| shape_err("gate_up split".into()))?;
+        (q, k, Some(v), gate, up)
+    } else {
+        let ab = spec.attention_bias;
+        let v = if ls.k_eq_v {
+            None
+        } else {
+            Some(ld.linear(&format!("{attn}v_proj"), kv_out, h, ab)?)
+        };
+        (
+            ld.linear(&format!("{attn}q_proj"), q_out, h, ab)?,
+            ld.linear(&format!("{attn}k_proj"), kv_out, h, ab)?,
+            v,
+            ld.linear(&format!("{mlp}gate_proj"), inter, h, spec.mlp_bias)?,
+            ld.linear(&format!("{mlp}up_proj"), inter, h, spec.mlp_bias)?,
+        )
+    };
+    let o = ld.linear(&format!("{attn}o_proj"), h, q_out, spec.attention_out_bias)?;
+    let down = ld.linear(&format!("{mlp}down_proj"), h, inter, spec.mlp_bias)?;
+    let head_norm = |ld: &mut Loader, name: &str| -> Result<Option<Vec<f32>>> {
+        if ls.qk_norm {
+            Ok(Some(
+                ld.f32(&format!("{attn}{name}.weight"), &[ls.head_dim])?,
+            ))
+        } else {
+            Ok(None)
+        }
+    };
+    let q_norm = head_norm(ld, "q_norm")?;
+    let k_norm = head_norm(ld, "k_norm")?;
+    let input_norm = ld.f32(&format!("{base}input_layernorm.weight"), &[h])?;
+    let post_attention = ld.f32(&format!("{base}post_attention_layernorm.weight"), &[h])?;
+    let (attn_out_norm, mlp_in_norm, mlp_out_norm) = if spec.sandwich_norms {
+        (
+            Some(post_attention),
+            ld.f32(&format!("{base}pre_feedforward_layernorm.weight"), &[h])?,
+            Some(ld.f32(&format!("{base}post_feedforward_layernorm.weight"), &[h])?),
+        )
+    } else {
+        (None, post_attention, None)
+    };
+    let scalar = if ls.layer_scalar {
+        Some(ld.f32(&format!("{base}layer_scalar"), &[1])?[0])
+    } else {
+        None
+    };
+    let rope = RopeTable::new(
+        ls.rope,
+        ls.head_dim,
+        ls.rotary_dim,
+        ls.rope_theta,
+        spec.max_position_embeddings,
+        RopeLayout::NeoX,
+    )?;
+    Ok(Layer {
+        spec: ls.clone(),
+        rope,
+        input_norm,
+        attn_out_norm,
+        mlp_in_norm,
+        mlp_out_norm,
+        q,
+        k,
+        v,
+        o,
+        q_norm,
+        k_norm,
+        gate,
+        up,
+        down,
+        scalar,
+    })
+}

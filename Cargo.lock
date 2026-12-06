@@ -1748,7 +1748,9 @@ name = "turbonnx-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "safetensors",
  "serde_json",
+ "tempfile",
  "turbonnx-llm",
  "turbonnx-onnx",
 ]
@@ -1781,10 +1783,12 @@ dependencies = [
  "aho-corasick",
  "base64 0.22.1",
  "fancy-regex",
+ "half",
  "jiff",
  "memmap2",
  "minijinja",
  "minijinja-contrib",
+ "rand_chacha",
  "rustix",
  "rustls-graviola",
  "safetensors",
@@ -1793,6 +1797,7 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "turbonnx-core",
+ "turbonnx-cpu",
  "ureq",
 ]
 

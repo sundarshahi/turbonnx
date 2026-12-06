@@ -1,23 +1,27 @@
-//! `turbonnx`: the M1 CLI over `turbonnx-onnx`.
+//! `turbonnx`: the CLI over `turbonnx-onnx` and `turbonnx-llm`.
 //!
-//! Four subcommands: `info` (inspect a model, never errors on an
+//! ONNX subcommands: `info` (inspect a model, never errors on an
 //! unsupported op -- it's the one place to go look for them), `run` (feed
-//! `.pb` tensors through the model, write its outputs as `.pb` files),
-//! `bench` (time the model against seeded random inputs), and `fetch`
-//! (download a safetensors model, or a slice of its first layers, from the
-//! Hugging Face hub). Every failure prints `error: <message>` to stderr and
-//! exits non-zero; nothing in this file panics.
+//! `.pb` tensors through the model, write its outputs as `.pb` files) and
+//! `bench` (time the model against seeded random inputs). LLM subcommands:
+//! `fetch` (download a safetensors model, or a slice of its first layers,
+//! from the Hugging Face hub), `generate`, `chat` and `verify` (compare every
+//! layer with a `tools/llm_oracle.py dump`). Every failure prints
+//! `error: <message>` to stderr and exits non-zero; nothing in this file
+//! panics.
 //!
 //! Exit codes: 0 ok; 1 a runtime or model error (for `info` too, when the
 //! model can't be read or decoded; for `fetch`, any network, disk or repo
-//! error); 2 a usage error, which clap reports itself (an unknown flag, a
-//! malformed `--input`, `--dims` or `--layers`); 3 an unsupported op, for
-//! `run` and `bench` only -- `info` lists unsupported ops instead of failing
-//! on them.
+//! error; for `verify`, any layer off the bar); 2 a usage error, which clap
+//! reports itself (an unknown flag, a malformed `--input`, `--dims` or
+//! `--layers`); 3 an unsupported op (`run`, `bench`) or an unsupported model
+//! piece (`generate`, `chat`, `verify`) -- `info` lists unsupported ops
+//! instead of failing on them.
 
 mod bench;
 mod fetch;
 mod info;
+mod llm;
 mod run;
 
 use std::collections::HashMap;
@@ -86,6 +90,71 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Generate text from a local safetensors model directory. Stops at any
+    /// end-of-sequence token or after `--max-tokens`.
+    Generate {
+        model: PathBuf,
+        /// Raw prompt text, encoded with the tokenizer's special tokens.
+        #[arg(long, required_unless_present = "chat", conflicts_with = "chat")]
+        prompt: Option<String>,
+        /// One user message, rendered through the model's chat template.
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long, default_value_t = 128)]
+        max_tokens: usize,
+        #[command(flatten)]
+        sampling: Sampling,
+        /// Print `{prompt_ids, ids, text, stop}` instead of streaming text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Chat with a local model through its chat template: one user turn per
+    /// line, an empty line or end of input quits.
+    Chat {
+        model: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        max_tokens: usize,
+        #[command(flatten)]
+        sampling: Sampling,
+    },
+    /// Compare every layer of a local model with an oracle dump from
+    /// `tools/llm_oracle.py dump`; exits 1 if any layer misses the bar.
+    Verify {
+        model: PathBuf,
+        #[arg(long)]
+        oracle: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Sampling flags; the defaults are greedy (temperature 0, a plain argmax).
+#[derive(clap::Args)]
+struct Sampling {
+    #[arg(long, default_value_t = 0.0)]
+    temperature: f32,
+    /// 0 keeps every token.
+    #[arg(long, default_value_t = 0)]
+    top_k: usize,
+    #[arg(long, default_value_t = 1.0)]
+    top_p: f32,
+    #[arg(long, default_value_t = 0.0)]
+    min_p: f32,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+}
+
+impl Sampling {
+    fn config(&self) -> turbonnx_llm::SamplerConfig {
+        turbonnx_llm::SamplerConfig {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            min_p: self.min_p,
+            repetition_penalty: 1.0,
+            seed: self.seed,
+        }
+    }
 }
 
 /// This crate's own error type: just enough to pick the right exit code.
@@ -129,6 +198,33 @@ fn main() {
             no_weights,
             out,
         } => fetch::fetch_cmd(&repo, &revision, layers, no_weights, out),
+        Command::Generate {
+            model,
+            prompt,
+            chat,
+            max_tokens,
+            sampling,
+            json,
+        } => llm::generate_cmd(
+            &model,
+            llm::GenerateArgs {
+                prompt: prompt.as_deref(),
+                chat: chat.as_deref(),
+                max_tokens,
+                sampler: sampling.config(),
+                json,
+            },
+        ),
+        Command::Chat {
+            model,
+            max_tokens,
+            sampling,
+        } => llm::chat_cmd(&model, max_tokens, sampling.config()),
+        Command::Verify {
+            model,
+            oracle,
+            json,
+        } => llm::verify_cmd(&model, &oracle, json),
     };
     match result {
         Ok(()) => {}

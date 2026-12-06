@@ -1,12 +1,18 @@
+mod config;
+mod decoder;
 pub mod error;
 pub mod fetch;
 mod pyjinja;
+mod sampler;
 mod template;
 mod tokenizer;
 pub mod verify;
 mod weights;
 
+pub use config::{Activation, LayerSpec, ModelSpec, spec_from_config};
+pub use decoder::{Decoder, Generation, Hook, KvCache};
 pub use error::{Result, TurbonnxError};
+pub use sampler::{Sampler, SamplerConfig};
 pub use template::{ChatTemplate, Message};
 pub use tokenizer::Tokenizer;
 pub use weights::Weights;

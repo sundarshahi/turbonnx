@@ -1,0 +1,328 @@
+use serde_json::{Value, json};
+use turbonnx_cpu::RopeKind;
+use turbonnx_llm::{Activation, ModelSpec, TurbonnxError, spec_from_config};
+
+fn qwen3() -> Value {
+    json!({
+        "architectures": ["Qwen3ForCausalLM"],
+        "hidden_size": 64, "intermediate_size": 96, "num_hidden_layers": 2,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "vocab_size": 128,
+        "rms_norm_eps": 1e-6, "hidden_act": "silu", "max_position_embeddings": 512,
+        "rope_theta": 1000000, "rope_scaling": null, "tie_word_embeddings": true
+    })
+}
+
+fn with(mut base: Value, patch: Value) -> Value {
+    for (k, v) in patch.as_object().unwrap() {
+        base[k] = v.clone();
+    }
+    base
+}
+
+fn unsupported(config: &Value) -> String {
+    match spec_from_config(config) {
+        Err(TurbonnxError::Unsupported(m)) => m,
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_architecture_is_refused() {
+    let m = unsupported(&with(
+        qwen3(),
+        json!({"architectures": ["NovelForCausalLM"]}),
+    ));
+    assert!(
+        m.contains("unsupported: architecture NovelForCausalLM in config"),
+        "{m}"
+    );
+}
+
+#[test]
+fn unknown_layer_type_is_refused() {
+    let m = unsupported(&with(
+        qwen3(),
+        json!({"layer_types": ["full_attention", "mystery"]}),
+    ));
+    assert!(
+        m.contains("unsupported: layer type mystery in layer 1"),
+        "{m}"
+    );
+}
+
+/// Every rope type transformers has but the decoder does not port is refused, whichever
+/// config key carries it.
+#[test]
+fn unknown_rope_scaling_is_refused() {
+    for (patch, want) in [
+        (
+            json!({"rope_scaling": {"rope_type": "dynamic", "factor": 2.0}}),
+            "unsupported: rope_type dynamic in config",
+        ),
+        (
+            json!({"rope_scaling": {"type": "longrope", "short_factor": [1.0], "long_factor": [1.0]}}),
+            "unsupported: rope_type longrope in config",
+        ),
+        (
+            json!({"rope_parameters": {"rope_type": "mystery", "rope_theta": 10000.0}}),
+            "unsupported: rope_type mystery in config",
+        ),
+        (
+            json!({"rope_scaling": {"rope_type": "default", "partial_rotary_factor": 0.5}}),
+            "unsupported: partial_rotary_factor 0.5 in config",
+        ),
+    ] {
+        let m = unsupported(&with(qwen3(), patch.clone()));
+        assert!(m.contains(want), "{patch}: {m}");
+    }
+    let mut gemma = gemma_12b();
+    gemma["text_config"]["rope_parameters"]["full_attention"]["rope_type"] = json!("dynamic");
+    let m = unsupported(&gemma);
+    assert!(
+        m.contains("unsupported: rope_type dynamic in layer 5"),
+        "{m}"
+    );
+}
+
+#[test]
+fn rope_kinds_are_parsed() {
+    let spec = spec_from_config(&qwen3()).unwrap();
+    assert_eq!(spec.layers[0].rope, RopeKind::Default);
+    assert_eq!(spec.layers[0].rope_theta, 1e6);
+    assert_eq!(spec.layers[0].rotary_dim, 16);
+
+    let llama3 = json!({"rope_parameters": {"rope_type": "llama3", "rope_theta": 5e5, "factor": 8.0,
+        "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 64}});
+    let spec = spec_from_config(&with(qwen3(), llama3)).unwrap();
+    assert_eq!(
+        spec.layers[1].rope,
+        RopeKind::Llama3 {
+            factor: 8.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            original_max_position_embeddings: 64
+        }
+    );
+    assert_eq!(spec.layers[1].rope_theta, 5e5);
+
+    // rope_scaling wins over rope_parameters, and its theta comes from the top level.
+    let yarn = json!({"rope_scaling": {"type": "yarn", "factor": 4.0, "original_max_position_embeddings": 128},
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1.0}, "rope_theta": 20000.0});
+    let spec = spec_from_config(&with(qwen3(), yarn)).unwrap();
+    assert_eq!(
+        spec.layers[0].rope,
+        RopeKind::Yarn {
+            factor: Some(4.0),
+            original_max_position_embeddings: 128,
+            beta_fast: None,
+            beta_slow: None,
+            attention_factor: None,
+            mscale: None,
+            mscale_all_dim: None,
+            truncate: true
+        }
+    );
+    assert_eq!(spec.layers[0].rope_theta, 20000.0);
+
+    let phi3 = json!({"architectures": ["Phi3ForCausalLM"], "rope_parameters":
+        {"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5}});
+    let spec = spec_from_config(&with(qwen3(), phi3)).unwrap();
+    assert_eq!(spec.layers[0].rope, RopeKind::Partial);
+    assert_eq!(spec.layers[0].rotary_dim, 8);
+    assert!(spec.fused_qkv_gate_up);
+}
+
+#[test]
+fn granite_multipliers_parsed() {
+    let spec = spec_from_config(&with(
+        qwen3(),
+        json!({"architectures": ["GraniteForCausalLM"], "embedding_multiplier": 12.0,
+            "residual_multiplier": 0.22, "attention_multiplier": 0.0625, "logits_scaling": 8.0}),
+    ))
+    .unwrap();
+    assert_eq!(spec.embed_scale, Some(12.0));
+    assert_eq!(spec.residual_multiplier, Some(0.22));
+    assert_eq!(spec.logits_scaling, Some(8.0));
+    assert!(spec.layers.iter().all(|l| l.attn_scale == 0.0625));
+    assert!(!spec.layers[0].qk_norm);
+
+    let llama = spec_from_config(&with(
+        qwen3(),
+        json!({"architectures": ["LlamaForCausalLM"]}),
+    ))
+    .unwrap();
+    assert_eq!(llama.embed_scale, None);
+    assert_eq!(llama.residual_multiplier, None);
+    assert_eq!(llama.logits_scaling, None);
+    assert_eq!(llama.layers[0].attn_scale, 0.25);
+}
+
+/// The fields `spec_from_config` reads from google/gemma-4-12B-it `config.json`
+/// (revision main, fetched 2026-12-06, sha256 478c46e8d2c52d5c2d85bf67e3b3e8c90e7c9d91086cee27e3c267907e936bd9).
+fn gemma_12b() -> Value {
+    let layer_types: Vec<&str> = (0..48)
+        .map(|i| {
+            if i % 6 == 5 {
+                "full_attention"
+            } else {
+                "sliding_attention"
+            }
+        })
+        .collect();
+    json!({
+        "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+        "model_type": "gemma4_unified",
+        "tie_word_embeddings": true,
+        "text_config": {
+            "attention_bias": false, "attention_k_eq_v": true, "enable_moe_block": false,
+            "final_logit_softcapping": 30.0, "global_head_dim": 512, "head_dim": 256,
+            "hidden_activation": "gelu_pytorch_tanh", "hidden_size": 3840,
+            "hidden_size_per_layer_input": 0, "intermediate_size": 15360,
+            "layer_types": layer_types, "max_position_embeddings": 262144,
+            "model_type": "gemma4_unified_text", "num_attention_heads": 16,
+            "num_global_key_value_heads": 1, "num_hidden_layers": 48, "num_key_value_heads": 8,
+            "num_kv_shared_layers": 0, "rms_norm_eps": 1e-06,
+            "rope_parameters": {
+                "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"},
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+            },
+            "sliding_window": 1024, "tie_word_embeddings": true,
+            "use_bidirectional_attention": "vision", "use_double_wide_mlp": false,
+            "vocab_size": 262144
+        }
+    })
+}
+
+#[test]
+fn gemma_pattern_parsed() {
+    let spec: ModelSpec = spec_from_config(&gemma_12b()).unwrap();
+    assert_eq!(spec.prefix, "model.language_model.");
+    assert_eq!(spec.layers.len(), 48);
+    for (i, l) in spec.layers.iter().enumerate() {
+        let full = i % 6 == 5;
+        assert_eq!(l.window, if full { None } else { Some(1024) }, "layer {i}");
+        assert_eq!(l.head_dim, if full { 512 } else { 256 }, "layer {i}");
+        assert_eq!(l.n_kv_heads, if full { 1 } else { 8 }, "layer {i}");
+        assert_eq!(l.k_eq_v, full, "layer {i}");
+        if full {
+            assert_eq!(l.rope, RopeKind::Proportional { factor: 1.0 });
+            assert_eq!((l.rope_theta, l.rotary_dim), (1e6, 128));
+        } else {
+            assert_eq!(l.rope, RopeKind::Default);
+            assert_eq!((l.rope_theta, l.rotary_dim), (1e4, 256));
+        }
+        assert!(l.qk_norm && l.v_norm && l.layer_scalar, "layer {i}");
+        assert_eq!(l.attn_scale, 1.0);
+    }
+    assert_eq!(spec.embed_scale, Some(3840f64.sqrt() as f32));
+    assert_eq!(spec.final_logit_softcap, Some(30.0));
+    assert!(spec.tie_word_embeddings && spec.sandwich_norms);
+    assert_eq!(spec.activation, Activation::GeluTanh);
+    assert_eq!((spec.hidden_size, spec.n_heads), (3840, 16));
+}
+
+/// As Gemma4UnifiedTextConfig: without layer_types the pattern is 5 sliding : 1 full, and the
+/// last layer is always full.
+#[test]
+fn gemma_layer_types_follow_transformers_defaults() {
+    let mut config = gemma_12b();
+    let text = config["text_config"].as_object_mut().unwrap();
+    text.remove("layer_types");
+    text.insert("num_hidden_layers".into(), json!(8));
+    let spec = spec_from_config(&config).unwrap();
+    let full: Vec<bool> = spec.layers.iter().map(|l| l.window.is_none()).collect();
+    assert_eq!(full, [false, false, false, false, false, true, false, true]);
+
+    let mut config = gemma_12b();
+    config["text_config"]["layer_types"][47] = json!("sliding_attention");
+    let spec = spec_from_config(&config).unwrap();
+    assert_eq!(spec.layers[47].window, None);
+    assert_eq!(spec.layers[47].head_dim, 512);
+}
+
+#[test]
+fn gemma_features_outside_l1_are_refused() {
+    for (key, value, want) in [
+        (
+            "hidden_size_per_layer_input",
+            json!(256),
+            "unsupported: per-layer embeddings (hidden_size_per_layer_input 256) in config",
+        ),
+        (
+            "num_kv_shared_layers",
+            json!(12),
+            "unsupported: kv-shared layers (num_kv_shared_layers 12) in config",
+        ),
+        (
+            "enable_moe_block",
+            json!(true),
+            "unsupported: enable_moe_block in config",
+        ),
+        (
+            "use_bidirectional_attention",
+            json!("all"),
+            "unsupported: use_bidirectional_attention all in config",
+        ),
+    ] {
+        let mut config = gemma_12b();
+        config["text_config"][key] = value;
+        let m = unsupported(&config);
+        assert!(m.contains(want), "{key}: {m}");
+    }
+}
+
+#[test]
+fn unknown_activation_is_refused() {
+    let m = unsupported(&with(qwen3(), json!({"hidden_act": "relu2"})));
+    assert!(m.contains("unsupported: activation relu2 in config"), "{m}");
+}
+
+#[test]
+fn sliding_windows_follow_each_family() {
+    let mistral = spec_from_config(&with(
+        qwen3(),
+        json!({"architectures": ["MistralForCausalLM"], "sliding_window": 5}),
+    ))
+    .unwrap();
+    assert!(mistral.layers.iter().all(|l| l.window == Some(5)));
+    // MistralConfig's class default when the key is absent; an explicit null is no window.
+    let mistral = spec_from_config(&with(
+        qwen3(),
+        json!({"architectures": ["MistralForCausalLM"]}),
+    ))
+    .unwrap();
+    assert!(mistral.layers.iter().all(|l| l.window == Some(4096)));
+    let mistral = spec_from_config(&with(
+        qwen3(),
+        json!({"architectures": ["MistralForCausalLM"], "sliding_window": null}),
+    ))
+    .unwrap();
+    assert!(mistral.layers.iter().all(|l| l.window.is_none()));
+    // Qwen3 ignores sliding_window unless use_sliding_window is set.
+    let qwen = spec_from_config(&with(qwen3(), json!({"sliding_window": 5}))).unwrap();
+    assert!(qwen.layers.iter().all(|l| l.window.is_none()));
+    let qwen = spec_from_config(&with(
+        qwen3(),
+        json!({"sliding_window": 5, "use_sliding_window": true, "max_window_layers": 1}),
+    ))
+    .unwrap();
+    assert_eq!(qwen.layers[0].window, None);
+    assert_eq!(qwen.layers[1].window, Some(5));
+}
+
+#[test]
+fn bad_config_values_are_errors() {
+    for patch in [
+        json!({"hidden_size": "big"}),
+        json!({"num_attention_heads": 0}),
+        json!({"num_key_value_heads": 3}),
+        json!({"layer_types": ["full_attention"]}),
+        json!({"architectures": []}),
+    ] {
+        assert!(
+            spec_from_config(&with(qwen3(), patch.clone())).is_err(),
+            "{patch}"
+        );
+    }
+    assert!(spec_from_config(&json!(null)).is_err());
+}

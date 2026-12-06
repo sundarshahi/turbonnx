@@ -1,0 +1,420 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use safetensors::Dtype;
+use safetensors::tensor::TensorView;
+use serde_json::json;
+use turbonnx_llm::{Decoder, KvCache, Sampler, SamplerConfig, TurbonnxError};
+
+fn greedy() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        seed: 0,
+    }
+}
+
+#[test]
+fn greedy_sampler_is_argmax() {
+    let mut s = Sampler::new(greedy()).unwrap();
+    assert_eq!(s.sample(&[0.1, 3.0, -2.0, 2.9], &[]), 1);
+    // The first of tied maxima, as torch.argmax; NaN is never picked.
+    assert_eq!(s.sample(&[f32::NAN, 5.0, 5.0, 1.0], &[]), 1);
+    // A repetition penalty applies before the argmax, as in transformers.
+    let mut s = Sampler::new(SamplerConfig {
+        repetition_penalty: 2.0,
+        ..greedy()
+    })
+    .unwrap();
+    assert_eq!(s.sample(&[0.1, 3.0, -2.0, 2.9], &[1]), 3);
+    // A negative logit is multiplied, pushing it further down.
+    assert_eq!(s.sample(&[-1.0, -1.5], &[0]), 1);
+    // A token repeated in the history is penalised once.
+    assert_eq!(s.sample(&[0.1, 3.0, -2.0, 1.0], &[1, 1]), 1);
+}
+
+fn sampled(cfg: SamplerConfig, logits: &[f32], n: usize) -> Vec<u32> {
+    let mut s = Sampler::new(cfg).unwrap();
+    (0..n).map(|_| s.sample(logits, &[])).collect()
+}
+
+fn hot(seed: u64) -> SamplerConfig {
+    SamplerConfig {
+        temperature: 1.0,
+        seed,
+        ..greedy()
+    }
+}
+
+#[test]
+fn seeded_sampler_reproducible() {
+    let logits: Vec<f32> = (0..50).map(|i| ((i * 7) % 11) as f32 * 0.3).collect();
+    let a = sampled(hot(42), &logits, 100);
+    assert_eq!(a, sampled(hot(42), &logits, 100));
+    assert_ne!(a, sampled(hot(43), &logits, 100));
+    // Not stuck on one token: flat-ish logits spread the draws.
+    let distinct: std::collections::BTreeSet<_> = a.iter().collect();
+    assert!(distinct.len() > 10, "{distinct:?}");
+}
+
+#[test]
+fn top_p_excludes_tail() {
+    // softmax: tokens 0 and 1 hold ~0.88 between them; with top_p 0.8 only they survive.
+    let logits = [3.0f32, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let cfg = SamplerConfig {
+        top_p: 0.8,
+        ..hot(7)
+    };
+    let draws = sampled(cfg, &logits, 2000);
+    assert!(draws.iter().all(|&t| t < 2), "tail sampled");
+    assert!(draws.contains(&0) && draws.contains(&1));
+    // Without top_p the tail does appear.
+    assert!(sampled(hot(7), &logits, 2000).iter().any(|&t| t >= 2));
+}
+
+#[test]
+fn top_k_and_min_p_cut_the_tail() {
+    let logits = [1.0f32, 0.9, 0.8, 0.7, 0.6, -3.0];
+    let k2 = sampled(SamplerConfig { top_k: 2, ..hot(1) }, &logits, 1000);
+    assert!(k2.iter().all(|&t| t < 2) && k2.contains(&1));
+    // min_p 0.5: keep tokens with p >= 0.5 * p_max; exp(-3 - 1) is far below.
+    let mp = sampled(
+        SamplerConfig {
+            min_p: 0.5,
+            ..hot(1)
+        },
+        &logits,
+        1000,
+    );
+    assert!(mp.iter().all(|&t| t != 5) && mp.contains(&4));
+}
+
+#[test]
+fn bad_sampler_settings_are_errors() {
+    for cfg in [
+        SamplerConfig {
+            temperature: -1.0,
+            ..greedy()
+        },
+        SamplerConfig {
+            temperature: f32::NAN,
+            ..greedy()
+        },
+        SamplerConfig {
+            top_p: 0.0,
+            ..greedy()
+        },
+        SamplerConfig {
+            min_p: 1.5,
+            ..greedy()
+        },
+        SamplerConfig {
+            repetition_penalty: 0.0,
+            ..greedy()
+        },
+    ] {
+        assert!(Sampler::new(cfg).is_err(), "{cfg:?}");
+    }
+}
+
+// A tiny Llama checkpoint written by hand: hidden 8, 2 layers, 2 heads of 4 (1 kv head), vocab 16.
+const H: usize = 8;
+const VOCAB: usize = 16;
+const INTER: usize = 12;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.8
+    }
+    fn vec(&mut self, n: usize) -> Vec<f32> {
+        (0..n).map(|_| self.next()).collect()
+    }
+}
+
+type Tensors = BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>;
+
+fn f32_tensor(shape: Vec<usize>, v: &[f32]) -> (Dtype, Vec<usize>, Vec<u8>) {
+    (
+        Dtype::F32,
+        shape,
+        v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+    )
+}
+
+fn llama_tensors(tied: bool) -> Tensors {
+    let mut rng = Rng(11);
+    let mut t = Tensors::new();
+    let mut put = |name: String, shape: Vec<usize>, rng: &mut Rng| {
+        let n = shape.iter().product();
+        t.insert(name, f32_tensor(shape, &rng.vec(n)));
+    };
+    put("model.embed_tokens.weight".into(), vec![VOCAB, H], &mut rng);
+    put("model.norm.weight".into(), vec![H], &mut rng);
+    if !tied {
+        put("lm_head.weight".into(), vec![VOCAB, H], &mut rng);
+    }
+    for l in 0..2 {
+        let p = format!("model.layers.{l}.");
+        put(format!("{p}input_layernorm.weight"), vec![H], &mut rng);
+        put(
+            format!("{p}post_attention_layernorm.weight"),
+            vec![H],
+            &mut rng,
+        );
+        put(format!("{p}self_attn.q_proj.weight"), vec![8, H], &mut rng);
+        put(format!("{p}self_attn.k_proj.weight"), vec![4, H], &mut rng);
+        put(format!("{p}self_attn.v_proj.weight"), vec![4, H], &mut rng);
+        put(format!("{p}self_attn.o_proj.weight"), vec![H, 8], &mut rng);
+        put(format!("{p}mlp.gate_proj.weight"), vec![INTER, H], &mut rng);
+        put(format!("{p}mlp.up_proj.weight"), vec![INTER, H], &mut rng);
+        put(format!("{p}mlp.down_proj.weight"), vec![H, INTER], &mut rng);
+    }
+    t
+}
+
+fn write_model(dir: &Path, tensors: &Tensors, tied: bool) {
+    let config = json!({
+        "architectures": ["LlamaForCausalLM"], "hidden_size": H, "intermediate_size": INTER,
+        "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
+        "vocab_size": VOCAB, "rms_norm_eps": 1e-6, "hidden_act": "silu",
+        "max_position_embeddings": 64, "rope_theta": 10000.0, "tie_word_embeddings": tied
+    });
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let vocab: serde_json::Map<String, serde_json::Value> =
+        (0..VOCAB).map(|i| (format!("w{i}"), json!(i))).collect();
+    let tokenizer = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "w0"}
+    });
+    std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        json!({"eos_token": "w1"}).to_string(),
+    )
+    .unwrap();
+    let views: Vec<(String, TensorView)> = tensors
+        .iter()
+        .map(|(n, (d, s, b))| (n.clone(), TensorView::new(*d, s.clone(), b).unwrap()))
+        .collect();
+    safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+}
+
+fn model(tensors: &Tensors, tied: bool) -> (tempfile::TempDir, turbonnx_llm::Result<Decoder>) {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), tensors, tied);
+    let decoder = Decoder::load(dir.path());
+    (dir, decoder)
+}
+
+fn load_error(tensors: &Tensors, tied: bool) -> TurbonnxError {
+    match model(tensors, tied).1 {
+        Err(e) => e,
+        Ok(_) => panic!("expected the model to be refused"),
+    }
+}
+
+#[test]
+fn decode_steps_match_one_prefill() {
+    let (_dir, decoder) = model(&llama_tensors(false), false);
+    let decoder = decoder.unwrap();
+    let ids = [3u32, 7, 1, 12, 5, 9];
+
+    let mut names = Vec::new();
+    let mut cache = KvCache::new(&decoder);
+    let mut hook = |name: &str, v: &[f32]| names.push((name.to_string(), v.len()));
+    let full = decoder.forward(&ids, &mut cache, Some(&mut hook)).unwrap();
+    assert_eq!(cache.len(), ids.len());
+    assert_eq!(
+        names,
+        [
+            ("embed".to_string(), 6 * H),
+            ("layer.0".to_string(), 6 * H),
+            ("layer.1".to_string(), 6 * H),
+            ("final_norm".to_string(), 6 * H),
+            ("logits".to_string(), VOCAB),
+        ]
+    );
+
+    let mut cache = KvCache::new(&decoder);
+    decoder.forward(&ids[..2], &mut cache, None).unwrap();
+    let mut last = Vec::new();
+    for &id in &ids[2..] {
+        last = decoder.forward(&[id], &mut cache, None).unwrap();
+    }
+    assert_eq!(cache.len(), ids.len());
+    let worst = full
+        .iter()
+        .zip(&last)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(worst < 1e-5, "prefill vs decode differ by {worst}");
+}
+
+#[test]
+fn bad_ids_are_errors_and_leave_the_cache_alone() {
+    let (_dir, decoder) = model(&llama_tensors(false), false);
+    let decoder = decoder.unwrap();
+    let mut cache = KvCache::new(&decoder);
+    decoder.forward(&[2, 3], &mut cache, None).unwrap();
+    assert!(matches!(
+        decoder.forward(&[], &mut cache, None),
+        Err(TurbonnxError::Shape(_))
+    ));
+    match decoder.forward(&[4, VOCAB as u32], &mut cache, None) {
+        Err(TurbonnxError::Model(m)) => assert!(m.contains("16"), "{m}"),
+        other => panic!("expected Model error, got {other:?}"),
+    }
+    assert_eq!(cache.len(), 2);
+    // Past max_position_embeddings (64) the rope refuses; the cache is rolled back.
+    let long = vec![3u32; 63];
+    assert!(decoder.forward(&long, &mut cache, None).is_err());
+    assert_eq!(cache.len(), 2);
+    decoder.forward(&[5], &mut cache, None).unwrap();
+    assert_eq!(cache.len(), 3);
+}
+
+#[test]
+fn unconsumed_tensors_are_refused() {
+    let mut t = llama_tensors(false);
+    t.insert(
+        "model.layers.1.self_attn.mystery.weight".into(),
+        f32_tensor(vec![2], &[1.0, 2.0]),
+    );
+    let m = load_error(&t, false).to_string();
+    assert_eq!(
+        m,
+        "unsupported: tensor model.layers.1.self_attn.mystery.weight in layer 1"
+    );
+
+    let mut t = llama_tensors(false);
+    t.insert("model.extra.weight".into(), f32_tensor(vec![1], &[1.0]));
+    let m = load_error(&t, false).to_string();
+    assert_eq!(m, "unsupported: tensor model.extra.weight in config");
+
+    // A layer past num_hidden_layers is unconsumed too.
+    let mut t = llama_tensors(false);
+    t.insert(
+        "model.layers.2.input_layernorm.weight".into(),
+        f32_tensor(vec![H], &[1.0; H]),
+    );
+    let m = load_error(&t, false).to_string();
+    assert_eq!(
+        m,
+        "unsupported: tensor model.layers.2.input_layernorm.weight in layer 2"
+    );
+}
+
+#[test]
+fn missing_and_misshapen_tensors_are_errors() {
+    let mut t = llama_tensors(false);
+    t.remove("model.layers.0.mlp.up_proj.weight");
+    assert!(
+        load_error(&t, false)
+            .to_string()
+            .contains("model.layers.0.mlp.up_proj.weight")
+    );
+    let mut t = llama_tensors(false);
+    t.insert(
+        "model.layers.0.self_attn.k_proj.weight".into(),
+        f32_tensor(vec![H, 4], &[0.0; 32]),
+    );
+    match load_error(&t, false) {
+        TurbonnxError::Shape(m) => assert!(m.contains("k_proj"), "{m}"),
+        other => panic!("expected Shape, got {other:?}"),
+    }
+}
+
+#[test]
+fn integer_weights_are_refused() {
+    let mut t = llama_tensors(false);
+    t.insert(
+        "model.layers.0.mlp.down_proj.weight".into(),
+        (Dtype::I8, vec![H, INTER], vec![1u8; H * INTER]),
+    );
+    let m = load_error(&t, false).to_string();
+    assert!(
+        m.starts_with("unsupported: dtype I8 of tensor model.layers.0.mlp.down_proj.weight"),
+        "{m}"
+    );
+}
+
+#[test]
+fn tied_head_reuses_the_embeddings() {
+    let t = llama_tensors(true);
+    let (_dir, tied) = model(&t, true);
+    let tied = tied.unwrap();
+    // The same weights with an explicit lm_head equal to the embeddings give the same logits.
+    let mut untied = t.clone();
+    untied.insert(
+        "lm_head.weight".into(),
+        t["model.embed_tokens.weight"].clone(),
+    );
+    let (_dir2, explicit) = model(&untied, false);
+    let explicit = explicit.unwrap();
+    let ids = [3u32, 4, 5];
+    let a = tied.forward(&ids, &mut KvCache::new(&tied), None).unwrap();
+    let b = explicit
+        .forward(&ids, &mut KvCache::new(&explicit), None)
+        .unwrap();
+    assert_eq!(a, b);
+
+    // A tied checkpoint that also stores lm_head is fine when it is a copy of the embeddings...
+    let (_dir3, copy) = model(&untied, true);
+    copy.unwrap();
+    // ...and refused when it differs.
+    let mut differs = untied.clone();
+    differs.get_mut("lm_head.weight").unwrap().2[0] ^= 1;
+    let m = load_error(&differs, true).to_string();
+    assert!(
+        m.contains("unsupported: tensor lm_head.weight") && m.contains("in config"),
+        "{m}"
+    );
+    // An untied model needs its head.
+    assert!(load_error(&t, false).to_string().contains("lm_head.weight"));
+}
+
+#[test]
+fn generate_stops_at_eos_or_max_tokens() {
+    let (_dir, decoder) = model(&llama_tensors(false), false);
+    let decoder = decoder.unwrap();
+    let mut sampler = Sampler::new(greedy()).unwrap();
+    let mut streamed = Vec::new();
+    let out = decoder
+        .generate(&[3, 4], 5, &mut sampler, |t| {
+            streamed.push(t);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(out.ids, streamed);
+    assert!(out.ids.len() <= 5);
+    let eos = decoder.tokenizer().eos_ids.clone();
+    assert_eq!(eos, [1]);
+    match out.ids.iter().position(|t| eos.contains(t)) {
+        Some(i) => {
+            assert_eq!(i + 1, out.ids.len());
+            assert!(out.stopped_at_eos);
+        }
+        None => {
+            assert_eq!(out.ids.len(), 5);
+            assert!(!out.stopped_at_eos);
+        }
+    }
+    // Greedy ids equal a manual argmax loop over full forwards.
+    let mut seq = vec![3u32, 4];
+    for _ in 0..out.ids.len() {
+        let logits = decoder
+            .forward(&seq, &mut KvCache::new(&decoder), None)
+            .unwrap();
+        seq.push(Sampler::new(greedy()).unwrap().sample(&logits, &[]));
+    }
+    assert_eq!(&seq[2..], out.ids.as_slice());
+}

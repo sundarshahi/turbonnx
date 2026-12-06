@@ -7,7 +7,7 @@ use std::path::Path;
 use safetensors::tensor::TensorView;
 use safetensors::{Dtype, SafeTensors};
 
-use crate::{Result, TurbonnxError};
+use crate::{Decoder, KvCache, Result, TurbonnxError};
 
 /// A layer passes when, for every row (token), the cosine similarity to the reference is at
 /// least this...
@@ -61,22 +61,77 @@ const NOT_COMPARED: [&str; 2] = ["ids", "greedy_ids"];
 /// row per prompt token.
 const SINGLE_ROW: &str = "logits";
 
+/// Runs `model` on the oracle's prompt `ids` with hooks at the oracle's capture points and
+/// compares every captured tensor (see [`compare_layers`]).
+pub fn compare(model: &Decoder, oracle: &Path) -> Result<VerifyReport> {
+    let bytes = std::fs::read(oracle)?;
+    let ids = oracle_ids(&open(&bytes, oracle)?, oracle)?;
+    let mut captured = Vec::new();
+    let mut keep = |name: &str, v: &[f32]| captured.push((name.to_string(), v.to_vec()));
+    model.forward(&ids, &mut KvCache::new(model), Some(&mut keep))?;
+    compare_layers(&captured, oracle)
+}
+
+fn open<'a>(bytes: &'a [u8], oracle: &Path) -> Result<SafeTensors<'a>> {
+    SafeTensors::deserialize(bytes)
+        .map_err(|e| TurbonnxError::Model(format!("corrupt oracle file {}: {e}", oracle.display())))
+}
+
+/// The prompt token ids: a 1-D integer tensor of values that fit in u32.
+fn oracle_ids(file: &SafeTensors, oracle: &Path) -> Result<Vec<u32>> {
+    let view = file
+        .tensor("ids")
+        .map_err(|_| TurbonnxError::Model(format!("oracle {} has no ids", oracle.display())))?;
+    if view.shape().len() != 1 {
+        return Err(TurbonnxError::Shape(format!(
+            "oracle ids has shape {:?}, expected [tokens]",
+            view.shape()
+        )));
+    }
+    let data = view.data();
+    let values: Vec<i128> = match view.dtype() {
+        Dtype::I64 => data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| i64::from_le_bytes(*b).into())
+            .collect(),
+        Dtype::I32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b).into())
+            .collect(),
+        Dtype::U32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b).into())
+            .collect(),
+        other => {
+            return Err(TurbonnxError::Type(format!(
+                "oracle ids is {other:?}, expected an integer tensor"
+            )));
+        }
+    };
+    values
+        .into_iter()
+        .map(|v| {
+            u32::try_from(v)
+                .map_err(|_| TurbonnxError::Model(format!("oracle ids holds {v}, not a token id")))
+        })
+        .collect()
+}
+
 /// Compares each captured activation (flattened row-major in the oracle's shape, in capture
 /// order) with the oracle tensor of the same name. Every oracle tensor except `ids` and
 /// `greedy_ids` must be captured, and every captured name must be in the oracle. Activations
 /// must be stored `[.., T, H]` with one row per token of `ids`, so a flattened tensor cannot
-/// fall back to a whole-tensor bar.
+/// fall back to a whole-tensor bar; `logits` must be `[V]`.
 pub fn compare_layers(captured: &[(String, Vec<f32>)], oracle: &Path) -> Result<VerifyReport> {
     let bytes = std::fs::read(oracle)?;
-    let file = SafeTensors::deserialize(&bytes).map_err(|e| {
-        TurbonnxError::Model(format!("corrupt oracle file {}: {e}", oracle.display()))
-    })?;
-    let tokens: usize = file
-        .tensor("ids")
-        .map_err(|_| TurbonnxError::Model(format!("oracle {} has no ids", oracle.display())))?
-        .shape()
-        .iter()
-        .product();
+    let file = open(&bytes, oracle)?;
+    let tokens = oracle_ids(&file, oracle)?.len();
     let mut expected: BTreeMap<String, TensorView> = file
         .tensors()
         .into_iter()
@@ -114,6 +169,11 @@ pub fn compare_layers(captured: &[(String, Vec<f32>)], oracle: &Path) -> Result<
             )));
         }
         let shape = view.shape();
+        if name == SINGLE_ROW && shape.len() != 1 {
+            return Err(TurbonnxError::Shape(format!(
+                "oracle tensor {name} has shape {shape:?}; logits are one row [vocab]"
+            )));
+        }
         if name != SINGLE_ROW {
             let rows: usize = shape[..shape.len().saturating_sub(1)].iter().product();
             if shape.len() < 2 {
@@ -508,7 +568,7 @@ mod tests {
                 other => panic!("{shape:?}: expected Shape error, got {other:?}"),
             }
         }
-        // Logits stay one row of any shape.
+        // Logits are one row.
         let dir = tempfile::tempdir().unwrap();
         let path = oracle_with_tokens(&dir, &[("logits", vec![32], ramp(32, 1.0))], t);
         assert!(
@@ -516,6 +576,67 @@ mod tests {
                 .unwrap()
                 .pass
         );
+    }
+
+    #[test]
+    fn logits_must_be_one_dimensional() {
+        for shape in [vec![1, 32], vec![2, 16]] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = oracle_with_tokens(&dir, &[("logits", shape.clone(), ramp(32, 1.0))], 3);
+            match compare_layers(&[("logits".to_string(), ramp(32, 1.0))], &path) {
+                Err(TurbonnxError::Shape(m)) => assert!(m.contains("logits"), "{m}"),
+                other => panic!("{shape:?}: expected Shape error, got {other:?}"),
+            }
+        }
+    }
+
+    /// An oracle holding `layer.0` [1, 4] and the given `ids` tensor.
+    fn with_ids(
+        dir: &tempfile::TempDir,
+        dtype: Dtype,
+        shape: Vec<usize>,
+        ids: &[u8],
+    ) -> Result<VerifyReport> {
+        let path = dir.path().join("oracle.safetensors");
+        let b: Vec<u8> = ramp(4, 1.0).iter().flat_map(|x| x.to_le_bytes()).collect();
+        let views = vec![
+            (
+                "ids".to_string(),
+                TensorView::new(dtype, shape, ids).unwrap(),
+            ),
+            (
+                "layer.0".to_string(),
+                TensorView::new(Dtype::F32, vec![1, 4], &b).unwrap(),
+            ),
+        ];
+        safetensors::serialize_to_file(views, None, &path).unwrap();
+        compare_layers(&[("layer.0".to_string(), ramp(4, 1.0))], &path)
+    }
+
+    #[test]
+    fn ids_must_be_one_dimensional_token_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = 5i64.to_le_bytes();
+        assert!(with_ids(&dir, Dtype::I64, vec![1], &one).unwrap().pass);
+        assert!(
+            with_ids(&dir, Dtype::I32, vec![1], &5i32.to_le_bytes())
+                .unwrap()
+                .pass
+        );
+        assert!(matches!(
+            with_ids(&dir, Dtype::I64, vec![1, 1], &one),
+            Err(TurbonnxError::Shape(_))
+        ));
+        assert!(matches!(
+            with_ids(&dir, Dtype::F32, vec![1], &1.0f32.to_le_bytes()),
+            Err(TurbonnxError::Type(_))
+        ));
+        for bad in [-1i64, 1 << 40] {
+            match with_ids(&dir, Dtype::I64, vec![1], &bad.to_le_bytes()) {
+                Err(TurbonnxError::Model(m)) => assert!(m.contains(&bad.to_string()), "{m}"),
+                other => panic!("{bad}: expected Model error, got {other:?}"),
+            }
+        }
     }
 
     #[test]
