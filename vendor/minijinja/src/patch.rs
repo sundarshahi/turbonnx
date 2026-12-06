@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::error::{Error, ErrorKind};
@@ -257,6 +258,8 @@ pub const MAX_SIZE: u64 = 1 << 28;
 
 thread_local! {
     static TOO_LARGE: Cell<bool> = const { Cell::new(false) };
+    /// Bytes written by the outermost object being printed on this thread; `None` outside one.
+    static PRINTED: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Fails, and records it for [`take_too_large`], if `units` is more than [`MAX_SIZE`].
@@ -271,9 +274,67 @@ pub fn check_size(units: u64) -> Result<(), Error> {
     ))
 }
 
+/// [`check_size`] for a list of `len` items.
+pub(crate) fn check_len(len: usize) -> Result<(), Error> {
+    check_size((len as u64).saturating_mul(crate::value::ops::SLOT_COST))
+}
+
 /// Whether [`check_size`] failed on this thread since the last call. Clears the flag.
 pub fn take_too_large() -> bool {
     TOO_LARGE.replace(false)
+}
+
+/// Fuel units per byte an object prints, as the engine charges for turning a container into a
+/// string: walking the value is far slower than copying text. So [`MAX_SIZE`] is 16 MiB of it.
+const PRINT_COST: u64 = 16;
+
+/// Prints an object through `body`. The outermost object printed on a thread counts every byte
+/// written through it, the objects inside it included, at [`PRINT_COST`]. Past [`MAX_SIZE`] the
+/// rest is dropped and the failure is recorded for [`take_too_large`]; from then until that is
+/// called objects print as nothing, so even a value that shares its items many times over is
+/// left quickly. `to_string` and `format!` panic when `Display` fails, so the render goes on
+/// with a cut-off string and whoever reads the flag afterwards reports the failure. The
+/// outermost object keeps `{:#}` but not a width or precision.
+pub(crate) fn printed(
+    f: &mut fmt::Formatter<'_>,
+    body: impl Fn(&mut fmt::Formatter<'_>) -> fmt::Result,
+) -> fmt::Result {
+    struct Capped<'a, 'b>(&'a mut fmt::Formatter<'b>);
+    impl fmt::Write for Capped<'_, '_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let written = PRINTED.get().unwrap_or(0).saturating_add(s.len() as u64);
+            PRINTED.set(Some(written));
+            match check_size(written.saturating_mul(PRINT_COST)) {
+                Ok(()) => self.0.write_str(s),
+                Err(_) => Ok(()),
+            }
+        }
+    }
+    struct Body<F>(F);
+    impl<F: Fn(&mut fmt::Formatter<'_>) -> fmt::Result> fmt::Display for Body<F> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            (self.0)(f)
+        }
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            PRINTED.set(None);
+        }
+    }
+    if TOO_LARGE.get() {
+        return Ok(());
+    }
+    if PRINTED.get().is_some() {
+        return body(f);
+    }
+    PRINTED.set(Some(0));
+    let _done = Done;
+    if f.alternate() {
+        fmt::write(&mut Capped(f), format_args!("{:#}", Body(body)))
+    } else {
+        fmt::write(&mut Capped(f), format_args!("{}", Body(body)))
+    }
 }
 
 struct Restore(&'static std::thread::LocalKey<Cell<usize>>, usize);

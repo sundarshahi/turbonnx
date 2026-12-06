@@ -498,9 +498,7 @@ pub fn add(lhs: &Value, rhs: &Value) -> Result<Value, Error> {
         // turbonnx patch: a lazy list counts its items toward `patch::MAX_SIZE` as if it were
         // built, so no filter that collects one can exhaust memory.
         if let Some(len) = seq_concat_len(lhs, rhs) {
-            ok!(crate::patch::check_size(
-                (len as u64).saturating_mul(SLOT_COST)
-            ));
+            ok!(crate::patch::check_len(len));
         }
         let values = vec![lhs.clone(), rhs.clone()];
         let depth = MergeSeq::depth_for_values(&values);
@@ -660,40 +658,23 @@ fn repeat_iterable(n: &Value, seq: &DynObject) -> Result<Value, Error> {
             ErrorKind::InvalidOperation,
             "repeated sequence is too large"
         )));
-    // turbonnx patch: as for lazy `a + b`.
-    ok!(crate::patch::check_size(
-        (repeated_len as u64).saturating_mul(SLOT_COST)
-    ));
-
-    if let Some(tuple) = seq.downcast_ref::<Tuple>() {
-        let mut values = Vec::with_capacity(repeated_len);
-        for _ in 0..n {
-            values.extend(tuple.iter().cloned());
-        }
-        return Ok(Value::from(Tuple::from(values)));
+    // turbonnx patch: a repeated list is a new list of at most `patch::MAX_SIZE`, as in
+    // Python, not a lazy view of its operand. Views of views (`x * 1 * 1 ...`) recursed once
+    // per level whenever they were read.
+    ok!(crate::patch::check_len(repeated_len));
+    let items = match seq.try_iter() {
+        Some(iter) => ok!(checked(iter.take(len)).try_collect_vec()),
+        None => Vec::new(),
+    };
+    let mut values = Vec::with_capacity(repeated_len);
+    for _ in 0..n {
+        values.extend(items.iter().cloned());
     }
-
-    // This is not optimal.  We only query the enumerator for the length once
-    // but we support repeated iteration.  We could both lie about our length
-    // here and we could actually deal with an object that changes how much
-    // data it returns.  This is not really permissible so we won't try to
-    // improve on this here.
-    Ok(Value::make_object_iterable(seq.clone(), move |seq| {
-        Box::new(LenIterWrap(
-            repeated_len,
-            (0..n).flat_map(move |_| {
-                seq.try_iter().unwrap_or_else(|| {
-                    Box::new(
-                        std::iter::repeat(Value::from(Error::new(
-                            ErrorKind::InvalidOperation,
-                            "iterable did not iterate against expectations",
-                        )))
-                        .take(len),
-                    )
-                })
-            }),
-        ))
-    }))
+    Ok(if seq.downcast_ref::<Tuple>().is_some() {
+        Value::from(Tuple::from(values))
+    } else {
+        Value::from(values)
+    })
 }
 
 pub fn div(lhs: &Value, rhs: &Value) -> Result<Value, Error> {
@@ -869,13 +850,11 @@ pub(crate) fn binop_alloc_estimate(op: &str, lhs: &Value, rhs: &Value) -> u64 {
             let n = n.as_usize().unwrap_or(0) as u64;
             if let Some(len) = str_len(repeated) {
                 len.saturating_mul(n)
-            } else if repeated.is_tuple() {
+            } else {
+                // turbonnx patch: repeating a list builds it, like a tuple.
                 (repeated.len().unwrap_or(0) as u64)
                     .saturating_mul(n)
                     .saturating_mul(SLOT_COST)
-            } else {
-                // repeating lists is lazy
-                0
             }
         }
         "add" | "string_concat" => match (str_len(lhs), str_len(rhs)) {

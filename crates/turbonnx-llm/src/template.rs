@@ -11,17 +11,28 @@
 //! - printing, comparing, hashing or serialising a value nested more than
 //!   `minijinja::patch::MAX_VALUE_DEPTH` (10,000) levels; Python 3.13 fails past about 9,995.
 //!   Nested namespaces print to about 1,000 levels, as in Python;
+//! - lazy iterables reading from one another more than that many levels deep. `x * n` builds
+//!   a list, as in Python, so this bounds what the engine or its host still builds lazily;
 //! - a namespace that would hold itself;
 //! - a single value, or all output written (captured output included), past
 //!   `minijinja::patch::MAX_SIZE` (256 MiB of text, 8M list items); HF renders such sizes
 //!   given the memory, far beyond any real prompt;
+//! - a list or dict past 16 MiB as text, where the engine itself turns it into a string (`~`,
+//!   `format`, and filters and tests that take a string, such as `trim`);
 //! - macro calls nested more than 195 deep (Python: 198);
 //! - expressions chained (`a + b + ...`, `x|f|g`, `x.a.b`) more than 1,000 deep, or nested
 //!   (parentheses, `not not`) more than 150 deep; Python fails on some of these sooner;
 //! - more than [`FUEL`] units of work, a ceiling against runaway templates.
 //!
 //! Dropping values of any depth uses bounded stack. `vendor/minijinja/PATCHES.md` lists the
-//! engine changes behind this. Known deviations:
+//! engine changes behind this.
+//!
+//! One limit is time rather than a crash: a value that shares its items many times over
+//! (`{% set ns.v = [ns.v, ns.v] %}`, 40 times, stands for 2^40 items) prints up to the size
+//! limit, but comparing, ordering or hashing two of them walks every item and does not finish.
+//! Python does the same, and `FUEL` does not count it.
+//!
+//! Known deviations:
 //! - Recursive loops nest about 1,180 deep; Python raises `RecursionError` near 247.
 //! - Namespace attributes print in sorted key order (Python: insertion order), and
 //!   `{% set ns._x = ... %}` is allowed (HF raises `SecurityError`).
@@ -34,6 +45,8 @@
 //! - Slicing a `range` gives a list, a `range` equals a list of the same items, and namespaces
 //!   and generators compare by content where Python compares by identity.
 //! - A generator read in part (`first`) is used up entirely.
+//! - The engine's own `chain` and `zip` filters, which Jinja2 does not have, render (as lists)
+//!   where HF fails to compile the template.
 //! - The guarantees cover templates, not the caller's own input: `messages` or `tools` the
 //!   caller builds thousands of levels deep can overflow the caller's stack, because
 //!   `serde_json` values clone and drop recursively. JSON parsed by `serde_json` stops at 128
@@ -249,7 +262,11 @@ fn normalize(m: &Message) -> Value {
 /// template, gemma's, uses about 440M at 10,000 messages; this is 20 times that. Memory is capped
 /// separately by `minijinja::patch::MAX_SIZE`. ponytail: a ceiling against runaway templates
 /// only; request deadlines replace it once the server lands.
+#[cfg(not(test))]
 const FUEL: u64 = 9_000_000_000;
+/// Small enough for this crate's unit tests to run out of.
+#[cfg(test)]
+const FUEL: u64 = 1_000_000;
 
 /// Stack for parsing and rendering. Debug builds need about 16 MiB for values nested to
 /// `minijinja::patch::MAX_VALUE_DEPTH` and 5 MiB for `MAX_RECURSION` macro calls; release needs
@@ -326,6 +343,62 @@ mod tests {
         assert!(
             matches!(template_error(e), TurbonnxError::Unsupported(m) if m.contains("work limit"))
         );
+    }
+
+    #[test]
+    fn a_render_stops_at_the_work_limit() {
+        let render = |src: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("chat_template.jinja"), src).unwrap();
+            ChatTemplate::from_dir(dir.path())
+                .unwrap()
+                .render(&[], false, None)
+        };
+        assert_eq!(
+            render("{% for i in range(1000) %}x{% endfor %}")
+                .unwrap()
+                .len(),
+            1000
+        );
+        let busy = "{% for i in range(100000) %}{% for j in range(100) %}{% endfor %}{% endfor %}x";
+        assert!(
+            matches!(render(busy), Err(TurbonnxError::Unsupported(m)) if m.contains("work limit"))
+        );
+        // a repeated list is built, so it is work like the items it holds.
+        let wide = "{% set x = [1] * 4000000 %}x";
+        assert!(
+            matches!(render(wide), Err(TurbonnxError::Unsupported(m)) if m.contains("work limit"))
+        );
+    }
+
+    /// The namespace check keeps what it has looked at alive, and lets go of it all once that
+    /// is more than about a million items.
+    #[test]
+    fn the_namespace_check_forgets_what_it_kept() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug)]
+        struct Tracked(Arc<AtomicUsize>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl minijinja::value::Object for Tracked {}
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (made, seen) = (dropped.clone(), dropped.clone());
+        let mut env = environment();
+        env.add_function("tracked", move || Jv::from_object(Tracked(made.clone())));
+        env.add_function("dropped", move || seen.load(Ordering::Relaxed));
+        // each store of a fresh 100,000-item list adds 100,001 to what is kept.
+        let store = "{% set ns.v = range(100000) | list %}";
+        let src = format!(
+            "{{% set ns = namespace() %}}{{% set ns.v = [tracked()] %}}{{% set ns.v = 0 %}}\
+             {}{{{{ dropped() }}}}{}{{{{ dropped() }}}}",
+            store.repeat(10),
+            store.repeat(2)
+        );
+        assert_eq!(env.render_str(&src, ()).unwrap(), "01");
     }
 
     #[test]

@@ -175,14 +175,23 @@ streaming speech-to-text model (CTC).
 process: parsing and rendering run on their own 64 MiB thread stack, and every recursive
 engine path is bounded. Past a bound the render fails with `Unsupported`: values printed,
 compared, hashed or serialised past 10,000 levels of nesting (Python 3.13 stops near 9,995;
-nested namespaces print to about 1,000 levels, as in Python), macro calls past 195 levels,
-expression chains past 1,000, a namespace that holds itself, a single value or the output
-past 256 MiB, or more work than a fixed ceiling. Python itself fails on most of these, and the
-rest are far beyond any real prompt. The
-known deviations (recursive loops nest deeper than in Python, namespace key order, `~` on
+nested namespaces print to about 1,000 levels, as in Python), lazy iterables that read from
+one another past 10,000 levels, macro calls past 195 levels, expression chains past 1,000, a
+namespace that holds itself, a single value or the output past 256 MiB (16 MiB for a list or
+dict that `~`, `format` or a string filter such as `trim` turns into text), or more work than
+a fixed ceiling. Python itself fails on most of these, and the rest are far beyond any real
+prompt.
+
+One limit is time, not a crash. A value can share its items many times over: after
+`{% set ns.v = [ns.v, ns.v] %}` 40 times, `ns.v` is a small value that stands for 2^40 items.
+Comparing two such values, or sorting, hashing or searching for one, walks every item and
+does not finish, exactly as in Python; the work ceiling does not count it. Printing one stops
+at the size limit.
+
+The known deviations (recursive loops nest deeper than in Python, namespace key order, `~` on
 floats, namespaces, generators and cyclers, `sort`/`min`/`max` across types, range and
-generator identity, caller input nested thousands of levels deep) are listed at the top of
-`crates/turbonnx-llm/src/template.rs`.
+generator identity, the engine's own `chain` and `zip` filters, caller input nested thousands
+of levels deep) are listed at the top of `crates/turbonnx-llm/src/template.rs`.
 
 It uses a patched copy of MiniJinja 3.1.0 in `vendor/minijinja/`, listed in
 `vendor/minijinja/PATCHES.md`. `turbonnx-llm` needs that copy: it builds only inside this

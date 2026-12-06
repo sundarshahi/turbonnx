@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::value::ops::LenIterWrap;
-use crate::value::{Enumerator, Object, ObjectExt, ObjectRepr, Value, ValueKind};
+use crate::value::{Enumerator, Object, ObjectRepr, Value, ValueKind};
 
 /// Dictionary merging behavior - create custom object with lookup capability
 #[derive(Debug)]
@@ -65,11 +65,7 @@ impl fmt::Debug for MergeSeq {
 impl MergeSeq {
     pub(crate) const MAX_DEPTH: usize = 32;
 
-    #[cfg(feature = "builtins")]
-    pub fn new(values: Vec<Value>) -> Self {
-        Self::with_repr(values, ObjectRepr::Seq)
-    }
-
+    // turbonnx patch: `new`, the sequence form, is gone; only the `chain` filter used it.
     pub(crate) fn new_iterable(values: Vec<Value>) -> Self {
         Self::with_repr(values, ObjectRepr::Iterable)
     }
@@ -144,17 +140,21 @@ impl Object for MergeSeq {
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
-        self.mapped_enumerator(|this| {
-            let iter = this.values.iter().flat_map(|v| match v.try_iter() {
+        // turbonnx patch: an iterator that owns its operands instead of `mapped_enumerator`,
+        // which counts depth on every step. Operands nest at most `MAX_DEPTH` deep here, and
+        // `ns.h = ns.h + [m]` in a loop steps through them once per message.
+        let iter = self
+            .values
+            .to_vec()
+            .into_iter()
+            .flat_map(|v| match v.try_iter() {
                 Ok(iter) => Box::new(iter) as Box<dyn Iterator<Item = Value> + Send + Sync>,
                 Err(err) => Box::new(Some(Value::from(err)).into_iter())
                     as Box<dyn Iterator<Item = Value> + Send + Sync>,
             });
-            if let Some(total_len) = this.total_len {
-                Box::new(LenIterWrap(total_len, iter))
-            } else {
-                Box::new(iter)
-            }
+        Enumerator::Iter(match self.total_len {
+            Some(total_len) => Box::new(LenIterWrap(total_len, iter)),
+            None => Box::new(iter),
         })
     }
 }

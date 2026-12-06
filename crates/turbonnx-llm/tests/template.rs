@@ -464,6 +464,171 @@ fn values_and_output_past_the_size_limit_are_unsupported() {
     }
 }
 
+/// The size limit is 256 MiB of text exactly.
+#[test]
+fn a_value_of_exactly_the_size_limit_renders() {
+    let quarter = "{% set a = 'x' * 67108864 %}{% set b = a ~ a ~ a ~ a %}";
+    assert_eq!(
+        render(&format!("{quarter}{{{{ b | length }}}}")),
+        "268435456"
+    );
+    assert!(matches!(
+        render_with(&format!("{quarter}{{% set c = b ~ 'y' %}}x"), &[]),
+        Err(TurbonnxError::Unsupported(m)) if m.contains("too large")
+    ));
+}
+
+/// A list that holds itself twice, 40 levels deep, has 2^40 items when printed. The engine's own
+/// string conversions (`~`, `format`, string arguments of filters, tests and methods) stop at the
+/// size limit like `string` and `tojson` do, instead of filling memory.
+#[test]
+fn engine_string_conversions_stop_at_the_size_limit() {
+    let shared = |start: &str, step: &str, tail: &str| {
+        format!(
+            "{{% set ns = namespace(v={start}) %}}{{% for i in range(40) %}}\
+             {{% set ns.v = {step} %}}{{% endfor %}}{tail}"
+        )
+    };
+    let list = |tail: &str| shared("[1]", "[ns.v, ns.v]", tail);
+    let cases = [
+        list("{% set s = '' ~ ns.v %}x"),
+        list("{% set s = ns.v ~ '' %}x"),
+        list("{% set s = ns.v | trim %}x"),
+        list("{% set s = ns.v | lower %}x"),
+        list("{% set s = '%s' | format(ns.v) %}x"),
+        list(
+            "{% for i in range(100000) %}{% if ns.v is startingwith('x') %}{% endif %}{% endfor %}x",
+        ),
+        shared(
+            "{'a': 1}",
+            "{'a': ns.v, 'b': ns.v}",
+            "{% set s = '' ~ ns.v %}x",
+        ),
+        shared("(1,)", "(ns.v, ns.v)", "{% set s = '' ~ ns.v %}x"),
+    ];
+    let (done, wait) = std::sync::mpsc::channel();
+    for src in cases {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let got = render_with(&src, &[]);
+            let _ = done.send((src, got));
+        });
+    }
+    drop(done);
+    for _ in 0..8 {
+        let (src, got) = wait
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("string conversions of a shared list finish or fail promptly");
+        match got {
+            Err(TurbonnxError::Unsupported(m)) if m.contains("too large") => {}
+            other => panic!("{src}\n    got {:?}", other.map(|s| s.len())),
+        }
+    }
+    // 16 MiB of a list or dict converts, in fuel units the same limit as 256 MiB of text.
+    let wide = "{% set v = ['x' * 1000] * 16000 %}{{ ('' ~ v) | length }}";
+    assert_eq!(render_with(wide, &[]).unwrap(), "16064000");
+    let wider = "{% set v = ['x' * 1000] * 17000 %}{{ ('' ~ v) | length }}";
+    assert!(matches!(
+        render_with(wider, &[]),
+        Err(TurbonnxError::Unsupported(m)) if m.contains("too large")
+    ));
+}
+
+/// Applies `step` to a list `per` times on each of `levels` nested loop levels (`X` is the
+/// list), then renders `tail`.
+fn stacked(start: &str, step: &str, levels: usize, per: usize, tail: &str) -> String {
+    let steps = format!("{{% set x = {} %}}", step.replace('X', "x")).repeat(per);
+    format!(
+        "{{% for x in [{start}] recursive %}}{{% if loop.depth < {levels} %}}{steps}\
+         {{{{ loop([x]) }}}}{{% else %}}{tail}{{% endif %}}{{% endfor %}}"
+    )
+}
+
+/// `*`, `chain` and `zip` build new lists, as Python's `*` does. Applied a million times over
+/// they leave a list, not a million views of views that overflow the stack when read.
+#[test]
+fn repeated_chained_and_zipped_lists_are_new_lists() {
+    // `chain` and `zip` are the engine's own filters; Jinja2 has neither.
+    check(&[
+        (
+            "{{ [1, 2] * 2 }} {{ 2 * (1, 2) }} {{ [1] * 0 }} {{ [1] * -1 }} {{ ([1] * 2) is sequence }}",
+            "[1, 2, 1, 2] (1, 2, 1, 2) [] [] True",
+        ),
+        (
+            "{{ [1] | chain([2], (3,), 'ab') }} {{ {'a': 1, 'c': 2} | chain({'b': 3, 'a': 4}) }} \
+             {{ ([1] | chain([2]))[1] }} {{ ([] | chain([1] | select)) is sequence }}",
+            "[1, 2, 3, 'a', 'b'] {'a': 4, 'b': 3, 'c': 2} 2 True",
+        ),
+        (
+            "{{ [1, 2] | zip('abc') }} {{ [1] | zip }} {{ [1] | zip([]) }} \
+             {{ [1, 2] | zip([3, 4], [5, 6]) }} {{ ([1] | zip) is sequence }}",
+            "[(1, 'a'), (2, 'b')] [(1,)] [] [(1, 3, 5), (2, 4, 6)] True",
+        ),
+        ("{{ [1] | chain(1) }}", "!ERR"),
+        ("{{ [1] | zip(1) }}", "!ERR"),
+    ]);
+    on_small_stack(|| {
+        let start = std::time::Instant::now();
+        let cases = [
+            (
+                format!(
+                    "{{% for x in [[1]] recursive %}}{{% if loop.depth < 1100 %}}\
+                     {{{{ loop([x{}]) }}}}{{% else %}}{{{{ x }}}} {{{{ x | list | length }}}}\
+                     {{% endif %}}{{% endfor %}}",
+                    " * 1".repeat(900)
+                ),
+                "[1] 1",
+            ),
+            (
+                stacked("[1]", "(X + []) * 1", 25, 900, "{{ x }} {{ x == [1] }}"),
+                "[1] True",
+            ),
+            (
+                stacked("{'k': 1}", "X | chain({})", 25, 900, "{{ x }} {{ x.k }}"),
+                "{'k': 1} 1",
+            ),
+            (stacked("[1]", "X | zip", 25, 900, "{{ x | length }}"), "1"),
+            // a namespace check that walked a view of a view of ... was quadratic.
+            (
+                "{% set ns = namespace(v=[1]) %}{% for i in range(20000) %}\
+                 {% set ns.v = ns.v * 1 %}{% endfor %}{{ ns.v }}"
+                    .to_string(),
+                "[1]",
+            ),
+        ];
+        check(&owned(&cases.map(|(src, want)| (src, want.to_string()))));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            start.elapsed()
+        );
+    });
+}
+
+/// What collects an iterable into a list stops at the size limit instead of failing once the
+/// list is built: an endless iterable from the host runs into it, not into the work limit.
+#[test]
+fn collecting_stops_at_the_size_limit() {
+    use minijinja::{Environment, Value as Jv, context};
+    let mut env = Environment::new();
+    // enough for 16M items, twice what the size limit lets a list hold.
+    env.set_fuel(Some(8_000_000));
+    for src in [
+        "{{ endless | list | length }}",
+        "{{ endless | zip | length }}",
+        "{% set a = [1] * 5000000 %}{{ a | chain(a, a, a, a, a, a, a) | length }}",
+    ] {
+        let err = env
+            .render_str(src, context! { endless => Jv::make_iterable(|| 0u64..) })
+            .unwrap_err();
+        assert!(
+            err.detail().is_some_and(|d| d.contains("too large")),
+            "{src}: {err}"
+        );
+        assert!(minijinja::patch::take_too_large(), "{src}");
+    }
+}
+
 /// Telling a dict from a namespace must not print it: a growing chain of `dict_items` would
 /// then take quadratic time.
 #[test]
@@ -591,6 +756,41 @@ fn engine_operations_stop_at_the_depth_limit() {
             assert!(c == d && c.to_string() == d.to_string());
             assert!(serde_json::to_string(&c).is_ok());
             assert!(!take_too_deep());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// An iterable built from a closure can read from another one. Reading through more of them
+/// than the depth limit yields nothing and is recorded, whether each makes its source's
+/// iterator when it is made or on its first step.
+#[test]
+fn lazy_iterables_stop_at_the_depth_limit() {
+    use minijinja::Value as Jv;
+    use minijinja::patch::take_too_deep;
+    type Items<'a> = Box<dyn Iterator<Item = Jv> + Send + Sync + 'a>;
+    fn eager(v: &Jv) -> Items<'_> {
+        Box::new(v.try_iter().into_iter().flatten())
+    }
+    fn on_first_step(v: &Jv) -> Items<'_> {
+        Box::new(std::iter::once(()).flat_map(|()| v.try_iter().into_iter().flatten()))
+    }
+    fn stack(make: fn(&Jv) -> Items<'_>, n: usize) -> Jv {
+        (0..n).fold(Jv::from(vec![1]), |v, _| Jv::make_object_iterable(v, make))
+    }
+    // half the stack a render gets.
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(|| {
+            for make in [eager, on_first_step] {
+                let shallow = stack(make, 9_000);
+                assert_eq!(shallow.try_iter().unwrap().count(), 1);
+                assert!(!take_too_deep());
+                let deep = stack(make, 1_000_000);
+                assert_eq!(deep.try_iter().unwrap().count(), 0);
+                assert!(take_too_deep());
+            }
         })
         .unwrap()
         .join()

@@ -28,6 +28,17 @@ built with `panic = "abort"` are covered too.
   loop step (`ns.v = ns.v ~ ns.v`) gets there within a second. Sizes past the limit fail with
   `unsupported: chat template value is too large` and set a thread-local flag that
   `take_too_large` reads and clears.
+- `check_len`: `check_size` for a list of that many items (32 units a slot).
+- `printed` and `PRINT_COST` (16): MiniJinja turns a list or map into a string with `Display`
+  (`~`, `format`, `trim`, `lower` and every other filter or test that takes a string). The size
+  was checked only once the string existed, and a value that shares its items
+  (`ns.v = [ns.v, ns.v]`, 40 times) prints as terabytes. `printed` wraps what the outermost
+  object writes, the objects inside it included, in a counting writer. It charges 16 units a
+  byte, because walking a value is far slower than copying text, so the limit is 16 MiB. Past
+  it the rest is dropped, the flag is set, and objects print as nothing until
+  `take_too_large`. `Display` cannot fail here (`to_string` and `format!` panic when it does),
+  so the render goes on with a cut-off string and turbonnx reports `unsupported` from the flag.
+  The outermost object keeps `{:#}` but not a width or precision.
 - `release` and `DROP_DEPTH` (64): dropping an object releases its children inside its own
   drop. Past 64 nested releases they go to a thread-local queue that the outermost release
   empties in a loop, so dropping a value of any depth (at the end of a render or mid-render,
@@ -59,6 +70,16 @@ built with `panic = "abort"` are covered too.
 
 - `Hash`, `PartialEq`, `Ord`, `Debug`, `Display` and `Serialize` for `Value`: each runs its
   original body (now `*_unbounded`) through `patch::nested`. `PartialOrd` calls `Ord`.
+- `Debug` for an object value prints through `Display for DynObject`, so it is capped by
+  `patch::printed` too.
+- `mapped_enumerator`: the iterator behind every iterable built from a closure
+  (`make_object_iterable`, `make_iterable`, the lazy filters). One can read from another to any
+  depth, and each level added a stack frame to every step. Making the iterator and each step
+  now run through `patch::nested`; past the limit the iterator is empty and the render
+  reports `unsupported`.
+- `CheckedIter::try_collect_vec`, behind `list` and every filter that collects: checks
+  `patch::check_len` as it grows, so an endless iterable stops at the size limit instead of
+  using up the fuel first.
 - `Value::try_iter`: `none` is no longer iterable. Python raises on `for x in none`;
   MiniJinja treated it as empty. Undefined stays empty, as in Jinja2. Tests such as
   `tools is none`, `tools == none` and `if tools` don't iterate and are unchanged.
@@ -66,11 +87,17 @@ built with `panic = "abort"` are covered too.
 ## `src/value/merge_object.rs`
 
 - `MergeSeq::operands`: the two sides of a lazy `a + b`, for `check_no_cycle`.
+- `MergeSeq::new` is removed: only the `chain` filter used it.
+- `MergeSeq::enumerate`: an iterator that owns its operands, not `mapped_enumerator`, so the
+  depth counting there is not paid on every step of an `a + b`. A lazy `a + b` is already at
+  most `MAX_DEPTH` (32) operands deep, and `ns.h = ns.h + [m]` in a loop steps through them
+  once per message.
 
 ## `src/value/object.rs`
 
 - `DynObject::addr`: the object's address, used by `check_no_cycle` to recognise an object
   it has already walked. The pointer field is private to this file.
+- `Display for DynObject` renders through `patch::printed`.
 
 ## `src/value/namespace_object.rs`
 
@@ -83,9 +110,19 @@ built with `panic = "abort"` are covered too.
   tuples) instead of a lazy view of the original. Views nested in views recursed once per
   level whenever they were read, printed or dropped. Slicing `none` gives undefined and
   slicing undefined fails, as in Jinja2.
-- `add` and sequence repeat: a lazy `a + b` or `[x] * n` counts its items toward
-  `patch::MAX_SIZE` (32 units a slot) as if it were built, so no filter that collects one can
-  exhaust memory.
+- `add`: a lazy `a + b` counts its items toward `patch::MAX_SIZE` (32 units a slot) as if it
+  were built, so no filter that collects one can exhaust memory.
+- `repeat_iterable` (`[x] * n`): builds a list of at most `patch::MAX_SIZE`, as Python does,
+  instead of a lazy view of its operand. Views of views (`x * 1 * 1 ...`) recursed once per
+  level on every step and overflowed the stack. `binop_alloc_estimate` charges fuel for the
+  list as it did for tuples.
+
+## `src/filters.rs`
+
+- `chain` and `zip` (MiniJinja's own filters; Jinja2 has neither): both collect their
+  operands and return a list (`chain` of maps returns one map, the last value for a key
+  winning), counted toward `patch::MAX_SIZE`. They returned lazy views that recursed once per
+  level, like repeat.
 
 ## `src/utils.rs`
 

@@ -250,9 +250,10 @@ fn engine_kind(v: &Jv) -> Engine {
         return Engine::Other;
     };
     let mut p = Prefix(String::new());
-    PROBING.set(true);
+    // an object's `Debug` may probe another object; the outer probe is still running after.
+    let outer = PROBING.replace(true);
     let _ = write!(p, "{obj:?}");
-    PROBING.set(false);
+    PROBING.set(outer);
     match p.0.as_str() {
         s if s.starts_with("Namespace {") => Engine::Namespace,
         s if s.starts_with("<macro ") => Engine::Macro,
@@ -1202,6 +1203,36 @@ impl Object for Joiner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While one object is probed, its `Debug` may probe another; dict views still skip printing
+    /// themselves for the rest of the outer probe.
+    #[test]
+    fn a_probe_inside_a_probe_leaves_the_outer_one_running() {
+        struct Nosy {
+            view: Jv,
+            seen: Mutex<String>,
+        }
+        impl fmt::Debug for Nosy {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                engine_kind(&self.view);
+                *self.seen.lock().unwrap() = self.view.to_string();
+                f.write_str("Nosy")
+            }
+        }
+        impl Object for Nosy {}
+        let view = Jv::from_object(DictView {
+            name: "dict_items",
+            items: vec![Jv::from(1)],
+        });
+        assert_eq!(view.to_string(), "dict_items([1])");
+        let nosy = Arc::new(Nosy {
+            view,
+            seen: Mutex::new(String::new()),
+        });
+        engine_kind(&Jv::from_dyn_object(nosy.clone()));
+        assert_eq!(*nosy.seen.lock().unwrap(), "<dict_items>");
+        assert_eq!(nosy.view.to_string(), "dict_items([1])");
+    }
 
     /// Printing, `tojson` and `join` stop once the string they build passes the size limit.
     #[test]

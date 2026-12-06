@@ -969,7 +969,8 @@ impl Hash for DynObject {
 
 impl fmt::Display for DynObject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.render(f)
+        // turbonnx patch: what an object prints, the objects inside it included, is capped.
+        crate::patch::printed(f, |f| self.render(f))
     }
 }
 

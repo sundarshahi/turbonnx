@@ -670,7 +670,8 @@ impl fmt::Debug for ValueRepr {
                 }
                 write!(f, "'")
             }
-            ValueRepr::Object(ref val) => val.render(f),
+            // turbonnx patch: through `Display`, which caps what an object prints.
+            ValueRepr::Object(ref val) => fmt::Display::fmt(val, f),
         }
     }
 }
@@ -2154,7 +2155,8 @@ where
         type Item = Value;
 
         fn next(&mut self) -> Option<Self::Item> {
-            self.iter.next()
+            // turbonnx patch: see below.
+            crate::patch::nested(|| None, || self.iter.next())
         }
 
         fn size_hint(&self) -> (usize, Option<usize>) {
@@ -2162,10 +2164,18 @@ where
         }
     }
 
+    // turbonnx patch: an iterable built from a closure can read from another one, to any depth
+    // (`x | f | f | ...`). Making its iterator and stepping it each count as one level of
+    // `patch::nested`; past the limit the iterator is empty, so no chain of live iterators
+    // gets deeper than that either.
+
     // SAFETY: this is safe because the object is kept alive by the iter
     let iter = unsafe {
         std::mem::transmute::<Box<dyn Iterator<Item = _>>, Box<dyn Iterator<Item = _> + Send + Sync>>(
-            maker(obj),
+            crate::patch::nested(
+                || Box::new(None.into_iter()) as Box<dyn Iterator<Item = _>>,
+                || maker(obj),
+            ),
         )
     };
     let _object = DynObject::new(obj.clone());
@@ -2262,6 +2272,9 @@ where
             for item in self.iter {
                 ok!(item.check());
                 rv.push(item);
+                // turbonnx patch: a collected list stops at `patch::MAX_SIZE` instead of
+                // failing once it is built.
+                ok!(crate::patch::check_len(rv.len()));
             }
         }
         Ok(rv)
