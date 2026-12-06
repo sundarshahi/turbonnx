@@ -6,8 +6,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
 use crate::error::{Error, ErrorKind};
+use crate::value::argtypes::KwargsValues;
 use crate::value::merge_object::MergeSeq;
 use crate::value::namespace_object::Namespace;
 use crate::value::{DynObject, ObjectRepr, Tuple, Value, ValueKind, ValueMap};
@@ -46,7 +48,9 @@ pub(crate) struct CycleMemo {
     no_target: AddrSet,
     target: Option<DynObject>,
     keep: Vec<Value>,
-    /// Items (plus one per object) held by `keep`.
+    /// Values (plus one per object) the objects in `keep` hold themselves. An `a + b` holds
+    /// its two operands, not their items: counting the items would start the memo over, and
+    /// walk a long list again, every few steps of `ns.h = ns.h + [m]`.
     kept: usize,
 }
 
@@ -77,6 +81,8 @@ pub(crate) fn check_no_cycle(
         obj: Value,
         pending: Vec<Value>,
         has_ns: bool,
+        /// Values `obj` itself holds: its items, or the two operands of an `a + b`.
+        slots: usize,
     }
     if memo.kept > MEMO_ITEMS {
         *memo = CycleMemo::default();
@@ -120,9 +126,11 @@ pub(crate) fn check_no_cycle(
                 obj: v.clone(),
                 pending: Vec::new(),
                 has_ns: obj.downcast_ref::<Namespace>().is_some(),
+                slots: 0,
             };
             let mut push = |c: &Value| {
                 looked += 1;
+                frame.slots += 1;
                 if let Some(o) = c.as_object() {
                     if o.is_same_object(target) || !memo.no_namespace.contains(&o.addr()) {
                         frame.pending.push(c.clone());
@@ -181,7 +189,7 @@ pub(crate) fn check_no_cycle(
         } else {
             memo.no_namespace.insert(obj.addr());
         }
-        memo.kept += 1 + obj.enumerator_len().unwrap_or(0);
+        memo.kept += 1 + done.slots;
         memo.keep.push(done.obj);
     }
     Ok(looked)
@@ -351,13 +359,20 @@ pub(crate) fn printed(
     }
 }
 
-/// The most a render may build in total, in bytes: every string, list, map and other object,
-/// counted when it is made and never given back, and every byte of output. [`MAX_SIZE`] bounds
-/// one value; a render can keep many of them.
+/// The most a render may hold at one time, in bytes: every string, list, map and other object
+/// it has built and still keeps, and every byte it has written. [`MAX_SIZE`] bounds one value;
+/// a render can keep many of them.
 ///
-/// ponytail: the count never goes down, so a template that rebuilds a growing string on every
-/// loop step counts the square of its size. Giving bytes back needs a drop hook on every
-/// string and object; add it if such templates need more room.
+/// A value is counted when it is made and given back when its last reference drops: strings by
+/// `HeapStr`, objects by `DynObject`, and what an object keeps out of the engine's sight by a
+/// [`Held`] it owns. What a render has written is given back when the render ends.
+///
+/// ponytail: only the `DynObject` an object was made with gives its count back. An object whose
+/// last reference is a bare `Arc` or a handle made from one (an iterator over a map's keys, say)
+/// keeps what `object_bytes` counted for it to the end of the render; its values and
+/// [`Held`]s still give theirs back. That is more than is held, never less, and values that
+/// hold themselves stay counted as they stay allocated. Moving the count into the allocation
+/// would close it.
 pub const MAX_ALLOC: u64 = 1 << 30;
 
 /// What a heap string or an object costs on top of its contents: its reference counts, its
@@ -367,25 +382,99 @@ pub(crate) const ALLOC_BASE: u64 = 64;
 thread_local! {
     static ALLOCATED: Cell<u64> = const { Cell::new(0) };
     static UNPRINTABLE: Cell<bool> = const { Cell::new(false) };
+    static UNORDERED: Cell<bool> = const { Cell::new(false) };
+    static SORTING: Cell<bool> = const { Cell::new(false) };
+    static IN_SORT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Counts `bytes` toward [`MAX_ALLOC`]. Values are made where no error can be returned, so this
 /// only counts; [`check_alloc`] fails once the total is past the limit.
+///
+/// ponytail: the count is per thread, and a value gives back to the thread that drops its last
+/// reference. `turbonnx` makes and drops every value of a render on the render's own thread;
+/// a host that moves values between renders would need the count kept with the value.
 pub fn count_alloc(bytes: u64) {
     ALLOCATED.set(ALLOCATED.get().saturating_add(bytes));
 }
 
-/// Counts a heap string of `len` bytes.
-pub(crate) fn count_string(len: usize) {
-    count_alloc(ALLOC_BASE.saturating_add(len as u64));
+/// Gives back `bytes` counted with [`count_alloc`].
+pub(crate) fn uncount_alloc(bytes: u64) {
+    ALLOCATED.set(ALLOCATED.get().saturating_sub(bytes));
+}
+
+/// What a heap string of `len` bytes counts.
+fn string_bytes(len: usize) -> u64 {
+    ALLOC_BASE.saturating_add(len as u64)
+}
+
+/// Bytes that count toward [`MAX_ALLOC`] for as long as this lives. An object owns one for
+/// what it keeps that the engine cannot see, such as a list of values in a field.
+#[derive(Debug)]
+pub struct Held(u64);
+
+impl Held {
+    /// Counts `bytes` until the result is dropped.
+    pub fn new(bytes: u64) -> Held {
+        count_alloc(bytes);
+        Held(bytes)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        uncount_alloc(self.0);
+    }
+}
+
+/// The text of a string value on the heap. It counts toward [`MAX_ALLOC`] from when it is made
+/// until its last copy drops.
+#[derive(Clone)]
+pub(crate) struct HeapStr {
+    text: Arc<str>,
+}
+
+impl HeapStr {
+    /// Text something else also holds is copied: that holder may outlive every value and give
+    /// nothing back, or give back what it counted while the values still hold the text.
+    pub(crate) fn new(text: Arc<str>) -> HeapStr {
+        let text = match Arc::strong_count(&text) {
+            1 => text,
+            _ => Arc::from(&*text),
+        };
+        count_alloc(string_bytes(text.len()));
+        HeapStr { text }
+    }
+
+    /// The text for a holder outside the value engine. The bytes stay counted until the last
+    /// value holding the text drops while no such holder does, so they may stay counted for
+    /// the rest of the render, never less than they are held.
+    pub(crate) fn into_arc(self) -> Arc<str> {
+        self.text.clone()
+    }
+}
+
+impl std::ops::Deref for HeapStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Drop for HeapStr {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.text) == 1 {
+            uncount_alloc(string_bytes(self.text.len()));
+        }
+    }
 }
 
 /// What a map entry costs: two values and a hash, in a table that is up to half empty.
 pub(crate) const MAP_ENTRY: usize = 96;
 
-/// Counts an object that is about to become a value: itself and, for a list, tuple or map, the
-/// slots it holds. What any other object holds is for whoever builds it to count.
-pub(crate) fn count_object<T: 'static>(obj: &T) {
+/// What an object counts: itself and, for a list, tuple, map or keyword arguments, the slots
+/// it holds. What any other object holds is for whoever builds it to count, with a [`Held`].
+pub(crate) fn object_bytes<T: 'static>(obj: &T) -> u64 {
     let slot = std::mem::size_of::<Value>();
     let any = obj as &dyn std::any::Any;
     let held = if let Some(items) = any.downcast_ref::<Vec<Value>>() {
@@ -394,14 +483,16 @@ pub(crate) fn count_object<T: 'static>(obj: &T) {
         items.len().saturating_mul(slot)
     } else if let Some(map) = any.downcast_ref::<ValueMap>() {
         map.len().saturating_mul(MAP_ENTRY)
+    } else if let Some(map) = any.downcast_ref::<KwargsValues>() {
+        map.len().saturating_mul(MAP_ENTRY)
     } else {
         0
     };
-    count_alloc(ALLOC_BASE.saturating_add(std::mem::size_of::<T>().saturating_add(held) as u64));
+    ALLOC_BASE.saturating_add(std::mem::size_of::<T>().saturating_add(held) as u64)
 }
 
-/// Fails once the bytes counted on this thread are past [`MAX_ALLOC`], and keeps failing until
-/// [`take_allocated`]. The engine checks before every instruction and every item it visits.
+/// Fails while the bytes counted on this thread are past [`MAX_ALLOC`]. The engine checks
+/// before every instruction and every item it visits.
 pub fn check_alloc() -> Result<(), Error> {
     if ALLOCATED.get() <= MAX_ALLOC {
         return Ok(());
@@ -412,15 +503,9 @@ pub fn check_alloc() -> Result<(), Error> {
     ))
 }
 
-/// [`count_alloc`], then [`check_alloc`]: for code that builds something and can fail.
-pub fn charge_alloc(bytes: u64) -> Result<(), Error> {
-    count_alloc(bytes);
-    check_alloc()
-}
-
-/// The bytes counted on this thread since the last call. Starts the count again.
-pub fn take_allocated() -> u64 {
-    ALLOCATED.replace(0)
+/// The bytes counted on this thread and not given back.
+pub fn allocated() -> u64 {
+    ALLOCATED.get()
 }
 
 /// Records that an object with no faithful text form was printed; see [`take_unprintable`].
@@ -433,6 +518,121 @@ pub fn refuse_print() {
 /// meanwhile is wrong. Clears the flag.
 pub fn take_unprintable() -> bool {
     UNPRINTABLE.replace(false)
+}
+
+/// Whether a value is an object Python cannot order: a macro, cycler, joiner or loop, or a
+/// namespace.
+fn no_order(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|o| o.repr() == ObjectRepr::Plain || o.downcast_ref::<Namespace>().is_some())
+}
+
+/// Orders `a` and `b` with `cmp` where `sort`, `min`, `max`, `groupby` and `dictsort` compare
+/// two values. Python raises `TypeError` for two different objects that have no order, here or
+/// inside lists it compares, and outside `sort` for one such object against itself; here they
+/// would be ordered by where they are in memory, which changes from run to run. The comparison
+/// cannot fail, so this records it; see [`take_unordered`].
+pub(crate) fn ordering<R>(a: &Value, b: &Value, cmp: impl FnOnce() -> R) -> R {
+    let same = || {
+        a.as_object()
+            .zip(b.as_object())
+            .is_some_and(|(a, b)| a.is_same_object(b))
+    };
+    if no_order(a) && no_order(b) && !(IN_SORT.get() && same()) {
+        UNORDERED.set(true);
+    }
+    let outer = SORTING.replace(true);
+    let rv = cmp();
+    SORTING.set(outer);
+    rv
+}
+
+/// Runs the comparisons of the `sort` filter. Jinja2's `sort` compares `[key]` lists, and a
+/// list compares an object equal to itself before it tries `<`.
+pub(crate) fn in_sort<R>(sort: impl FnOnce() -> R) -> R {
+    IN_SORT.set(true);
+    let rv = sort();
+    IN_SORT.set(false);
+    rv
+}
+
+/// Called where two different objects are ordered by address; see [`ordering`].
+pub(crate) fn note_address_order() {
+    if SORTING.get() {
+        UNORDERED.set(true);
+    }
+}
+
+/// Whether [`ordering`] saw objects without an order on this thread since the last call.
+/// Output produced meanwhile is wrong. Clears the flag.
+pub fn take_unordered() -> bool {
+    UNORDERED.replace(false)
+}
+
+/// How a namespace compares: equal only to itself, as in Python, and after every other object.
+/// `None` when neither side is a namespace.
+pub(crate) fn namespace_order(a: &DynObject, b: &DynObject) -> Option<std::cmp::Ordering> {
+    let is_ns = |o: &DynObject| o.downcast_ref::<Namespace>().is_some();
+    match (is_ns(a), is_ns(b)) {
+        (false, false) => None,
+        (true, true) => Some(a.addr().cmp(&b.addr())),
+        (a, b) => Some(a.cmp(&b)),
+    }
+}
+
+/// `a + b` for two strings. In Jinja2 a safe string is `Markup`, and `Markup.__add__` and
+/// `__radd__` give a safe string in which the other side is HTML-escaped as
+/// `markupsafe.escape` does, even with autoescape off. The size is checked before the string is
+/// built: a filter such as `sum` adds many times between the engine's own checks.
+pub(crate) fn add_strings(a: &str, a_safe: bool, b: &str, b_safe: bool) -> Result<Value, Error> {
+    if !a_safe && !b_safe {
+        ok!(check_size(a.len().saturating_add(b.len()) as u64));
+        return Ok(Value::from([a, b].concat()));
+    }
+    const ESCAPES: [(char, &str); 5] = [
+        ('&', "&amp;"),
+        ('>', "&gt;"),
+        ('<', "&lt;"),
+        ('\'', "&#39;"),
+        ('"', "&#34;"),
+    ];
+    let escape = |c: char| ESCAPES.iter().find(|e| e.0 == c).map(|e| e.1);
+    let escaped_len = |s: &str, safe: bool| {
+        let grown = |c: char| escape(c).map_or(0, |e| e.len() - 1);
+        s.len() + s.chars().map(grown).filter(|_| !safe).sum::<usize>()
+    };
+    let len = escaped_len(a, a_safe).saturating_add(escaped_len(b, b_safe));
+    ok!(check_size(len as u64));
+    let mut out = String::with_capacity(len);
+    for (s, safe) in [(a, a_safe), (b, b_safe)] {
+        for c in s.chars() {
+            match escape(c).filter(|_| !safe) {
+                Some(e) => out.push_str(e),
+                None => out.push(c),
+            }
+        }
+    }
+    Ok(Value::from_safe_string(out))
+}
+
+/// The filters whose result for a safe string is the same here as in Jinja2, where the string
+/// is `Markup`: it stays safe (`safe`, `default`, `string`) or is no longer one.
+const SAFE_INPUT_FILTERS: [&str; 12] = [
+    "count", "d", "default", "float", "int", "join", "length", "list", "replace", "safe", "string",
+    "tojson",
+];
+
+/// Fails when the filter `name` is given a safe string it would not treat as Jinja2 treats
+/// `Markup`: most filters keep the result `Markup` there, which changes what `+` and string
+/// methods do with it later.
+pub(crate) fn check_filter_input(name: &str, args: &[Value]) -> Result<(), Error> {
+    if args.first().is_some_and(Value::is_safe) && !SAFE_INPUT_FILTERS.contains(&name) {
+        return Err(Error::new(
+            ErrorKind::InvalidOperation,
+            format!("unsupported: the {name} filter on a safe string in chat template"),
+        ));
+    }
+    Ok(())
 }
 
 struct Restore(&'static std::thread::LocalKey<Cell<usize>>, usize);

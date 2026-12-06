@@ -27,7 +27,16 @@
 //! one is `Unsupported`: Jinja2 prints `<LoopContext 1/2>` and iterates a loop as the items
 //! still to come, and Python refuses a macro where it wants a string. So `loop ~ ''`,
 //! `loop | list`, `1 in loop`, `m ~ ''` and `m | lower` fail where HF renders. So does a list
-//! plus a generator (`[1] + (x | select)`), where Python raises `TypeError`.
+//! plus a generator (`[1] + (x | select)`), where Python raises `TypeError`, and `sort`, `min`,
+//! `max`, `groupby` or `dictsort` ordering macros, cyclers, joiners, loops or namespaces, which
+//! Python cannot order. A namespace equals only itself.
+//!
+//! A safe string (`x | safe`) is Jinja2's `Markup`: `+` HTML-escapes the other side, and an
+//! item, slice or repeat of one stays safe; `~`, macros, captured blocks, `join`, `replace`
+//! and `tojson` give plain strings. Its methods (which escape their arguments and return
+//! `Markup`) and the filters that would keep it `Markup` (all but `count`, `default`, `float`,
+//! `int`, `join`, `length`, `list`, `replace`, `safe`, `string` and `tojson`) are
+//! `Unsupported`, as is a joiner of a safe string.
 //!
 //! Untrusted templates cannot crash the process, in debug or release, whatever the caller's
 //! stack, and with `panic = "abort"`: parsing and rendering run on a thread with their own
@@ -48,14 +57,13 @@
 //! - macro calls nested more than 195 deep (Python: 198);
 //! - expressions chained (`a + b + ...`, `x|f|g`, `x.a.b`) more than 1,000 deep, or nested
 //!   (parentheses, `not not`) more than 150 deep; Python fails on some of these sooner;
-//! - more than `minijinja::patch::MAX_ALLOC` (1 GiB) built in all. Every string, list, dict,
-//!   loop and macro a render makes counts, the caller's messages included, as does the output,
-//!   and nothing is given back when a value is dropped: the count bounds what a render can hold
-//!   at once, where the limit above bounds one value. The five model templates this crate is
-//!   tested with count 6 to 20 MB for 10,000 messages. A template that rebuilds a growing
-//!   value on every message counts the square of its size: appending each message to one
-//!   string (`ns.s = ns.s ~ m.content`) reaches the limit near 10,000 messages of 20 bytes or
-//!   1,400 of 1 KB, and to one list (`ns.h = ns.h + [m]`) near 45,000 messages;
+//! - more than `minijinja::patch::MAX_ALLOC` (1 GiB) held at once. Every string, list, dict,
+//!   loop and macro a render keeps counts, the caller's messages included, until its last
+//!   reference goes, and so does the output until the render ends: the count bounds what a
+//!   render can hold, where the limit above bounds one value. A template that rebuilds a
+//!   growing prompt on every message (`ns.s = ns.s + m.content`) counts the prompt and the copy
+//!   being made, not every copy it has made. The five model templates this crate is tested
+//!   with hold at most 9 MB for 10,000 messages of 20 bytes, and 44 MB for 10,000 of 1 KB;
 //! - more than [`FUEL`] units of work, a ceiling against runaway templates.
 //!
 //! Dropping values of any depth uses bounded stack. `vendor/minijinja/PATCHES.md` lists the
@@ -79,8 +87,8 @@
 //!   `UndefinedError`. A `groupby` group does not equal a plain tuple.
 //! - An unknown filter or test behind a constant `and` or `or` (`{{ false and (x | nosuch) }}`)
 //!   is `Unsupported`; Jinja2 folds the expression away and renders.
-//! - Slicing a `range` gives a list, a `range` equals a list of the same items, and namespaces
-//!   and generators compare by content where Python compares by identity.
+//! - Slicing a `range` gives a list, a `range` equals a list of the same items, and generators
+//!   compare by content where Python compares by identity.
 //! - A generator read in part (`first`) is used up entirely.
 //! - The guarantees cover templates, not the caller's own input: `messages` or `tools` the
 //!   caller builds thousands of levels deep can overflow the caller's stack, because
@@ -243,6 +251,8 @@ impl ChatTemplate {
                 "value nests too deeply"
             } else if minijinja::patch::take_unprintable() {
                 "prints a loop or macro object"
+            } else if minijinja::patch::take_unordered() {
+                "orders objects that have no order"
             } else {
                 return out;
             };

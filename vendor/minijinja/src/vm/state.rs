@@ -65,6 +65,9 @@ pub struct State<'template, 'env> {
     // these entries must not be truncated or reused while the state is alive.
     #[cfg(feature = "macros")]
     pub(crate) closures: Vec<crate::vm::Closure<'env>>,
+    // turbonnx patch: what `closures` counts toward `patch::MAX_ALLOC`, given back with them.
+    #[cfg(feature = "macros")]
+    pub(crate) closures_held: Vec<crate::patch::Held>,
     #[cfg(feature = "macros")]
     pub(crate) macro_context_pool: Vec<Context<'env>>,
     #[cfg(feature = "fuel")]
@@ -121,6 +124,8 @@ impl<'template, 'env> State<'template, 'env> {
             known_instructions: Default::default(),
             #[cfg(feature = "macros")]
             closures: Default::default(),
+            #[cfg(feature = "macros")]
+            closures_held: Default::default(),
             #[cfg(feature = "macros")]
             macro_context_pool: Default::default(),
             #[cfg(feature = "fuel")]

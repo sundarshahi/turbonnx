@@ -179,17 +179,17 @@ nested namespaces print to about 1,000 levels, as in Python), lazy iterables tha
 one another past 10,000 levels, macro calls past 195 levels, expression chains past 1,000, a
 namespace that holds itself, a single value or the output past 256 MiB, a list or dict past
 16 MiB as text (printed, or through `string`, `tojson`, `join`, `~` or `format`), more than
-1 GiB built in all, or more work than a fixed ceiling. Python itself fails on most of these,
+1 GiB held at once, or more work than a fixed ceiling. Python itself fails on most of these,
 and the rest are far beyond any real prompt.
 
-The 1 GiB is counted, not measured: every string, list, dict, loop and macro a render makes
-adds its size, the messages passed in included, and so does the output. Nothing is given back
-when a value is dropped, so the count is an upper bound on what a render holds at once, and
-a template cannot use up the memory of the process. The five model templates this crate is
-tested with count 6 to 20 MB for a 10,000 message conversation. A template that rebuilds a
-growing value on every message counts the square of its size: one that appends each message
-to a single string reaches the limit near 10,000 messages of 20 bytes or 1,400 of 1 KB, and
-one that appends each message to a single list near 45,000 messages.
+The 1 GiB is counted, not measured: every string, list, dict, loop and macro a render keeps
+adds its size, the messages passed in included, until its last reference goes (a few kinds of
+object, and values that hold themselves, until the render ends), and the output counts until
+the render ends. So a template cannot use up the memory of the process, and one
+that rebuilds a growing prompt on every message (`ns.s = ns.s + m.content`) counts what it
+holds, not every copy it has made: 2,000 messages of 4 KB render as under `transformers`. The
+five model templates this crate is tested with hold at most 9 MB for a 10,000 message
+conversation of 20-byte messages, and 44 MB for 1 KB messages.
 
 One limit is time, not a crash. A value can share its items many times over: after
 `{% set ns.v = [ns.v, ns.v] %}` 40 times, `ns.v` is a small value that stands for 2^40 items.
@@ -214,7 +214,12 @@ A loop object and a macro answer what Jinja2's do (`loop.index`, `loop.last`, `m
 `caller()`), and `{{ m }}` prints `<Macro 'm'>`. Anything else that would print or iterate one
 is refused (`loop ~ ''`, `loop | list`, `1 in loop`, `m ~ ''`, `m | lower`): Jinja2 prints a
 loop as `<LoopContext 1/2>` and iterates it as the items still to come. Adding a list and a
-generator (`[1] + (x | select)`) is refused too; Python raises `TypeError` there.
+generator (`[1] + (x | select)`) is refused too, as is sorting (or `min`, `max`, `groupby`,
+`dictsort`) macros, cyclers, joiners, loops or namespaces; Python raises `TypeError` there. A
+namespace equals only itself.
+
+A safe string (`x | safe`) works as Jinja2's `Markup`: `+` HTML-escapes the other side, while
+`~` gives a plain string. Its methods, and filters that would keep it `Markup`, are refused.
 
 The known deviations (recursive loops nest deeper than in Python, namespace key order, `~` on
 floats, namespaces, generators and cyclers, `sort`/`min`/`max`/`groupby` across types, range

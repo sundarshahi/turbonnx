@@ -432,12 +432,12 @@ macro_rules! impl_object_helpers {
                 }
                 Enumerator::Str(s) => Some(Box::new(s.iter().copied().map(Value::from))),
                 Enumerator::Values(v) => {
-                    // turbonnx patch: the iterator owns this list for as long as a loop that
-                    // reads it is kept, so it counts toward `patch::MAX_ALLOC`.
-                    crate::patch::count_alloc(
+                    // turbonnx patch: the iterator owns this list, so the list counts toward
+                    // `patch::MAX_ALLOC` until the iterator is dropped.
+                    let held = crate::patch::Held::new(
                         v.capacity().saturating_mul(std::mem::size_of::<Value>()) as u64,
                     );
-                    Some(Box::new(v.into_iter()))
+                    Some(Box::new(v.into_iter().inspect(move |_| _ = &held)))
                 }
             }
         }

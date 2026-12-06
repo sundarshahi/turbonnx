@@ -27,6 +27,7 @@ pub(crate) struct LoopState {
 impl LoopState {
     pub fn new(
         iter: ValueIter,
+        iterable: Value,
         depth: usize,
         with_loop_var: bool,
         recurse_jump_target: Option<RecurseTarget>,
@@ -40,15 +41,17 @@ impl LoopState {
             (lower, Some(upper)) if lower == upper => Some(lower),
             _ => None,
         };
-        // turbonnx patch: a loop object and its iterator count toward `patch::MAX_ALLOC`; a
-        // template can keep any number of them (`{% set ns.v = [ns.v, loop] %}`).
-        crate::patch::count_alloc(
-            2 * crate::patch::ALLOC_BASE + std::mem::size_of::<Loop>() as u64,
-        );
         LoopState {
             with_loop_var,
             current_recursion_jump,
             object: Arc::new(Loop {
+                // turbonnx patch: a loop object and its iterator count toward
+                // `patch::MAX_ALLOC` while the object lives; a template can keep any number of
+                // them (`{% set ns.v = [ns.v, loop] %}`).
+                _held: crate::patch::Held::new(
+                    2 * crate::patch::ALLOC_BASE + std::mem::size_of::<Loop>() as u64,
+                ),
+                _iterable: iterable,
                 idx: AtomicUsize::new(!0usize),
                 len,
                 depth,
@@ -141,6 +144,10 @@ pub(crate) struct Loop {
     pub recurse_jump_target: Option<RecurseTarget>,
     #[cfg(feature = "adjacent_loop_items")]
     iter: Mutex<AdjacentLoopItemIterWrapper>,
+    // turbonnx patch: what is looped over outlives the iterator above, so the reference that
+    // counts it toward `patch::MAX_ALLOC` is the last one to go.
+    _iterable: Value,
+    _held: crate::patch::Held,
 }
 
 impl fmt::Debug for Loop {

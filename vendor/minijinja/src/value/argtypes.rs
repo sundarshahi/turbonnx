@@ -334,8 +334,8 @@ impl<'a> From<&'a str> for Value {
             .map(|small_str| Value(ValueRepr::SmallStr(small_str)))
             .unwrap_or_else(|| {
                 // turbonnx patch: every string on the heap counts toward `patch::MAX_ALLOC`.
-                crate::patch::count_string(val.len());
-                Value(ValueRepr::String(val.into(), StringType::Normal))
+                let text = crate::patch::HeapStr::new(val.into());
+                Value(ValueRepr::String(text, StringType::Normal))
             })
     }
 }
@@ -375,7 +375,8 @@ impl From<&Cow<'_, str>> for Value {
 
 impl From<Arc<str>> for Value {
     fn from(value: Arc<str>) -> Self {
-        Value(ValueRepr::String(value, StringType::Normal))
+        let text = crate::patch::HeapStr::new(value);
+        Value(ValueRepr::String(text, StringType::Normal))
     }
 }
 
@@ -605,7 +606,7 @@ impl TryFrom<Value> for Arc<str> {
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
         match value.0 {
-            ValueRepr::String(x, _) => Ok(x),
+            ValueRepr::String(x, _) => Ok(x.into_arc()),
             ValueRepr::SmallStr(x) => Ok(Arc::from(x.as_str())),
             ValueRepr::Bytes(ref x) => Ok(Arc::from(String::from_utf8_lossy(x))),
             _ => Err(Error::new(
@@ -1137,8 +1138,6 @@ impl Kwargs {
 
     /// Wraps a value map into kwargs.
     pub(crate) fn wrap(map: ValueMap) -> Value {
-        // turbonnx patch: keyword arguments count toward `patch::MAX_ALLOC` like a map.
-        crate::patch::count_alloc(map.len().saturating_mul(crate::patch::MAP_ENTRY) as u64);
         Value::from_object(KwargsValues(map))
     }
 

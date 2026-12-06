@@ -29,16 +29,27 @@ macro_rules! type_erase {
                 __type_name: fn() -> &'static str,
                 __incref: fn(*const ()),
                 __decref: fn(*const ()),
+                // turbonnx patch: `__decref` for an object that counts toward
+                // `patch::MAX_ALLOC`: its last reference gives the bytes back.
+                __decref_counted: fn(*const ()),
             }
 
+            // turbonnx patch: the low bit of `vtable` marks a reference to a counted object.
             #[inline(always)]
             fn vt(e: &$erased_t_name) -> &VTable {
-                unsafe { &*(e.vtable as *const VTable) }
+                unsafe { &*(e.vtable.map_addr(|addr| addr & !1) as *const VTable) }
             }
 
             impl $erased_t_name {
                 #[doc = concat!("Returns a new boxed, type-erased [`", stringify!($t_name), "`].")]
                 $v fn new<T: $t_name + 'static>(v: std::sync::Arc<T>) -> Self {
+                    // turbonnx patch: an object nothing else holds yet counts toward
+                    // `patch::MAX_ALLOC` from here until its last reference drops. One that
+                    // is already held is not counted, so its references give nothing back.
+                    let counted = std::sync::Arc::strong_count(&v) == 1;
+                    if counted {
+                        crate::patch::count_alloc(crate::patch::object_bytes::<T>(&v));
+                    }
                     let ptr = std::sync::Arc::into_raw(v) as *const T as *const ();
                     let vtable = &VTable {
                         $(
@@ -61,9 +72,16 @@ macro_rules! type_erase {
                         __decref: |ptr| unsafe {
                             std::sync::Arc::from_raw(ptr as *const T);
                         },
+                        __decref_counted: |ptr| unsafe {
+                            let arc = std::sync::Arc::from_raw(ptr as *const T);
+                            if std::sync::Arc::strong_count(&arc) == 1 {
+                                crate::patch::uncount_alloc(crate::patch::object_bytes::<T>(&arc));
+                            }
+                        },
                     };
 
-                    Self { ptr, vtable: vtable as *const VTable as *const () }
+                    let vtable = vtable as *const VTable as *const ();
+                    Self { ptr, vtable: vtable.map_addr(|addr| addr | counted as usize) }
                 }
 
                 $(
@@ -129,7 +147,12 @@ macro_rules! type_erase {
             impl Drop for $erased_t_name {
                 fn drop(&mut self) {
                     // turbonnx patch: dropping deeply nested values uses bounded stack.
-                    crate::patch::release(self.ptr, vt(self).__decref);
+                    let vtable = vt(self);
+                    let counted = self.vtable.addr() & 1 == 1;
+                    crate::patch::release(
+                        self.ptr,
+                        if counted { vtable.__decref_counted } else { vtable.__decref },
+                    );
                 }
             }
 

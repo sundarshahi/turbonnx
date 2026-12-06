@@ -255,7 +255,8 @@ impl Object for StaticKeyMap {
 
 #[macro_use]
 mod type_erase;
-mod argtypes;
+// turbonnx patch: `patch::object_bytes` reads the keyword arguments type.
+pub(crate) mod argtypes;
 #[cfg(feature = "serde")]
 mod deserialize;
 pub(crate) mod merge_object;
@@ -584,7 +585,8 @@ pub(crate) enum ValueRepr {
     Invalid(Arc<Error>),
     U128(Packed<u128>),
     I128(Packed<i128>),
-    String(Arc<str>, StringType),
+    // turbonnx patch: the text counts toward `patch::MAX_ALLOC` while it lives.
+    String(crate::patch::HeapStr, StringType),
     SmallStr(SmallStr),
     Bytes(Arc<Vec<u8>>),
     Object(DynObject),
@@ -726,7 +728,7 @@ impl Value {
         match (&self.0, &other.0) {
             (&ValueRepr::None, &ValueRepr::None) => true,
             (&ValueRepr::Undefined(..), &ValueRepr::Undefined(..)) => true,
-            (&ValueRepr::String(ref a, _), &ValueRepr::String(ref b, _)) => a == b,
+            (&ValueRepr::String(ref a, _), &ValueRepr::String(ref b, _)) => **a == **b,
             (&ValueRepr::SmallStr(ref a), &ValueRepr::SmallStr(ref b)) => a.as_str() == b.as_str(),
             (&ValueRepr::Bytes(ref a), &ValueRepr::Bytes(ref b)) => a == b,
             // `coerce` cannot represent u128 values above i128::MAX.
@@ -742,6 +744,10 @@ impl Value {
                         }
                         if a.is_same_object(b) {
                             return true;
+                        } else if crate::patch::namespace_order(a, b).is_some() {
+                            // turbonnx patch: a namespace is equal only to itself, as in
+                            // Python; upstream compared what two namespaces hold.
+                            return false;
                         } else if a.is_same_object_type(b) {
                             if let Some(rv) = a.custom_cmp(b) {
                                 return rv == Ordering::Equal;
@@ -954,6 +960,11 @@ impl Value {
                     if a.is_same_object(b) {
                         Ordering::Equal
                     } else {
+                        // turbonnx patch: the order agrees with `==` for namespaces.
+                        if let Some(rv) = crate::patch::namespace_order(a, b) {
+                            crate::patch::note_address_order();
+                            return rv;
+                        }
                         // if there is a custom comparison, run it.
                         if a.is_same_object_type(b) {
                             if let Some(rv) = a.custom_cmp(b) {
@@ -981,7 +992,10 @@ impl Value {
                             // turbonnx patch: two plain objects are ordered by identity, as
                             // they are equal by identity. Upstream compared what they print,
                             // so two macros of one name were one item to `unique`.
-                            (ObjectRepr::Plain, ObjectRepr::Plain) => a.addr().cmp(&b.addr()),
+                            (ObjectRepr::Plain, ObjectRepr::Plain) => {
+                                crate::patch::note_address_order();
+                                a.addr().cmp(&b.addr())
+                            }
                             // should not happen
                             (_, _) => unreachable!(),
                         }
@@ -1027,7 +1041,7 @@ impl Value {
             ValueRepr::None => f.write_str("None"),
             ValueRepr::Invalid(ref val) => write!(f, "<invalid value: {val}>"),
             ValueRepr::I128(val) => write!(f, "{}", { val.0 }),
-            ValueRepr::String(ref val, _) => write!(f, "{val}"),
+            ValueRepr::String(ref val, _) => f.write_str(val),
             ValueRepr::SmallStr(ref val) => write!(f, "{}", val.as_str()),
             ValueRepr::Bytes(ref val) => write!(f, "{}", String::from_utf8_lossy(val)),
             ValueRepr::U128(val) => write!(f, "{}", { val.0 }),
@@ -1110,9 +1124,11 @@ impl Value {
     /// let val = Value::from_safe_string("<em>note</em>".into());
     /// ```
     pub fn from_safe_string(value: String) -> Value {
-        // turbonnx patch: every string on the heap counts toward `patch::MAX_ALLOC`.
-        crate::patch::count_string(value.len());
-        ValueRepr::String(Arc::from(value), StringType::Safe).into()
+        ValueRepr::String(
+            crate::patch::HeapStr::new(Arc::from(value)),
+            StringType::Safe,
+        )
+        .into()
     }
 
     /// Creates a value from a byte vector.
@@ -1147,8 +1163,6 @@ impl Value {
     /// let val = Value::from_object(Thing { id: 42 });
     /// ```
     pub fn from_object<T: Object + Send + Sync + 'static>(value: T) -> Value {
-        // turbonnx patch: every object counts toward `patch::MAX_ALLOC`.
-        crate::patch::count_object(&value);
         Value::from(ValueRepr::Object(DynObject::new(Arc::new(value))))
     }
 
@@ -1482,7 +1496,7 @@ impl Value {
     /// This will also perform a lossy string conversion of bytes from utf-8.
     pub fn to_str(&self) -> Option<Arc<str>> {
         match self.0 {
-            ValueRepr::String(ref s, _) => Some(s.clone()),
+            ValueRepr::String(ref s, _) => Some(s.clone().into_arc()),
             ValueRepr::SmallStr(ref s) => Some(Arc::from(s.as_str())),
             ValueRepr::Bytes(ref b) => Some(Arc::from(String::from_utf8_lossy(b))),
             _ => None,
@@ -1665,12 +1679,12 @@ impl Value {
             // turbonnx patch: like Python, `none` is not iterable; undefined stays empty.
             ValueRepr::Undefined(..) => Some(ValueIterImpl::Empty),
             ValueRepr::String(ref s, _) => {
-                Some(ValueIterImpl::Chars(0, s.chars().count(), Arc::clone(s)))
+                Some(ValueIterImpl::Chars(0, s.chars().count(), s.clone()))
             }
             ValueRepr::SmallStr(ref s) => Some(ValueIterImpl::Chars(
                 0,
                 s.as_str().chars().count(),
-                Arc::from(s.as_str()),
+                crate::patch::HeapStr::new(Arc::from(s.as_str())),
             )),
             ValueRepr::Object(ref obj) => obj.try_iter().map(ValueIterImpl::Dyn),
             _ => None,
@@ -1884,7 +1898,11 @@ impl Value {
             },
             ValueRepr::String(ref s, _) => {
                 let idx = some!(index(key, || Some(s.chars().count())));
-                s.chars().nth(idx).map(Value::from)
+                // turbonnx patch: an item of a safe string is safe, as an item of `Markup` is.
+                s.chars().nth(idx).map(|c| match self.is_safe() {
+                    true => Value::from_safe_string(c.to_string()),
+                    false => Value::from(c),
+                })
             }
             ValueRepr::SmallStr(ref s) => {
                 let idx = some!(index(key, || Some(s.as_str().chars().count())));
@@ -2349,7 +2367,8 @@ impl fmt::Debug for ValueIter {
 
 enum ValueIterImpl {
     Empty,
-    Chars(usize, usize, Arc<str>),
+    // turbonnx patch: the iterator keeps the text counted, not a bare `Arc<str>`.
+    Chars(usize, usize, crate::patch::HeapStr),
     Dyn(Box<dyn Iterator<Item = Value> + Send + Sync>),
 }
 

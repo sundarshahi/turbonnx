@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use fancy_regex::Regex;
+use minijinja::patch::Held;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{
     Enumerator, Kwargs, Object, ObjectRepr, Rest, Tuple, ValueKind, ValueOrKwargs,
@@ -60,9 +61,12 @@ fn fits(out: &str) -> R<()> {
 }
 
 /// Counts a list or string an object of this module keeps toward the memory a render may use
-/// (`minijinja::patch::MAX_ALLOC`); the engine counts the object itself.
-fn held(bytes: usize) -> R<()> {
-    minijinja::patch::charge_alloc(bytes as u64)
+/// (`minijinja::patch::MAX_ALLOC`) for as long as the object keeps the result; the engine counts
+/// the object itself.
+fn held(bytes: usize) -> R<Held> {
+    let held = Held::new(bytes as u64);
+    minijinja::patch::check_alloc()?;
+    Ok(held)
 }
 
 fn type_error(msg: impl Into<Cow<'static, str>>) -> Error {
@@ -124,13 +128,22 @@ pub(crate) fn environment() -> Environment<'static> {
         py_str(&mut s, v)?;
         out.write_str(&s).map_err(Error::from)
     });
-    env.add_filter("string", |v: Jv| -> R<String> {
+    env.add_filter("string", |v: Jv| -> R<Jv> {
+        // `soft_str` leaves `Markup` as it is.
+        if v.is_safe() {
+            return Ok(v);
+        }
         let mut s = String::new();
         py_str(&mut s, &v)?;
-        Ok(s)
+        Ok(Jv::from(s))
     });
     env.add_filter("tojson", tojson);
-    env.add_filter("join", join);
+    env.add_filter(
+        "join",
+        |s: &State, v: Jv, d: Option<String>, attribute: Option<Jv>, kwargs: Kwargs| {
+            join(Some(s), v, d, attribute, kwargs)
+        },
+    );
     env.add_filter("int", int);
     env.add_filter("float", float);
     env.add_filter("length", length);
@@ -217,16 +230,21 @@ pub(crate) fn environment() -> Environment<'static> {
         if items.is_empty() {
             return Err(type_error("at least one item has to be provided"));
         }
-        held(std::mem::size_of_val(items.as_slice()))?;
         Ok(Jv::from_object(Cycler {
+            _held: held(std::mem::size_of_val(items.as_slice()))?,
             items: items.0,
             pos: Mutex::new(0),
         }))
     });
-    env.add_function("joiner", |sep: Option<String>| -> R<Jv> {
-        let sep = sep.unwrap_or_else(|| ", ".into());
-        held(sep.len())?;
+    env.add_function("joiner", |sep: Option<Jv>| -> R<Jv> {
+        // a joiner gives its separator back as it is, `Markup` included; this one keeps text.
+        if sep.as_ref().is_some_and(Jv::is_safe) {
+            return Err(unsupported("a joiner of a safe string"));
+        }
+        let sep = <Option<String> as minijinja::value::ArgType>::from_value(sep.as_ref())?
+            .unwrap_or_else(|| ", ".into());
         Ok(Jv::from_object(Joiner {
+            _held: held(sep.len())?,
             sep,
             used: AtomicBool::new(false),
         }))
@@ -388,6 +406,12 @@ fn py_repr(out: &mut String, v: &Jv, depth: usize) -> R<()> {
             let _ = write!(out, "{v}");
         }
         ValueKind::Number => py_float(out, f64::try_from(v.clone()).unwrap_or(f64::NAN)),
+        // a safe string is `Markup` in Jinja2.
+        ValueKind::String if v.is_safe() => {
+            out.push_str("Markup(");
+            py_str_repr(out, v.as_str().unwrap_or_default())?;
+            out.push(')');
+        }
         ValueKind::String => py_str_repr(out, v.as_str().unwrap_or_default())?,
         _ => return py_repr_object(out, v, depth),
     }
@@ -748,8 +772,15 @@ fn json_str(out: &mut String, s: &str, ensure_ascii: bool) -> R<()> {
     Ok(())
 }
 
-/// Jinja2 `join(value, d='', attribute=None)`, printing items with Python `str`.
-fn join(v: Jv, d: Option<String>, attribute: Option<Jv>, kwargs: Kwargs) -> R<String> {
+/// Jinja2 `join(value, d='', attribute=None)`, printing items with Python `str`. Each item is
+/// work, charged to `state`, even when it adds nothing to the result.
+fn join(
+    state: Option<&State>,
+    v: Jv,
+    d: Option<String>,
+    attribute: Option<Jv>,
+    kwargs: Kwargs,
+) -> R<String> {
     let d = match d {
         Some(d) => d,
         None => kwargs.get::<Option<String>>("d")?.unwrap_or_default(),
@@ -762,6 +793,7 @@ fn join(v: Jv, d: Option<String>, attribute: Option<Jv>, kwargs: Kwargs) -> R<St
     let mut out = String::new();
     for (i, item) in v.try_iter()?.enumerate() {
         check_len(&out)?;
+        state.map_or(Ok(()), |s| s.consume_fuel(1))?;
         if i > 0 {
             out.push_str(&d);
         }
@@ -983,6 +1015,10 @@ fn attr(v: Jv, name: String) -> R<Jv> {
 
 /// `dict.items()`, `.keys()` and `.values()` return views; other methods are minijinja-contrib's.
 fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
+    // `Markup` has its own methods: they escape their arguments and give `Markup` back.
+    if v.is_safe() {
+        return Err(unsupported("a method of a safe string"));
+    }
     if v.kind() == ValueKind::Map && matches!(method, "items" | "keys" | "values") {
         if !is_dict(v) {
             return Err(Error::from(ErrorKind::UnknownMethod));
@@ -1006,8 +1042,8 @@ fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
             "values" => "dict_values",
             _ => "dict_items",
         };
-        held(std::mem::size_of_val(items.as_slice()))?;
-        return Ok(Jv::from_object(DictView { name, items }));
+        let _held = held(std::mem::size_of_val(items.as_slice()))?;
+        return Ok(Jv::from_object(DictView { name, items, _held }));
     }
     // a split makes at most one more item than it has places to cut: stop before a list past
     // the size limit is built, not after.
@@ -1030,9 +1066,12 @@ fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
     }
     // `sep.join(items)`, as the engine's own but stopping at the size limit as it grows: there
     // the separator and the items are only paid for as work, which allows a 500 GB string.
-    if let (Some(sep), "join", [items]) = (v.as_str(), method, args) {
+    if let (Some(sep), "join", [items]) = (v.as_str(), method, args)
+        && !items.is_kwargs()
+    {
         let mut out = String::new();
         for (i, item) in items.try_iter()?.checked().enumerate() {
+            state.consume_fuel(1)?;
             if i > 0 {
                 out.push_str(sep);
             }
@@ -1046,8 +1085,8 @@ fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
 
 fn generator(v: Jv) -> R<Jv> {
     let items: Vec<Jv> = v.try_iter()?.collect();
-    held(std::mem::size_of_val(items.as_slice()))?;
     Ok(Jv::from_object(PyIter {
+        _held: held(std::mem::size_of_val(items.as_slice()))?,
         items: Mutex::new(Some(items)),
     }))
 }
@@ -1240,6 +1279,7 @@ impl Object for Range {
 struct DictView {
     name: &'static str,
     items: Vec<Jv>,
+    _held: Held,
 }
 
 impl DictView {
@@ -1279,6 +1319,7 @@ impl Object for DictView {
 #[derive(Debug)]
 struct PyIter {
     items: Mutex<Option<Vec<Jv>>>,
+    _held: Held,
 }
 
 impl Object for PyIter {
@@ -1310,6 +1351,7 @@ impl Object for PyIter {
 struct Cycler {
     items: Vec<Jv>,
     pos: Mutex<usize>,
+    _held: Held,
 }
 
 impl Object for Cycler {
@@ -1354,6 +1396,7 @@ impl Object for Cycler {
 struct Joiner {
     sep: String,
     used: AtomicBool,
+    _held: Held,
 }
 
 impl Object for Joiner {
@@ -1400,6 +1443,7 @@ mod tests {
         let view = Jv::from_object(DictView {
             name: "dict_items",
             items: vec![Jv::from(1)],
+            _held: Held::new(0),
         });
         assert_eq!(view.to_string(), "dict_items([1])");
         let nosy = Arc::new(Nosy {
@@ -1439,73 +1483,72 @@ mod tests {
         );
         let items = Jv::from(vec![Jv::from(full()), Jv::from("y")]);
         let kwargs = Kwargs::from_iter(std::iter::empty::<(&str, Jv)>());
-        assert!(too_large(join(items, None, None, kwargs).map(drop)), "join");
+        assert!(
+            too_large(join(None, items, None, None, kwargs).map(drop)),
+            "join"
+        );
         assert!(minijinja::patch::take_too_large());
     }
 
-    /// Everything a template can build or keep counts toward the memory limit: each line is
-    /// one kind of value and the least it must add to the count.
+    /// Everything a template can build or keep counts toward the memory limit while it is
+    /// kept: each line is one kind of value and the least it must add to what `held()` reads.
     #[test]
-    fn what_a_template_builds_is_counted() {
+    fn what_a_template_keeps_is_counted() {
         let mut env = environment();
         // output is counted by the work limit's tracker.
         env.set_fuel(Some(u64::MAX / 2));
+        env.add_function("held", |_: Kwargs| minijinja::patch::allocated());
         let keys: std::collections::BTreeMap<String, u32> =
             (0..1000).map(|i| (format!("key{i}"), i)).collect();
-        let counted = |src: &str| {
-            let ctx = minijinja::context! { d => &keys };
-            minijinja::patch::take_allocated();
-            env.render_str(src, ctx).unwrap();
-            minijinja::patch::take_allocated()
+        let counted = |src: &str| -> u64 {
+            let out = env
+                .render_str(src, minijinja::context! { d => &keys })
+                .unwrap();
+            let digits = out.trim_start_matches(|c: char| !c.is_ascii_digit());
+            digits.parse().unwrap()
         };
         let s = "{% set s = 'x' * 1000000 %}";
         let l = "{% set l = [1] * 100000 %}";
         let each = |body: &str| format!("{{% for i in range(1000) %}}{body}{{% endfor %}}");
-        let with = |base: &str, more: &str| format!("{base}{more}");
         let cases = [
             ("string", s.to_string(), String::new(), 1_000_000),
             ("list", l.to_string(), String::new(), 2_400_000),
-            ("output", with(s, "{{ s }}"), s.to_string(), 1_000_000),
+            (
+                "output",
+                format!("{s}{{{{ s }}}}"),
+                s.to_string(),
+                1_000_000,
+            ),
             (
                 "captured block",
-                with(s, "{% set c %}{{ s }}{% endset %}"),
+                format!("{s}{{% set c %}}{{{{ s }}}}{{% endset %}}"),
                 s.to_string(),
                 2_000_000,
             ),
             (
-                "keyword arguments and dict",
+                "dict",
                 "{% set x = dict(a=1, b=2, c=3, d=4) %}".to_string(),
                 "{% set x = dict() %}".to_string(),
-                768,
-            ),
-            (
-                "dict view being iterated",
-                "{% for k in d.keys() %}{% endfor %}".to_string(),
-                "{% set v = d.keys() %}{% for k in [] %}{% endfor %}".to_string(),
-                23_000,
+                384,
             ),
             (
                 "loop",
-                each("{% for j in [1] %}{% endfor %}"),
-                each("{% set j = [1] %}"),
-                128_000,
+                "{% for j in [1] %}{{ held() }}{% endfor %}".to_string(),
+                "{% set j = [1] %}".to_string(),
+                128,
             ),
             // a macro that defines one reading its argument makes a closure on every call.
             (
                 "closure",
-                with(
-                    "{% macro o(x) %}{% macro m() %}{{ x }}{% endmacro %}{% endmacro %}",
-                    &each("{{ o(i) }}"),
-                ),
-                with(
-                    "{% macro o(x) %}{% macro m() %}{% endmacro %}{% endmacro %}",
-                    &each("{{ o(i) }}"),
-                ),
+                "{% macro o(x) %}{% macro m() %}{{ x }}{% endmacro %}{% endmacro %}".to_string()
+                    + &each("{{ o(i) }}"),
+                "{% macro o(x) %}{% macro m() %}{% endmacro %}{% endmacro %}".to_string()
+                    + &each("{{ o(i) }}"),
                 512_000,
             ),
             (
                 "safe string",
-                with(s, "{% set t = s | safe %}"),
+                format!("{s}{{% set t = s | safe %}}"),
                 s.to_string(),
                 1_000_000,
             ),
@@ -1517,13 +1560,13 @@ mod tests {
             ),
             (
                 "joiner",
-                with(s, "{% set j = joiner(s) %}"),
+                format!("{s}{{% set j = joiner(s) %}}"),
                 s.to_string(),
                 1_000_000,
             ),
             (
                 "cycler",
-                with(l, "{% set c = cycler(*l) %}"),
+                format!("{l}{{% set c = cycler(*l) %}}"),
                 l.to_string(),
                 2_400_000,
             ),
@@ -1534,32 +1577,154 @@ mod tests {
                 24_000,
             ),
             (
+                "group",
+                "{% set l = [[1]] * 100000 %}{% set g = l | groupby(0) %}".to_string(),
+                "{% set l = [[1]] * 100000 %}".to_string(),
+                2_400_000,
+            ),
+            (
                 "generator",
-                with(l, "{% set g = l | select %}"),
+                format!("{l}{{% set g = l | select %}}"),
                 l.to_string(),
-                5_000_000,
+                2_400_000,
             ),
         ];
+        let at_end = |src: &str| {
+            if src.contains("held()") {
+                counted(src)
+            } else {
+                counted(&format!("{src}{{{{ held() }}}}"))
+            }
+        };
         for (what, more, less, least) in cases {
-            let got = counted(&more).saturating_sub(counted(&less));
+            let got = at_end(&more).saturating_sub(at_end(&less));
             assert!(got >= least, "{what}: counted {got}, want at least {least}");
         }
+        let got = counted("{{ held(a=1, b=2, c=3, d=4) }}").saturating_sub(counted("{{ held() }}"));
+        assert!(got >= 384, "keyword arguments: counted {got}");
+        let view = "{% for k in d.keys() %}{% if loop.first %}{{ held() }}{% endif %}{% endfor %}";
+        let got = counted(view).saturating_sub(counted("{% set v = d.keys() %}{{ held() }}"));
+        assert!(got >= 23_000, "dict view being iterated: counted {got}");
     }
 
-    /// The count is checked as the template runs, not only when it ends.
+    /// A value stops counting when the template lets go of it: after a render, whether it
+    /// ends or fails (here also when the limit is reached midway), the count is where it was.
+    /// More would refuse templates that fit; less would let one hold more than the limit.
     #[test]
-    fn the_memory_limit_stops_a_render_midway() {
+    fn a_render_gives_back_what_it_counted() {
         let mut env = environment();
         env.set_fuel(Some(u64::MAX / 2));
-        minijinja::patch::take_allocated();
-        // each string replaces the last, so little is held at once.
-        let src = "{% for i in range(200) %}{% set x = 'x' * 10000000 %}{% endfor %}\
-                   {{ raise_exception('reached the end') }}";
-        let err = env.render_str(src, ()).unwrap_err();
-        minijinja::patch::take_allocated();
-        assert!(
-            err.detail().is_some_and(|d| d.contains("memory limit")),
-            "{err}"
+        let long = "x".repeat(100);
+        let messages: Vec<_> = (0..50)
+            .map(|i| minijinja::context! { role => "user", content => format!("{long}{i}") })
+            .collect();
+        let templates = [
+            "{% set ns = namespace(s='', h=[]) %}{% for m in messages %}\
+             {% set ns.s = ns.s + '<|' + m.role + '|>' + m.content + '\n' %}\
+             {% set ns.h = ns.h + [m] %}{% endfor %}{{ ns.s }}{{ ns.h | length }}",
+            "{% for m in messages[1:] %}{{ m.content[:120] ~ loop.index }}{% endfor %}",
+            "{% for c in messages[0].content + 'tail' * 20 %}{{ c | upper }}{% endfor %}",
+            "{% for k, v in messages[0].items() %}{{ k }}{{ v }}{% endfor %}\
+             {% for k in messages[0] | items | list + [1] %}{{ k }}{% endfor %}",
+            "{% for k in dict(a='b' * 100, c=messages) %}{{ k }}{% endfor %}",
+            "{% macro show(m, pre='<' * 50) %}{{ pre ~ m.content }}{% endmacro %}\
+             {% for m in messages %}{{ show(m) }}{{ show(m, pre=m.role * 30) }}{% endfor %}",
+            "{% set ns = namespace(l=[]) %}{% for m in messages %}{% set ns.l = ns.l + [loop] %}\
+             {% endfor %}{{ ns.l | length }}",
+            "{% set ns = namespace() %}{% for m in messages %}{% set ns.kept = loop %}{% endfor %}\
+             {% set j = joiner('-' * 100) %}{% set c = cycler(*messages) %}{{ j() }}{{ c.next() }}",
+            "{% set g = messages | map(attribute='content') %}{% set v = messages[0].keys() %}\
+             {{ g | list | length }}{% for k in v %}{{ k }}{% endfor %}{{ g | list }}",
+            "{% set ns = namespace(a=messages) %}{% for k in ns %}{{ k * 40 }}{% endfor %}",
+            "{% set t = (messages[0].content * 2) | safe %}{{ t ~ t }}{{ t | tojson }}\
+             {{ messages | tojson(indent=2) | length }}{{ t.split('x') | length }}",
+            "{% set parts = (messages[0].content * 3).split('0') %}{{ '--' * 60 ~ parts | join }}\
+             {{ (messages[0].content * 2).replace('x', 'yy').upper().strip('Y') }}",
+            "{% for m in messages %}{% for x in [m, m] + [loop.index] %}{{ x }}{% endfor %}\
+             {% endfor %}",
+            "{% macro o(x) %}{% macro m() %}{{ x }}{% endmacro %}{{ m() }}{% endmacro %}\
+             {% for m in messages %}{{ o(m.content) }}{% endfor %}",
+            "{% set s = 'y' * 5000 %}{{ raise_exception(s) }}",
+            "{% set ns = namespace(l=[]) %}{% for i in range(200) %}\
+             {% set ns.l = ns.l + ['x' * 10000000] %}{% endfor %}",
+            "{% set d = {'k' * 100: [1, 2, 3], 'j': messages} %}{{ d | dictsort | length }}\
+             {{ d.items() | list }}{{ d | items | map('first') | join(',') }}",
+            "{{ messages | map(attribute='content') | map('upper') | select | list | sort }}\
+             {{ messages | groupby('role') | length }}{{ messages | batch(7) | list | length }}\
+             {% set l = (messages | groupby('role'))[0].list %}{{ l | length }}",
+            "{% macro m(a, b=none) %}{{ a ~ b }}{% endmacro %}{% for x in messages %}\
+             {{ m(x.content, b=x.role) }}{{ x | tojson(indent=2) | length }}\
+             {{ '{:>40}'.format(x.role) }}{{ x.content | indent(4) | length }}{% endfor %}",
+            "{% macro m() %}{{ caller(messages[0].content * 2) }}{% endmacro %}\
+             {% call(t) m() %}{{ t | trim }}{% endcall %}{% for x in messages %}\
+             {{ loop.cycle('a' * 50, 'b' * 50) }}{{ loop.previtem is defined }}{% endfor %}",
+            "{% set ns = namespace() %}{% set ns.k = 'v' %}{% set keys = ns | list %}\
+             {% set ns = none %}{{ keys }}{% for c in 'abc' * 40 %}{{ c }}{% endfor %}",
+            "{% for x in [messages] recursive %}{% if x is mapping %}{{ x.content[:5] }}\
+             {% else %}{{ loop(x) }}{% endif %}{% endfor %}",
+            "{% set t = ('<' * 30) | safe %}{{ t + '>' * 30 }}{{ t[1:] + 'x' }}{{ (t * 2) | length }}\
+             {{ ['<' * 30 | safe] }}{{ (messages | first).content.split('1') }}",
+        ];
+        // a count far below the limit, and one just under it, which fails most of these renders
+        // partway through.
+        let mut stopped = [0, 0];
+        for (i, base) in [1 << 20, minijinja::patch::MAX_ALLOC - 2048]
+            .into_iter()
+            .enumerate()
+        {
+            let base = Held::new(base.saturating_sub(minijinja::patch::allocated()));
+            let before = minijinja::patch::allocated();
+            for src in templates {
+                let out = env.render_str(src, minijinja::context! { messages => &messages });
+                if out.is_err_and(|e| e.to_string().contains("memory limit")) {
+                    stopped[i] += 1;
+                }
+                assert_eq!(minijinja::patch::allocated(), before, "{src}");
+            }
+            drop(base);
+        }
+        assert_eq!(stopped[0], 1);
+        assert!(stopped[1] > templates.len() / 2, "{stopped:?}");
+    }
+
+    /// `join` and `str.join` charge each item as work, even one that adds nothing: a million
+    /// one-character items cost more than the half million units allowed here.
+    #[test]
+    fn joining_charges_each_item() {
+        let mut env = environment();
+        env.set_fuel(Some(500_000));
+        let ctx = || minijinja::context! { s => " ".repeat(1_000_000) };
+        for src in ["{{ s | join | length }}", "{{ ''.join(s) | length }}"] {
+            let err = env.render_str(src, ctx()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::OutOfFuel, "{src}");
+        }
+        assert_eq!(
+            env.render_str("{{ s | length }}", ctx()).unwrap(),
+            "1000000"
         );
+    }
+
+    /// The count is checked as the template runs, not only when it ends, and it is the bytes
+    /// kept at one time: 2 GB of strings, or of lists, stop when all are kept and render when
+    /// each replaces the last.
+    #[test]
+    fn the_memory_limit_stops_a_render_that_keeps_too_much() {
+        let mut env = environment();
+        env.set_fuel(Some(u64::MAX / 2));
+        let detail = |make: &str, keep: &str| {
+            let src = format!(
+                "{{% set ns = namespace(l=[]) %}}{{% for i in range(200) %}}\
+                 {{% set x = {make} %}}{keep}{{% endfor %}}\
+                 {{{{ raise_exception('reached the end') }}}}"
+            );
+            env.render_str(&src, ()).unwrap_err().to_string()
+        };
+        // 10 MB of text, or a list of 500,000 slots.
+        for make in ["'x' * 10000000", "[none] * 500000"] {
+            let kept = detail(make, "{% set ns.l = ns.l + [x] %}");
+            assert!(kept.contains("memory limit"), "{make}: {kept}");
+            let replaced = detail(make, "");
+            assert!(replaced.contains("reached the end"), "{make}: {replaced}");
+        }
     }
 }

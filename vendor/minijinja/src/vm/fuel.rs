@@ -69,6 +69,14 @@ pub(crate) struct FuelTracker {
     output: Cell<u64>,
 }
 
+// turbonnx patch: the render is over; what it wrote no longer counts toward
+// `patch::MAX_ALLOC`.
+impl Drop for FuelTracker {
+    fn drop(&mut self) {
+        crate::patch::uncount_alloc(self.output.get());
+    }
+}
+
 impl FuelTracker {
     /// Creates a new fuel tracker.
     pub fn new(fuel: u64) -> FuelTracker {
@@ -125,7 +133,7 @@ impl FuelTracker {
     }
 
     /// turbonnx patch: charges `bytes` of output; a render writes at most `patch::MAX_SIZE`,
-    /// and what it writes counts toward `patch::MAX_ALLOC`.
+    /// and what it writes counts toward `patch::MAX_ALLOC` until the tracker is dropped.
     pub fn consume_output(&self, bytes: usize) -> Result<(), Error> {
         let total = self.output.get().saturating_add(bytes as u64);
         self.output.set(total);

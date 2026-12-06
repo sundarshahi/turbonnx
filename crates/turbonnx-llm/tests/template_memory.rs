@@ -60,7 +60,7 @@ fn refused(source: &str) -> (String, usize) {
     }
 }
 
-/// A render may build 1 GiB of strings, lists and dicts in all, and no single step takes much
+/// A render may hold 1 GiB of strings, lists and dicts at once, and no single step takes much
 /// more on top: a template cannot use up the memory of the process (transformers has no such
 /// limit). Real templates build a few megabytes for a 10,000 message conversation.
 #[test]
@@ -110,6 +110,10 @@ fn a_render_stops_at_its_memory_limit() {
         ),
         (
             format!("{big}{{{{ ''.join([big] * 20) | length }}}}"),
+            "too large",
+        ),
+        (
+            format!("{big}{{{{ ([big] * 30) | sum(start='') | length }}}}"),
             "too large",
         ),
         (

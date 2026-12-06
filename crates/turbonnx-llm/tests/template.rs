@@ -845,6 +845,10 @@ fn attributes_can_be_indexes() {
             "3 2",
         ),
         (
+            "{% set g = (d | groupby(0))[1] %}{{ g.list is sequence }} {{ g[1] is sequence }}",
+            "True True",
+        ),
+        (
             "{{ d | sort(attribute=0) }}",
             "[[1, 'a'], [2, 'b'], [2, 'c']]",
         ),
@@ -935,9 +939,13 @@ fn values_nested_deeper_than_python_handles_are_unsupported() {
                 "{{ {ns.v: 1} | length }}",
                 "{{ [ns.v, ns.w] | sort | length }}",
             ] {
-                // Python cannot serialise a namespace at any depth.
-                let want = if wrap.starts_with("namespace") && tail.contains("tojson") {
+                // Python cannot serialise a namespace at any depth, and compares two by
+                // identity without looking inside.
+                let ns = wrap.starts_with("namespace");
+                let want = if ns && tail.contains("tojson") {
                     "!ERR"
+                } else if ns && (tail.contains("==") || tail.contains(" in ")) {
+                    "False"
                 } else {
                     "!UNSUPPORTED"
                 };
@@ -1149,6 +1157,8 @@ fn str_join_and_replace_work_like_python() {
         ("{{ ','.join() }}", "!UNSUPPORTED"),
         ("{{ ','.join(['a'], ['b']) }}", "!UNSUPPORTED"),
         ("{{ ','.join(5) }}", "!UNSUPPORTED"),
+        ("{{ ','.join(iterable=['a']) }}", "!UNSUPPORTED"),
+        ("{{ ','.join(['a'], x=1) }}", "!UNSUPPORTED"),
         (
             "{{ 'a-b-c'.replace('-', '--') }}|{{ 'abc'.replace('', '.') }}|\
              {{ 'aaa'.replace('a', 'bb', 2) }}|{{ 'aaa'.replace('a', 'bb', -1) }}|\
@@ -1252,6 +1262,161 @@ fn ordering_values_python_cannot_order_is_an_error() {
             "True False True True True False",
         ),
     ]);
+}
+
+/// Python cannot order macros, cyclers, joiners or namespaces: `sort`, `min`, `max`, `groupby`
+/// and `dictsort` raise `TypeError` on two of them, or on two lists that differ only there.
+/// The engine would order them by address, which changes from run to run.
+#[test]
+fn objects_python_cannot_order_are_unsupported() {
+    let m = "{% macro a() %}{% endmacro %}{% macro b() %}{% endmacro %}";
+    let c = "{% set c1 = cycler(1) %}{% set c2 = cycler(2) %}{% set j1 = joiner() %}{% set j2 = joiner() %}";
+    let n = "{% set n1 = namespace(x=1) %}{% set n2 = namespace(x=1) %}";
+    let refused = [
+        format!("{m}{{{{ [b, a] | sort | map(attribute='name') | join }}}}"),
+        format!("{m}{{{{ ([b, a] | min).name }}}}{{{{ ([b, a] | max).name }}}}"),
+        format!("{m}{{{{ [a, a] | max }}}}"),
+        format!(
+            "{m}{{% for g in [{{'k': a}}, {{'k': b}}] | groupby('k') %}}{{{{ g.grouper.name }}}}{{% endfor %}}"
+        ),
+        format!(
+            "{m}{{% for g in [{{'k': a}}, {{'k': a}}] | groupby('k') %}}{{{{ g.list | length }}}}{{% endfor %}}"
+        ),
+        format!("{m}{{{{ [[b], [a]] | sort | length }}}}"),
+        format!("{m}{{{{ [{{'k': b}}, {{'k': a}}] | sort(attribute='k') | length }}}}"),
+        format!("{m}{{{{ [{{'k': b}}, {{'k': a}}] | sort | length }}}}"),
+        format!("{m}{{{{ {{'x': a, 'y': b}} | dictsort(by='value') | length }}}}"),
+        format!("{c}{{{{ [c1, c2] | sort | length }}}}{{{{ [j1, j2] | sort | length }}}}"),
+        format!("{n}{{{{ ([n1, n2] | max).x }}}}"),
+        format!("{n}{{{{ [[n1], [n2]] | sort | length }}}}"),
+    ];
+    let cases: Vec<(String, String)> = refused
+        .into_iter()
+        .map(|src| (src, "!UNSUPPORTED".to_string()))
+        .chain([
+            (
+                format!("{m}{{{{ [a] | sort | length }}}} {{{{ [a, a] | sort | length }}}}"),
+                "1 2".into(),
+            ),
+            (
+                format!("{m}{{{{ [[a, 1], [a, 0]] | sort | map('last') | join }}}}"),
+                "01".into(),
+            ),
+            (
+                format!("{m}{{{{ [{{'k': a}}, {{'k': a}}] | sort(attribute='k') | length }}}}"),
+                "2".into(),
+            ),
+            (
+                format!("{m}{{{{ [a, b, a] | unique | list | length }}}}"),
+                "2".into(),
+            ),
+        ])
+        .collect();
+    check(&owned(&cases));
+}
+
+/// A namespace equals only itself, as in Python, whatever it holds.
+#[test]
+fn namespaces_are_equal_only_to_themselves() {
+    check(&[
+        (
+            "{{ namespace(x=1) == namespace(x=1) }} {{ namespace(x=1) != namespace(x=1) }} \
+             {{ [namespace()] == [namespace()] }} {{ namespace(x=1) == {'x': 1} }}",
+            "False True False False",
+        ),
+        (
+            "{% set n = namespace(x=1) %}{{ n == n }} {{ n != n }} {{ n in [namespace(x=1)] }} \
+             {{ n in [n] }} {{ [n, namespace(x=1), n] | unique | list | length }}",
+            "True False False True 2",
+        ),
+    ]);
+}
+
+/// A safe string is `Markup` in Jinja2, even with autoescape off: `+` escapes the other side,
+/// and an item, slice or repeat of one is still `Markup`. `~`, macros, captured blocks and
+/// filters such as `replace` and `join` give plain strings. What this engine would treat
+/// differently is refused: `Markup`'s methods, which escape their arguments, and filters that
+/// keep `Markup`.
+#[test]
+fn safe_strings_work_like_markup_or_are_unsupported() {
+    check(&[
+        (
+            "{{ ('<b>' | safe) + '<' }}|{{ '<' + ('<b>' | safe) }}|{{ ('<' | safe) + ('>' | safe) }}|\
+             {{ ('x' | safe) + '&<>\\'\"' }}|{{ ('a' | safe) + '<' + '>' }}|{{ ('\u{e9}' | safe) + '\u{e9}<' }}",
+            "<b>&lt;|&lt;<b>|<>|x&amp;&lt;&gt;&#39;&#34;|a&lt;&gt;|\u{e9}\u{e9}&lt;",
+        ),
+        (
+            "{{ ('<b>' | safe) ~ '<' }}|{{ (('<b>' | safe) ~ '<') + '<' }}|\
+             {{ (('<' | safe) ~ ('>' | safe)) + '<' }}",
+            "<b><|<b><<|<><",
+        ),
+        (
+            "{{ ({'a': '<'} | tojson | safe) + '<' }}|{{ ({'a': '<'} | tojson) + '<' }}",
+            "{\"a\": \"<\"}&lt;|{\"a\": \"<\"}<",
+        ),
+        (
+            "{{ ('ab' | safe)[0] + '<' }}|{{ ('ab' | safe)[1:] + '<' }}|{{ (('a' | safe) * 2) + '<' }}|\
+             {% for c in ('ab' | safe) %}{{ c + '<' }}{% endfor %}|{{ ('a<' | safe) | list }}",
+            "a&lt;|b&lt;|aa&lt;|a<b<|['a', '<']",
+        ),
+        (
+            "{{ (('a' | safe) | string) + '<' }}|{{ (('a' | safe) | default('x')) + '<' }}|\
+             {{ (('a' | safe) | replace('a', '<')) + '<' }}|{{ (['a' | safe, '<'] | join) + '<' }}|\
+             {{ ('<b>' | safe) | length }}",
+            "a&lt;|a&lt;|<<|a<<|3",
+        ),
+        (
+            "{{ ['<' | safe] }} {{ {'k': '<' | safe} }} {{ ['<' | safe] | tojson }}",
+            "[Markup('<')] {'k': Markup('<')} [\"<\"]",
+        ),
+        (
+            "{% set ns = namespace(s='' | safe) %}{% for x in ['<', '>'] %}\
+             {% set ns.s = ns.s + x %}{% endfor %}{{ ns.s }}",
+            "&lt;&gt;",
+        ),
+        (
+            "{% macro m() %}<{% endmacro %}{% set c %}<{% endset %}{{ m() + '<' }}{{ c + '<' }}\
+             {{ m() | upper }}",
+            "<<<<<",
+        ),
+        ("{{ ('a' | safe).replace('a', '<') }}", "!UNSUPPORTED"),
+        ("{{ ('<b>' | safe).join(['<', '>']) }}", "!UNSUPPORTED"),
+        ("{{ ('ab' | safe).startswith('a') }}", "!UNSUPPORTED"),
+        ("{{ ('a' | safe) | upper }}", "!UNSUPPORTED"),
+        ("{{ ('ab' | safe) | first }}", "!UNSUPPORTED"),
+        ("{{ ['a' | safe] | map('upper') | list }}", "!UNSUPPORTED"),
+        (
+            "{% set j = joiner('<' | safe) %}{{ j() }}{{ j() + '<' }}",
+            "!UNSUPPORTED",
+        ),
+    ]);
+}
+
+/// The natural ways to build a prompt copy the whole text on every message. What counts
+/// toward the memory limit is what a render holds, not what it has built, so these render
+/// as they do under HF.
+#[test]
+fn a_prompt_built_message_by_message_renders() {
+    let messages: Vec<Message> = (0..2000)
+        .map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            Message::new(role, &format!("{i:04}{}", "x".repeat(4092)))
+        })
+        .collect();
+    let plus = "{%- set ns = namespace(s='') -%}{%- for m in messages -%}\
+                {%- set ns.s = ns.s + '<|' + m.role + '|>' + m.content + '\\n' -%}\
+                {%- endfor -%}{{ ns.s }}";
+    let tilde = "{%- set ns = namespace(s='') -%}{%- for m in messages -%}\
+                 {%- set ns.s = ns.s ~ m.content -%}{%- endfor -%}{{ ns.s }}";
+    let content = |m: &Message| m.0["content"].as_str().unwrap().to_string();
+    let role = |m: &Message| m.0["role"].as_str().unwrap().to_string();
+    let want: String = messages
+        .iter()
+        .map(|m| format!("<|{}|>{}\n", role(m), content(m)))
+        .collect();
+    assert!(render_with(plus, &messages).unwrap() == want);
+    let want: String = messages.iter().map(content).collect();
+    assert!(render_with(tilde, &messages).unwrap() == want);
 }
 
 #[test]

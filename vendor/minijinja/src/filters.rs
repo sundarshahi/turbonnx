@@ -559,22 +559,25 @@ mod builtins {
     }
 
     fn cmp_helper(a: &Value, b: &Value, case_sensitive: bool, reverse: bool) -> Ordering {
-        let ordering = if !case_sensitive {
-            if let (Some(a), Some(b)) = (a.as_str(), b.as_str()) {
-                #[cfg(feature = "unicode")]
-                {
-                    unicase::UniCase::new(a).cmp(&unicase::UniCase::new(b))
-                }
-                #[cfg(not(feature = "unicode"))]
-                {
-                    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+        // turbonnx patch: Python cannot order macros, cyclers, joiners, loops or namespaces.
+        let ordering = crate::patch::ordering(a, b, || {
+            if !case_sensitive {
+                if let (Some(a), Some(b)) = (a.as_str(), b.as_str()) {
+                    #[cfg(feature = "unicode")]
+                    {
+                        unicase::UniCase::new(a).cmp(&unicase::UniCase::new(b))
+                    }
+                    #[cfg(not(feature = "unicode"))]
+                    {
+                        a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+                    }
+                } else {
+                    a.cmp(b)
                 }
             } else {
                 a.cmp(b)
             }
-        } else {
-            a.cmp(b)
-        };
+        });
 
         if reverse {
             ordering.reverse()
@@ -1648,17 +1651,19 @@ mod builtins {
                     .map(|item| (item.get_path(key).ok(), item))
                     .collect()
             };
-            ok!(sort_keyed(&mut keyed, case_sensitive, reverse));
+            // turbonnx patch: Jinja2's `sort` compares lists of keys.
+            ok!(crate::patch::in_sort(|| sort_keyed(
+                &mut keyed,
+                case_sensitive,
+                reverse
+            )));
             ok!(kwargs.assert_all_used());
             Ok(Value::from_iter(keyed.into_iter().map(|x| x.1)))
         } else {
             let mut items = items;
-            ok!(safe_sort(&mut items, |a, b| cmp_helper(
-                a,
-                b,
-                case_sensitive,
-                reverse
-            )));
+            ok!(crate::patch::in_sort(|| safe_sort(&mut items, |a, b| {
+                cmp_helper(a, b, case_sensitive, reverse)
+            })));
             ok!(kwargs.assert_all_used());
             Ok(Value::from(items))
         }
@@ -2304,6 +2309,8 @@ mod builtins {
                 .chain(args.iter().skip(1).cloned())
                 .collect::<Vec<_>>();
             ok!(state.charge_call(&new_args));
+            // turbonnx patch: most filters do not treat a safe string as Jinja2 does.
+            ok!(crate::patch::check_filter_input(filter_name, &new_args));
             let mapped = ok!(filter.call(state, &new_args));
             ok!(state.charge_value(&mapped));
             rv.push(mapped);
@@ -2409,7 +2416,13 @@ mod builtins {
         pub struct GroupTuple {
             grouper: Value,
             list: Vec<Value>,
+            // turbonnx patch: `list` counts toward `patch::MAX_ALLOC` while the group lives.
+            _held: crate::patch::Held,
         }
+
+        let held = |list: &Vec<Value>| {
+            crate::patch::Held::new((list.capacity() * std::mem::size_of::<Value>()) as u64)
+        };
 
         impl Object for GroupTuple {
             fn repr(self: &Arc<Self>) -> ObjectRepr {
@@ -2419,12 +2432,10 @@ mod builtins {
             fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
                 match (key.as_usize(), key.as_str()) {
                     (Some(0), None) | (None, Some("grouper")) => Some(self.grouper.clone()),
-                    (Some(1), None) | (None, Some("list")) => {
-                        Some(Value::make_object_iterable(self.clone(), |this| {
-                            Box::new(this.list.iter().cloned())
-                                as Box<dyn Iterator<Item = _> + Send + Sync>
-                        }))
-                    }
+                    // turbonnx patch: a list, as in Jinja2. Upstream gave an iterable that
+                    // kept the group through a bare `Arc`, so the group's count toward
+                    // `patch::MAX_ALLOC` was never given back.
+                    (Some(1), None) | (None, Some("list")) => Some(Value::from(self.list.clone())),
                     _ => None,
                 }
             }
@@ -2457,6 +2468,7 @@ mod builtins {
                 if let Some(current) = grouper.replace(group_by) {
                     rv.push(Value::from_object(GroupTuple {
                         grouper: current,
+                        _held: held(&list),
                         list: std::mem::take(&mut list),
                     }));
                 }
@@ -2467,6 +2479,7 @@ mod builtins {
         if !list.is_empty() {
             rv.push(Value::from_object(GroupTuple {
                 grouper: grouper.unwrap(),
+                _held: held(&list),
                 list,
             }));
         }

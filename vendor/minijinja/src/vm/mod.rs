@@ -879,6 +879,11 @@ impl<'env> Executor<'env> {
                         }));
                     let args = stack.get_call_args(*arg_count);
                     let arg_count = args.len();
+                    // turbonnx patch: most filters do not treat a safe string as Jinja2 does.
+                    ctx_ok!(crate::patch::check_filter_input(
+                        normalized_name.as_ref(),
+                        args
+                    ));
                     // filters are charged for the string they work on
                     // and the value they return.
                     #[cfg(feature = "fuel")]
@@ -1077,8 +1082,9 @@ impl<'env> Executor<'env> {
                         state.ctx.reset_closure(Some(closure));
                         // turbonnx patch: closures live until the render ends, so each one
                         // (a map of the few names its macros read) counts toward
-                        // `patch::MAX_ALLOC`.
-                        crate::patch::count_alloc(8 * crate::patch::ALLOC_BASE);
+                        // `patch::MAX_ALLOC` until then.
+                        let bytes = 8 * crate::patch::ALLOC_BASE;
+                        state.closures_held.push(crate::patch::Held::new(bytes));
                     }
                     state.ctx.enclose(&mut state.closures, name);
                 }
@@ -1425,7 +1431,7 @@ impl<'env> Executor<'env> {
         }
         let iter = ok!(state
             .undefined_behavior()
-            .try_iter(iterable)
+            .try_iter(iterable.clone())
             .map_err(|mut err| {
                 if let Some((jump_instr, _)) =
                     current_recursion_jump.filter(|x| x.0 != END_OF_RECURSION)
@@ -1455,6 +1461,7 @@ impl<'env> Executor<'env> {
         state.ctx.push_frame(Frame {
             current_loop: Some(LoopState::new(
                 iter,
+                iterable,
                 depth,
                 flags & LOOP_FLAG_WITH_LOOP_VAR != 0,
                 (flags & LOOP_FLAG_RECURSIVE != 0).then(|| RecurseTarget {

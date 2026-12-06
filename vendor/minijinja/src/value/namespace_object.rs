@@ -41,7 +41,20 @@ impl Namespace {
             .insert(key.into(), value)
             .is_none()
         {
-            crate::patch::count_string(key.len() + std::mem::size_of::<Value>());
+            crate::patch::count_alloc(attribute_bytes(key));
         }
+    }
+}
+
+fn attribute_bytes(key: &str) -> u64 {
+    crate::patch::ALLOC_BASE + (key.len() + std::mem::size_of::<Value>()) as u64
+}
+
+// turbonnx patch: a namespace that goes away gives back what its attributes counted.
+impl Drop for Namespace {
+    fn drop(&mut self) {
+        let data = self.data.get_mut().unwrap_or_else(|e| e.into_inner());
+        data.keys()
+            .for_each(|key| crate::patch::uncount_alloc(attribute_bytes(key)));
     }
 }

@@ -322,6 +322,11 @@ pub fn slice(
     match value.0 {
         ValueRepr::String(..) | ValueRepr::SmallStr(_) => {
             let s = value.as_str().unwrap();
+            // turbonnx patch: a slice of a safe string is safe, as a slice of `Markup` is.
+            let sliced = |s: String| match value.is_safe() {
+                true => Value::from_safe_string(s),
+                false => Value::from(s),
+            };
             if step == 1 {
                 // the common case of a contiguous slice can copy the bytes
                 // directly once the char offsets are known.
@@ -345,10 +350,10 @@ pub fn slice(
                     };
                     (byte_start, byte_end)
                 };
-                Ok(Value::from(&s[byte_start..byte_end]))
+                Ok(sliced(s[byte_start..byte_end].to_string()))
             } else if step > 0 {
                 let (start, len) = get_offset_and_len(start, stop, || s.chars().count());
-                Ok(Value::from(
+                Ok(sliced(
                     s.chars()
                         .skip(start)
                         .take(len)
@@ -357,7 +362,7 @@ pub fn slice(
                 ))
             } else {
                 let chars: Vec<char> = s.chars().collect();
-                Ok(Value::from(
+                Ok(sliced(
                     range_step_backwards(start, stop, -step as usize, chars.len())
                         .map(move |i| chars[i])
                         .collect::<String>(),
@@ -532,7 +537,10 @@ pub fn add(lhs: &Value, rhs: &Value) -> Result<Value, Error> {
             None => wide_int_op("+", lhs, rhs, WideInt::checked_add),
         },
         Some(CoerceResult::F64(a, b)) => Ok((a + b).into()),
-        Some(CoerceResult::Str(a, b)) => Ok(concat_result([a, b].concat(), lhs, rhs)),
+        // turbonnx patch: a safe side escapes the other, as `Markup` does.
+        Some(CoerceResult::Str(a, b)) => {
+            crate::patch::add_strings(a, lhs.is_safe(), b, rhs.is_safe())
+        }
         None => wide_int_op("+", lhs, rhs, WideInt::checked_add),
     }
 }
@@ -780,18 +788,11 @@ pub fn string_concat(left: Value, right: &Value) -> Value {
         let mut rv = String::with_capacity(l.len() + r.len());
         rv.push_str(l);
         rv.push_str(r);
-        return concat_result(rv, &left, right);
+        // turbonnx patch: with autoescape off, the only mode this fork is used in, Jinja2's
+        // `~` gives a plain string even for two safe ones. Upstream kept that case safe.
+        return Value::from(rv);
     }
     Value::from(format!("{left}{right}"))
-}
-
-/// Wraps the result of a concatenation, keeping it safe if both sides are.
-fn concat_result(rv: String, left: &Value, right: &Value) -> Value {
-    if left.is_safe() && right.is_safe() {
-        Value::from_safe_string(rv)
-    } else {
-        Value::from(rv)
-    }
 }
 
 /// Checks if a concatenation has to escape one of the two sides.
