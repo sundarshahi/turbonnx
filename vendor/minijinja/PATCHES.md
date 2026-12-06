@@ -38,7 +38,9 @@ built with `panic = "abort"` are covered too.
   it the rest is dropped, the flag is set, and objects print as nothing until
   `take_too_large`. `Display` cannot fail here (`to_string` and `format!` panic when it does),
   so the render goes on with a cut-off string and turbonnx reports `unsupported` from the flag.
-  The outermost object keeps `{:#}` but not a width or precision.
+  The outermost object keeps `{:#}` but not a width or precision. `PRINT_COST` is public:
+  turbonnx's own printers (`string`, `tojson`, `join`, output) charge the same rate, so a
+  list or map has one printed-size limit however it is printed.
 - `release` and `DROP_DEPTH` (64): dropping an object releases its children inside its own
   drop. Past 64 nested releases they go to a thread-local queue that the outermost release
   empties in a loop, so dropping a value of any depth (at the end of a render or mid-render,
@@ -60,7 +62,7 @@ built with `panic = "abort"` are covered too.
 ## `src/lib.rs`
 
 - `pub mod patch;` exposes `check_orderable`, `take_too_deep`, `MAX_VALUE_DEPTH`,
-  `check_size`, `take_too_large` and `MAX_SIZE`.
+  `check_size`, `take_too_large`, `MAX_SIZE` and `PRINT_COST`.
 
 ## `src/value/type_erase.rs`
 
@@ -87,7 +89,6 @@ built with `panic = "abort"` are covered too.
 ## `src/value/merge_object.rs`
 
 - `MergeSeq::operands`: the two sides of a lazy `a + b`, for `check_no_cycle`.
-- `MergeSeq::new` is removed: only the `chain` filter used it.
 - `MergeSeq::enumerate`: an iterator that owns its operands, not `mapped_enumerator`, so the
   depth counting there is not paid on every step of an `a + b`. A lazy `a + b` is already at
   most `MAX_DEPTH` (32) operands deep, and `ns.h = ns.h + [m]` in a loop steps through them
@@ -116,13 +117,9 @@ built with `panic = "abort"` are covered too.
   instead of a lazy view of its operand. Views of views (`x * 1 * 1 ...`) recursed once per
   level on every step and overflowed the stack. `binop_alloc_estimate` charges fuel for the
   list as it did for tuples.
-
-## `src/filters.rs`
-
-- `chain` and `zip` (MiniJinja's own filters; Jinja2 has neither): both collect their
-  operands and return a list (`chain` of maps returns one map, the last value for a key
-  winning), counted toward `patch::MAX_SIZE`. They returned lazy views that recursed once per
-  level, like repeat.
+- The `chain` and `zip` filters still return lazy views of that kind. They are not patched:
+  Jinja2 has neither, so turbonnx removes both from its environment and a template that uses
+  one fails as it does under transformers.
 
 ## `src/utils.rs`
 

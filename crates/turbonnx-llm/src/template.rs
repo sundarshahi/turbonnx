@@ -17,8 +17,9 @@
 //! - a single value, or all output written (captured output included), past
 //!   `minijinja::patch::MAX_SIZE` (256 MiB of text, 8M list items); HF renders such sizes
 //!   given the memory, far beyond any real prompt;
-//! - a list or dict past 16 MiB as text, where the engine itself turns it into a string (`~`,
-//!   `format`, and filters and tests that take a string, such as `trim`);
+//! - a list or dict past 16 MiB as text, however it is printed: `{{ v }}`, `string`, `tojson`,
+//!   `join`, `~`, `format`, and filters and tests that take a string, such as `trim`. HF
+//!   prints these too;
 //! - macro calls nested more than 195 deep (Python: 198);
 //! - expressions chained (`a + b + ...`, `x|f|g`, `x.a.b`) more than 1,000 deep, or nested
 //!   (parentheses, `not not`) more than 150 deep; Python fails on some of these sooner;
@@ -45,8 +46,6 @@
 //! - Slicing a `range` gives a list, a `range` equals a list of the same items, and namespaces
 //!   and generators compare by content where Python compares by identity.
 //! - A generator read in part (`first`) is used up entirely.
-//! - The engine's own `chain` and `zip` filters, which Jinja2 does not have, render (as lists)
-//!   where HF fails to compile the template.
 //! - The guarantees cover templates, not the caller's own input: `messages` or `tools` the
 //!   caller builds thousands of levels deep can overflow the caller's stack, because
 //!   `serde_json` values clone and drop recursively. JSON parsed by `serde_json` stops at 128

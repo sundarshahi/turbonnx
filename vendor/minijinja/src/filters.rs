@@ -183,7 +183,8 @@ mod builtins {
     use crate::error::ErrorKind;
     use crate::formatting::{format_printf_with, FormatConversion};
     use crate::utils::{safe_sort, splitn_whitespace, untrusted_size_hint};
-    use crate::value::ops::{self, as_f64};
+    use crate::value::merge_object::{MergeDict, MergeSeq};
+    use crate::value::ops::{self, as_f64, LenIterWrap};
     use crate::value::{
         checked, Enumerator, Kwargs, MaybeInvalid, Object, ObjectRepr, Rest, StringInput, Tuple,
         ValueKind, ValueOrKwargs, ValueRepr,
@@ -2543,7 +2544,7 @@ mod builtins {
     /// ```
     #[cfg_attr(docsrs, doc(cfg(feature = "builtins")))]
     pub fn chain(
-        state: &State,
+        _state: &State,
         value: Value,
         others: crate::value::Rest<Value>,
     ) -> Result<Value, Error> {
@@ -2552,35 +2553,22 @@ mod builtins {
             .chain(others.0.iter().cloned())
             .collect::<Vec<_>>();
 
-        // turbonnx patch: the result is a new map or list of at most `patch::MAX_SIZE`, not a
-        // lazy view of the operands. Views of views recursed once per level whenever they
-        // were read. As before, a later map wins unless its value is undefined, and keys
-        // iterate in sorted order.
         if all_values.iter().all(|v| v.kind() == ValueKind::Map) {
-            let mut merged = std::collections::BTreeMap::new();
-            for map in &all_values {
-                for key in checked(state.fuel_iter(ok!(map.try_iter()))) {
-                    let key = ok!(key);
-                    let item = map.get_item(&key).unwrap_or_default();
-                    if item.is_undefined() {
-                        merged.entry(key).or_insert(item);
-                    } else {
-                        merged.insert(key, item);
-                    }
-                }
-            }
-            Ok(Value::from_object(
-                merged.into_iter().collect::<crate::value::ValueMap>(),
-            ))
+            Ok(Value::from_object(MergeDict::new(all_values)))
+        } else if all_values
+            .iter()
+            .all(|v| matches!(v.kind(), ValueKind::Seq))
+        {
+            Ok(Value::from_object(MergeSeq::new(all_values)))
         } else {
-            let mut items = Vec::new();
-            for value in &all_values {
-                items.extend(ok!(
-                    checked(state.fuel_iter(ok!(value.try_iter()))).try_collect_vec()
-                ));
-                ok!(crate::patch::check_len(items.len()));
-            }
-            Ok(Value::from(items))
+            // General iterator chaining behavior
+            Ok(Value::make_object_iterable(all_values, |values| {
+                Box::new(values.iter().flat_map(|v| match v.try_iter() {
+                    Ok(iter) => Box::new(iter) as Box<dyn Iterator<Item = Value> + Send + Sync>,
+                    Err(err) => Box::new(Some(Value::from(err)).into_iter())
+                        as Box<dyn Iterator<Item = Value> + Send + Sync>,
+                })) as Box<dyn Iterator<Item = Value> + Send + Sync>
+            }))
         }
     }
 
@@ -2599,14 +2587,25 @@ mod builtins {
     /// -> [(1, 'a', 'x'), (2, 'b', 'y')]
     /// ```
     #[cfg_attr(docsrs, doc(cfg(feature = "builtins")))]
-    pub fn zip(state: &State, value: Value, others: Rest<Value>) -> Result<Value, Error> {
-        // turbonnx patch: the result is a new list, not a lazy view of the operands, for the
-        // same reason as in `chain`. Each operand is collected first, which caps its length.
-        let mut columns = Vec::with_capacity(others.0.len() + 1);
-        for val in Some(value).into_iter().chain(others.0) {
+    pub fn zip(_state: &State, value: Value, others: Rest<Value>) -> Result<Value, Error> {
+        let all_values = Some(value).into_iter().chain(others.0).collect::<Vec<_>>();
+
+        // Validate all values are iterable and calculate minimum length
+        let mut known_len: Option<usize> = None;
+        for val in &all_values {
             match val.try_iter() {
-                Ok(iter) => {
-                    columns.push(ok!(checked(state.fuel_iter(iter)).try_collect_vec()).into_iter())
+                Ok(_) => {
+                    // If all values have known lengths, track the minimum
+                    if let Some(len) = val.len() {
+                        known_len = Some(match known_len {
+                            None => len,
+                            Some(current_min) => current_min.min(len),
+                        });
+                    } else {
+                        // If any value doesn't have a known length, we can't know the zip length
+                        known_len = None;
+                        break;
+                    }
                 }
                 Err(_) => {
                     return Err(Error::new(
@@ -2616,13 +2615,43 @@ mod builtins {
                 }
             }
         }
-        let len = columns.iter().map(|c| c.len()).min().unwrap_or(0);
-        Ok((0..len)
-            .map(|_| {
-                let row: Vec<Value> = columns.iter_mut().filter_map(|c| c.next()).collect();
-                Value::from(Tuple::from(row))
-            })
-            .collect())
+
+        Ok(Value::make_object_iterable(all_values, move |values| {
+            let iter = std::iter::from_fn({
+                let mut iters = values
+                    .iter()
+                    .map(|val| val.try_iter().ok())
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default();
+
+                move || {
+                    if iters.is_empty() {
+                        return None;
+                    }
+
+                    let mut tuple = Vec::with_capacity(iters.len());
+                    for iter in &mut iters {
+                        match iter.next().map(Value::validate) {
+                            Some(Ok(val)) => tuple.push(val),
+                            // invalid values are passed through rather than wrapped
+                            // in a tuple, and they end the iteration.
+                            Some(Err(err)) => {
+                                iters.clear();
+                                return Some(Value::from(err));
+                            }
+                            None => return None,
+                        }
+                    }
+                    Some(Value::from(Tuple::from(tuple)))
+                }
+            });
+
+            if let Some(len) = known_len {
+                Box::new(LenIterWrap(len, iter)) as Box<dyn Iterator<Item = Value> + Send + Sync>
+            } else {
+                Box::new(iter) as Box<dyn Iterator<Item = Value> + Send + Sync>
+            }
+        }))
     }
 
     /// Pretty print a variable.

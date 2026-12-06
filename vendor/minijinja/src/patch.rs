@@ -284,9 +284,10 @@ pub fn take_too_large() -> bool {
     TOO_LARGE.replace(false)
 }
 
-/// Fuel units per byte an object prints, as the engine charges for turning a container into a
-/// string: walking the value is far slower than copying text. So [`MAX_SIZE`] is 16 MiB of it.
-const PRINT_COST: u64 = 16;
+/// Fuel units per byte of a printed list or map, as the engine charges for turning a container
+/// into a string: walking the value is far slower than copying text. So [`MAX_SIZE`] is 16 MiB
+/// of it.
+pub const PRINT_COST: u64 = 16;
 
 /// Prints an object through `body`. The outermost object printed on a thread counts every byte
 /// written through it, the objects inside it included, at [`PRINT_COST`]. Past [`MAX_SIZE`] the

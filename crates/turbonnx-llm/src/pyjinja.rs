@@ -44,9 +44,10 @@ fn too_deep() -> Error {
     ))
 }
 
-/// Fails once a string being built is longer than the engine lets any value be.
+/// Fails once a string being built from a list or dict is longer than the engine lets a
+/// printed one be: 16 MiB, the same limit as its own string conversions.
 fn check_len(out: &str) -> R<()> {
-    minijinja::patch::check_size(out.len() as u64)
+    minijinja::patch::check_size((out.len() as u64).saturating_mul(minijinja::patch::PRINT_COST))
 }
 
 fn type_error(msg: impl Into<Cow<'static, str>>) -> Error {
@@ -113,6 +114,9 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_filter("slice", slice);
     env.add_filter("items", items);
     env.add_filter("reverse", reverse);
+    // the engine's own; Jinja2 has neither, so HF fails on a template that uses them.
+    env.remove_filter("chain");
+    env.remove_filter("zip");
     env.add_test("sequence", is_sequence);
     env.add_test("iterable", |v: Jv| {
         is_sequence(v.clone()) || v.kind() == ValueKind::Iterable
@@ -1237,7 +1241,8 @@ mod tests {
     /// Printing, `tojson` and `join` stop once the string they build passes the size limit.
     #[test]
     fn builders_stop_at_the_size_limit() {
-        let full = || "x".repeat(minijinja::patch::MAX_SIZE as usize + 1);
+        use minijinja::patch::{MAX_SIZE, PRINT_COST};
+        let full = || "x".repeat((MAX_SIZE / PRINT_COST) as usize + 1);
         let too_large = |r: R<()>| r.is_err_and(|e| e.to_string().contains("too large"));
         let list = Jv::from(vec![Jv::from(1)]);
         let map = Jv::from(std::collections::BTreeMap::from([("k", 1)]));

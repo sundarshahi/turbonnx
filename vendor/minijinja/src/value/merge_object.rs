@@ -65,7 +65,11 @@ impl fmt::Debug for MergeSeq {
 impl MergeSeq {
     pub(crate) const MAX_DEPTH: usize = 32;
 
-    // turbonnx patch: `new`, the sequence form, is gone; only the `chain` filter used it.
+    #[cfg(feature = "builtins")]
+    pub fn new(values: Vec<Value>) -> Self {
+        Self::with_repr(values, ObjectRepr::Seq)
+    }
+
     pub(crate) fn new_iterable(values: Vec<Value>) -> Self {
         Self::with_repr(values, ObjectRepr::Iterable)
     }

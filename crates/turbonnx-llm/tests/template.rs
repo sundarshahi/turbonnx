@@ -478,11 +478,12 @@ fn a_value_of_exactly_the_size_limit_renders() {
     ));
 }
 
-/// A list that holds itself twice, 40 levels deep, has 2^40 items when printed. The engine's own
-/// string conversions (`~`, `format`, string arguments of filters, tests and methods) stop at the
-/// size limit like `string` and `tojson` do, instead of filling memory.
+/// A list that holds itself twice, 40 levels deep, has 2^40 items when printed. Everything that
+/// turns it into text stops at one size limit instead of filling memory: output, `string`,
+/// `tojson`, `join`, and the engine's own conversions (`~`, `format`, string arguments of
+/// filters and tests).
 #[test]
-fn engine_string_conversions_stop_at_the_size_limit() {
+fn every_printer_stops_at_the_size_limit() {
     let shared = |start: &str, step: &str, tail: &str| {
         format!(
             "{{% set ns = namespace(v={start}) %}}{{% for i in range(40) %}}\
@@ -505,7 +506,9 @@ fn engine_string_conversions_stop_at_the_size_limit() {
             "{% set s = '' ~ ns.v %}x",
         ),
         shared("(1,)", "(ns.v, ns.v)", "{% set s = '' ~ ns.v %}x"),
+        list("{{ ns.v | tojson | length }}"),
     ];
+    let n = cases.len();
     let (done, wait) = std::sync::mpsc::channel();
     for src in cases {
         let done = done.clone();
@@ -515,23 +518,28 @@ fn engine_string_conversions_stop_at_the_size_limit() {
         });
     }
     drop(done);
-    for _ in 0..8 {
+    for _ in 0..n {
         let (src, got) = wait
             .recv_timeout(std::time::Duration::from_secs(120))
-            .expect("string conversions of a shared list finish or fail promptly");
+            .expect("printing a shared list finishes or fails promptly");
         match got {
             Err(TurbonnxError::Unsupported(m)) if m.contains("too large") => {}
             other => panic!("{src}\n    got {:?}", other.map(|s| s.len())),
         }
     }
-    // 16 MiB of a list or dict converts, in fuel units the same limit as 256 MiB of text.
-    let wide = "{% set v = ['x' * 1000] * 16000 %}{{ ('' ~ v) | length }}";
-    assert_eq!(render_with(wide, &[]).unwrap(), "16064000");
-    let wider = "{% set v = ['x' * 1000] * 17000 %}{{ ('' ~ v) | length }}";
-    assert!(matches!(
-        render_with(wider, &[]),
-        Err(TurbonnxError::Unsupported(m)) if m.contains("too large")
-    ));
+    // 16 MiB of a list or dict prints, in fuel units the same limit as 256 MiB of text.
+    for printed in ["('' ~ v)", "(v | tojson)"] {
+        let wide = format!("{{% set v = ['x' * 1000] * 16000 %}}{{{{ {printed} | length }}}}");
+        assert_eq!(render_with(&wide, &[]).unwrap(), "16064000", "{printed}");
+        let wider = format!("{{% set v = ['x' * 1000] * 17000 %}}{{{{ {printed} | length }}}}");
+        assert!(
+            matches!(
+                render_with(&wider, &[]),
+                Err(TurbonnxError::Unsupported(m)) if m.contains("too large")
+            ),
+            "{printed}"
+        );
+    }
 }
 
 /// Applies `step` to a list `per` times on each of `levels` nested loop levels (`X` is the
@@ -544,29 +552,14 @@ fn stacked(start: &str, step: &str, levels: usize, per: usize, tail: &str) -> St
     )
 }
 
-/// `*`, `chain` and `zip` build new lists, as Python's `*` does. Applied a million times over
-/// they leave a list, not a million views of views that overflow the stack when read.
+/// `x * n` builds a new list, as in Python. Applied a million times over it leaves a list, not
+/// a million views of views that overflow the stack when read.
 #[test]
-fn repeated_chained_and_zipped_lists_are_new_lists() {
-    // `chain` and `zip` are the engine's own filters; Jinja2 has neither.
-    check(&[
-        (
-            "{{ [1, 2] * 2 }} {{ 2 * (1, 2) }} {{ [1] * 0 }} {{ [1] * -1 }} {{ ([1] * 2) is sequence }}",
-            "[1, 2, 1, 2] (1, 2, 1, 2) [] [] True",
-        ),
-        (
-            "{{ [1] | chain([2], (3,), 'ab') }} {{ {'a': 1, 'c': 2} | chain({'b': 3, 'a': 4}) }} \
-             {{ ([1] | chain([2]))[1] }} {{ ([] | chain([1] | select)) is sequence }}",
-            "[1, 2, 3, 'a', 'b'] {'a': 4, 'b': 3, 'c': 2} 2 True",
-        ),
-        (
-            "{{ [1, 2] | zip('abc') }} {{ [1] | zip }} {{ [1] | zip([]) }} \
-             {{ [1, 2] | zip([3, 4], [5, 6]) }} {{ ([1] | zip) is sequence }}",
-            "[(1, 'a'), (2, 'b')] [(1,)] [] [(1, 3, 5), (2, 4, 6)] True",
-        ),
-        ("{{ [1] | chain(1) }}", "!ERR"),
-        ("{{ [1] | zip(1) }}", "!ERR"),
-    ]);
+fn repeated_lists_are_new_lists() {
+    check(&[(
+        "{{ [1, 2] * 2 }} {{ 2 * (1, 2) }} {{ [1] * 0 }} {{ [1] * -1 }} {{ ([1] * 2) is sequence }}",
+        "[1, 2, 1, 2] (1, 2, 1, 2) [] [] True",
+    )]);
     on_small_stack(|| {
         let start = std::time::Instant::now();
         let cases = [
@@ -583,11 +576,6 @@ fn repeated_chained_and_zipped_lists_are_new_lists() {
                 stacked("[1]", "(X + []) * 1", 25, 900, "{{ x }} {{ x == [1] }}"),
                 "[1] True",
             ),
-            (
-                stacked("{'k': 1}", "X | chain({})", 25, 900, "{{ x }} {{ x.k }}"),
-                "{'k': 1} 1",
-            ),
-            (stacked("[1]", "X | zip", 25, 900, "{{ x | length }}"), "1"),
             // a namespace check that walked a view of a view of ... was quadratic.
             (
                 "{% set ns = namespace(v=[1]) %}{% for i in range(20000) %}\
@@ -605,6 +593,19 @@ fn repeated_chained_and_zipped_lists_are_new_lists() {
     });
 }
 
+/// Jinja2 has no `chain` or `zip` filter, so HF fails on a template that uses the engine's.
+/// Like any unknown filter, one in a branch that never runs is not an error.
+#[test]
+fn chain_and_zip_are_unknown_filters() {
+    for src in ["{{ [1] | chain([2]) }}", "{{ [1] | zip([2]) }}"] {
+        match render_with(src, &[]) {
+            Err(TurbonnxError::Unsupported(m)) if m.contains("unknown filter") => {}
+            other => panic!("{src}\n    got {other:?}"),
+        }
+    }
+    assert_eq!(render("{% if false %}{{ [1] | zip }}{% endif %}x"), "x");
+}
+
 /// What collects an iterable into a list stops at the size limit instead of failing once the
 /// list is built: an endless iterable from the host runs into it, not into the work limit.
 #[test]
@@ -613,20 +614,17 @@ fn collecting_stops_at_the_size_limit() {
     let mut env = Environment::new();
     // enough for 16M items, twice what the size limit lets a list hold.
     env.set_fuel(Some(8_000_000));
-    for src in [
-        "{{ endless | list | length }}",
-        "{{ endless | zip | length }}",
-        "{% set a = [1] * 5000000 %}{{ a | chain(a, a, a, a, a, a, a) | length }}",
-    ] {
-        let err = env
-            .render_str(src, context! { endless => Jv::make_iterable(|| 0u64..) })
-            .unwrap_err();
-        assert!(
-            err.detail().is_some_and(|d| d.contains("too large")),
-            "{src}: {err}"
-        );
-        assert!(minijinja::patch::take_too_large(), "{src}");
-    }
+    let err = env
+        .render_str(
+            "{{ endless | list | length }}",
+            context! { endless => Jv::make_iterable(|| 0u64..) },
+        )
+        .unwrap_err();
+    assert!(
+        err.detail().is_some_and(|d| d.contains("too large")),
+        "{err}"
+    );
+    assert!(minijinja::patch::take_too_large());
 }
 
 /// Telling a dict from a namespace must not print it: a growing chain of `dict_items` would
