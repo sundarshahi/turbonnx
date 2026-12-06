@@ -6,8 +6,8 @@
 
 Reads tokenizer files from $TURBONNX_HOME/models/<repo> (fetch them with
 `turbonnx fetch <repo> --no-weights`) and writes $TURBONNX_HOME/oracle/<repo>/tokens.json
-or templates.json. `kernels` needs no model files: it runs transformers' own RoPE, norm,
-activation and eager-attention code on small seeded inputs and writes the committed fixture
+or templates.json. `kernels` needs only gemma-4's config.json (no weights): it runs transformers' own
+RoPE, norm, activation and eager-attention code on small seeded inputs and writes the committed fixture
 crates/turbonnx-cpu/tests/fixtures/kernels.safetensors. Never contacts the hub.
 """
 
@@ -144,6 +144,7 @@ def template(repo):
     })
 
 
+GEMMA = "google/gemma-4-12B-it"
 KERNEL_FIXTURE = TOOLS.parent / "crates/turbonnx-cpu/tests/fixtures/kernels.safetensors"
 ROPE_POSITIONS = [0, 1, 2047, 8191]
 
@@ -159,8 +160,9 @@ def kernels():
     from transformers.activations import ACT2FN
     from transformers.masking_utils import and_masks, causal_mask_function, sliding_window_overlay
     from transformers.models.gemma3 import modeling_gemma3 as gemma3
+    from transformers import AutoConfig
     from transformers.models.gemma4 import modeling_gemma4 as gemma4
-    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+    from transformers.models.gemma4_unified import modeling_gemma4_unified as gemma4_unified
     from transformers.models.glm import modeling_glm as glm
     from transformers.models.glm.configuration_glm import GlmConfig
     from transformers.models.gpt_oss import modeling_gpt_oss as gpt_oss
@@ -200,11 +202,15 @@ def kernels():
     qwen = Qwen3Config(head_dim=128, rope_parameters={"rope_type": "default", "rope_theta": 1_000_000.0})
     rope_case("default", qwen3.Qwen3RotaryEmbedding(qwen), q_only(qwen3.apply_rotary_pos_emb), 128, 2)
 
-    gemma = Gemma4TextConfig(num_hidden_layers=6)  # defaults = gemma-4 text: head_dim 256/512, 1e4 / proportional
-    gemma_rotary = gemma4.Gemma4TextRotaryEmbedding(gemma)
-    rope_case("default_gemma_sliding", gemma_rotary, gemma4.apply_rotary_pos_emb, 256, 1,
+    # The target checkpoint's own config and classes (gemma4_unified), not gemma4 defaults.
+    gemma_dir = HOME / "models" / GEMMA
+    if not (gemma_dir / "config.json").is_file():
+        sys.exit(f"missing {gemma_dir}/config.json; run: turbonnx fetch {GEMMA} --no-weights")
+    gemma = AutoConfig.from_pretrained(gemma_dir, local_files_only=True).get_text_config()
+    gemma_rotary = gemma4_unified.Gemma4UnifiedTextRotaryEmbedding(gemma)
+    rope_case("default_gemma_sliding", gemma_rotary, gemma4_unified.apply_rotary_pos_emb, 256, 1,
               layer_type="sliding_attention")
-    rope_case("proportional_gemma_full", gemma_rotary, gemma4.apply_rotary_pos_emb, 512, 1,
+    rope_case("proportional_gemma_full", gemma_rotary, gemma4_unified.apply_rotary_pos_emb, 512, 1,
               layer_type="full_attention")
 
     linear = Qwen3Config(head_dim=64, rope_parameters={"rope_type": "linear", "rope_theta": 10_000.0, "factor": 4.0})
@@ -227,6 +233,18 @@ def kernels():
         "mscale": 1.0, "mscale_all_dim": 0.707})
     rope_case("yarn_mscale", qwen3.Qwen3RotaryEmbedding(mscale), q_only(qwen3.apply_rotary_pos_emb), 64, 2)
 
+    # factor from max_position_embeddings / original, an explicit attention_factor, and betas that
+    # push the correction range past both clamps (low below 0, high above dim - 1). Config
+    # validation warns about `factor: None` on purpose here; silence it for this one config.
+    verbosity = transformers.logging.get_verbosity()
+    transformers.logging.set_verbosity_error()
+    explicit = Qwen3Config(head_dim=64, max_position_embeddings=16384, rope_parameters={
+        "rope_type": "yarn", "rope_theta": 10_000.0, "factor": None, "original_max_position_embeddings": 4096,
+        "attention_factor": 1.25, "beta_fast": 1000.0, "beta_slow": 1e-6, "truncate": False})
+    explicit_rotary = qwen3.Qwen3RotaryEmbedding(explicit)
+    transformers.logging.set_verbosity(verbosity)
+    rope_case("yarn_explicit", explicit_rotary, q_only(qwen3.apply_rotary_pos_emb), 64, 2)
+
     partial = PhiConfig(hidden_size=128, num_attention_heads=2, rope_parameters={
         "rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.5})
     rope_case("partial", phi.PhiRotaryEmbedding(partial), q_only(phi.apply_rotary_pos_emb), 64, 2, rotary_dim=32)
@@ -236,7 +254,8 @@ def kernels():
             "rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": factor})
         rope_case(name, glm.GlmRotaryEmbedding(cfg), q_only(glm.apply_rotary_pos_emb), 64, 2)
 
-    rms_x = torch.randn(3, 64) * 3.0
+    # Rows of ordinary size, one where mean(x^2) is near eps (so eps shows), and one of zeros.
+    rms_x = torch.cat((torch.randn(3, 64) * 3.0, torch.randn(1, 64) * 1e-3, torch.zeros(1, 64)))
     out["norm.x"] = rms_x
     for name, norm, weight in [
         ("rms_norm", qwen3.Qwen3RMSNorm(64, eps=1e-6), 1.0 + 0.1 * torch.randn(64)),
@@ -285,19 +304,17 @@ def kernels():
     attention_case("gqa_prefill", qwen3.eager_attention_forward, 6, 4, 2, 6, 0)
     attention_case("window_offset", qwen3.eager_attention_forward, 4, 4, 2, 12, 6, window=3)
     attention_case("softcap_window", gemma4.eager_attention_forward, 5, 2, 1, 5, 0, window=2, softcap=5.0,
-                   scale=1.0, q_gain=2.0)
+                   scale=0.25, q_gain=4.0)
     attention_case("sinks_window", gpt_oss.eager_attention_forward, 4, 4, 2, 12, 8, window=4, sinks=True)
     attention_case("sinks_full", gpt_oss.eager_attention_forward, 3, 4, 1, 3, 0, sinks=True)
     attention_case("decode_one", qwen3.eager_attention_forward, 1, 8, 2, 9, 8, head_dim=32, scale=32 ** -0.5)
 
     tensors = {k: v.contiguous() for k, v in out.items()}
     KERNEL_FIXTURE.parent.mkdir(parents=True, exist_ok=True)
-    safetensors.torch.save_file(tensors, KERNEL_FIXTURE, metadata={
-        "generator": "tools/llm_oracle.py kernels",
-        "python": platform.python_version(),
-        "torch": torch.__version__,
-        "transformers": transformers.__version__,
-    })
+    # One metadata key: safetensors writes a multi-key map in hash order, so the bytes would vary.
+    provenance = (f"tools/llm_oracle.py kernels; python {platform.python_version()}; "
+                  f"torch {torch.__version__}; transformers {transformers.__version__}")
+    safetensors.torch.save_file(tensors, KERNEL_FIXTURE, metadata={"generator": provenance})
     print(f"wrote {KERNEL_FIXTURE} ({KERNEL_FIXTURE.stat().st_size} bytes)")
 
 

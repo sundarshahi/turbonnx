@@ -164,6 +164,24 @@ fn rope_cases() -> Vec<RopeCase> {
             8192,
             NeoX,
         ),
+        case(
+            "yarn_explicit",
+            RopeKind::Yarn {
+                factor: None,
+                original_max_position_embeddings: 4096,
+                beta_fast: Some(1000.0),
+                beta_slow: Some(1e-6),
+                attention_factor: Some(1.25),
+                mscale: None,
+                mscale_all_dim: None,
+                truncate: false,
+            },
+            64,
+            64,
+            1e4,
+            16384,
+            NeoX,
+        ),
         case("partial", RopeKind::Partial, 64, 32, 1e4, 8192, NeoX),
         case(
             "interleaved",
@@ -270,13 +288,18 @@ fn rope_variants_match_transformers() {
 
 #[test]
 fn rope_rejects_bad_tables_and_inputs() {
-    let shape = |r: turbonnx_core::Result<RopeTable>| {
-        matches!(
-            r,
-            Err(TurbonnxError::Shape(_)) | Err(TurbonnxError::Model(_))
-        )
-    };
+    let shape = |r: turbonnx_core::Result<RopeTable>| matches!(r, Err(TurbonnxError::Shape(_)));
+    let model = |r: turbonnx_core::Result<RopeTable>| matches!(r, Err(TurbonnxError::Model(_)));
     let new = |kind, hd, rd| RopeTable::new(kind, hd, rd, 1e4, 4096, RopeLayout::NeoX);
+    let proportional = RopeKind::Proportional { factor: 1.0 };
+    assert!(
+        shape(new(proportional, usize::MAX - 1, 2)),
+        "absurd head_dim is refused, not allocated"
+    );
+    assert!(
+        shape(new(RopeKind::Default, 1 << 40, 1 << 40)),
+        "absurd rotary_dim is refused, not allocated"
+    );
     assert!(
         shape(new(RopeKind::Default, 64, 32)),
         "default needs rotary_dim == head_dim"
@@ -289,11 +312,11 @@ fn rope_rejects_bad_tables_and_inputs() {
     assert!(shape(new(RopeKind::Partial, 64, 31)), "odd rotary_dim");
     assert!(shape(new(RopeKind::Partial, 64, 0)), "zero rotary_dim");
     assert!(
-        shape(new(RopeKind::Linear { factor: 0.0 }, 64, 64)),
+        model(new(RopeKind::Linear { factor: 0.0 }, 64, 64)),
         "zero factor"
     );
     assert!(
-        shape(RopeTable::new(
+        model(RopeTable::new(
             RopeKind::Default,
             64,
             64,
@@ -357,7 +380,7 @@ fn attention_gqa_window_softcap_match() {
             1,
             16,
             0,
-            1.0,
+            0.25,
             Some(2),
             Some(5.0),
             false,

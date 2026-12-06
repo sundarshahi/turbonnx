@@ -69,6 +69,10 @@ pub struct RopeTable {
     layout: RopeLayout,
 }
 
+/// Far above any real head (gemma-4's 512 is the largest target); a config naming more is
+/// refused before the table is allocated.
+const MAX_HEAD_DIM: usize = 1 << 16;
+
 fn invalid(what: String) -> TurbonnxError {
     TurbonnxError::Model(format!("invalid rope parameters: {what}"))
 }
@@ -82,8 +86,15 @@ fn positive(name: &str, v: f64) -> Result<f64> {
 }
 
 /// `base ** (2i / denom)` with the f32 exponent torch builds (`arange(0, dim, 2) / dim`),
-/// rounded once to f32. torch's vectorised f32 `pow` is within an ulp of that (equal for all
-/// but a few entries of the fixture tables); `f32::powf` strayed further.
+/// rounded once to f32: the correctly rounded value. `f32::powf` strayed further from torch.
+// ponytail: torch's vectorised f32 `pow` (Sleef powf_u10) is 1 ulp off the correctly rounded
+// value for 0-2 entries per target table (qwen3 1, gpt-oss 2, gemma sliding 1, gemma full 1,
+// granite and seed-oss 0), and in every such entry this side is the one nearer exact math.
+// The angle `p * f` carries that ulp, so the rope output drifts from torch with position:
+// ~1e-6 relative at 4k, 4e-4 at 32k, 1.5e-3 at 131k and 2.1e-3 at 262k on gemma-4 full
+// layers (gpt-oss 5.3e-4 at 131k). Past ~80k on gemma full layers the rope step alone exceeds
+// the 1e-3 per-layer bar against torch. Upgrade path if long-context parity with torch matters
+// more than exactness: port Sleef's powf_u10 for this table build.
 fn pow_freq(base: f32, i: usize, denom: usize) -> f32 {
     let exponent = (2 * i) as f32 / denom as f32;
     f64::from(base).powf(f64::from(exponent)) as f32
@@ -115,9 +126,9 @@ impl RopeTable {
         max_pos: usize,
         layout: RopeLayout,
     ) -> Result<Self> {
-        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+        if head_dim == 0 || !head_dim.is_multiple_of(2) || head_dim > MAX_HEAD_DIM {
             return Err(TurbonnxError::Shape(format!(
-                "rope head_dim must be even and non-zero, got {head_dim}"
+                "rope head_dim must be even, non-zero and at most {MAX_HEAD_DIM}, got {head_dim}"
             )));
         }
         if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
