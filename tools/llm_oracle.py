@@ -238,11 +238,13 @@ def kernels():
     # validation warns about `factor: None` on purpose here; silence it for this one config.
     verbosity = transformers.logging.get_verbosity()
     transformers.logging.set_verbosity_error()
-    explicit = Qwen3Config(head_dim=64, max_position_embeddings=16384, rope_parameters={
-        "rope_type": "yarn", "rope_theta": 10_000.0, "factor": None, "original_max_position_embeddings": 4096,
-        "attention_factor": 1.25, "beta_fast": 1000.0, "beta_slow": 1e-6, "truncate": False})
-    explicit_rotary = qwen3.Qwen3RotaryEmbedding(explicit)
-    transformers.logging.set_verbosity(verbosity)
+    try:
+        explicit = Qwen3Config(head_dim=64, max_position_embeddings=16384, rope_parameters={
+            "rope_type": "yarn", "rope_theta": 10_000.0, "factor": None, "original_max_position_embeddings": 4096,
+            "attention_factor": 1.25, "beta_fast": 1000.0, "beta_slow": 1e-6, "truncate": False})
+        explicit_rotary = qwen3.Qwen3RotaryEmbedding(explicit)
+    finally:
+        transformers.logging.set_verbosity(verbosity)
     rope_case("yarn_explicit", explicit_rotary, q_only(qwen3.apply_rotary_pos_emb), 64, 2)
 
     partial = PhiConfig(hidden_size=128, num_attention_heads=2, rope_parameters={

@@ -2,3 +2,4 @@
 /tools/.venv
 /.superpowers/
 /tools/fixtures.local.toml
+__pycache__/
