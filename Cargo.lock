@@ -1765,6 +1765,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "turbonnx-cpu"
+version = "0.1.0"
+dependencies = [
+ "gemm",
+ "libm",
+ "safetensors",
+ "turbonnx-core",
+]
+
+[[package]]
 name = "turbonnx-llm"
 version = "0.1.0"
 dependencies = [

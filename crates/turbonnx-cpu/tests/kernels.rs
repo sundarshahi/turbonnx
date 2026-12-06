@@ -1,0 +1,595 @@
+//! Kernel parity against transformers' own code (fixture written by
+//! `tools/.venv/bin/python -I tools/llm_oracle.py kernels`).
+//!
+//! Tolerances are f32-against-f32: a few units of f32 rounding (eps = 2^-23 ≈ 1.19e-7) scaled
+//! by the size of the quantity, never a model-level bar.
+
+use safetensors::{Dtype, SafeTensors};
+use turbonnx_core::TurbonnxError;
+use turbonnx_cpu::{
+    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, layer_norm,
+    matmul_f32, rms_norm, rope_apply, silu,
+};
+
+const EPS: f32 = f32::EPSILON;
+const FIXTURE: &[u8] = include_bytes!("fixtures/kernels.safetensors");
+
+fn fixture() -> SafeTensors<'static> {
+    SafeTensors::deserialize(FIXTURE).expect("fixture parses")
+}
+
+fn f32s(st: &SafeTensors, name: &str) -> Vec<f32> {
+    let t = st.tensor(name).unwrap_or_else(|_| panic!("missing {name}"));
+    assert_eq!(t.dtype(), Dtype::F32, "{name}");
+    t.data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect()
+}
+
+fn scalar_f64(st: &SafeTensors, name: &str) -> f64 {
+    let t = st.tensor(name).unwrap_or_else(|_| panic!("missing {name}"));
+    assert_eq!(t.dtype(), Dtype::F64, "{name}");
+    let b = t.data();
+    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// Asserts |got - want| <= tol(i, want) everywhere and returns the worst |got - want|.
+fn assert_close(what: &str, got: &[f32], want: &[f32], tol: impl Fn(usize, f32) -> f32) -> f32 {
+    assert_eq!(got.len(), want.len(), "{what}: length");
+    let mut worst = 0f32;
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let diff = (g - w).abs();
+        assert!(
+            diff <= tol(i, w),
+            "{what}[{i}]: got {g}, want {w}, diff {diff} > tol {}",
+            tol(i, w)
+        );
+        worst = worst.max(diff);
+    }
+    worst
+}
+
+const POSITIONS: [usize; 4] = [0, 1, 2047, 8191];
+
+struct RopeCase {
+    name: &'static str,
+    kind: RopeKind,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f64,
+    max_pos: usize,
+    layout: RopeLayout,
+}
+
+fn rope_cases() -> Vec<RopeCase> {
+    let gpt_oss_yarn = |truncate| RopeKind::Yarn {
+        factor: Some(32.0),
+        original_max_position_embeddings: 4096,
+        beta_fast: Some(32.0),
+        beta_slow: Some(1.0),
+        attention_factor: None,
+        mscale: None,
+        mscale_all_dim: None,
+        truncate,
+    };
+    let case = |name, kind, head_dim, rotary_dim, theta, max_pos, layout| RopeCase {
+        name,
+        kind,
+        head_dim,
+        rotary_dim,
+        theta,
+        max_pos,
+        layout,
+    };
+    use RopeLayout::{Interleaved, NeoX};
+    vec![
+        case("default", RopeKind::Default, 128, 128, 1e6, 40960, NeoX),
+        case(
+            "default_gemma_sliding",
+            RopeKind::Default,
+            256,
+            256,
+            1e4,
+            131072,
+            NeoX,
+        ),
+        case(
+            "proportional_gemma_full",
+            RopeKind::Proportional { factor: 1.0 },
+            512,
+            128,
+            1e6,
+            131072,
+            NeoX,
+        ),
+        case(
+            "linear",
+            RopeKind::Linear { factor: 4.0 },
+            64,
+            64,
+            1e4,
+            40960,
+            NeoX,
+        ),
+        case(
+            "llama3",
+            RopeKind::Llama3 {
+                factor: 8.0,
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                original_max_position_embeddings: 8192,
+            },
+            128,
+            128,
+            500000.0,
+            131072,
+            NeoX,
+        ),
+        case(
+            "yarn_gpt_oss",
+            gpt_oss_yarn(false),
+            64,
+            64,
+            150000.0,
+            131072,
+            NeoX,
+        ),
+        case(
+            "yarn_truncate",
+            gpt_oss_yarn(true),
+            64,
+            64,
+            150000.0,
+            131072,
+            NeoX,
+        ),
+        case(
+            "yarn_mscale",
+            RopeKind::Yarn {
+                factor: Some(4.0),
+                original_max_position_embeddings: 2048,
+                beta_fast: None,
+                beta_slow: None,
+                attention_factor: None,
+                mscale: Some(1.0),
+                mscale_all_dim: Some(0.707),
+                truncate: true,
+            },
+            64,
+            64,
+            1e4,
+            8192,
+            NeoX,
+        ),
+        case("partial", RopeKind::Partial, 64, 32, 1e4, 8192, NeoX),
+        case(
+            "interleaved",
+            RopeKind::Default,
+            64,
+            64,
+            1e4,
+            131072,
+            Interleaved,
+        ),
+        case(
+            "interleaved_partial",
+            RopeKind::Partial,
+            64,
+            32,
+            1e4,
+            131072,
+            Interleaved,
+        ),
+    ]
+}
+
+/// inv_freq: transformers builds it with f32 tensor ops (`base ** (arange / dim)`, then the
+/// variant's corrections); the port repeats those ops in f32 and rounds `pow` once from f64.
+/// torch's vectorised f32 `pow` is off by one ulp for a few exponents, so allow 1 ulp.
+///
+/// Rotated values: `out = x1 * cos(p * f) - x2 * sin(p * f)`. The angle `p * f` is one f32
+/// multiply in both, but a 1-ulp difference in `f` moves it by up to `p * f * eps`, and
+/// `cos`/`sin` add ~1 ulp each; the pair `(x1, x2)` scales the error. So the bound is
+/// `(|x1| + |x2|) * scaling * eps * (4 + 2 * p * f)` plus 4 ulp of the output, which at
+/// position 8191 is ~1e-3 relative: the f32 conditioning of large angles, the same for torch.
+#[test]
+fn rope_variants_match_transformers() {
+    let st = fixture();
+    let fixture_positions: Vec<i64> = st
+        .tensor("rope.positions")
+        .unwrap()
+        .data()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&b| i64::from_le_bytes(b))
+        .collect();
+    assert_eq!(
+        fixture_positions,
+        POSITIONS.map(|p| p as i64).to_vec(),
+        "fixture positions"
+    );
+    for case in rope_cases() {
+        let name = case.name;
+        let table = RopeTable::new(
+            case.kind,
+            case.head_dim,
+            case.rotary_dim,
+            case.theta,
+            case.max_pos,
+            case.layout,
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let want_scaling = scalar_f64(&st, &format!("rope.{name}.attention_scaling"));
+        assert_eq!(
+            table.attention_scaling(),
+            want_scaling,
+            "{name}: attention_scaling"
+        );
+
+        let want_inv = f32s(&st, &format!("rope.{name}.inv_freq"));
+        let inv_worst = assert_close(
+            &format!("{name} inv_freq"),
+            table.inv_freq(),
+            &want_inv,
+            |_, w| EPS * w.abs(),
+        );
+
+        let x = f32s(&st, &format!("rope.{name}.x"));
+        let want = f32s(&st, &format!("rope.{name}.out"));
+        let mut got = x.clone();
+        rope_apply(&mut got, &POSITIONS, &table).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let head_dim = case.head_dim;
+        let heads = x.len() / (POSITIONS.len() * head_dim);
+        let span = 2 * want_inv.len();
+        let half = span / 2;
+        let scaling = want_scaling as f32;
+        let worst = assert_close(&format!("{name} out"), &got, &want, |i, w| {
+            let d = i % head_dim;
+            let pos = POSITIONS[i / (heads * head_dim)] as f32;
+            let base = i - d;
+            if d >= span {
+                return 0.0; // pass-through dims must be bit-exact
+            }
+            let (pair, partner) = match case.layout {
+                RopeLayout::NeoX => (d % half, if d < half { d + half } else { d - half }),
+                RopeLayout::Interleaved => (d / 2, d ^ 1),
+            };
+            let angle = pos * want_inv[pair];
+            let mag = x[base + d].abs() + x[base + partner].abs();
+            mag * scaling * EPS * (4.0 + 2.0 * angle) + 4.0 * EPS * w.abs()
+        });
+        println!("rope {name}: inv_freq worst {inv_worst:e}, out worst {worst:e}");
+    }
+}
+
+#[test]
+fn rope_rejects_bad_tables_and_inputs() {
+    let shape = |r: turbonnx_core::Result<RopeTable>| {
+        matches!(
+            r,
+            Err(TurbonnxError::Shape(_)) | Err(TurbonnxError::Model(_))
+        )
+    };
+    let new = |kind, hd, rd| RopeTable::new(kind, hd, rd, 1e4, 4096, RopeLayout::NeoX);
+    assert!(
+        shape(new(RopeKind::Default, 64, 32)),
+        "default needs rotary_dim == head_dim"
+    );
+    assert!(
+        shape(new(RopeKind::Partial, 64, 64)),
+        "partial needs rotary_dim < head_dim"
+    );
+    assert!(shape(new(RopeKind::Default, 63, 63)), "odd head_dim");
+    assert!(shape(new(RopeKind::Partial, 64, 31)), "odd rotary_dim");
+    assert!(shape(new(RopeKind::Partial, 64, 0)), "zero rotary_dim");
+    assert!(
+        shape(new(RopeKind::Linear { factor: 0.0 }, 64, 64)),
+        "zero factor"
+    );
+    assert!(
+        shape(RopeTable::new(
+            RopeKind::Default,
+            64,
+            64,
+            f64::NAN,
+            4096,
+            RopeLayout::NeoX
+        )),
+        "nan theta"
+    );
+
+    let table = new(RopeKind::Default, 8, 8).unwrap();
+    let mut x = vec![1.0; 8 * 3];
+    assert!(matches!(
+        rope_apply(&mut x, &[0, 1], &table),
+        Err(TurbonnxError::Shape(_))
+    ));
+    let mut x = vec![1.0; 8];
+    assert!(matches!(
+        rope_apply(&mut x, &[4096], &table),
+        Err(TurbonnxError::Shape(_))
+    ));
+    assert!(rope_apply(&mut x, &[4095], &table).is_ok());
+}
+
+struct AttnCase {
+    name: &'static str,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    scale: f32,
+    window: Option<usize>,
+    softcap: Option<f32>,
+    sinks: bool,
+}
+
+/// Scores are dot products of length head_dim (<= 32) in f32, then softmax and a weighted sum
+/// over <= 12 keys; torch's matmul sums in a different order. Inputs are O(1), so allow
+/// 16 ulp of 1 plus 8 ulp relative (about 2e-6), far below any masking, window or sink
+/// mistake, which moves outputs by 1e-2 or more.
+#[test]
+fn attention_gqa_window_softcap_match() {
+    let st = fixture();
+    let case = |name, n_heads, n_kv_heads, head_dim, pos, scale, window, softcap, sinks| AttnCase {
+        name,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        pos,
+        scale,
+        window,
+        softcap,
+        sinks,
+    };
+    let cases = [
+        case("gqa_prefill", 4, 2, 16, 0, 0.25, None, None, false),
+        case("window_offset", 4, 2, 16, 6, 0.25, Some(3), None, false),
+        case(
+            "softcap_window",
+            2,
+            1,
+            16,
+            0,
+            1.0,
+            Some(2),
+            Some(5.0),
+            false,
+        ),
+        case("sinks_window", 4, 2, 16, 8, 0.25, Some(4), None, true),
+        case("sinks_full", 4, 1, 16, 0, 0.25, None, None, true),
+        case(
+            "decode_one",
+            8,
+            2,
+            32,
+            8,
+            1.0 / 32f32.sqrt(),
+            None,
+            None,
+            false,
+        ),
+    ];
+    for c in cases {
+        let name = c.name;
+        let q = f32s(&st, &format!("attn.{name}.q"));
+        let k = f32s(&st, &format!("attn.{name}.k"));
+        let v = f32s(&st, &format!("attn.{name}.v"));
+        let want = f32s(&st, &format!("attn.{name}.out"));
+        let sinks = c.sinks.then(|| f32s(&st, &format!("attn.{name}.sinks")));
+        let opts = AttnOpts {
+            n_heads: c.n_heads,
+            n_kv_heads: c.n_kv_heads,
+            head_dim: c.head_dim,
+            scale: c.scale,
+            window: c.window,
+            softcap: c.softcap,
+            sinks: sinks.as_deref(),
+        };
+        let got = attention(&q, &k, &v, c.pos, &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let worst = assert_close(&format!("attention {name}"), &got, &want, |_, w| {
+            16.0 * EPS + 8.0 * EPS * w.abs()
+        });
+        println!("attention {name}: worst {worst:e}");
+    }
+}
+
+#[test]
+fn attention_rejects_bad_shapes() {
+    let opts = AttnOpts {
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 8,
+        scale: 1.0,
+        window: None,
+        softcap: None,
+        sinks: None,
+    };
+    let q = vec![0.0; 4 * 8];
+    let kv = vec![0.0; 3 * 2 * 8];
+    let shape = |r: turbonnx_core::Result<Vec<f32>>| matches!(r, Err(TurbonnxError::Shape(_)));
+    assert!(attention(&q, &kv, &kv, 2, &opts).is_ok());
+    assert!(shape(attention(&q, &kv, &kv, 3, &opts)), "cache too short");
+    assert!(shape(attention(&q[1..], &kv, &kv, 0, &opts)), "ragged q");
+    assert!(shape(attention(&q, &kv, &kv[8..], 0, &opts)), "k/v lengths");
+    assert!(
+        shape(attention(
+            &q,
+            &kv,
+            &kv,
+            0,
+            &AttnOpts {
+                n_kv_heads: 3,
+                ..opts
+            }
+        )),
+        "heads not a multiple of kv heads"
+    );
+    assert!(
+        shape(attention(
+            &q,
+            &kv,
+            &kv,
+            0,
+            &AttnOpts {
+                window: Some(0),
+                ..opts
+            }
+        )),
+        "zero window"
+    );
+    assert!(
+        shape(attention(
+            &q,
+            &kv,
+            &kv,
+            0,
+            &AttnOpts {
+                sinks: Some(&[0.0; 3]),
+                ..opts
+            }
+        )),
+        "sinks per head"
+    );
+    assert!(
+        shape(attention(&q, &kv, &kv, usize::MAX, &opts)),
+        "position overflow"
+    );
+}
+
+/// Mean of squares: torch and the port sum 64 squares in different orders; then one rsqrt, two
+/// multiplies. 8 ulp relative to the output.
+#[test]
+fn rms_norm_plus_one_match() {
+    let st = fixture();
+    let x = f32s(&st, "norm.x");
+    for (name, plus_one) in [("rms_norm", false), ("rms_norm_plus_one", true)] {
+        let w = f32s(&st, &format!("{name}.w"));
+        let want = f32s(&st, &format!("{name}.out"));
+        let mut got = vec![0.0; x.len()];
+        rms_norm(&x, &w, 1e-6, plus_one, &mut got).unwrap();
+        let worst = assert_close(name, &got, &want, |_, w| 8.0 * EPS * w.abs());
+        println!("{name}: worst {worst:e}");
+    }
+    let mut out = vec![0.0; 10];
+    assert!(matches!(
+        rms_norm(&[1.0; 10], &[1.0; 4], 1e-6, false, &mut out),
+        Err(TurbonnxError::Shape(_))
+    ));
+    assert!(matches!(
+        rms_norm(&[1.0; 8], &[1.0; 4], 1e-6, false, &mut out),
+        Err(TurbonnxError::Shape(_))
+    ));
+}
+
+/// Mean, centred variance, rsqrt, scale and shift: 8 ulp of the output's magnitude, with an
+/// absolute floor of 8 ulp of 1 because the shift can cancel the normalised value.
+#[test]
+fn layer_norm_match() {
+    let st = fixture();
+    let x = f32s(&st, "norm.x");
+    let w = f32s(&st, "layer_norm.w");
+    let b = f32s(&st, "layer_norm.b");
+    let want = f32s(&st, "layer_norm.out");
+    let mut got = vec![0.0; x.len()];
+    layer_norm(&x, &w, Some(&b), 1e-5, &mut got).unwrap();
+    let worst = assert_close("layer_norm", &got, &want, |_, w| {
+        8.0 * EPS * (1.0 + w.abs())
+    });
+    println!("layer_norm: worst {worst:e}");
+    let mut out = vec![0.0; 8];
+    assert!(matches!(
+        layer_norm(&[1.0; 8], &[1.0; 4], Some(&[0.0; 3]), 1e-5, &mut out),
+        Err(TurbonnxError::Shape(_))
+    ));
+}
+
+/// Each activation is a handful of f32 ops plus one exp/tanh/erf whose torch implementation
+/// differs from the platform's by about an ulp: 4 ulp of the output. GELU's `1 + tanh` and
+/// `1 + erf` cancel for negative x, where an ulp of 1 in that term moves the output by
+/// `|x| / 2 * eps`, so add `|x| * eps`.
+#[test]
+fn activations_match() {
+    let st = fixture();
+    let x = f32s(&st, "act.x");
+    type Act = fn(&mut [f32]);
+    let acts: [(&str, Act); 3] = [
+        ("silu", silu),
+        ("gelu_tanh", gelu_tanh),
+        ("gelu_erf", gelu_erf),
+    ];
+    for (name, act) in acts {
+        let want = f32s(&st, &format!("act.{name}"));
+        let mut got = x.clone();
+        act(&mut got);
+        let worst = assert_close(name, &got, &want, |i, w| {
+            4.0 * EPS * w.abs() + EPS * x[i].abs()
+        });
+        println!("{name}: worst {worst:e}");
+    }
+}
+
+/// Naive reference in f64; the f32 result may differ by the standard dot-product bound
+/// gamma_k * sum|a_i * b_i| with gamma_k ~ k * eps (2x for safety).
+#[test]
+fn matmul_matches_naive() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    };
+    for (m, k, n) in [
+        (1, 1, 1),
+        (1, 64, 48),
+        (7, 33, 5),
+        (16, 128, 96),
+        (3, 1000, 2),
+    ] {
+        let a: Vec<f32> = (0..m * k).map(|_| rand()).collect();
+        let b_t: Vec<f32> = (0..n * k).map(|_| rand()).collect();
+        let mut got = vec![f32::NAN; m * n];
+        matmul_f32(&a, &b_t, m, k, n, &mut got).unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let (mut exact, mut abs) = (0f64, 0f64);
+                for kk in 0..k {
+                    let p = f64::from(a[i * k + kk]) * f64::from(b_t[j * k + kk]);
+                    exact += p;
+                    abs += p.abs();
+                }
+                let diff = (f64::from(got[i * n + j]) - exact).abs();
+                let tol = 2.0 * k as f64 * f64::from(EPS) * abs;
+                assert!(diff <= tol, "{m}x{k}x{n} [{i},{j}]: diff {diff} > {tol}");
+            }
+        }
+    }
+    let mut out = vec![1.0; 6];
+    matmul_f32(&[], &[], 2, 0, 3, &mut out).unwrap();
+    assert_eq!(out, vec![0.0; 6], "k = 0 gives zeros");
+    let shape = |r: turbonnx_core::Result<()>| matches!(r, Err(TurbonnxError::Shape(_)));
+    assert!(shape(matmul_f32(
+        &[0.0; 5],
+        &[0.0; 6],
+        2,
+        3,
+        2,
+        &mut [0.0; 4]
+    )));
+    assert!(shape(matmul_f32(
+        &[0.0; 6],
+        &[0.0; 6],
+        2,
+        3,
+        2,
+        &mut [0.0; 5]
+    )));
+    assert!(shape(matmul_f32(&[], &[], usize::MAX, 2, 1, &mut [])));
+}
