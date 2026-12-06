@@ -45,6 +45,11 @@ impl LayerDiff {
 }
 
 /// Written as `>=` / `<=` so a NaN metric compares false and fails the layer.
+///
+/// Blind spot: on a row that carries a massive activation (an attention-sink token), the sink
+/// dims set max|b_row| and dominate |b_row|², so an error confined to that row's other dims can
+/// pass. Later layers (where attention spreads it to other tokens' rows) and the 64-token
+/// greedy check are the backstop; `final_norm` and the last layer have no later layer.
 fn within_bar(cosine: f64, norm_max_abs: f64) -> bool {
     cosine >= MIN_COSINE && norm_max_abs <= MAX_NORM_MAX_ABS
 }
@@ -52,14 +57,26 @@ fn within_bar(cosine: f64, norm_max_abs: f64) -> bool {
 /// Oracle tensors that are token ids, not activations.
 const NOT_COMPARED: [&str; 2] = ["ids", "greedy_ids"];
 
-/// Compares each captured activation (flattened, in capture order) with the oracle tensor of
-/// the same name. Every oracle tensor except `ids` and `greedy_ids` must be captured, and
-/// every captured name must be in the oracle.
+/// The one compared tensor that is a single row; every other one is an activation with one
+/// row per prompt token.
+const SINGLE_ROW: &str = "logits";
+
+/// Compares each captured activation (flattened row-major in the oracle's shape, in capture
+/// order) with the oracle tensor of the same name. Every oracle tensor except `ids` and
+/// `greedy_ids` must be captured, and every captured name must be in the oracle. Activations
+/// must be stored `[.., T, H]` with one row per token of `ids`, so a flattened tensor cannot
+/// fall back to a whole-tensor bar.
 pub fn compare_layers(captured: &[(String, Vec<f32>)], oracle: &Path) -> Result<VerifyReport> {
     let bytes = std::fs::read(oracle)?;
     let file = SafeTensors::deserialize(&bytes).map_err(|e| {
         TurbonnxError::Model(format!("corrupt oracle file {}: {e}", oracle.display()))
     })?;
+    let tokens: usize = file
+        .tensor("ids")
+        .map_err(|_| TurbonnxError::Model(format!("oracle {} has no ids", oracle.display())))?
+        .shape()
+        .iter()
+        .product();
     let mut expected: BTreeMap<String, TensorView> = file
         .tensors()
         .into_iter()
@@ -96,8 +113,22 @@ pub fn compare_layers(captured: &[(String, Vec<f32>)], oracle: &Path) -> Result<
                 "oracle tensor {name} is empty"
             )));
         }
+        let shape = view.shape();
+        if name != SINGLE_ROW {
+            let rows: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+            if shape.len() < 2 {
+                return Err(TurbonnxError::Shape(format!(
+                    "oracle tensor {name} has shape {shape:?}; activations need [tokens, hidden]"
+                )));
+            }
+            if rows != tokens {
+                return Err(TurbonnxError::Shape(format!(
+                    "oracle tensor {name} has shape {shape:?}: {rows} rows for {tokens} tokens"
+                )));
+            }
+        }
         // Not empty, so the last dimension is at least 1.
-        let row_len = view.shape().last().copied().unwrap_or(1);
+        let row_len = shape.last().copied().unwrap_or(1);
         layers.push(diff(name, got, &want, row_len));
     }
     if let Some(name) = expected.keys().next() {
@@ -184,10 +215,23 @@ mod tests {
     /// A named f32 oracle tensor: its stored shape and its values.
     type Layer = (&'static str, Vec<usize>, Vec<f32>);
 
-    /// Writes an oracle file holding `layers` as f32 tensors plus integer `ids` and
-    /// `greedy_ids`, which compare_layers must skip.
+    /// Writes an oracle file holding `layers` as f32 tensors plus integer `ids` (one per row of
+    /// the first activation of rank 2 or more, else one) and `greedy_ids`, which
+    /// compare_layers must skip.
     fn oracle(dir: &tempfile::TempDir, layers: &[Layer]) -> std::path::PathBuf {
-        let ids: Vec<u8> = [1i64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tokens = layers
+            .iter()
+            .find(|(_, shape, _)| shape.len() >= 2)
+            .map_or(1, |(_, shape, _)| shape[..shape.len() - 1].iter().product());
+        oracle_with_tokens(dir, layers, tokens)
+    }
+
+    fn oracle_with_tokens(
+        dir: &tempfile::TempDir,
+        layers: &[Layer],
+        tokens: usize,
+    ) -> std::path::PathBuf {
+        let ids: Vec<u8> = (0..tokens as i64).flat_map(|v| v.to_le_bytes()).collect();
         let greedy: Vec<u8> = [1i64, 2, 3, 4]
             .iter()
             .flat_map(|v| v.to_le_bytes())
@@ -202,7 +246,7 @@ mod tests {
         let mut views = vec![
             (
                 "ids".to_string(),
-                TensorView::new(Dtype::I64, vec![3], &ids).unwrap(),
+                TensorView::new(Dtype::I64, vec![tokens], &ids).unwrap(),
             ),
             (
                 "greedy_ids".to_string(),
@@ -254,7 +298,7 @@ mod tests {
 
     fn one(got: Vec<f32>, want: Vec<f32>) -> LayerDiff {
         let dir = tempfile::tempdir().unwrap();
-        let shape = vec![want.len()];
+        let shape = vec![1, want.len()];
         let path = oracle(&dir, &[("layer.0", shape, want)]);
         let report = compare_layers(&[("layer.0".to_string(), got)], &path).unwrap();
         assert_eq!(report.layers.len(), 1);
@@ -422,6 +466,75 @@ mod tests {
     }
 
     #[test]
+    fn worst_of_two_failing_rows_is_reported() {
+        let want = ramp(64, 2.0);
+        let row_max = |r: usize| {
+            want[r * 16..(r + 1) * 16]
+                .iter()
+                .fold(0f32, |m, x| m.max(x.abs()))
+        };
+        let mut got = want.clone();
+        got[16 + 2] += 0.01 * row_max(1); // row 1: 1% off
+        got[48 + 7] += 0.05 * row_max(3); // row 3: 5% off
+        let l = shaped(vec![4, 16], got, want.clone());
+        assert!(!l.passes(), "{l:?}");
+        assert_eq!(l.worst_row, 3, "{l:?}");
+        assert!((l.norm_max_abs - 0.05).abs() < 1e-6, "{l:?}");
+    }
+
+    /// The reviewer's sink case: on its own rows it fails; stored flattened it would be judged
+    /// as one row and pass, so a flattened activation is refused instead.
+    #[test]
+    fn activations_need_one_row_per_token() {
+        let (t, h) = (20, 4096);
+        let mut want = tokens(t, h);
+        want[7] = 2600.0;
+        want[4000] = -2100.0;
+        let mut got = want.clone();
+        for x in &mut got[h..] {
+            *x *= 1.25;
+        }
+        for (shape, tokens) in [
+            (vec![t * h], t),    // 1-D [T*H]
+            (vec![1, t * h], t), // one row of T*H against T tokens
+            (vec![h], 1),        // 1-D even with a single token
+        ] {
+            let n = shape.iter().product::<usize>();
+            let dir = tempfile::tempdir().unwrap();
+            let layer: Layer = ("layer.3", shape.clone(), want[..n].to_vec());
+            let path = oracle_with_tokens(&dir, &[layer], tokens);
+            match compare_layers(&[("layer.3".to_string(), got[..n].to_vec())], &path) {
+                Err(TurbonnxError::Shape(m)) => assert!(m.contains("layer.3"), "{m}"),
+                other => panic!("{shape:?}: expected Shape error, got {other:?}"),
+            }
+        }
+        // Logits stay one row of any shape.
+        let dir = tempfile::tempdir().unwrap();
+        let path = oracle_with_tokens(&dir, &[("logits", vec![32], ramp(32, 1.0))], t);
+        assert!(
+            compare_layers(&[("logits".to_string(), ramp(32, 1.0))], &path)
+                .unwrap()
+                .pass
+        );
+    }
+
+    #[test]
+    fn oracle_without_ids_is_model_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oracle.safetensors");
+        let b: Vec<u8> = ramp(16, 1.0).iter().flat_map(|x| x.to_le_bytes()).collect();
+        let views = vec![(
+            "layer.0".to_string(),
+            TensorView::new(Dtype::F32, vec![1, 16], &b).unwrap(),
+        )];
+        safetensors::serialize_to_file(views, None, &path).unwrap();
+        match compare_layers(&[("layer.0".to_string(), ramp(16, 1.0))], &path) {
+            Err(TurbonnxError::Model(m)) => assert!(m.contains("ids"), "{m}"),
+            other => panic!("expected Model error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn nothing_compared_is_model_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = oracle(&dir, &[]);
@@ -482,10 +595,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let half: Vec<u8> = [0u16; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
         let path = dir.path().join("oracle.safetensors");
-        let views = vec![(
-            "layer.0".to_string(),
-            TensorView::new(Dtype::F16, vec![4], &half).unwrap(),
-        )];
+        let ids = 7i64.to_le_bytes();
+        let views = vec![
+            (
+                "ids".to_string(),
+                TensorView::new(Dtype::I64, vec![1], &ids).unwrap(),
+            ),
+            (
+                "layer.0".to_string(),
+                TensorView::new(Dtype::F16, vec![1, 4], &half).unwrap(),
+            ),
+        ];
         safetensors::serialize_to_file(views, None, &path).unwrap();
         match compare_layers(&[("layer.0".to_string(), vec![0.0; 4])], &path) {
             Err(TurbonnxError::Type(m)) => assert!(m.contains("layer.0"), "{m}"),
