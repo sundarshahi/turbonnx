@@ -788,11 +788,9 @@ impl Value {
                                     false
                                 }
                             }
-                            // terrible fallback for plain objects
-                            (ObjectRepr::Plain, ObjectRepr::Plain) => {
-                                a.to_string() == b.to_string()
-                            }
-                            // should not happen
+                            // turbonnx patch: two different plain objects (macros, loops,
+                            // cyclers) are not equal, as in Python. The engine compared what
+                            // they print, so two macros of one name were equal.
                             (_, _) => false,
                         }
                     } else {
@@ -980,10 +978,10 @@ impl Value {
                                 (Some(a), Some(b)) => a.cmp(b),
                                 _ => unreachable!(),
                             },
-                            // terrible fallback for plain objects
-                            (ObjectRepr::Plain, ObjectRepr::Plain) => {
-                                a.to_string().cmp(&b.to_string())
-                            }
+                            // turbonnx patch: two plain objects are ordered by identity, as
+                            // they are equal by identity. Upstream compared what they print,
+                            // so two macros of one name were one item to `unique`.
+                            (ObjectRepr::Plain, ObjectRepr::Plain) => a.addr().cmp(&b.addr()),
                             // should not happen
                             (_, _) => unreachable!(),
                         }
@@ -1112,6 +1110,8 @@ impl Value {
     /// let val = Value::from_safe_string("<em>note</em>".into());
     /// ```
     pub fn from_safe_string(value: String) -> Value {
+        // turbonnx patch: every string on the heap counts toward `patch::MAX_ALLOC`.
+        crate::patch::count_string(value.len());
         ValueRepr::String(Arc::from(value), StringType::Safe).into()
     }
 
@@ -1147,6 +1147,8 @@ impl Value {
     /// let val = Value::from_object(Thing { id: 42 });
     /// ```
     pub fn from_object<T: Object + Send + Sync + 'static>(value: T) -> Value {
+        // turbonnx patch: every object counts toward `patch::MAX_ALLOC`.
+        crate::patch::count_object(&value);
         Value::from(ValueRepr::Object(DynObject::new(Arc::new(value))))
     }
 

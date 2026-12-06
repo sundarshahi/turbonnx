@@ -2,7 +2,8 @@
 //!
 //! Output matches HF byte for byte, or rendering fails with `Unsupported` where HF's output
 //! cannot be reproduced (missing filters and tests, `%` string formatting, printing functions,
-//! generators, cyclers and joiners, platform-specific `strftime_now` directives).
+//! generators, cyclers and joiners, platform-specific `strftime_now` directives, the `e` and
+//! `escape` filters, whose markup escapes what is joined to it).
 //!
 //! Every error from the engine, when a template loads or renders, is `Unsupported`: HF may
 //! render where the engine fails (Jinja2 runs `map` and `select` lazily, accepts extra macro
@@ -18,7 +19,15 @@
 //! that never runs: the `do`, `include`, `import`, `from`, `extends` and `autoescape` tags
 //! (HF has no `do` tag and no loader, and nothing here escapes), `self`, `varargs` and `kwargs`
 //! inside a macro, and a macro argument named `caller`. A macro's `arguments`, `catch_kwargs`,
-//! `catch_varargs` and `explicit_caller`, iterating a macro and printing `loop` fail when run.
+//! `catch_varargs` and `explicit_caller` fail when run.
+//!
+//! A loop object and a macro answer what Jinja2's do (`loop.index`, `loop.last`, `m.name`,
+//! `caller()`, `loop is iterable`, equality by identity), and `{{ m }}`, `m | string` and a
+//! list or dict holding a macro print `<Macro 'm'>`. Anything else that would print or iterate
+//! one is `Unsupported`: Jinja2 prints `<LoopContext 1/2>` and iterates a loop as the items
+//! still to come, and Python refuses a macro where it wants a string. So `loop ~ ''`,
+//! `loop | list`, `1 in loop`, `m ~ ''` and `m | lower` fail where HF renders. So does a list
+//! plus a generator (`[1] + (x | select)`), where Python raises `TypeError`.
 //!
 //! Untrusted templates cannot crash the process, in debug or release, whatever the caller's
 //! stack, and with `panic = "abort"`: parsing and rendering run on a thread with their own
@@ -39,6 +48,14 @@
 //! - macro calls nested more than 195 deep (Python: 198);
 //! - expressions chained (`a + b + ...`, `x|f|g`, `x.a.b`) more than 1,000 deep, or nested
 //!   (parentheses, `not not`) more than 150 deep; Python fails on some of these sooner;
+//! - more than `minijinja::patch::MAX_ALLOC` (1 GiB) built in all. Every string, list, dict,
+//!   loop and macro a render makes counts, the caller's messages included, as does the output,
+//!   and nothing is given back when a value is dropped: the count bounds what a render can hold
+//!   at once, where the limit above bounds one value. The five model templates this crate is
+//!   tested with count 6 to 20 MB for 10,000 messages. A template that rebuilds a growing
+//!   value on every message counts the square of its size: appending each message to one
+//!   string (`ns.s = ns.s ~ m.content`) reaches the limit near 10,000 messages of 20 bytes or
+//!   1,400 of 1 KB, and to one list (`ns.h = ns.h + [m]`) near 45,000 messages;
 //! - more than [`FUEL`] units of work, a ceiling against runaway templates.
 //!
 //! Dropping values of any depth uses bounded stack. `vendor/minijinja/PATCHES.md` lists the
@@ -213,21 +230,25 @@ impl ChatTemplate {
         let mut env = self.env.clone();
         env.set_fuel(Some(FUEL));
         on_render_stack(move || {
+            let ctx = Jv::from(minijinja::value::Serde(&ctx));
             let out = env
                 .get_template(name)
-                .and_then(|t| t.render(Jv::from(minijinja::value::Serde(&ctx))))
+                .and_then(|t| t.render(ctx))
                 .map_err(template_error);
-            if minijinja::patch::take_too_large() {
-                return Err(TurbonnxError::Unsupported(
-                    "unsupported: chat template value is too large".into(),
-                ));
-            }
-            if minijinja::patch::take_too_deep() {
-                return Err(TurbonnxError::Unsupported(
-                    "unsupported: chat template value nests too deeply".into(),
-                ));
-            }
-            out
+            // the engine records these where it cannot return an error; the output is wrong
+            // or cut off when one is set.
+            let refused = if minijinja::patch::take_too_large() {
+                "value is too large"
+            } else if minijinja::patch::take_too_deep() {
+                "value nests too deeply"
+            } else if minijinja::patch::take_unprintable() {
+                "prints a loop or macro object"
+            } else {
+                return out;
+            };
+            Err(TurbonnxError::Unsupported(format!(
+                "unsupported: chat template {refused}"
+            )))
         })?
     }
 

@@ -32,6 +32,16 @@ impl Object for Namespace {
 
 impl Namespace {
     pub(crate) fn set_value(&self, key: &str, value: Value) {
-        self.data.lock().unwrap().insert(key.into(), value);
+        // turbonnx patch: a new attribute counts toward `patch::MAX_ALLOC`;
+        // `namespace(**d)` makes one for every key of `d`.
+        if self
+            .data
+            .lock()
+            .unwrap()
+            .insert(key.into(), value)
+            .is_none()
+        {
+            crate::patch::count_string(key.len() + std::mem::size_of::<Value>());
+        }
     }
 }

@@ -275,8 +275,21 @@ pub fn check_size(units: u64) -> Result<(), Error> {
 }
 
 /// [`check_size`] for a list of `len` items.
-pub(crate) fn check_len(len: usize) -> Result<(), Error> {
+pub fn check_len(len: usize) -> Result<(), Error> {
     check_size((len as u64).saturating_mul(crate::value::ops::SLOT_COST))
+}
+
+/// [`check_size`] for the string that replacing `from` with `to` in `value`, at most `count`
+/// times, would make. A replacement is built in one step, so its size is worked out first:
+/// from the lengths alone when it fits even if every place matches, by counting the matches
+/// otherwise.
+pub fn check_replace(value: &str, from: &str, to: &str, count: usize) -> Result<(), Error> {
+    let grow = to.len().saturating_sub(from.len());
+    let size = |hits: usize| hits.saturating_mul(grow).saturating_add(value.len()) as u64;
+    if size((value.len() / from.len().max(1) + 1).min(count)) <= MAX_SIZE {
+        return Ok(());
+    }
+    check_size(size(value.matches(from).take(count).count()))
 }
 
 /// Whether [`check_size`] failed on this thread since the last call. Clears the flag.
@@ -336,6 +349,90 @@ pub(crate) fn printed(
     } else {
         fmt::write(&mut Capped(f), format_args!("{}", Body(body)))
     }
+}
+
+/// The most a render may build in total, in bytes: every string, list, map and other object,
+/// counted when it is made and never given back, and every byte of output. [`MAX_SIZE`] bounds
+/// one value; a render can keep many of them.
+///
+/// ponytail: the count never goes down, so a template that rebuilds a growing string on every
+/// loop step counts the square of its size. Giving bytes back needs a drop hook on every
+/// string and object; add it if such templates need more room.
+pub const MAX_ALLOC: u64 = 1 << 30;
+
+/// What a heap string or an object costs on top of its contents: its reference counts, its
+/// header and the allocator's rounding.
+pub(crate) const ALLOC_BASE: u64 = 64;
+
+thread_local! {
+    static ALLOCATED: Cell<u64> = const { Cell::new(0) };
+    static UNPRINTABLE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Counts `bytes` toward [`MAX_ALLOC`]. Values are made where no error can be returned, so this
+/// only counts; [`check_alloc`] fails once the total is past the limit.
+pub fn count_alloc(bytes: u64) {
+    ALLOCATED.set(ALLOCATED.get().saturating_add(bytes));
+}
+
+/// Counts a heap string of `len` bytes.
+pub(crate) fn count_string(len: usize) {
+    count_alloc(ALLOC_BASE.saturating_add(len as u64));
+}
+
+/// What a map entry costs: two values and a hash, in a table that is up to half empty.
+pub(crate) const MAP_ENTRY: usize = 96;
+
+/// Counts an object that is about to become a value: itself and, for a list, tuple or map, the
+/// slots it holds. What any other object holds is for whoever builds it to count.
+pub(crate) fn count_object<T: 'static>(obj: &T) {
+    let slot = std::mem::size_of::<Value>();
+    let any = obj as &dyn std::any::Any;
+    let held = if let Some(items) = any.downcast_ref::<Vec<Value>>() {
+        items.capacity().saturating_mul(slot)
+    } else if let Some(items) = any.downcast_ref::<Tuple>() {
+        items.len().saturating_mul(slot)
+    } else if let Some(map) = any.downcast_ref::<ValueMap>() {
+        map.len().saturating_mul(MAP_ENTRY)
+    } else {
+        0
+    };
+    count_alloc(ALLOC_BASE.saturating_add(std::mem::size_of::<T>().saturating_add(held) as u64));
+}
+
+/// Fails once the bytes counted on this thread are past [`MAX_ALLOC`], and keeps failing until
+/// [`take_allocated`]. The engine checks before every instruction and every item it visits.
+pub fn check_alloc() -> Result<(), Error> {
+    if ALLOCATED.get() <= MAX_ALLOC {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::InvalidOperation,
+        "unsupported: chat template exceeds its memory limit",
+    ))
+}
+
+/// [`count_alloc`], then [`check_alloc`]: for code that builds something and can fail.
+pub fn charge_alloc(bytes: u64) -> Result<(), Error> {
+    count_alloc(bytes);
+    check_alloc()
+}
+
+/// The bytes counted on this thread since the last call. Starts the count again.
+pub fn take_allocated() -> u64 {
+    ALLOCATED.replace(0)
+}
+
+/// Records that an object with no faithful text form was printed; see [`take_unprintable`].
+/// `Display` cannot fail, so the object prints as nothing and the render goes on.
+pub fn refuse_print() {
+    UNPRINTABLE.set(true);
+}
+
+/// Whether [`refuse_print`] was called on this thread since the last call. Output produced
+/// meanwhile is wrong. Clears the flag.
+pub fn take_unprintable() -> bool {
+    UNPRINTABLE.replace(false)
 }
 
 struct Restore(&'static std::thread::LocalKey<Cell<usize>>, usize);

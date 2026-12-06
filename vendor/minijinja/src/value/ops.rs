@@ -497,8 +497,17 @@ pub fn add(lhs: &Value, rhs: &Value) -> Result<Value, Error> {
     {
         // turbonnx patch: a lazy list counts its items toward `patch::MAX_SIZE` as if it were
         // built, so no filter that collects one can exhaust memory.
-        if let Some(len) = seq_concat_len(lhs, rhs) {
-            ok!(crate::patch::check_len(len));
+        // A side without a length is a generator: Python raises `TypeError` for
+        // `list + generator`, and a lazy list holding one could not be flattened, so a loop
+        // of `x = x + gen` grew without bound.
+        match seq_concat_len(lhs, rhs) {
+            Some(len) => ok!(crate::patch::check_len(len)),
+            None => {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "unsupported: adding a list and a generator",
+                ))
+            }
         }
         let values = vec![lhs.clone(), rhs.clone()];
         let depth = MergeSeq::depth_for_values(&values);
@@ -964,7 +973,14 @@ pub fn contains(state: Option<&State>, container: &Value, value: &Value) -> Resu
         }
     } else if let ValueRepr::Object(ref obj) = container.0 {
         match obj.repr() {
-            ObjectRepr::Plain => false,
+            // turbonnx patch: Python raises `TypeError` for `in` on an object that is not a
+            // container (a macro, a loop, a cycler); the engine answered false.
+            ObjectRepr::Plain => {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "cannot perform a containment check on this value",
+                ))
+            }
             ObjectRepr::Map => obj.get_value(value).is_some(),
             ObjectRepr::Seq | ObjectRepr::Iterable => {
                 let mut found = false;

@@ -86,6 +86,9 @@ impl FuelTracker {
     /// Fails if this exhausts the fuel or if the fuel was already exhausted.
     #[inline]
     pub fn consume(&self, units: u64) -> Result<(), Error> {
+        // turbonnx patch: a render that has built more than `patch::MAX_ALLOC` stops here, at
+        // its next instruction or visited item.
+        crate::patch::check_alloc()?;
         let remaining = self
             .remaining
             .get()
@@ -121,10 +124,12 @@ impl FuelTracker {
         crate::patch::check_size(units).inspect_err(|_| self.remaining.set(0))
     }
 
-    /// turbonnx patch: charges `bytes` of output; a render writes at most `patch::MAX_SIZE`.
+    /// turbonnx patch: charges `bytes` of output; a render writes at most `patch::MAX_SIZE`,
+    /// and what it writes counts toward `patch::MAX_ALLOC`.
     pub fn consume_output(&self, bytes: usize) -> Result<(), Error> {
         let total = self.output.get().saturating_add(bytes as u64);
         self.output.set(total);
+        crate::patch::count_alloc(bytes as u64);
         self.check_size(total)?;
         self.consume(cost_of(bytes, BYTE_COST))
     }

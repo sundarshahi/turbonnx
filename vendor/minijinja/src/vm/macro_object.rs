@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::error::{Error, ErrorKind};
 use crate::output::Output;
 use crate::utils::AutoEscape;
-use crate::value::{Enumerator, Kwargs, Object, Value};
+use crate::value::{Kwargs, Object, ObjectRepr, Value};
 use crate::vm;
 use crate::vm::state::State;
 
@@ -100,13 +100,15 @@ impl Macro {
 }
 
 impl Object for Macro {
-    fn enumerate(self: &Arc<Self>) -> Enumerator {
-        // turbonnx patch: a Jinja2 macro is not iterable.
-        Enumerator::NonEnumerable
+    // turbonnx patch: a Jinja2 macro is not a mapping and is not iterable.
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Plain
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         Some(match some!(key.as_str()) {
+            // turbonnx patch: the macro of a call block has no name.
+            "name" if self.name.as_str() == Some("") => Value::from(()),
             "name" => self.name.clone(),
             // turbonnx patch: Jinja2 has these as a tuple and three booleans; reading one fails.
             "arguments" | "catch_kwargs" | "catch_varargs" | "explicit_caller" => {
@@ -147,7 +149,10 @@ impl Object for Macro {
         })
     }
 
-    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<macro {}>", self.name)
+    // turbonnx patch: Jinja2 prints `<Macro 'name'>` and Python refuses a macro where it wants
+    // a string, which the engine cannot tell apart here. The render is refused instead.
+    fn render(self: &Arc<Self>, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::patch::refuse_print();
+        Ok(())
     }
 }

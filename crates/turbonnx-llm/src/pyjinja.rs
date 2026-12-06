@@ -50,6 +50,21 @@ fn check_len(out: &str) -> R<()> {
     minijinja::patch::check_size((out.len() as u64).saturating_mul(minijinja::patch::PRINT_COST))
 }
 
+/// Stops a string that is being escaped once it is past the size of one value: an escape is
+/// up to six times its character, so the whole result can be far over the limit.
+fn fits(out: &str) -> R<()> {
+    if out.len() as u64 > minijinja::patch::MAX_SIZE {
+        minijinja::patch::check_size(out.len() as u64)?;
+    }
+    Ok(())
+}
+
+/// Counts a list or string an object of this module keeps toward the memory a render may use
+/// (`minijinja::patch::MAX_ALLOC`); the engine counts the object itself.
+fn held(bytes: usize) -> R<()> {
+    minijinja::patch::charge_alloc(bytes as u64)
+}
+
 fn type_error(msg: impl Into<Cow<'static, str>>) -> Error {
     Error::new(ErrorKind::InvalidOperation, msg)
 }
@@ -66,8 +81,10 @@ fn ordering_test(env: &mut Environment<'static>, names: &[&'static str], op: fn(
 
 const ENGINE_ONLY_FILTERS: [&str; 5] = ["bool", "chain", "lines", "split", "zip"];
 const ENGINE_ONLY_TESTS: [&str; 4] = ["endingwith", "int", "safe", "startingwith"];
-const JINJA2_ONLY_FILTERS: [&str; 11] = [
+const JINJA2_ONLY_FILTERS: [&str; 13] = [
     "center",
+    "e",
+    "escape",
     "filesizeformat",
     "forceescape",
     "random",
@@ -172,8 +189,11 @@ pub(crate) fn environment() -> Environment<'static> {
         Err(unsupported("the callable test"))
     });
     env.add_test("sequence", is_sequence);
+    // Python can call `iter()` on a loop object, though nothing here can iterate one.
     env.add_test("iterable", |v: Jv| {
-        is_sequence(v.clone()) || v.kind() == ValueKind::Iterable
+        is_sequence(v.clone())
+            || v.kind() == ValueKind::Iterable
+            || matches!(engine_kind(&v), Engine::Loop)
     });
     env.add_test("mapping", |v: Jv| is_dict(&v));
     ordering_test(&mut env, &["lt", "lessthan", "<"], |a, b| a < b);
@@ -197,16 +217,19 @@ pub(crate) fn environment() -> Environment<'static> {
         if items.is_empty() {
             return Err(type_error("at least one item has to be provided"));
         }
+        held(std::mem::size_of_val(items.as_slice()))?;
         Ok(Jv::from_object(Cycler {
             items: items.0,
             pos: Mutex::new(0),
         }))
     });
-    env.add_function("joiner", |sep: Option<String>| {
-        Jv::from_object(Joiner {
-            sep: sep.unwrap_or_else(|| ", ".into()),
+    env.add_function("joiner", |sep: Option<String>| -> R<Jv> {
+        let sep = sep.unwrap_or_else(|| ", ".into());
+        held(sep.len())?;
+        Ok(Jv::from_object(Joiner {
+            sep,
             used: AtomicBool::new(false),
-        })
+        }))
     });
     env.add_function("lipsum", |_: Rest<Jv>| -> R<Jv> {
         Err(unsupported("lipsum"))
@@ -311,7 +334,13 @@ fn engine_kind(v: &Jv) -> Engine {
     let mut p = Prefix(String::new());
     // an object's `Debug` may probe another object; the outer probe is still running after.
     let outer = PROBING.replace(true);
+    // a list or dict that holds a loop object prints it here; the template did not.
+    let printed = minijinja::patch::take_unprintable();
     let _ = write!(p, "{obj:?}");
+    minijinja::patch::take_unprintable();
+    if printed {
+        minijinja::patch::refuse_print();
+    }
     PROBING.set(outer);
     match p.0.as_str() {
         s if s.starts_with("Namespace {") => Engine::Namespace,
@@ -359,7 +388,7 @@ fn py_repr(out: &mut String, v: &Jv, depth: usize) -> R<()> {
             let _ = write!(out, "{v}");
         }
         ValueKind::Number => py_float(out, f64::try_from(v.clone()).unwrap_or(f64::NAN)),
-        ValueKind::String => py_str_repr(out, v.as_str().unwrap_or_default()),
+        ValueKind::String => py_str_repr(out, v.as_str().unwrap_or_default())?,
         _ => return py_repr_object(out, v, depth),
     }
     Ok(())
@@ -390,9 +419,15 @@ fn py_repr_object(out: &mut String, v: &Jv, depth: usize) -> R<()> {
     };
     match (engine, v.kind()) {
         (Engine::Macro, _) => {
-            out.push_str("<Macro ");
-            py_repr(out, &v.get_attr("name")?, depth)?;
-            out.push('>');
+            // the macro of a call block has no name.
+            match v.get_attr("name")? {
+                name if name.is_none() => out.push_str("<Macro anonymous>"),
+                name => {
+                    out.push_str("<Macro ");
+                    py_repr(out, &name, depth)?;
+                    out.push('>');
+                }
+            }
         }
         (Engine::Loop, _) => return Err(unsupported("printing a loop")),
         (Engine::Namespace, _) => {
@@ -456,7 +491,7 @@ fn py_repr_map(out: &mut String, v: &Jv, depth: usize) -> R<()> {
 static NON_PRINTABLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{C}\p{Z}]").expect("static regex is valid"));
 
-fn py_str_repr(out: &mut String, s: &str) {
+fn py_str_repr(out: &mut String, s: &str) -> R<()> {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
     } else {
@@ -465,6 +500,7 @@ fn py_str_repr(out: &mut String, s: &str) {
     out.push(quote);
     let mut buf = [0u8; 4];
     for c in s.chars() {
+        fits(out)?;
         match c {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -490,6 +526,7 @@ fn py_str_repr(out: &mut String, s: &str) {
         }
     }
     out.push(quote);
+    Ok(())
 }
 
 /// Python `repr(float)`: shortest round-trip digits, exponent form outside `1e-4 <= |x| < 1e16`.
@@ -581,7 +618,7 @@ fn json_dump(out: &mut String, v: &Jv, o: &JsonOpts, depth: usize) -> R<()> {
         ValueKind::None => out.push_str("null"),
         ValueKind::Bool => out.push_str(if v.is_true() { "true" } else { "false" }),
         ValueKind::Number => json_number(out, v)?,
-        ValueKind::String => json_str(out, v.as_str().unwrap_or_default(), o.ensure_ascii),
+        ValueKind::String => json_str(out, v.as_str().unwrap_or_default(), o.ensure_ascii)?,
         ValueKind::Seq | ValueKind::Iterable => {
             let mut items = v.try_iter()?.peekable();
             if items.peek().is_none() {
@@ -618,7 +655,7 @@ fn json_dump(out: &mut String, v: &Jv, o: &JsonOpts, depth: usize) -> R<()> {
                 newline(out, depth + 1);
                 let mut k = String::new();
                 json_key(&mut k, key)?;
-                json_str(out, &k, o.ensure_ascii);
+                json_str(out, &k, o.ensure_ascii)?;
                 out.push_str(&o.key_sep);
                 json_dump(out, &v.get_item(key)?, o, depth + 1)?;
             }
@@ -686,9 +723,10 @@ fn sort_json_keys(keys: &mut [Jv]) -> R<()> {
     Ok(())
 }
 
-fn json_str(out: &mut String, s: &str, ensure_ascii: bool) {
+fn json_str(out: &mut String, s: &str, ensure_ascii: bool) -> R<()> {
     out.push('"');
     for c in s.chars() {
+        fits(out)?;
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -707,6 +745,7 @@ fn json_str(out: &mut String, s: &str, ensure_ascii: bool) {
         }
     }
     out.push('"');
+    Ok(())
 }
 
 /// Jinja2 `join(value, d='', attribute=None)`, printing items with Python `str`.
@@ -967,13 +1006,47 @@ fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
             "values" => "dict_values",
             _ => "dict_items",
         };
+        held(std::mem::size_of_val(items.as_slice()))?;
         return Ok(Jv::from_object(DictView { name, items }));
+    }
+    // a split makes at most one more item than it has places to cut: stop before a list past
+    // the size limit is built, not after.
+    if let (Some(s), "split" | "splitlines") = (v.as_str(), method) {
+        let cuts = match args.first().and_then(Jv::as_str) {
+            Some(sep) if method == "split" && !sep.is_empty() => s.matches(sep).count(),
+            _ => s
+                .chars()
+                .filter(|c| c.is_whitespace() || c.is_control())
+                .count(),
+        };
+        minijinja::patch::check_len(cuts.saturating_add(1))?;
+    }
+    // a replacement is built in one step too: its size is checked first.
+    if let (Some(s), "replace", [old, new, rest @ ..]) = (v.as_str(), method, args)
+        && let (Some(old), Some(new)) = (old.as_str(), new.as_str())
+    {
+        let count = rest.first().and_then(|c| usize::try_from(c.clone()).ok());
+        minijinja::patch::check_replace(s, old, new, count.unwrap_or(usize::MAX))?;
+    }
+    // `sep.join(items)`, as the engine's own but stopping at the size limit as it grows: there
+    // the separator and the items are only paid for as work, which allows a 500 GB string.
+    if let (Some(sep), "join", [items]) = (v.as_str(), method, args) {
+        let mut out = String::new();
+        for (i, item) in items.try_iter()?.checked().enumerate() {
+            if i > 0 {
+                out.push_str(sep);
+            }
+            let _ = write!(out, "{}", item?);
+            minijinja::patch::check_size(out.len() as u64)?;
+        }
+        return Ok(Jv::from(out));
     }
     minijinja_contrib::pycompat::unknown_method_callback(state, v, method, args)
 }
 
 fn generator(v: Jv) -> R<Jv> {
     let items: Vec<Jv> = v.try_iter()?.collect();
+    held(std::mem::size_of_val(items.as_slice()))?;
     Ok(Jv::from_object(PyIter {
         items: Mutex::new(Some(items)),
     }))
@@ -1368,5 +1441,125 @@ mod tests {
         let kwargs = Kwargs::from_iter(std::iter::empty::<(&str, Jv)>());
         assert!(too_large(join(items, None, None, kwargs).map(drop)), "join");
         assert!(minijinja::patch::take_too_large());
+    }
+
+    /// Everything a template can build or keep counts toward the memory limit: each line is
+    /// one kind of value and the least it must add to the count.
+    #[test]
+    fn what_a_template_builds_is_counted() {
+        let mut env = environment();
+        // output is counted by the work limit's tracker.
+        env.set_fuel(Some(u64::MAX / 2));
+        let keys: std::collections::BTreeMap<String, u32> =
+            (0..1000).map(|i| (format!("key{i}"), i)).collect();
+        let counted = |src: &str| {
+            let ctx = minijinja::context! { d => &keys };
+            minijinja::patch::take_allocated();
+            env.render_str(src, ctx).unwrap();
+            minijinja::patch::take_allocated()
+        };
+        let s = "{% set s = 'x' * 1000000 %}";
+        let l = "{% set l = [1] * 100000 %}";
+        let each = |body: &str| format!("{{% for i in range(1000) %}}{body}{{% endfor %}}");
+        let with = |base: &str, more: &str| format!("{base}{more}");
+        let cases = [
+            ("string", s.to_string(), String::new(), 1_000_000),
+            ("list", l.to_string(), String::new(), 2_400_000),
+            ("output", with(s, "{{ s }}"), s.to_string(), 1_000_000),
+            (
+                "captured block",
+                with(s, "{% set c %}{{ s }}{% endset %}"),
+                s.to_string(),
+                2_000_000,
+            ),
+            (
+                "keyword arguments and dict",
+                "{% set x = dict(a=1, b=2, c=3, d=4) %}".to_string(),
+                "{% set x = dict() %}".to_string(),
+                768,
+            ),
+            (
+                "dict view being iterated",
+                "{% for k in d.keys() %}{% endfor %}".to_string(),
+                "{% set v = d.keys() %}{% for k in [] %}{% endfor %}".to_string(),
+                23_000,
+            ),
+            (
+                "loop",
+                each("{% for j in [1] %}{% endfor %}"),
+                each("{% set j = [1] %}"),
+                128_000,
+            ),
+            // a macro that defines one reading its argument makes a closure on every call.
+            (
+                "closure",
+                with(
+                    "{% macro o(x) %}{% macro m() %}{{ x }}{% endmacro %}{% endmacro %}",
+                    &each("{{ o(i) }}"),
+                ),
+                with(
+                    "{% macro o(x) %}{% macro m() %}{% endmacro %}{% endmacro %}",
+                    &each("{{ o(i) }}"),
+                ),
+                512_000,
+            ),
+            (
+                "safe string",
+                with(s, "{% set t = s | safe %}"),
+                s.to_string(),
+                1_000_000,
+            ),
+            (
+                "namespace attribute",
+                "{% set ns = namespace() %}{% set ns.key = 1 %}".to_string(),
+                "{% set ns = namespace() %}{% set key = 1 %}".to_string(),
+                64,
+            ),
+            (
+                "joiner",
+                with(s, "{% set j = joiner(s) %}"),
+                s.to_string(),
+                1_000_000,
+            ),
+            (
+                "cycler",
+                with(l, "{% set c = cycler(*l) %}"),
+                l.to_string(),
+                2_400_000,
+            ),
+            (
+                "dict view",
+                "{% set v = d.keys() %}".to_string(),
+                "{% set v = d %}".to_string(),
+                24_000,
+            ),
+            (
+                "generator",
+                with(l, "{% set g = l | select %}"),
+                l.to_string(),
+                5_000_000,
+            ),
+        ];
+        for (what, more, less, least) in cases {
+            let got = counted(&more).saturating_sub(counted(&less));
+            assert!(got >= least, "{what}: counted {got}, want at least {least}");
+        }
+    }
+
+    /// The count is checked as the template runs, not only when it ends.
+    #[test]
+    fn the_memory_limit_stops_a_render_midway() {
+        let mut env = environment();
+        env.set_fuel(Some(u64::MAX / 2));
+        minijinja::patch::take_allocated();
+        // each string replaces the last, so little is held at once.
+        let src = "{% for i in range(200) %}{% set x = 'x' * 10000000 %}{% endfor %}\
+                   {{ raise_exception('reached the end') }}";
+        let err = env.render_str(src, ()).unwrap_err();
+        minijinja::patch::take_allocated();
+        assert!(
+            err.detail().is_some_and(|d| d.contains("memory limit")),
+            "{err}"
+        );
     }
 }

@@ -726,6 +726,10 @@ fn only_jinja2_names_are_known() {
     check(&[
         ("{{ 'abc' | truncate(2) }}", "!UNSUPPORTED"),
         ("{{ 1 is callable }}", "!UNSUPPORTED"),
+        // Jinja2 gives `it&#39;s &lt;b&gt;` and `&lt;` as markup, which escapes what joins it.
+        ("{{ \"it's <b>\" | e }}", "!UNSUPPORTED"),
+        ("{{ '<' | escape }}", "!UNSUPPORTED"),
+        ("{{ '<' | safe }}", "<"),
     ]);
 }
 
@@ -1125,6 +1129,39 @@ fn expressions_nested_past_the_parser_limit_are_unsupported() {
             .collect();
         check(&cases);
     });
+}
+
+/// `str.join` and `str.replace` have their size worked out before the string is built; what
+/// they answer is still Python's.
+#[test]
+fn str_join_and_replace_work_like_python() {
+    check(&[
+        (
+            "{{ '-'.join('abc') }}|{{ ', '.join(['a', 'b']) }}|{{ ''.join([]) }}|\
+             {{ 'x'.join(['a']) }}|{{ ''.join(['a', 'b'] | map('upper')) }}",
+            "a-b-c|a, b||a|AB",
+        ),
+        (
+            "{{ ','.join(['a', 'b'] | select) }}|{{ '/'.join(('a', 'b')) }}|\
+             {{ '+'.join({'k': 1}.keys()) }}|{{ ','.join(nope) }}",
+            "a,b|a/b|k|",
+        ),
+        ("{{ ','.join() }}", "!UNSUPPORTED"),
+        ("{{ ','.join(['a'], ['b']) }}", "!UNSUPPORTED"),
+        ("{{ ','.join(5) }}", "!UNSUPPORTED"),
+        (
+            "{{ 'a-b-c'.replace('-', '--') }}|{{ 'abc'.replace('', '.') }}|\
+             {{ 'aaa'.replace('a', 'bb', 2) }}|{{ 'aaa'.replace('a', 'bb', -1) }}|\
+             {{ 'aaa'.replace('a', 'bb', 0) }}|{{ 'abc'.replace('', '.', 2) }}",
+            "a--b--c|.a.b.c.|bbbba|bbbbbb|aaa|.a.bc",
+        ),
+        (
+            "{{ 'a-b-c' | replace('-', '--') }}|{{ 'abc' | replace('', '.') }}|\
+             {{ 'aaa' | replace('a', 'bb', 2) }}|{{ 'aaa' | replace('a', '') }}|\
+             {{ '' | replace('', 'x') }}",
+            "a--b--c|.a.b.c.|bbbba||x",
+        ),
+    ]);
 }
 
 #[test]
@@ -1570,6 +1607,134 @@ fn syntax_hf_renders_differently_is_refused() {
             "{% for i in [1] %}{{ loop.index }}{{ loop.last }}{% endfor %}",
             "1True",
         ),
+    ]);
+}
+
+/// Jinja2 prints a loop object as `<LoopContext 1/2>` and iterates it as the items still to
+/// come; Python refuses a macro where it wants a string. The engine's objects do neither, so
+/// a render that would print or iterate one through the engine is refused. What the objects
+/// answer like Jinja2's still renders.
+#[test]
+fn loop_and_macro_objects_match_jinja2_or_are_unsupported() {
+    let in_loop = [
+        "{{ loop ~ '' }}",
+        "{{ '%s' | format(loop) }}",
+        "{{ loop | lower }}",
+        "{{ loop | trim }}",
+        "{{ [loop] | join }}",
+        "{{ loop | string }}",
+        "{{ [loop] }}",
+        "{{ loop | list }}",
+        "{{ loop | first }}",
+        "{% for x in loop %}{{ x }}{% endfor %}",
+        "{{ 1 in loop }}",
+        "{{ loop | sort }}",
+        "{{ loop | map('string') | list }}",
+        "{{ loop | select | list }}",
+        "{{ loop | length }}",
+        "{{ loop | tojson }}",
+    ];
+    let with_macro = [
+        "{{ m ~ '' }}",
+        "{{ m | lower }}",
+        "{{ m | trim }}",
+        "{{ '%s' | format(m) }}",
+        "{{ m | indent }}",
+        "{{ 'a'.join([m]) }}",
+        "{{ strftime_now(m) }}",
+        "{{ m | list }}",
+        "{{ m | first }}",
+        "{{ m | length }}",
+        "{{ 'name' in m }}",
+    ];
+    let m = "{% macro m(a) %}{{ a }}{% endmacro %}";
+    let cases: Vec<(String, String)> = in_loop
+        .iter()
+        .map(|src| format!("{{% for i in [1, 2] %}}{src}{{% endfor %}}"))
+        .chain(with_macro.iter().map(|src| format!("{m}{src}")))
+        .chain([
+            "{% macro m() %}{{ caller ~ '' }}{% endmacro %}{% call m() %}x{% endcall %}".into(),
+        ])
+        .map(|src| (src, "!UNSUPPORTED".to_string()))
+        .collect();
+    check(&owned(&cases));
+    check(&[
+        (
+            "{% for i in [1, 2] %}{{ loop is iterable }} {{ loop is mapping }} \
+             {{ loop is sequence }} {{ loop is string }}|{% endfor %}",
+            "True False False False|True False False False|",
+        ),
+        // a list or dict that holds a loop can still be measured.
+        (
+            "{% for i in [1, 2] %}{{ dict(l=loop) | length }}{{ [loop] | length }}\
+             {{ loop.index }}{{ loop.length }}{{ loop == loop }}|{% endfor %}",
+            "1112True|1122True|",
+        ),
+        // a loop object kept past its loop stays on the last item.
+        (
+            "{% set ns = namespace() %}{% for i in [1, 2] %}{% set ns.l = loop %}{% endfor %}\
+             {{ ns.l.index }} {{ ns.l.index0 }} {{ ns.l.last }} {{ ns.l.first }} \
+             {{ ns.l.length }} {{ ns.l.revindex }} {{ ns.l.previtem }} \
+             {{ ns.l.nextitem is defined }}",
+            "2 1 True False 2 1 1 False",
+        ),
+        (
+            "{% for i in [] %}a{% else %}b{% endfor %}{% for i in [1] %}a{% else %}b{% endfor %}\
+             {% for i in [1, 2] if i > 5 %}a{% else %}c{% endfor %}",
+            "bac",
+        ),
+        (
+            "{% for i in [1, 2, 3] %}{{ loop.previtem }}<{{ i }}>{{ loop.nextitem }}\
+             {{ loop.changed(i) }} {% endfor %}",
+            "<1>2True 1<2>3True 2<3>True ",
+        ),
+        (
+            "{% for i in [1, 2, 3] | select %}{{ loop.index }}{{ loop.last }}\
+             {{ loop.nextitem }} {% endfor %}",
+            "1False2 2False3 3True ",
+        ),
+        (
+            "{% macro m(a) %}{% endmacro %}{{ m }} {{ [m] }} {{ m | string }} {{ {'a': m} }} \
+             {{ (m, 1) }} {{ [m] | length }} {{ m.name }}",
+            "<Macro 'm'> [<Macro 'm'>] <Macro 'm'> {'a': <Macro 'm'>} (<Macro 'm'>, 1) 1 m",
+        ),
+        // two macros of one name are two objects.
+        (
+            "{% macro m() %}{% endmacro %}{% set a = m %}{% macro m() %}{% endmacro %}\
+             {{ a == m }} {{ a == a }} {{ [a, m] | unique | list | length }} \
+             {{ [a, a] | unique | list | length }} {{ m is iterable }} {{ m is mapping }}",
+            "False True 2 1 False False",
+        ),
+        // the macro of a call block has no name.
+        (
+            "{% macro m() %}{{ caller }} {{ caller.name }} {{ [caller] }}{% endmacro %}\
+             {% call m() %}x{% endcall %}",
+            "<Macro anonymous> None [<Macro anonymous>]",
+        ),
+    ]);
+}
+
+/// Python raises `TypeError` for a list plus a generator. Here the sum would be a lazy list
+/// that cannot be flattened, and a loop that adds to it would grow without bound.
+#[test]
+fn adding_a_list_and_a_generator_is_unsupported() {
+    let cases = [
+        "{{ [1] + ([2] | select) }}",
+        "{{ ([2] | select) + [1] }}",
+        "{{ [1] + ([2] | map('string')) }}",
+        "{{ ([2] | select) + ([1] | select) }}",
+        "{% set ns = namespace(v=[]) %}{% for i in range(3) %}\
+         {% set ns.v = ns.v + ([1] | select) %}{% endfor %}x",
+    ];
+    for src in cases {
+        match render_with(src, &[]) {
+            Err(TurbonnxError::Unsupported(m)) if m.contains("a list and a generator") => {}
+            other => panic!("{src}\n    got {other:?}"),
+        }
+    }
+    check(&[
+        ("{{ [1] + ([2] | select | list) }}", "[1, 2]"),
+        ("{{ [1] + {'a': 1}.items() | list }}", "[1, ('a', 1)]"),
     ]);
 }
 

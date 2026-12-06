@@ -28,7 +28,25 @@ built with `panic = "abort"` are covered too.
   loop step (`ns.v = ns.v ~ ns.v`) gets there within a second. Sizes past the limit fail with
   `unsupported: chat template value is too large` and set a thread-local flag that
   `take_too_large` reads and clears.
-- `check_len`: `check_size` for a list of that many items (32 units a slot).
+- `check_len`: `check_size` for a list of that many items (32 units a slot). Public, so
+  turbonnx can refuse a `str.split` that would make more items before the list is built.
+- `check_replace`: `check_size` for the string a replacement would make, worked out before
+  it is built. Upstream paid for a replacement with fuel, and the fuel of one render pays for
+  hundreds of gigabytes. The `replace` filter calls it (`filters.rs`), and turbonnx calls it
+  for `str.replace`.
+- `MAX_ALLOC` (1 GiB), `count_alloc`, `count_string`, `count_object`, `check_alloc`,
+  `charge_alloc` and `take_allocated`: `MAX_SIZE` bounds one value, but a render can keep many,
+  so fuel alone allowed about 9 GB of live values. A thread-local counter adds up the bytes of
+  everything a render builds: heap strings, lists, maps and other objects (64 bytes each plus
+  their contents; a map entry counts 96), loops, closures, what iterators and turbonnx's own
+  objects keep, and output. Values are made where no error can be returned, so
+  making one only counts. `check_alloc` fails past `MAX_ALLOC` with
+  `unsupported: chat template exceeds its memory limit`; the fuel tracker calls it before every
+  instruction and every item it charges. The count is never given back, so it is an upper
+  bound on what is held. `take_allocated` reads and clears it, for tests.
+- `refuse_print` and `take_unprintable`: a thread-local flag set when a loop or macro object
+  is printed through `Display`, which cannot fail. turbonnx reads it after the render and
+  reports `unsupported`.
 - `printed` and `PRINT_COST` (16): MiniJinja turns a list or map into a string with `Display`
   (`~`, `format`, `trim`, `lower` and every other filter or test that takes a string). The size
   was checked only once the string existed, and a value that shares its items
@@ -62,7 +80,9 @@ built with `panic = "abort"` are covered too.
 ## `src/lib.rs`
 
 - `pub mod patch;` exposes `check_orderable`, `take_too_deep`, `MAX_VALUE_DEPTH`,
-  `check_size`, `take_too_large`, `MAX_SIZE` and `PRINT_COST`.
+  `check_size`, `check_len`, `check_replace`, `take_too_large`, `MAX_SIZE`, `PRINT_COST`,
+  `MAX_ALLOC`, `count_alloc`, `check_alloc`, `charge_alloc`, `take_allocated`, `refuse_print`
+  and `take_unprintable`.
 
 ## `src/value/type_erase.rs`
 
@@ -86,6 +106,17 @@ built with `panic = "abort"` are covered too.
   MiniJinja treated it as empty. Undefined stays empty, as in Jinja2. Tests such as
   `tools is none`, `tools == none` and `if tools` don't iterate and are unchanged.
 
+- `Value::from_object` and `Value::from_safe_string` count what they build toward
+  `patch::MAX_ALLOC`.
+- `PartialEq` and `Ord` for two plain objects of one type: equal only when they are the same
+  object, and ordered by address. Upstream compared what they print, so two macros of one
+  name were equal and one item to `unique`, and comparing two loops printed them.
+
+## `src/value/argtypes.rs`
+
+- `From<&str> for Value` counts every string it puts on the heap toward `patch::MAX_ALLOC`,
+  and `Kwargs::wrap` counts the map of a call's keyword arguments.
+
 ## `src/value/merge_object.rs`
 
 - `MergeSeq::operands`: the two sides of a lazy `a + b`, for `check_no_cycle`.
@@ -99,11 +130,15 @@ built with `panic = "abort"` are covered too.
 - `DynObject::addr`: the object's address, used by `check_no_cycle` to recognise an object
   it has already walked. The pointer field is private to this file.
 - `Display for DynObject` renders through `patch::printed`.
+- `try_iter` over `Enumerator::Values`: the iterator owns the list for as long as a loop that
+  reads it is kept, so the list counts toward `patch::MAX_ALLOC`.
 
 ## `src/value/namespace_object.rs`
 
 - `Namespace::is_true`: always true. MiniJinja treated an empty namespace as false; a Python
   namespace object is always true.
+
+- `Namespace::set_value` counts each new attribute toward `patch::MAX_ALLOC`.
 
 ## `src/value/ops.rs`
 
@@ -112,7 +147,13 @@ built with `panic = "abort"` are covered too.
   level whenever they were read, printed or dropped. Slicing `none` gives undefined and
   slicing undefined fails, as in Jinja2.
 - `add`: a lazy `a + b` counts its items toward `patch::MAX_SIZE` (32 units a slot) as if it
-  were built, so no filter that collects one can exhaust memory.
+  were built, so no filter that collects one can exhaust memory. Adding a side without a
+  length, a generator, fails with `unsupported: adding a list and a generator`: Python
+  raises `TypeError`, and here the lazy sum held the generator and could not be flattened, so
+  `x = x + gen` in a loop took memory that grew with the square of the steps.
+- `contains` (`in`): fails on a plain object. Upstream looked the value up as an attribute,
+  so `'index' in loop` was true; Python raises for a macro and searches a loop's remaining
+  items.
 - `repeat_iterable` (`[x] * n`): builds a list of at most `patch::MAX_SIZE`, as Python does,
   instead of a lazy view of its operand. Views of views (`x * 1 * 1 ...`) recursed once per
   level on every step and overflowed the stack. `binop_alloc_estimate` charges fuel for the
@@ -136,12 +177,32 @@ built with `panic = "abort"` are covered too.
   the walk as fuel.
 - Output is charged through `FuelTracker::consume_output`, which also caps it, at both places
   it was charged.
+- `Enclose`: a new closure counts toward `patch::MAX_ALLOC`.
 
 ## `src/vm/macro_object.rs`
 
 - A macro is not enumerable (it listed `name`, `arguments`, `caller` as keys; a Jinja2 macro
   is not iterable), and reading `arguments`, `catch_kwargs`, `catch_varargs` or
   `explicit_caller` fails: Jinja2 has them as a tuple and three booleans.
+- `Macro::repr` is `Plain`, not `Map`: a macro is no mapping, has no length and is not
+  iterable. `Macro::render` calls `patch::refuse_print`: upstream printed `<macro m>`, Jinja2
+  prints `<Macro 'm'>`, and Python refuses a macro where it wants a string (`indent`,
+  `str.join`), which `Display` cannot tell apart. turbonnx prints a macro itself where
+  Jinja2 does.
+- The macro of a call block has the empty name (`parser.rs`), and its `name` is `none`, as in
+  Jinja2, where it prints as `<Macro anonymous>`. Upstream named it `caller`.
+
+## `src/vm/loop_object.rs`
+
+- `Loop::repr` is `Plain` and the loop is not enumerable: upstream listed its attribute names
+  as keys, so `loop | list` gave names where Jinja2 gives the items still to come.
+  `Loop::render` calls `patch::refuse_print`: Jinja2 prints `<LoopContext 1/2>`, counting a
+  generator's items by reading ahead.
+- `LoopState::next` and `AdjacentLoopItemIterWrapper::next` move the index and the previous
+  and current items only when there is a next item, so a loop object kept past its loop still
+  reads as on the last item, as in Jinja2. Upstream left it one past the end.
+  `did_not_iterate` follows.
+- `LoopState::new` counts the loop toward `patch::MAX_ALLOC`.
 
 ## `src/vm/fuel.rs`
 
@@ -149,6 +210,9 @@ built with `panic = "abort"` are covered too.
   `check_size` fail past `MAX_SIZE` and exhaust the fuel.
 - `FuelTracker::consume_output` and the `output` field: output bytes, captured output
   included, are counted over the whole render and capped at `MAX_SIZE` as well as charged.
+  They also count toward `patch::MAX_ALLOC`.
+- `FuelTracker::consume` calls `patch::check_alloc` first, so the memory limit is checked
+  before every instruction and every item the tracker charges.
 
 ## `src/vm/state.rs`
 
@@ -173,6 +237,18 @@ built with `panic = "abort"` are covered too.
 ## `src/filters.rs`
 
 - `groupby_fueled` is public, so turbonnx can wrap it to take an index as the attribute.
+- `ensure_fuel_for_replace` calls `patch::check_replace` first, so the `replace` filter
+  never builds a string past `patch::MAX_SIZE`.
+- `select_or_reject` and `map` check `patch::check_len` as they collect. The characters of a
+  256 MiB string are more items than a list may hold, and collecting them took gigabytes
+  before the size of the result was looked at.
+
+## `src/formatting.rs`
+
+- `FormatSpec::format` checks the field's width or precision against `patch::MAX_SIZE` before
+  it pads, and both `format` loops check the result against `patch::MAX_SIZE` as it grows.
+  `'{:>4000000000}'.format(1)`, or thirty 100 MB arguments, built gigabytes before any limit
+  saw the result.
 
 ## `src/compiler/ast.rs`
 
@@ -188,6 +264,8 @@ built with `panic = "abort"` are covered too.
   guard. Compiling or dropping such a tree overflowed the stack. Each wrap now counts toward
   `MAX_CHAIN` until its loop ends. Python renders `1 + 1 + ...` with 400 terms and fails by
   1,000.
+- `parse_macro_or_call_block_body`: the macro of a call block gets the empty name instead of
+  `caller` (see `src/vm/macro_object.rs`).
 - `unaryop!` and `parse_unary_only`: `not not ...` and `- - ...` recurse; they now go
   through `with_recursion_guard!` like the rest of the parser.
 - Tags and names transformers does not render are syntax errors: the `do`, `autoescape`,

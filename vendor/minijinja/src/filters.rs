@@ -483,6 +483,9 @@ mod builtins {
         to: &str,
         count: usize,
     ) -> Result<(), Error> {
+        // turbonnx patch: fuel alone lets a replacement grow to hundreds of gigabytes; the
+        // result has to fit `patch::MAX_SIZE` before it is built.
+        ok!(crate::patch::check_replace(value, from, to, count));
         if to.len() > from.len() {
             // the cheap upper bound assumes that everything matches, only if
             // that cannot be paid for are the matches counted.
@@ -2112,6 +2115,9 @@ mod builtins {
             };
             if passed != invert {
                 rv.push(value);
+                // turbonnx patch: a list stops at `patch::MAX_SIZE`; the characters of a long
+                // string are more items than that.
+                ok!(crate::patch::check_len(rv.len()));
             }
         }
         Ok(rv)
@@ -2269,6 +2275,9 @@ mod builtins {
                     (Err(_), default) if !default.is_undefined() => default.clone(),
                     (Err(err), _) => return Err(err),
                 });
+                // turbonnx patch: a list stops at `patch::MAX_SIZE`; the characters of a long
+                // string are more items than that.
+                ok!(crate::patch::check_len(rv.len()));
             }
             ok!(kwargs.assert_all_used());
             return Ok(rv);
@@ -2298,6 +2307,9 @@ mod builtins {
             let mapped = ok!(filter.call(state, &new_args));
             ok!(state.charge_value(&mapped));
             rv.push(mapped);
+            // turbonnx patch: a list stops at `patch::MAX_SIZE`; the characters of a long
+            // string are more items than that.
+            ok!(crate::patch::check_len(rv.len()));
         }
         Ok(rv)
     }

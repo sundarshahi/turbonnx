@@ -1405,7 +1405,8 @@ impl<'a> Parser<'a> {
         }
         ok!(self.stream.next());
         Ok(ast::Macro {
-            name: name.unwrap_or("caller"),
+            // turbonnx patch: the macro of a call block has no name, as in Jinja2.
+            name: name.unwrap_or(""),
             args,
             defaults,
             body,

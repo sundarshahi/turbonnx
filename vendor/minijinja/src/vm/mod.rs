@@ -1075,6 +1075,10 @@ impl<'env> Executor<'env> {
                         let closure = state.closures.len();
                         state.closures.push(Closure::new());
                         state.ctx.reset_closure(Some(closure));
+                        // turbonnx patch: closures live until the render ends, so each one
+                        // (a map of the few names its macros read) counts toward
+                        // `patch::MAX_ALLOC`.
+                        crate::patch::count_alloc(8 * crate::patch::ALLOC_BASE);
                     }
                     state.ctx.enclose(&mut state.closures, name);
                 }

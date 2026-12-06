@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use crate::error::{Error, ErrorKind};
 #[cfg(feature = "multi_template")]
 use crate::utils::AutoEscape;
-use crate::value::{Enumerator, Object, Value, ValueIter};
+use crate::value::{Object, ObjectRepr, Value, ValueIter};
 use crate::vm::state::State;
 
 pub(crate) struct LoopState {
@@ -40,6 +40,11 @@ impl LoopState {
             (lower, Some(upper)) if lower == upper => Some(lower),
             _ => None,
         };
+        // turbonnx patch: a loop object and its iterator count toward `patch::MAX_ALLOC`; a
+        // template can keep any number of them (`{% set ns.v = [ns.v, loop] %}`).
+        crate::patch::count_alloc(
+            2 * crate::patch::ALLOC_BASE + std::mem::size_of::<Loop>() as u64,
+        );
         LoopState {
             with_loop_var,
             current_recursion_jump,
@@ -58,19 +63,20 @@ impl LoopState {
     }
 
     pub fn did_not_iterate(&self) -> bool {
-        self.object.idx.load(Ordering::Relaxed) == 0
+        self.object.idx.load(Ordering::Relaxed) == !0
     }
 
+    // turbonnx patch: the index moves only when there is an item, so a loop object that is
+    // kept past its loop still reads as on the last item, as in Jinja2.
     pub fn next(&mut self) -> Option<Value> {
-        self.object.idx.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "adjacent_loop_items")]
-        {
-            self.object.iter.lock().unwrap().next()
-        }
+        let item = self.object.iter.lock().unwrap().next();
         #[cfg(not(feature = "adjacent_loop_items"))]
-        {
-            self.iter.next()
+        let item = self.iter.next();
+        if item.is_some() {
+            self.object.idx.fetch_add(1, Ordering::Relaxed);
         }
+        item
     }
 }
 
@@ -94,9 +100,10 @@ impl AdjacentLoopItemIterWrapper {
     }
 
     fn next(&mut self) -> Option<Value> {
-        self.prev_item = self.current_item.take();
-        self.current_item = self.next_item.take().or_else(|| self.iter.next());
-        self.current_item.clone()
+        // turbonnx patch: the items move only when there is a next one (see `LoopState::next`).
+        let item = self.next_item.take().or_else(|| self.iter.next())?;
+        self.prev_item = self.current_item.replace(item.clone());
+        Some(item)
     }
 
     fn prev_item(&self) -> Value {
@@ -185,22 +192,10 @@ impl Object for Loop {
         }
     }
 
-    fn enumerate(self: &Arc<Self>) -> Enumerator {
-        Enumerator::Str(&[
-            "index0",
-            "index",
-            "length",
-            "revindex",
-            "revindex0",
-            "first",
-            "last",
-            "depth",
-            "depth0",
-            #[cfg(feature = "adjacent_loop_items")]
-            "previtem",
-            #[cfg(feature = "adjacent_loop_items")]
-            "nextitem",
-        ])
+    // turbonnx patch: Jinja2's loop object is not a mapping. Iterating it there steps the loop
+    // itself, which this engine cannot do, so here it has attributes and nothing to iterate.
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Plain
     }
 
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
@@ -246,15 +241,10 @@ impl Object for Loop {
         }
     }
 
-    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "<loop {}/{}>",
-            self.idx.load(Ordering::Relaxed),
-            match self.len {
-                Some(ref len) => len as &dyn fmt::Display,
-                None => &"?" as &dyn fmt::Display,
-            },
-        )
+    // turbonnx patch: Jinja2 prints `<LoopContext 1/2>`, counting a generator's items by
+    // reading ahead. Printing is refused instead; see `patch::refuse_print`.
+    fn render(self: &Arc<Self>, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::patch::refuse_print();
+        Ok(())
     }
 }

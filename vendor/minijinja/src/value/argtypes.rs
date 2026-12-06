@@ -332,7 +332,11 @@ impl<'a> From<&'a str> for Value {
     fn from(val: &'a str) -> Self {
         SmallStr::try_new(val)
             .map(|small_str| Value(ValueRepr::SmallStr(small_str)))
-            .unwrap_or_else(|| Value(ValueRepr::String(val.into(), StringType::Normal)))
+            .unwrap_or_else(|| {
+                // turbonnx patch: every string on the heap counts toward `patch::MAX_ALLOC`.
+                crate::patch::count_string(val.len());
+                Value(ValueRepr::String(val.into(), StringType::Normal))
+            })
     }
 }
 
@@ -1133,6 +1137,8 @@ impl Kwargs {
 
     /// Wraps a value map into kwargs.
     pub(crate) fn wrap(map: ValueMap) -> Value {
+        // turbonnx patch: keyword arguments count toward `patch::MAX_ALLOC` like a map.
+        crate::patch::count_alloc(map.len().saturating_mul(crate::patch::MAP_ENTRY) as u64);
         Value::from_object(KwargsValues(map))
     }
 

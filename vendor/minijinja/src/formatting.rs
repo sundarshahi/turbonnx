@@ -193,6 +193,10 @@ fn python_float_str(val: f64) -> String {
 impl FormatSpec {
     // Format the given value according to this spec
     fn format(&self, val: &Value) -> Result<String, Error> {
+        // turbonnx patch: a width or precision is the least size of the field; it has to fit
+        // `patch::MAX_SIZE` before the field is built.
+        let asked = self.width.unwrap_or(0).max(self.precision.unwrap_or(0));
+        ok!(crate::patch::check_size(asked as u64));
         if let Ok(boolean) = bool::try_from(val.clone()) {
             self.format_bool(boolean)
         } else if let Some((number, is_negative)) = Self::cast_to_abs_integer(val) {
@@ -1272,6 +1276,8 @@ mod printf_style {
                     result.push_str(&ok!(
                         format_spec.format(transformed.as_ref().unwrap_or(&arg))
                     ));
+                    // turbonnx patch: the result stops at `patch::MAX_SIZE` as it grows.
+                    ok!(crate::patch::check_size(result.len() as u64));
                 }
             }
         }
@@ -1661,6 +1667,8 @@ mod str_format_style {
                     // apply the spec to the replacement value, and insert the
                     // formatted result into final string
                     result.push_str(&ok!(format_spec.format(&arg)));
+                    // turbonnx patch: the result stops at `patch::MAX_SIZE` as it grows.
+                    ok!(crate::patch::check_size(result.len() as u64));
                 }
             }
         }
