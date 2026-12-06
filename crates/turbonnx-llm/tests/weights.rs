@@ -97,7 +97,10 @@ fn sharded_index_resolves_each_tensor() {
 
     let weights = Weights::open(&dir).unwrap();
     assert_eq!(weights.names(), vec!["a", "b"]);
-    assert_eq!(weights.get("a").unwrap().to_f32_vec().unwrap(), vec![1.0, 2.0]);
+    assert_eq!(
+        weights.get("a").unwrap().to_f32_vec().unwrap(),
+        vec![1.0, 2.0]
+    );
     assert_eq!(weights.get("b").unwrap().to_f32_vec().unwrap(), vec![3.0]);
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -109,7 +112,10 @@ fn pickle_only_dir_is_refused() {
     std::fs::write(dir.join("pytorch_model.bin"), b"not actually read").unwrap();
 
     let err = Weights::open(&dir).unwrap_err();
-    assert!(err.to_string().contains("pickle checkpoints are not supported"));
+    assert!(
+        err.to_string()
+            .contains("pickle checkpoints are not supported")
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

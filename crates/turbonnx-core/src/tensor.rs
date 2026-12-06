@@ -65,16 +65,20 @@ impl Tensor {
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| TurbonnxError::Shape("tensor shape overflows usize".to_string()))?;
-        let expected_len = numel
-            .checked_mul(dtype.size_of())
-            .ok_or_else(|| TurbonnxError::Shape("tensor byte length overflows usize".to_string()))?;
+        let expected_len = numel.checked_mul(dtype.size_of()).ok_or_else(|| {
+            TurbonnxError::Shape("tensor byte length overflows usize".to_string())
+        })?;
         let actual_len = storage.byte_len();
         if actual_len != expected_len {
             return Err(TurbonnxError::Shape(format!(
                 "tensor storage has {actual_len} bytes, expected {expected_len} for shape {shape:?} and dtype {dtype:?}"
             )));
         }
-        Ok(Tensor { dtype, shape, storage })
+        Ok(Tensor {
+            dtype,
+            shape,
+            storage,
+        })
     }
 
     pub fn shape(&self) -> &[usize] {

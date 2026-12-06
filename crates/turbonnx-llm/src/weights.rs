@@ -3,8 +3,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use memmap2::Mmap;
-use safetensors::tensor::Metadata;
 use safetensors::SafeTensors;
+use safetensors::tensor::Metadata;
 use turbonnx_core::tensor::mmap_readonly;
 use turbonnx_core::{DType, Result, Storage, Tensor, TurbonnxError};
 
@@ -132,17 +132,19 @@ fn tensor_from_shard(
     name: &str,
     shard_label: &str,
 ) -> Result<Tensor> {
-    let info = metadata
-        .info(name)
-        .ok_or_else(|| TurbonnxError::Model(format!("tensor {name} not found in shard {shard_label}")))?;
+    let info = metadata.info(name).ok_or_else(|| {
+        TurbonnxError::Model(format!("tensor {name} not found in shard {shard_label}"))
+    })?;
     let dtype = DType::from_safetensors(info.dtype)?;
     let (start_rel, end_rel) = info.data_offsets;
-    let len = end_rel
-        .checked_sub(start_rel)
-        .ok_or_else(|| TurbonnxError::Model(format!("tensor {name} has invalid offsets in {shard_label}")))?;
-    let start = data_start
-        .checked_add(start_rel)
-        .ok_or_else(|| TurbonnxError::Model(format!("tensor {name} offset overflows in {shard_label}")))?;
+    let len = end_rel.checked_sub(start_rel).ok_or_else(|| {
+        TurbonnxError::Model(format!(
+            "tensor {name} has invalid offsets in {shard_label}"
+        ))
+    })?;
+    let start = data_start.checked_add(start_rel).ok_or_else(|| {
+        TurbonnxError::Model(format!("tensor {name} offset overflows in {shard_label}"))
+    })?;
     Tensor::new(
         dtype,
         info.shape.clone(),
@@ -157,20 +159,28 @@ fn tensor_from_shard(
 fn open_sharded(dir: &Path, index_path: &Path) -> Result<BTreeMap<String, Tensor>> {
     let raw = std::fs::read_to_string(index_path)?;
     let index: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        TurbonnxError::Model(format!("invalid safetensors index {}: {e}", index_path.display()))
-    })?;
-    let weight_map = index.get("weight_map").and_then(|v| v.as_object()).ok_or_else(|| {
         TurbonnxError::Model(format!(
-            "safetensors index {} has no weight_map",
+            "invalid safetensors index {}: {e}",
             index_path.display()
         ))
     })?;
+    let weight_map = index
+        .get("weight_map")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            TurbonnxError::Model(format!(
+                "safetensors index {} has no weight_map",
+                index_path.display()
+            ))
+        })?;
 
     let mut entries: Vec<(String, String)> = Vec::with_capacity(weight_map.len());
     for (tensor_name, shard_value) in weight_map {
-        let shard_name = shard_value
-            .as_str()
-            .ok_or_else(|| TurbonnxError::Model(format!("weight_map entry for {tensor_name} is not a string")))?;
+        let shard_name = shard_value.as_str().ok_or_else(|| {
+            TurbonnxError::Model(format!(
+                "weight_map entry for {tensor_name} is not a string"
+            ))
+        })?;
         entries.push((tensor_name.clone(), shard_name.to_string()));
     }
     entries.sort();
@@ -199,7 +209,13 @@ fn open_sharded(dir: &Path, index_path: &Path) -> Result<BTreeMap<String, Tensor
         }
 
         let shard = &shards[&shard_name];
-        let tensor = tensor_from_shard(&shard.map, &shard.metadata, shard.data_start, &tensor_name, &shard_name)?;
+        let tensor = tensor_from_shard(
+            &shard.map,
+            &shard.metadata,
+            shard.data_start,
+            &tensor_name,
+            &shard_name,
+        )?;
         tensors.insert(tensor_name, tensor);
     }
 
