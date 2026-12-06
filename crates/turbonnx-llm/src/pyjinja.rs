@@ -64,6 +64,22 @@ fn ordering_test(env: &mut Environment<'static>, names: &[&'static str], op: fn(
     }
 }
 
+const ENGINE_ONLY_FILTERS: [&str; 5] = ["bool", "chain", "lines", "split", "zip"];
+const ENGINE_ONLY_TESTS: [&str; 4] = ["endingwith", "int", "safe", "startingwith"];
+const JINJA2_ONLY_FILTERS: [&str; 11] = [
+    "center",
+    "filesizeformat",
+    "forceescape",
+    "random",
+    "striptags",
+    "truncate",
+    "urlencode",
+    "urlize",
+    "wordcount",
+    "wordwrap",
+    "xmlattr",
+];
+
 /// Jinja settings and helpers matching `transformers`' sandboxed environment.
 pub(crate) fn environment() -> Environment<'static> {
     let mut env = Environment::new();
@@ -114,9 +130,35 @@ pub(crate) fn environment() -> Environment<'static> {
     env.add_filter("slice", slice);
     env.add_filter("items", items);
     env.add_filter("reverse", reverse);
-    // the engine's own; Jinja2 has neither, so HF fails on a template that uses them.
-    env.remove_filter("chain");
-    env.remove_filter("zip");
+    env.add_filter("sort", |s: &State, v: Jv, kwargs: Kwargs| -> R<Jv> {
+        minijinja::filters::sort(s, v, attr_kwargs(kwargs)?)
+    });
+    env.add_filter("min", |s: &State, v: Jv, kwargs: Kwargs| -> R<Jv> {
+        minijinja::filters::min(s, v, attr_kwargs(kwargs)?)
+    });
+    env.add_filter("max", |s: &State, v: Jv, kwargs: Kwargs| -> R<Jv> {
+        minijinja::filters::max(s, v, attr_kwargs(kwargs)?)
+    });
+    env.add_filter("sum", sum);
+    env.add_filter("groupby", groupby);
+    // The engine's own names. Jinja2 has none of them, so HF fails on a template that uses one.
+    for name in ENGINE_ONLY_FILTERS {
+        env.remove_filter(name);
+    }
+    for name in ENGINE_ONLY_TESTS {
+        env.remove_test(name);
+    }
+    env.remove_global("debug");
+    // Jinja2's names that are not implemented here: known, as `is filter` and Jinja2's compiler
+    // see them, and unsupported when used.
+    for name in JINJA2_ONLY_FILTERS {
+        env.add_filter(name, move |_: Rest<Jv>| -> R<Jv> {
+            Err(unsupported(&format!("the {name} filter")))
+        });
+    }
+    env.add_test("callable", |_: Rest<Jv>| -> R<bool> {
+        Err(unsupported("the callable test"))
+    });
     env.add_test("sequence", is_sequence);
     env.add_test("iterable", |v: Jv| {
         is_sequence(v.clone()) || v.kind() == ValueKind::Iterable
@@ -653,12 +695,15 @@ fn json_str(out: &mut String, s: &str, ensure_ascii: bool) {
 }
 
 /// Jinja2 `join(value, d='', attribute=None)`, printing items with Python `str`.
-fn join(v: Jv, d: Option<String>, kwargs: Kwargs) -> R<String> {
+fn join(v: Jv, d: Option<String>, attribute: Option<Jv>, kwargs: Kwargs) -> R<String> {
     let d = match d {
         Some(d) => d,
         None => kwargs.get::<Option<String>>("d")?.unwrap_or_default(),
     };
-    let attribute: Option<Jv> = kwargs.get("attribute")?;
+    let attribute = match attribute {
+        Some(a) => Some(a),
+        None => kwargs.get("attribute")?,
+    };
     kwargs.assert_all_used()?;
     let mut out = String::new();
     for (i, item) in v.try_iter()?.enumerate() {
@@ -912,8 +957,21 @@ fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
     minijinja_contrib::pycompat::unknown_method_callback(state, v, method, args)
 }
 
-fn generator(v: Jv) -> R<Jv> {
-    let items: Vec<Jv> = v.try_iter()?.collect();
+/// A generator over `items`. Jinja2 runs the filters that return one lazily, so an error inside
+/// one is raised when its result is read, if it ever is. Here they have already run, and
+/// failing with their error is not what HF does.
+fn generator(items: R<Jv>) -> R<Jv> {
+    let items = items.and_then(|v| v.try_iter().map(Iterator::collect::<Vec<Jv>>));
+    let items = items.map_err(|e| match e.kind() {
+        ErrorKind::OutOfFuel => e,
+        _ if e
+            .detail()
+            .is_some_and(|d| d.starts_with(UNSUPPORTED_PREFIX)) =>
+        {
+            e
+        }
+        _ => unsupported(&format!("an error in a filter Jinja2 runs lazily ({e})")),
+    })?;
     Ok(Jv::from_object(PyIter {
         items: Mutex::new(Some(items)),
     }))
@@ -922,9 +980,9 @@ fn generator(v: Jv) -> R<Jv> {
 /// Jinja2's `select`, `reject` and `map` yield nothing for a false value such as `none`.
 fn falsy_is_empty(v: Jv, f: impl FnOnce(Jv) -> R<Jv>) -> R<Jv> {
     generator(if v.is_true() {
-        f(v)?
+        f(v)
     } else {
-        Jv::from(Vec::<Jv>::new())
+        Ok(Jv::from(Vec::<Jv>::new()))
     })
 }
 
@@ -943,11 +1001,12 @@ fn reject(s: &mut State, v: Jv, test: Option<Cow<'_, str>>, a: Rest<ValueOrKwarg
 fn selectattr(
     s: &mut State,
     v: Jv,
-    attr: Cow<'_, str>,
+    attr: Option<Cow<'_, str>>,
     test: Option<Cow<'_, str>>,
     a: Rest<ValueOrKwargs>,
 ) -> R<Jv> {
     falsy_is_empty(v, |v| {
+        let attr = attr.ok_or_else(|| Error::from(ErrorKind::MissingArgument))?;
         minijinja::filters::selectattr(s, v, attr, test, a).map(Jv::from)
     })
 }
@@ -955,33 +1014,78 @@ fn selectattr(
 fn rejectattr(
     s: &mut State,
     v: Jv,
-    attr: Cow<'_, str>,
+    attr: Option<Cow<'_, str>>,
     test: Option<Cow<'_, str>>,
     a: Rest<ValueOrKwargs>,
 ) -> R<Jv> {
     falsy_is_empty(v, |v| {
+        let attr = attr.ok_or_else(|| Error::from(ErrorKind::MissingArgument))?;
         minijinja::filters::rejectattr(s, v, attr, test, a).map(Jv::from)
     })
 }
 
 fn map(s: &mut State, v: Jv, a: Rest<ValueOrKwargs>) -> R<Jv> {
+    // the engine drops the keyword arguments of the filter it maps.
+    let kwargs = a.last().and_then(|k| Kwargs::try_from((**k).clone()).ok());
+    if kwargs.is_some_and(|k| k.args().next().is_some() && !k.has("attribute")) {
+        return Err(unsupported("keyword arguments for a mapped filter"));
+    }
     falsy_is_empty(v, |v| minijinja::filters::map(s, v, a).map(Jv::from))
 }
 
 fn unique(s: &State, v: Jv, kwargs: Kwargs) -> R<Jv> {
-    generator(minijinja::filters::unique(s, v, kwargs)?)
+    generator(attr_kwargs(kwargs).and_then(|k| minijinja::filters::unique(s, v, k)))
 }
 
-fn batch(s: &State, v: Jv, count: usize, fill: Option<Jv>) -> R<Jv> {
-    generator(minijinja::filters::batch(s, v, count, fill)?)
+fn batch(s: &State, v: Jv, count: Jv, fill: Option<Jv>) -> R<Jv> {
+    generator(usize::try_from(count).and_then(|n| minijinja::filters::batch(s, v, n, fill)))
 }
 
-fn slice(s: &State, v: Jv, count: usize, fill: Option<Jv>) -> R<Jv> {
-    generator(minijinja::filters::slice(s, v, count, fill)?)
+fn slice(s: &State, v: Jv, count: Jv, fill: Option<Jv>) -> R<Jv> {
+    generator(usize::try_from(count).and_then(|n| minijinja::filters::slice(s, v, n, fill)))
 }
 
 fn items(v: Jv) -> R<Jv> {
-    generator(minijinja::filters::items(&v)?)
+    generator(minijinja::filters::items(&v))
+}
+
+/// An `attribute` argument as the engine's filters take it. Jinja2's `make_attrgetter` takes an
+/// index as well as a dotted path, and `0` reads what `'0'` does.
+fn attr_path(v: Jv) -> R<Jv> {
+    match v.kind() {
+        ValueKind::String | ValueKind::None => Ok(v),
+        ValueKind::Number if v.is_integer() && u64::try_from(v.clone()).is_ok() => {
+            Ok(Jv::from(v.to_string()))
+        }
+        _ => Err(unsupported("an attribute that is not a name or an index")),
+    }
+}
+
+fn attr_kwargs(kwargs: Kwargs) -> R<Kwargs> {
+    let pair = |k: &str| -> R<(String, Jv)> {
+        let v: Jv = kwargs.get(k)?;
+        Ok((
+            k.to_string(),
+            if k == "attribute" { attr_path(v)? } else { v },
+        ))
+    };
+    kwargs.args().map(pair).collect()
+}
+
+fn sum(s: &State, v: Jv, attribute: Option<Jv>, start: Option<Jv>, kwargs: Kwargs) -> R<Jv> {
+    let attribute = attribute.map(attr_path).transpose()?;
+    let attribute = attribute.as_ref().and_then(Jv::as_str);
+    minijinja::filters::sum(s, v, attribute, start, attr_kwargs(kwargs)?)
+}
+
+fn groupby(s: &State, v: Jv, attribute: Option<Jv>, kwargs: Kwargs) -> R<Jv> {
+    // `groupby(none)` groups by the items themselves; the engine has no such form.
+    if attribute.is_none() && !kwargs.has("attribute") {
+        return Err(unsupported("groupby without an attribute"));
+    }
+    let attribute = attribute.map(attr_path).transpose()?;
+    let attribute = attribute.as_ref().and_then(Jv::as_str);
+    minijinja::filters::groupby_fueled(s, v, attribute, attr_kwargs(kwargs)?)
 }
 
 /// Jinja2 reverses strings in place and anything else lazily.
@@ -990,7 +1094,7 @@ fn reverse(v: Jv) -> R<Jv> {
     if v.kind() == ValueKind::String {
         return Ok(reversed);
     }
-    generator(reversed)
+    generator(Ok(reversed))
 }
 
 /// Python `range`, as the sandbox limits it.
@@ -1266,7 +1370,7 @@ mod tests {
         );
         let items = Jv::from(vec![Jv::from(full()), Jv::from("y")]);
         let kwargs = Kwargs::from_iter(std::iter::empty::<(&str, Jv)>());
-        assert!(too_large(join(items, None, kwargs).map(drop)), "join");
+        assert!(too_large(join(items, None, None, kwargs).map(drop)), "join");
         assert!(minijinja::patch::take_too_large());
     }
 }

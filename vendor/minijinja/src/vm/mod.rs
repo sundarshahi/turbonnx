@@ -101,7 +101,7 @@ fn is_macro(_value: &Value) -> bool {
     }
 }
 
-fn normalize_filter_test_name(name: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_filter_test_name(name: &str) -> Cow<'_, str> {
     if name.as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
         let mut normalized = String::with_capacity(name.len());
         normalized.extend(name.chars().filter(|c| !c.is_ascii_whitespace()));

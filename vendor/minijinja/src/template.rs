@@ -149,6 +149,27 @@ impl<'env, 'source> Template<'env, 'source> {
         Template { env, compiled }
     }
 
+    /// turbonnx patch: fails if the template names a filter or test the environment lacks in a
+    /// place where Jinja2 looks the name up when it compiles the template.
+    pub fn check_names(&self) -> Result<(), Error> {
+        for &(is_filter, name) in &self.compiled.checked {
+            let name = crate::vm::normalize_filter_test_name(name);
+            if is_filter && self.env.get_filter(&name).is_none() {
+                return Err(Error::new(
+                    crate::ErrorKind::UnknownFilter,
+                    format!("filter {name} is unknown"),
+                ));
+            }
+            if !is_filter && self.env.get_test(&name).is_none() {
+                return Err(Error::new(
+                    crate::ErrorKind::UnknownTest,
+                    format!("test {name} is unknown"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the name of the template.
     pub fn name(&self) -> &str {
         self.compiled.instructions.name()
@@ -446,6 +467,8 @@ pub struct CompiledTemplate<'source> {
     pub syntax_config: SyntaxConfig,
     /// The initial setting of auto escaping.
     pub initial_auto_escape: AutoEscape,
+    /// turbonnx patch: the `(is_filter, name)` pairs Jinja2 looks up at compile time.
+    pub checked: Vec<(bool, &'source str)>,
 }
 
 impl fmt::Debug for CompiledTemplate<'_> {
@@ -479,8 +502,10 @@ impl<'source> CompiledTemplate<'source> {
         let mut g = CodeGenerator::new(name, source);
         g.compile_stmt(&ast);
         let buffer_size_hint = g.buffer_size_hint();
+        let checked = g.take_checked();
         let (instructions, blocks) = g.finish();
         Ok(CompiledTemplate {
+            checked,
             instructions,
             blocks,
             buffer_size_hint,

@@ -497,9 +497,6 @@ fn every_printer_stops_at_the_size_limit() {
         list("{% set s = ns.v | trim %}x"),
         list("{% set s = ns.v | lower %}x"),
         list("{% set s = '%s' | format(ns.v) %}x"),
-        list(
-            "{% for i in range(100000) %}{% if ns.v is startingwith('x') %}{% endif %}{% endfor %}x",
-        ),
         shared(
             "{'a': 1}",
             "{'a': ns.v, 'b': ns.v}",
@@ -593,17 +590,283 @@ fn repeated_lists_are_new_lists() {
     });
 }
 
-/// Jinja2 has no `chain` or `zip` filter, so HF fails on a template that uses the engine's.
-/// Like any unknown filter, one in a branch that never runs is not an error.
+const JINJA2_FILTERS: [&str; 54] = [
+    "abs",
+    "attr",
+    "batch",
+    "capitalize",
+    "center",
+    "count",
+    "d",
+    "default",
+    "dictsort",
+    "e",
+    "escape",
+    "filesizeformat",
+    "first",
+    "float",
+    "forceescape",
+    "format",
+    "groupby",
+    "indent",
+    "int",
+    "items",
+    "join",
+    "last",
+    "length",
+    "list",
+    "lower",
+    "map",
+    "max",
+    "min",
+    "pprint",
+    "random",
+    "reject",
+    "rejectattr",
+    "replace",
+    "reverse",
+    "round",
+    "safe",
+    "select",
+    "selectattr",
+    "slice",
+    "sort",
+    "string",
+    "striptags",
+    "sum",
+    "title",
+    "tojson",
+    "trim",
+    "truncate",
+    "unique",
+    "upper",
+    "urlencode",
+    "urlize",
+    "wordcount",
+    "wordwrap",
+    "xmlattr",
+];
+const JINJA2_TESTS: [&str; 39] = [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "boolean",
+    "callable",
+    "defined",
+    "divisibleby",
+    "eq",
+    "equalto",
+    "escaped",
+    "even",
+    "false",
+    "filter",
+    "float",
+    "ge",
+    "greaterthan",
+    "gt",
+    "in",
+    "integer",
+    "iterable",
+    "le",
+    "lessthan",
+    "lt",
+    "mapping",
+    "ne",
+    "none",
+    "number",
+    "odd",
+    "sameas",
+    "sequence",
+    "string",
+    "test",
+    "true",
+    "undefined",
+    "upper",
+    "lower",
+];
+
+/// The engine's own filters, tests and `debug` function are unknown here, as they are to
+/// Jinja2, so HF fails on a template that uses one. Jinja2's names are all known.
 #[test]
-fn chain_and_zip_are_unknown_filters() {
-    for src in ["{{ [1] | chain([2]) }}", "{{ [1] | zip([2]) }}"] {
-        match render_with(src, &[]) {
-            Err(TurbonnxError::Unsupported(m)) if m.contains("unknown filter") => {}
+fn only_jinja2_names_are_known() {
+    let engine_only = [
+        ("filter", "bool", "1 | bool"),
+        ("filter", "chain", "[1] | chain([2])"),
+        ("filter", "lines", "'a' | lines"),
+        ("filter", "split", "'a b' | split"),
+        ("filter", "zip", "[1] | zip([2])"),
+        ("test", "endingwith", "'ab' is endingwith('b')"),
+        ("test", "int", "1 is int"),
+        ("test", "safe", "1 is safe"),
+        ("test", "startingwith", "'ab' is startingwith('a')"),
+        ("function", "debug", "debug()"),
+    ];
+    for (kind, name, expr) in engine_only {
+        let src = format!("{{{{ {expr} }}}}");
+        match render_with(&src, &[]) {
+            Err(TurbonnxError::Unsupported(m))
+                if m.contains(&format!("unknown {kind}")) && m.contains(name) => {}
             other => panic!("{src}\n    got {other:?}"),
         }
+        if kind != "function" {
+            let known = format!("{{{{ '{name}' is {kind} }}}}");
+            assert_eq!(render(&known), "False", "{known}");
+        }
     }
-    assert_eq!(render("{% if false %}{{ [1] | zip }}{% endif %}x"), "x");
+    assert_eq!(render("{{ debug is defined }}|{{ debug }}"), "False|");
+    for (kind, names) in [("filter", &JINJA2_FILTERS[..]), ("test", &JINJA2_TESTS[..])] {
+        for name in names {
+            let known = format!("{{{{ '{name}' is {kind} }}}}");
+            assert_eq!(render(&known), "True", "{known}");
+        }
+    }
+    check(&[
+        ("{{ 'abc' | truncate(2) }}", "!UNSUPPORTED"),
+        ("{{ 1 is callable }}", "!UNSUPPORTED"),
+    ]);
+}
+
+/// Jinja2 looks a filter or test up when it compiles the template, so HF fails on an unknown
+/// one in code that never runs. Directly inside an `if` it waits until the code runs.
+#[test]
+fn unknown_names_fail_where_jinja2_compiles_them() {
+    check(&[
+        ("{% if false %}{{ [1] | zip }}{% endif %}x", "x"),
+        ("{% if false %}{{ 'a b' | split }}{% endif %}x", "x"),
+        ("{% if true %}x{% else %}{{ 1 is int }}{% endif %}", "x"),
+        ("{{ 'x' if true else (1 | nosuch) }}", "x"),
+        ("{% if false %}{% set y = 1 | nosuch %}{% endif %}x", "x"),
+        (
+            "{% if false %}{% for i in [1] | nosuch %}{% endfor %}{% endif %}x",
+            "x",
+        ),
+        (
+            "{% if false %}{% with a = 1 | nosuch %}{% endwith %}{% endif %}x",
+            "x",
+        ),
+        (
+            "{% if false %}{% call m(1 | nosuch) %}{% endcall %}{% endif %}x",
+            "x",
+        ),
+        (
+            "{% for i in [] %}{% if true %}{{ 1 | nosuch }}{% endif %}{% endfor %}x",
+            "x",
+        ),
+        ("{% if 1 | nosuch %}{% endif %}x", "!UNSUPPORTED"),
+        (
+            "{% for i in [] %}{{ 1 | nosuch }}{% endfor %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% macro m() %}{{ 1 is nosuch }}{% endmacro %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% for i in [] %}{% filter nosuch %}a{% endfilter %}{% endfor %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% if false %}{% for i in [1] %}{{ 'a b' | split }}{% endfor %}{% endif %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% if false %}{% for i in [1] if i is nosuch %}{% endfor %}{% endif %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% if false %}{% set y %}{{ 1 | zip }}{% endset %}{% endif %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% if false %}{% set y | nosuch %}a{% endset %}{% endif %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% if false %}{% filter nosuch %}a{% endfilter %}{% endif %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% if false %}{% with a = 1 %}{{ a | nosuch }}{% endwith %}{% endif %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% if false %}{% macro m(a=1 | nosuch) %}{% endmacro %}{% endif %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% if false %}{% autoescape 1 | nosuch %}{% endautoescape %}{% endif %}x",
+            "!UNSUPPORTED",
+        ),
+    ]);
+}
+
+/// Jinja2 runs `map`, `select` and their kin lazily, so HF renders a template whose error sits
+/// in one that is never read. They run at once here, and the error is `Unsupported`.
+#[test]
+fn errors_inside_lazy_filters_are_unsupported() {
+    check(&[
+        ("{% set f = [1] | map('list') %}x", "!UNSUPPORTED"),
+        ("{% set f = 5 | select %}x", "!UNSUPPORTED"),
+        ("{% set f = [1] | batch(0) %}x", "!UNSUPPORTED"),
+        ("{% set f = [1] | slice('a') %}x", "!UNSUPPORTED"),
+        ("{% set f = [1] | selectattr() %}x", "!UNSUPPORTED"),
+        ("{% set f = 5 | unique %}x", "!UNSUPPORTED"),
+        ("{% set f = 5 | items %}x", "!UNSUPPORTED"),
+        (
+            "{{ ['a'] | map('float', default='q') | list }}",
+            "!UNSUPPORTED",
+        ),
+        ("{{ [1, 2] | map('string') | join(',') }}", "1,2"),
+    ]);
+}
+
+/// Jinja2's `attribute` arguments take an index as well as a name.
+#[test]
+fn attributes_can_be_indexes() {
+    let d = "{% set d = [[2, 'b'], [1, 'a'], [2, 'c']] %}";
+    let cases = [
+        (
+            "{{ d | groupby(0) }}",
+            "[(1, [[1, 'a']]), (2, [[2, 'b'], [2, 'c']])]",
+        ),
+        (
+            "{% for k, g in d | groupby(0) %}{{ k }}:{{ g }};{% endfor %}",
+            "1:[[1, 'a']];2:[[2, 'b'], [2, 'c']];",
+        ),
+        (
+            "{{ d | groupby(attribute=1) | length }} {{ d | groupby('0') | length }}",
+            "3 2",
+        ),
+        (
+            "{{ d | sort(attribute=0) }}",
+            "[[1, 'a'], [2, 'b'], [2, 'c']]",
+        ),
+        (
+            "{{ d | min(attribute=0) }} {{ d | max(attribute=1) }}",
+            "[1, 'a'] [2, 'c']",
+        ),
+        (
+            "{{ d | sum(attribute=0) }} {{ d | sum(0) }} {{ d | sum(attribute=0, start=10) }}",
+            "5 5 15",
+        ),
+        (
+            "{{ d | unique(attribute=0) | list }}",
+            "[[2, 'b'], [1, 'a']]",
+        ),
+        (
+            "{{ d | join(',', 0) }} {{ d | join(attribute=1) }}",
+            "2,1,2 bac",
+        ),
+        ("{{ d | groupby(-1) }}", "!UNSUPPORTED"),
+        ("{{ d | groupby(none) }}", "!UNSUPPORTED"),
+        ("{{ d | groupby(true) }}", "!UNSUPPORTED"),
+        ("{{ d | sort(attribute=-1) }}", "!UNSUPPORTED"),
+    ]
+    .map(|(src, want)| (format!("{d}{src}"), want.to_string()));
+    check(&owned(&cases));
 }
 
 /// What collects an iterable into a list stops at the size limit instead of failing once the

@@ -2355,7 +2355,8 @@ mod builtins {
         groupby_impl(None, value, attribute, kwargs)
     }
 
-    pub(crate) fn groupby_fueled(
+    /// turbonnx patch: [`groupby`] charging fuel, public so turbonnx can wrap it.
+    pub fn groupby_fueled(
         state: &State,
         value: Value,
         attribute: Option<&str>,

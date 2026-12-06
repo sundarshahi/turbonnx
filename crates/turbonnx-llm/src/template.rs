@@ -4,6 +4,13 @@
 //! cannot be reproduced (missing filters and tests, `%` string formatting, printing functions,
 //! generators, cyclers and joiners, platform-specific `strftime_now` directives).
 //!
+//! The filters, tests and functions a template can name are Jinja2's and HF's. The engine's own
+//! (`split`, `lines`, `bool`, `chain`, `zip`, `is startingwith`, `is endingwith`, `is int`,
+//! `is safe`, `debug()`) are removed, and a template that names an unknown filter or test fails
+//! to load where Jinja2 fails to compile it: anywhere but directly inside an `if`. An error
+//! inside `map`, `select`, `reject`, `selectattr`, `rejectattr`, `unique`, `batch`, `slice` or
+//! `items` is `Unsupported`: Jinja2 runs these lazily and raises only if the result is read.
+//!
 //! Untrusted templates cannot crash the process, in debug or release, whatever the caller's
 //! stack, and with `panic = "abort"`: parsing and rendering run on a thread with their own
 //! stack, and every engine path that recurses is bounded. Past a bound rendering fails with
@@ -18,8 +25,8 @@
 //!   `minijinja::patch::MAX_SIZE` (256 MiB of text, 8M list items); HF renders such sizes
 //!   given the memory, far beyond any real prompt;
 //! - a list or dict past 16 MiB as text, however it is printed: `{{ v }}`, `string`, `tojson`,
-//!   `join`, `~`, `format`, and filters and tests that take a string, such as `trim`. HF
-//!   prints these too;
+//!   `join`, `~`, `format`, and filters that take a string, such as `trim`. HF prints these
+//!   too;
 //! - macro calls nested more than 195 deep (Python: 198);
 //! - expressions chained (`a + b + ...`, `x|f|g`, `x.a.b`) more than 1,000 deep, or nested
 //!   (parentheses, `not not`) more than 150 deep; Python fails on some of these sooner;
@@ -41,8 +48,11 @@
 //!   float like `2.5e20` as `250000000000000000000.0`, a namespace as a dict, a generator as
 //!   `<generator object>`, and a cycler or joiner as `<jinja2.utils.Cycler object>` or
 //!   `<jinja2.utils.Joiner object>` (HF adds an address).
-//! - `sort`, `min` and `max` order values of types Python cannot order (`[1, 'a'] | sort`);
-//!   HF raises `TypeError`.
+//! - `sort`, `min`, `max` and `groupby` order values of types Python cannot order
+//!   (`[1, 'a'] | sort`, or items without the attribute to order by); HF raises `TypeError` or
+//!   `UndefinedError`. A `groupby` group does not equal a plain tuple.
+//! - An unknown filter or test behind a constant `and` or `or` (`{{ false and (x | nosuch) }}`)
+//!   is `Unsupported`; Jinja2 folds the expression away and renders.
 //! - Slicing a `range` gives a list, a `range` equals a list of the same items, and namespaces
 //!   and generators compare by content where Python compares by identity.
 //! - A generator read in part (`first`) is used up entirely.
@@ -151,7 +161,9 @@ impl ChatTemplate {
             let mut env = environment();
             let mut broken = HashMap::new();
             for (name, src) in sources {
-                if let Err(e) = env.add_template_owned(name.clone(), src) {
+                let added = env.add_template_owned(name.clone(), src);
+                let checked = added.and_then(|()| env.get_template(&name)?.check_names());
+                if let Err(e) = checked {
                     let e = template_error(e);
                     broken.insert(
                         name,

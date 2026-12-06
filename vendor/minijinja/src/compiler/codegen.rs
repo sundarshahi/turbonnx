@@ -124,6 +124,12 @@ pub struct CodeGenerator<'source> {
     filter_local_ids: BTreeMap<&'source str, LocalId>,
     test_local_ids: BTreeMap<&'source str, LocalId>,
     raw_template_bytes: usize,
+    // turbonnx patch: Jinja2 refuses to compile a template that names an unknown filter or
+    // test, unless the name sits directly in an `if` (statement or expression); a loop, macro
+    // or block inside the `if` ends that. `soft` says the code being compiled is so placed,
+    // and `checked` collects the `(is_filter, name)` pairs that are not.
+    soft: bool,
+    checked: Vec<(bool, &'source str)>,
 }
 
 impl<'source> CodeGenerator<'source> {
@@ -138,7 +144,20 @@ impl<'source> CodeGenerator<'source> {
             filter_local_ids: BTreeMap::new(),
             test_local_ids: BTreeMap::new(),
             raw_template_bytes: 0,
+            soft: false,
+            checked: Vec::new(),
         }
+    }
+
+    fn with_soft(&mut self, soft: bool, body: impl FnOnce(&mut Self)) {
+        let outer = mem::replace(&mut self.soft, soft);
+        body(self);
+        self.soft = outer;
+    }
+
+    /// The filters and tests Jinja2 would look up when it compiles this template.
+    pub fn take_checked(&mut self) -> Vec<(bool, &'source str)> {
+        mem::take(&mut self.checked)
     }
 
     /// Sets the current location's line.
@@ -193,8 +212,9 @@ impl<'source> CodeGenerator<'source> {
 
     /// Finishes a sub generator and syncs it back.
     #[cfg(feature = "multi_template")]
-    fn finish_subgenerator(&mut self, sub: CodeGenerator<'source>) -> Instructions<'source> {
+    fn finish_subgenerator(&mut self, mut sub: CodeGenerator<'source>) -> Instructions<'source> {
         self.current_line = sub.current_line;
+        self.checked.append(&mut sub.checked);
         let (instructions, blocks) = sub.finish();
         self.blocks.extend(blocks);
         instructions
@@ -337,7 +357,7 @@ impl<'source> CodeGenerator<'source> {
                 self.compile_for_loop(for_loop);
             }
             ast::Stmt::IfCond(if_cond) => {
-                self.compile_if_stmt(if_cond);
+                self.with_soft(true, |g| g.compile_if_stmt(if_cond));
             }
             ast::Stmt::WithBlock(with_block) => {
                 self.set_line_from_span(with_block.span());
@@ -346,9 +366,11 @@ impl<'source> CodeGenerator<'source> {
                     self.compile_expr(expr);
                     self.compile_assignment(target);
                 }
-                for node in &with_block.body {
-                    self.compile_stmt(node);
-                }
+                self.with_soft(false, |g| {
+                    for node in &with_block.body {
+                        g.compile_stmt(node);
+                    }
+                });
                 self.add(Instruction::PopFrame);
             }
             ast::Stmt::Set(set) => {
@@ -359,32 +381,38 @@ impl<'source> CodeGenerator<'source> {
             ast::Stmt::SetBlock(set_block) => {
                 self.set_line_from_span(set_block.span());
                 self.add(Instruction::BeginCapture(CaptureMode::Capture));
-                for node in &set_block.body {
-                    self.compile_stmt(node);
-                }
-                self.add(Instruction::EndCapture);
-                if let Some(ref filter) = set_block.filter {
-                    self.compile_expr(filter);
-                }
+                self.with_soft(false, |g| {
+                    for node in &set_block.body {
+                        g.compile_stmt(node);
+                    }
+                    g.add(Instruction::EndCapture);
+                    if let Some(ref filter) = set_block.filter {
+                        g.compile_expr(filter);
+                    }
+                });
                 self.compile_assignment(&set_block.target);
             }
             ast::Stmt::AutoEscape(auto_escape) => {
                 self.set_line_from_span(auto_escape.span());
-                self.compile_expr(&auto_escape.enabled);
-                self.add(Instruction::PushAutoEscape);
-                for node in &auto_escape.body {
-                    self.compile_stmt(node);
-                }
+                self.with_soft(false, |g| {
+                    g.compile_expr(&auto_escape.enabled);
+                    g.add(Instruction::PushAutoEscape);
+                    for node in &auto_escape.body {
+                        g.compile_stmt(node);
+                    }
+                });
                 self.add(Instruction::PopAutoEscape);
             }
             ast::Stmt::FilterBlock(filter_block) => {
                 self.set_line_from_span(filter_block.span());
                 self.add(Instruction::BeginCapture(CaptureMode::Capture));
-                for node in &filter_block.body {
-                    self.compile_stmt(node);
-                }
-                self.add(Instruction::EndCapture);
-                self.compile_expr(&filter_block.filter);
+                self.with_soft(false, |g| {
+                    for node in &filter_block.body {
+                        g.compile_stmt(node);
+                    }
+                    g.add(Instruction::EndCapture);
+                    g.compile_expr(&filter_block.filter);
+                });
                 self.add_with_span(Instruction::Emit, filter_block.filter_span);
             }
             #[cfg(feature = "multi_template")]
@@ -487,6 +515,7 @@ impl<'source> CodeGenerator<'source> {
         self.set_line_from_span(macro_decl.span());
         let instr = self.add(Instruction::Jump(!0));
         let mut defaults_iter = macro_decl.defaults.iter().rev();
+        let outer = mem::replace(&mut self.soft, false);
         for arg in macro_decl.args.iter().rev() {
             if let Some(default) = defaults_iter.next() {
                 self.add(Instruction::DupTop);
@@ -501,6 +530,7 @@ impl<'source> CodeGenerator<'source> {
         for node in &macro_decl.body {
             self.compile_stmt(node);
         }
+        self.soft = outer;
         self.add(Instruction::Return);
         let mut undeclared = crate::compiler::meta::find_macro_closure(macro_decl);
         let caller_reference = undeclared.remove("caller");
@@ -598,6 +628,7 @@ impl<'source> CodeGenerator<'source> {
 
     fn compile_for_loop(&mut self, for_loop: &ast::Spanned<ast::ForLoop<'source>>) {
         self.set_line_from_span(for_loop.span());
+        let outer = self.soft;
 
         // filter expressions work like a nested for loop without
         // the special loop variable. in one loop, the condition is checked and
@@ -607,6 +638,7 @@ impl<'source> CodeGenerator<'source> {
             self.add(Instruction::LoadConst(Value::from(0usize)));
             self.push_span(filter_expr.span());
             self.compile_expr(&for_loop.iter);
+            self.soft = false;
             self.start_for_loop(false, false);
             self.add(Instruction::DupTop);
             self.compile_assignment(&for_loop.target);
@@ -628,6 +660,7 @@ impl<'source> CodeGenerator<'source> {
             self.start_for_loop(true, for_loop.recursive);
             self.pop_span();
         }
+        self.soft = false;
 
         self.compile_assignment(&for_loop.target);
         for node in &for_loop.body {
@@ -641,6 +674,7 @@ impl<'source> CodeGenerator<'source> {
             }
             self.end_if();
         };
+        self.soft = outer;
     }
 
     /// Compiles an assignment expression.
@@ -732,13 +766,16 @@ impl<'source> CodeGenerator<'source> {
             }
             ast::Expr::IfExpr(i) => {
                 self.set_line_from_span(i.span());
+                let outer = mem::replace(&mut self.soft, true);
                 self.compile_expr(&i.test_expr);
                 self.start_if();
                 self.compile_expr(&i.true_expr);
                 self.start_else();
                 if let Some(ref false_expr) = i.false_expr {
                     self.compile_expr(false_expr);
+                    self.soft = outer;
                 } else {
+                    self.soft = outer;
                     // special behavior: missing false block have a silent undefined
                     // to permit special casing.  This is for compatibility also with
                     // what Jinja2 does.
@@ -754,6 +791,9 @@ impl<'source> CodeGenerator<'source> {
                     self.compile_expr(expr);
                 }
                 let arg_count = self.compile_call_args(&f.args, 1, None);
+                if !self.soft {
+                    self.checked.push((true, f.name));
+                }
                 let local_id = get_local_id(&mut self.filter_local_ids, f.name);
                 self.add(Instruction::ApplyFilter(f.name, arg_count, local_id));
                 self.pop_span();
@@ -762,6 +802,9 @@ impl<'source> CodeGenerator<'source> {
                 self.push_span(f.span());
                 self.compile_expr(&f.expr);
                 let arg_count = self.compile_call_args(&f.args, 1, None);
+                if !self.soft {
+                    self.checked.push((false, f.name));
+                }
                 let local_id = get_local_id(&mut self.test_local_ids, f.name);
                 self.add(Instruction::PerformTest(f.name, arg_count, local_id));
                 self.pop_span();

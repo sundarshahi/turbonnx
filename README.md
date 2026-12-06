@@ -188,9 +188,15 @@ Comparing two such values, or sorting, hashing or searching for one, walks every
 does not finish, exactly as in Python; the work ceiling does not count it. Printing one stops
 at the size limit.
 
+A template can name only the filters, tests and functions Jinja2 and `transformers` have.
+MiniJinja's own (`split`, `lines`, `bool`, `chain`, `zip`, `is startingwith`, `is endingwith`,
+`is int`, `is safe`, `debug()`) are removed, and an unknown filter or test fails where Jinja2
+refuses to compile it, so a template that does not load in `transformers` does not render
+here.
+
 The known deviations (recursive loops nest deeper than in Python, namespace key order, `~` on
-floats, namespaces, generators and cyclers, `sort`/`min`/`max` across types, range and
-generator identity, caller input nested thousands of levels deep) are listed at the top of
+floats, namespaces, generators and cyclers, `sort`/`min`/`max`/`groupby` across types, range
+and generator identity, caller input nested thousands of levels deep) are listed at the top of
 `crates/turbonnx-llm/src/template.rs`.
 
 It uses a patched copy of MiniJinja 3.1.0 in `vendor/minijinja/`, listed in

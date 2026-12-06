@@ -118,8 +118,9 @@ built with `panic = "abort"` are covered too.
   level on every step and overflowed the stack. `binop_alloc_estimate` charges fuel for the
   list as it did for tuples.
 - The `chain` and `zip` filters still return lazy views of that kind. They are not patched:
-  Jinja2 has neither, so turbonnx removes both from its environment and a template that uses
-  one fails as it does under transformers.
+  Jinja2 has neither, so turbonnx removes both from its environment, with the engine's other
+  names Jinja2 lacks (`split`, `lines`, `bool`, the `startingwith`, `endingwith`, `int` and
+  `safe` tests, `debug`), and a template that uses one fails as it does under transformers.
 
 ## `src/utils.rs`
 
@@ -151,6 +152,21 @@ built with `panic = "abort"` are covered too.
 
 - `set_recursion_limit`: no longer capped at 500 without the `stacker` feature (which needs a
   C toolchain). turbonnx renders on a thread whose stack it sizes for the limit it sets.
+
+## `src/compiler/codegen.rs` and `src/template.rs`
+
+- `CodeGenerator::soft`, `checked` and `take_checked`, `CompiledTemplate::checked` and
+  `Template::check_names`: Jinja2 looks every filter and test up when it compiles a template,
+  except those directly inside an `if` statement or expression (a loop body, macro, `with`
+  body, `set` or `filter` block inside the `if` ends that). The code generator records the
+  names so placed, and `check_names` fails with `UnknownFilter` or `UnknownTest` if the
+  environment lacks one. turbonnx calls it when it loads a template, so a template
+  transformers cannot compile does not render. `vm::normalize_filter_test_name` is
+  `pub(crate)` for it.
+
+## `src/filters.rs`
+
+- `groupby_fueled` is public, so turbonnx can wrap it to take an index as the attribute.
 
 ## `src/compiler/ast.rs`
 
