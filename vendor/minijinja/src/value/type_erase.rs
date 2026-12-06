@@ -128,7 +128,8 @@ macro_rules! type_erase {
 
             impl Drop for $erased_t_name {
                 fn drop(&mut self) {
-                    (vt(self).__decref)(self.ptr);
+                    // turbonnx patch: dropping deeply nested values uses bounded stack.
+                    crate::patch::release(self.ptr, vt(self).__decref);
                 }
             }
 

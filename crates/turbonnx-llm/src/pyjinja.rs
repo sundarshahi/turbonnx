@@ -16,13 +16,15 @@ use minijinja::{Environment, Error, ErrorKind, State, Value as Jv};
 
 type R<T> = std::result::Result<T, Error>;
 
-/// Deepest nesting `str`, `repr` and `tojson` print. Templates cannot build values deeper than
-/// `minijinja::patch::MAX_NESTING`, so this only stops deeper caller input from overflowing a
-/// 2 MiB stack; Python prints deeper values, so they are unsupported.
-const MAX_DEPTH: usize = 512;
-/// Template recursion (macros, recursive loops) the engine allows. Python fails with
-/// `RecursionError` near 250 nested loop levels; this stops sooner, as unsupported.
-const MAX_RECURSION: usize = 200;
+/// Deepest nesting `str`, `repr` and `tojson` print, the same as the engine's own operations;
+/// Python 3.13 prints up to about 9,995 levels.
+const MAX_DEPTH: usize = minijinja::patch::MAX_VALUE_DEPTH;
+/// What one nested namespace counts toward `MAX_DEPTH` when printed.
+const NAMESPACE_REPR_COST: usize = 10;
+/// minijinja's recursion budget. A macro call costs about 6, so macros nest 195 deep (Python:
+/// 198). A recursive loop level costs 1, so loops nest about 1,180 deep where Python raises
+/// `RecursionError` near 247; loops run in the VM without Rust recursion, so this is safe.
+const MAX_RECURSION: usize = 1180;
 /// The sandbox's `MAX_RANGE`.
 const MAX_RANGE: i128 = 100_000;
 
@@ -40,6 +42,11 @@ fn too_deep() -> Error {
     unsupported(&format!(
         "printing values nested more than {MAX_DEPTH} levels deep"
     ))
+}
+
+/// Fails once a string being built is longer than the engine lets any value be.
+fn check_len(out: &str) -> R<()> {
+    minijinja::patch::check_size(out.len() as u64)
 }
 
 fn type_error(msg: impl Into<Cow<'static, str>>) -> Error {
@@ -221,6 +228,11 @@ enum Engine {
     Other,
 }
 
+thread_local! {
+    /// Set while `engine_kind` reads a `Debug` prefix, so `DictView` skips printing itself.
+    static PROBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn engine_kind(v: &Jv) -> Engine {
     struct Prefix(String);
     impl fmt::Write for Prefix {
@@ -238,7 +250,9 @@ fn engine_kind(v: &Jv) -> Engine {
         return Engine::Other;
     };
     let mut p = Prefix(String::new());
+    PROBING.set(true);
     let _ = write!(p, "{obj:?}");
+    PROBING.set(false);
     match p.0.as_str() {
         s if s.starts_with("Namespace {") => Engine::Namespace,
         s if s.starts_with("<macro ") => Engine::Macro,
@@ -321,7 +335,8 @@ fn py_repr_object(out: &mut String, v: &Jv, depth: usize) -> R<()> {
         }
         (Engine::Namespace, _) => {
             out.push_str("<Namespace ");
-            py_repr_map(out, v, depth)?;
+            // a namespace's repr runs in Python, so Python stops near 995 nested namespaces.
+            py_repr_map(out, v, depth + NAMESPACE_REPR_COST - 1)?;
             out.push('>');
         }
         (_, ValueKind::Map) => py_repr_map(out, v, depth)?,
@@ -350,6 +365,7 @@ fn py_repr_items(
 ) -> R<()> {
     out.push_str(open);
     for (i, item) in items.enumerate() {
+        check_len(out)?;
         if i > 0 {
             out.push_str(", ");
         }
@@ -362,6 +378,7 @@ fn py_repr_items(
 fn py_repr_map(out: &mut String, v: &Jv, depth: usize) -> R<()> {
     out.push('{');
     for (i, key) in v.try_iter()?.enumerate() {
+        check_len(out)?;
         if i > 0 {
             out.push_str(", ");
         }
@@ -504,18 +521,19 @@ fn json_dump(out: &mut String, v: &Jv, o: &JsonOpts, depth: usize) -> R<()> {
         ValueKind::Number => json_number(out, v)?,
         ValueKind::String => json_str(out, v.as_str().unwrap_or_default(), o.ensure_ascii),
         ValueKind::Seq | ValueKind::Iterable => {
-            let items: Vec<Jv> = v.try_iter()?.collect();
-            if items.is_empty() {
+            let mut items = v.try_iter()?.peekable();
+            if items.peek().is_none() {
                 out.push_str("[]");
                 return Ok(());
             }
             out.push('[');
-            for (i, item) in items.iter().enumerate() {
+            for (i, item) in items.enumerate() {
+                check_len(out)?;
                 if i > 0 {
                     out.push_str(&o.item_sep);
                 }
                 newline(out, depth + 1);
-                json_dump(out, item, o, depth + 1)?;
+                json_dump(out, &item, o, depth + 1)?;
             }
             newline(out, depth);
             out.push(']');
@@ -531,6 +549,7 @@ fn json_dump(out: &mut String, v: &Jv, o: &JsonOpts, depth: usize) -> R<()> {
             }
             out.push('{');
             for (i, key) in keys.iter().enumerate() {
+                check_len(out)?;
                 if i > 0 {
                     out.push_str(&o.item_sep);
                 }
@@ -638,6 +657,7 @@ fn join(v: Jv, d: Option<String>, kwargs: Kwargs) -> R<String> {
     kwargs.assert_all_used()?;
     let mut out = String::new();
     for (i, item) in v.try_iter()?.enumerate() {
+        check_len(&out)?;
         if i > 0 {
             out.push_str(&d);
         }
@@ -889,8 +909,6 @@ fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
 
 fn generator(v: Jv) -> R<Jv> {
     let items: Vec<Jv> = v.try_iter()?.collect();
-    // the engine cannot look inside a generator, so its items are checked here.
-    minijinja::patch::check_generator_items(&Jv::from(items.clone()))?;
     Ok(Jv::from_object(PyIter {
         items: Mutex::new(Some(items)),
     }))
@@ -1068,6 +1086,9 @@ impl Object for DictView {
     }
 
     fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if PROBING.get() {
+            return write!(f, "<{}>", self.name);
+        }
         let mut s = String::new();
         match self.py_repr(&mut s, 0) {
             Ok(()) => f.write_str(&s),
@@ -1175,5 +1196,41 @@ impl Object for Joiner {
 
     fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<jinja2.utils.Joiner object>")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Printing, `tojson` and `join` stop once the string they build passes the size limit.
+    #[test]
+    fn builders_stop_at_the_size_limit() {
+        let full = || "x".repeat(minijinja::patch::MAX_SIZE as usize + 1);
+        let too_large = |r: R<()>| r.is_err_and(|e| e.to_string().contains("too large"));
+        let list = Jv::from(vec![Jv::from(1)]);
+        let map = Jv::from(std::collections::BTreeMap::from([("k", 1)]));
+        assert_eq!(map.kind(), ValueKind::Map);
+        let opts = JsonOpts {
+            ensure_ascii: false,
+            indent: None,
+            item_sep: ", ".into(),
+            key_sep: ": ".into(),
+            sort_keys: false,
+        };
+        assert!(too_large(py_repr(&mut full(), &list, 0)), "repr list");
+        assert!(too_large(py_repr(&mut full(), &map, 0)), "repr map");
+        assert!(
+            too_large(json_dump(&mut full(), &list, &opts, 0)),
+            "json list"
+        );
+        assert!(
+            too_large(json_dump(&mut full(), &map, &opts, 0)),
+            "json map"
+        );
+        let items = Jv::from(vec![Jv::from(full()), Jv::from("y")]);
+        let kwargs = Kwargs::from_iter(std::iter::empty::<(&str, Jv)>());
+        assert!(too_large(join(items, None, kwargs).map(drop)), "join");
+        assert!(minijinja::patch::take_too_large());
     }
 }

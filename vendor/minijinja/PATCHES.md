@@ -1,74 +1,136 @@
 # Patches to MiniJinja 3.1.0
 
 This directory is MiniJinja 3.1.0 as published on crates.io (Apache-2.0, see `LICENSE`),
-used through `[patch.crates-io]` so `minijinja-contrib` builds against it too. Commit
-`a9e3e43` holds the unchanged copy; `git diff a9e3e43 -- vendor/minijinja` shows every
-change below. Each changed line carries a `turbonnx patch` comment.
+used through the workspace's `[patch.crates-io]` so `minijinja-contrib` builds against it
+too. Commit `a9e3e43` holds the unchanged copy; `git diff a9e3e43 -- vendor/minijinja`
+shows every change below. Each changed spot carries a `turbonnx patch` comment.
+
+`turbonnx-llm` calls `minijinja::patch`, which upstream MiniJinja does not have, so it only
+compiles inside this workspace. A crate that depends on `turbonnx-llm` from outside the
+workspace must add the same `[patch.crates-io]` entry; packaging for release is a later
+milestone.
 
 Chat templates come from untrusted model files. Each patch either stops a template from
-crashing the process or makes MiniJinja fail where Python's Jinja2 fails, so a template
-renders byte-for-byte as Hugging Face does or returns an error.
+crashing the process or makes MiniJinja behave like Python's Jinja2, so a template renders
+byte-for-byte as Hugging Face does or returns an error. No patch panics or unwinds, so hosts
+built with `panic = "abort"` are covered too.
 
 ## `src/patch.rs` (new file)
 
-- `MAX_NESTING` (256), `check_nesting` and `check_nesting_into`: measure how deeply a value
-  nests (maps, lists and sized iterables, memoised by object address so shared values are
-  walked once). A namespace that would hold itself, or a value nested deeper than 256
-  levels, is an error starting `unsupported:`. Without this, printing, comparing,
-  serialising or dropping such a value overflows the stack and aborts the process.
-- `check_generator_items`: `check_nesting` for the items of a generator turbonnx builds,
-  which also refuses items that hold another lazy iterable. The walk cannot look inside a
-  lazy iterable without using it up, so generators nested in generators could hide values
-  nested without limit.
-- `check_orderable`: Python orders numbers and bools with each other, strings with
-  strings, and lists or tuples by their first unequal items. Every other pair raises
-  `TypeError`; this returns an error for them. turbonnx also uses it for the `lt`, `le`, `gt`
-  and `ge` tests it registers.
+- `nested`, `MAX_VALUE_DEPTH` (10,000) and `take_too_deep`: a thread-local depth counter for the
+  operations that recurse into nested values. Past the limit an operation returns a neutral
+  result (empty output, not equal, `Ordering::Equal`, no hash input, a serialisation error)
+  and sets a thread-local flag. `take_too_deep` reads and clears the flag; turbonnx discards
+  the output and reports `unsupported` when it is set. Python 3.13 stops at about 9,995
+  levels, so no template that renders under transformers reaches the limit.
+- `check_size`, `MAX_SIZE` (2^28 fuel units: 256 MiB of text or 8M list slots) and
+  `take_too_large`: fuel alone allows hundreds of gigabytes, and a value that doubles on every
+  loop step (`ns.v = ns.v ~ ns.v`) gets there within a second. Sizes past the limit fail with
+  `unsupported: chat template value is too large` and set a thread-local flag that
+  `take_too_large` reads and clears.
+- `release` and `DROP_DEPTH` (64): dropping an object releases its children inside its own
+  drop. Past 64 nested releases they go to a thread-local queue that the outermost release
+  empties in a loop, so dropping a value of any depth (at the end of a render or mid-render,
+  as in `{% set ns.v = [] %}`) uses bounded stack.
+- `check_no_cycle`, `CycleMemo` and `LOOK_COST`: storing a value in a namespace fails with
+  `unsupported: a namespace that holds itself` when the value holds that namespace, through
+  lists, maps, tuples, `a + b` operands, other namespaces and other re-iterable objects of
+  known length. The walk uses an explicit stack. A render-local memo (a `State` extension)
+  remembers values that hold no namespace (true for the rest of the render) and values that
+  cannot reach the namespace being stored into (true until a store into another namespace),
+  so `ns.h = ns.h + [m]` and `ns.v = namespace(p=ns.v)` in a loop only walk what is new. The
+  memo keeps what it remembers alive, up to about a million items before it starts over. The
+  walk returns how much it looked at, and the VM charges that as fuel.
+- `check_orderable`: Python orders numbers and bools with each other, strings with strings,
+  and lists or tuples by their first unequal items. Every other pair raises `TypeError`; this
+  returns an error for them. It loops instead of recursing. turbonnx also uses it for the
+  `lt`, `le`, `gt` and `ge` tests it registers.
 
 ## `src/lib.rs`
 
-- `pub mod patch;` exposes the module above, so callers can check values they build
-  outside the engine (filters that return new lists) against the same limit.
+- `pub mod patch;` exposes `check_orderable`, `take_too_deep`, `MAX_VALUE_DEPTH`,
+  `check_size`, `take_too_large` and `MAX_SIZE`.
 
-## `src/value/object.rs`
+## `src/value/type_erase.rs`
 
-- `DynObject::addr`: the object's address, used by `patch.rs` to recognise an object it
-  has already walked. The pointer field is private to this file.
+- `Drop` for the type-erased object (`DynObject`) goes through `patch::release`.
 
 ## `src/value/mod.rs`
 
+- `Hash`, `PartialEq`, `Ord`, `Debug`, `Display` and `Serialize` for `Value`: each runs its
+  original body (now `*_unbounded`) through `patch::nested`. `PartialOrd` calls `Ord`.
 - `Value::try_iter`: `none` is no longer iterable. Python raises on `for x in none`;
   MiniJinja treated it as empty. Undefined stays empty, as in Jinja2. Tests such as
   `tools is none`, `tools == none` and `if tools` don't iterate and are unchanged.
+
+## `src/value/merge_object.rs`
+
+- `MergeSeq::operands`: the two sides of a lazy `a + b`, for `check_no_cycle`.
+
+## `src/value/object.rs`
+
+- `DynObject::addr`: the object's address, used by `check_no_cycle` to recognise an object
+  it has already walked. The pointer field is private to this file.
 
 ## `src/value/namespace_object.rs`
 
 - `Namespace::is_true`: always true. MiniJinja treated an empty namespace as false; a Python
   namespace object is always true.
 
+## `src/value/ops.rs`
+
+- `slice`: slicing a sequence or iterable collects its items and returns a list (a tuple for
+  tuples) instead of a lazy view of the original. Views nested in views recursed once per
+  level whenever they were read, printed or dropped. Slicing `none` gives undefined and
+  slicing undefined fails, as in Jinja2.
+- `add` and sequence repeat: a lazy `a + b` or `[x] * n` counts its items toward
+  `patch::MAX_SIZE` (32 units a slot) as if it were built, so no filter that collects one can
+  exhaust memory.
+
+## `src/utils.rs`
+
+- `Unescaper`: Python's string escapes. `\a`, `\v` and `\UXXXXXXXX` decode, `\/` stays as
+  written like other unknown escapes, and a short or invalid `\U` is a syntax error.
+
 ## `src/vm/mod.rs`
 
-- `charge_value!`: every value the VM builds (lists, maps, slices, `+`, `*`, `~`, filter,
-  function and method results) is checked with `check_nesting`. Loops can otherwise build
-  a value thousands of levels deep in one template.
 - `ord_binop!`, used by `Gt`, `Gte`, `Lt` and `Lte`: checks `check_orderable` before
   comparing. Equality is unchanged.
-- `SetAttr`: checks `check_nesting_into` before storing into a namespace, so
-  `{% set ns.v = ns %}` and `{% set ns.v = [ns] %}` are errors instead of cycles.
+- `SetAttr`: checks `check_no_cycle` before storing into a namespace, so
+  `{% set ns.v = ns %}` and `{% set ns.v = [ns] %}` are errors instead of cycles, and charges
+  the walk as fuel.
+- Output is charged through `FuelTracker::consume_output`, which also caps it, at both places
+  it was charged.
+
+## `src/vm/fuel.rs`
+
+- `FuelTracker::ensure`, the check before every allocation of known size, and the new
+  `check_size` fail past `MAX_SIZE` and exhaust the fuel.
+- `FuelTracker::consume_output` and the `output` field: output bytes, captured output
+  included, are counted over the whole render and capped at `MAX_SIZE` as well as charged.
+
+## `src/vm/state.rs`
+
+- `charge_value`: a value whose size cost is past `MAX_SIZE` fails.
+
+## `src/environment.rs`
+
+- `set_recursion_limit`: no longer capped at 500 without the `stacker` feature (which needs a
+  C toolchain). turbonnx renders on a thread whose stack it sizes for the limit it sets.
 
 ## `src/compiler/ast.rs`
 
 - `eval_binop`, `eval_compare`: the constant folder no longer folds an ordering that
-  `check_orderable` refuses. The comparison runs at render time, where `ord_binop!`
-  raises.
+  `check_orderable` refuses. The comparison runs at render time, where `ord_binop!` raises.
 
 ## `src/compiler/parser.rs`
 
-- `nest`, and its use in the `binop!` macro, `parse_ifexpr`, `parse_postfix`,
-  `parse_filter_expr` and `parse_filter_chain`: these loops wrap each new node around the
-  last one, so `a + a + ...`, `x|f|f|...`, `x.a.a...` or `x if c else ...` built trees
-  thousands of levels deep without touching the parser's `MAX_RECURSION` (150) guard.
-  Compiling or dropping such a tree overflowed the stack. Each wrap now counts toward
-  `MAX_RECURSION` until its loop ends.
+- `nest`, `MAX_CHAIN` (1000), and their use in the `binop!` macro, `parse_ifexpr`,
+  `parse_postfix`, `parse_filter_expr` and `parse_filter_chain`: these loops wrap each new
+  node around the last one, so `a + a + ...`, `x|f|f|...`, `x.a.a...` or `x if c else ...`
+  built trees thousands of levels deep without touching the parser's `MAX_RECURSION` (150)
+  guard. Compiling or dropping such a tree overflowed the stack. Each wrap now counts toward
+  `MAX_CHAIN` until its loop ends. Python renders `1 + 1 + ...` with 400 terms and fails by
+  1,000.
 - `unaryop!` and `parse_unary_only`: `not not ...` and `- - ...` recurse; they now go
   through `with_recursion_guard!` like the rest of the parser.

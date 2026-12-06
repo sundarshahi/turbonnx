@@ -93,6 +93,11 @@ impl MergeSeq {
         }
     }
 
+    // turbonnx patch: lets `patch::check_no_cycle` walk the operands instead of every item.
+    pub(crate) fn operands(&self) -> &[Value] {
+        &self.values
+    }
+
     pub(crate) fn depth_for_values(values: &[Value]) -> usize {
         values
             .iter()

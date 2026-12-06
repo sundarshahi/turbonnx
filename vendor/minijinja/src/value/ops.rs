@@ -1,6 +1,6 @@
 use crate::error::{Error, ErrorKind};
 use crate::output::Output;
-use crate::utils::{collect_untrusted, untrusted_size_hint, AutoEscape};
+use crate::utils::{untrusted_size_hint, AutoEscape};
 use crate::value::merge_object::MergeSeq;
 use crate::value::{
     checked, DynObject, MaybeInvalid, ObjectRepr, StringType, Tuple, Value, ValueKind, ValueRepr,
@@ -383,61 +383,34 @@ pub fn slice(
                 ))
             }
         }
-        ValueRepr::Undefined(..) | ValueRepr::None => Ok(Value::from(Vec::<Value>::new())),
+        // turbonnx patch: like Jinja2, slicing `none` gives undefined and slicing undefined fails.
+        ValueRepr::None => Ok(Value::UNDEFINED),
+        ValueRepr::Undefined(..) => Err(Error::from(ErrorKind::UndefinedError)),
         ValueRepr::Object(obj) if matches!(obj.repr(), ObjectRepr::Seq | ObjectRepr::Iterable) => {
-            if is_tuple {
-                let values = match obj.try_iter() {
-                    Some(iter) => ok!(checked(state.fuel_iter(iter)).try_collect_vec()),
-                    None => Vec::new(),
-                };
-                let values: Vec<Value> = if step > 0 {
-                    let (start, len) = get_offset_and_len(start, stop, || values.len());
-                    values
-                        .into_iter()
-                        .skip(start)
-                        .take(len)
-                        .step_by(step as usize)
-                        .collect()
-                } else {
-                    range_step_backwards(start, stop, -step as usize, values.len())
-                        .map(|idx| values[idx].clone())
-                        .collect()
-                };
-                return Ok(Value::from(Tuple::from(values)));
-            }
-
-            if step > 0 {
-                let len = obj.enumerator_len().unwrap_or_default();
-                let (start, len) = get_offset_and_len(start, stop, || len);
-                Ok(Value::make_object_iterable(obj, move |obj| {
-                    if let Some(iter) = obj.try_iter() {
-                        Box::new(iter.skip(start).take(len).step_by(step as usize))
-                    } else {
-                        Box::new(None.into_iter())
-                    }
-                }))
-            } else if let (ObjectRepr::Seq, Some(len)) = (obj.repr(), obj.enumerator_len()) {
-                // sequences can be indexed, so they can be sliced lazily
-                Ok(Value::make_object_iterable(obj, move |obj| {
-                    Box::new(
-                        range_step_backwards(start, stop, -step as usize, len)
-                            .map(move |idx| obj.get_value(&Value::from(idx)).unwrap_or_default()),
-                    )
-                }))
+            // turbonnx patch: slices are new lists, as in Python, not lazy views that keep their
+            // source alive.
+            let values = match obj.try_iter() {
+                Some(iter) => ok!(checked(state.fuel_iter(iter)).try_collect_vec()),
+                None => Vec::new(),
+            };
+            let values: Vec<Value> = if step > 0 {
+                let (start, len) = get_offset_and_len(start, stop, || values.len());
+                values
+                    .into_iter()
+                    .skip(start)
+                    .take(len)
+                    .step_by(step as usize)
+                    .collect()
             } else {
-                let items = match obj.try_iter() {
-                    Some(iter) => collect_untrusted(state.fuel_iter(iter)),
-                    None => Vec::new(),
-                };
-                if let Some(err) = items.last().and_then(|x| x.check().err()) {
-                    return Err(err);
-                }
-                let indexes = range_step_backwards(start, stop, -step as usize, items.len());
-                let items = collect_untrusted(indexes.map(|idx| items[idx].clone()));
-                Ok(Value::make_object_iterable(items, |items| {
-                    Box::new(items.iter().cloned())
-                }))
-            }
+                range_step_backwards(start, stop, -step as usize, values.len())
+                    .map(|idx| values[idx].clone())
+                    .collect()
+            };
+            Ok(if is_tuple {
+                Value::from(Tuple::from(values))
+            } else {
+                Value::from(values)
+            })
         }
         _ => error,
     }
@@ -522,6 +495,13 @@ pub fn add(lhs: &Value, rhs: &Value) -> Result<Value, Error> {
     if matches!(lhs.kind(), ValueKind::Seq | ValueKind::Iterable)
         && matches!(rhs.kind(), ValueKind::Seq | ValueKind::Iterable)
     {
+        // turbonnx patch: a lazy list counts its items toward `patch::MAX_SIZE` as if it were
+        // built, so no filter that collects one can exhaust memory.
+        if let Some(len) = seq_concat_len(lhs, rhs) {
+            ok!(crate::patch::check_size(
+                (len as u64).saturating_mul(SLOT_COST)
+            ));
+        }
         let values = vec![lhs.clone(), rhs.clone()];
         let depth = MergeSeq::depth_for_values(&values);
 
@@ -680,6 +660,10 @@ fn repeat_iterable(n: &Value, seq: &DynObject) -> Result<Value, Error> {
             ErrorKind::InvalidOperation,
             "repeated sequence is too large"
         )));
+    // turbonnx patch: as for lazy `a + b`.
+    ok!(crate::patch::check_size(
+        (repeated_len as u64).saturating_mul(SLOT_COST)
+    ));
 
     if let Some(tuple) = seq.downcast_ref::<Tuple>() {
         let mut values = Vec::with_capacity(repeated_len);

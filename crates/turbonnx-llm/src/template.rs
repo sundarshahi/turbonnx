@@ -2,25 +2,42 @@
 //!
 //! Output matches HF byte for byte, or rendering fails with `Unsupported` where HF's output
 //! cannot be reproduced (missing filters and tests, `%` string formatting, printing functions,
-//! generators, cyclers and joiners, platform-specific `strftime_now` directives), or where
-//! Python would recurse or nest further than turbonnx allows: values nested more than
-//! `minijinja::patch::MAX_NESTING` levels, a namespace that would hold itself, a generator
-//! (`select`, `map`, `batch`, ...) over items that hold another generator, templates nested
-//! past the parser's limit, and recursion past `MAX_RECURSION` (about 200 loop levels or 40
-//! macro calls; Python stops near 250 and 200). `vendor/minijinja/PATCHES.md` lists the engine
-//! changes behind these. Known deviations:
+//! generators, cyclers and joiners, platform-specific `strftime_now` directives).
+//!
+//! Untrusted templates cannot crash the process, in debug or release, whatever the caller's
+//! stack, and with `panic = "abort"`: parsing and rendering run on a thread with their own
+//! stack, and every engine path that recurses is bounded. Past a bound rendering fails with
+//! `Unsupported`:
+//! - printing, comparing, hashing or serialising a value nested more than
+//!   `minijinja::patch::MAX_VALUE_DEPTH` (10,000) levels; Python 3.13 fails past about 9,995.
+//!   Nested namespaces print to about 1,000 levels, as in Python;
+//! - a namespace that would hold itself;
+//! - a single value, or all output written (captured output included), past
+//!   `minijinja::patch::MAX_SIZE` (256 MiB of text, 8M list items); HF renders such sizes
+//!   given the memory, far beyond any real prompt;
+//! - macro calls nested more than 195 deep (Python: 198);
+//! - expressions chained (`a + b + ...`, `x|f|g`, `x.a.b`) more than 1,000 deep, or nested
+//!   (parentheses, `not not`) more than 150 deep; Python fails on some of these sooner;
+//! - more than [`FUEL`] units of work, a ceiling against runaway templates.
+//!
+//! Dropping values of any depth uses bounded stack. `vendor/minijinja/PATCHES.md` lists the
+//! engine changes behind this. Known deviations:
+//! - Recursive loops nest about 1,180 deep; Python raises `RecursionError` near 247.
 //! - Namespace attributes print in sorted key order (Python: insertion order), and
 //!   `{% set ns._x = ... %}` is allowed (HF raises `SecurityError`).
 //! - `~` and minijinja's own string conversions (`format`, string-argument filters) print a
-//!   float like `2.5e20` as `250000000000000000000.0`, a namespace as a dict and a generator as
-//!   `<generator object>` (HF adds an address).
+//!   float like `2.5e20` as `250000000000000000000.0`, a namespace as a dict, a generator as
+//!   `<generator object>`, and a cycler or joiner as `<jinja2.utils.Cycler object>` or
+//!   `<jinja2.utils.Joiner object>` (HF adds an address).
 //! - `sort`, `min` and `max` order values of types Python cannot order (`[1, 'a'] | sort`);
 //!   HF raises `TypeError`.
 //! - Slicing a `range` gives a list, a `range` equals a list of the same items, and namespaces
 //!   and generators compare by content where Python compares by identity.
 //! - A generator read in part (`first`) is used up entirely.
-//! - Caller-built `messages` or `tools` nested thousands of levels deep can overflow the stack
-//!   while being converted; JSON parsed by `serde_json` stops at 128 levels.
+//! - The guarantees cover templates, not the caller's own input: `messages` or `tools` the
+//!   caller builds thousands of levels deep can overflow the caller's stack, because
+//!   `serde_json` values clone and drop recursively. JSON parsed by `serde_json` stops at 128
+//!   levels.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -117,18 +134,21 @@ impl ChatTemplate {
                 dir.display()
             )));
         }
-        let mut env = environment();
-        let mut broken = HashMap::new();
         let names = sources.iter().map(|(n, _)| n.clone()).collect();
-        for (name, src) in sources {
-            if let Err(e) = env.add_template_owned(name.clone(), src) {
-                let e = template_error(e);
-                broken.insert(
-                    name,
-                    (matches!(e, TurbonnxError::Unsupported(_)), e.to_string()),
-                );
+        let (env, broken) = on_render_stack(move || {
+            let mut env = environment();
+            let mut broken = HashMap::new();
+            for (name, src) in sources {
+                if let Err(e) = env.add_template_owned(name.clone(), src) {
+                    let e = template_error(e);
+                    broken.insert(
+                        name,
+                        (matches!(e, TurbonnxError::Unsupported(_)), e.to_string()),
+                    );
+                }
             }
-        }
+            (env, broken)
+        })?;
         Ok(ChatTemplate {
             env,
             specials: special_tokens(dir, &config)?,
@@ -165,10 +185,25 @@ impl ChatTemplate {
                 TurbonnxError::Model(msg.clone())
             });
         }
-        self.env
-            .get_template(name)
-            .and_then(|t| t.render(Jv::from(minijinja::value::Serde(&ctx))))
-            .map_err(template_error)
+        let mut env = self.env.clone();
+        env.set_fuel(Some(FUEL));
+        on_render_stack(move || {
+            let out = env
+                .get_template(name)
+                .and_then(|t| t.render(Jv::from(minijinja::value::Serde(&ctx))))
+                .map_err(template_error);
+            if minijinja::patch::take_too_large() {
+                return Err(TurbonnxError::Unsupported(
+                    "unsupported: chat template value is too large".into(),
+                ));
+            }
+            if minijinja::patch::take_too_deep() {
+                return Err(TurbonnxError::Unsupported(
+                    "unsupported: chat template value nests too deeply".into(),
+                ));
+            }
+            out
+        })?
     }
 
     /// HF's `get_chat_template`: `tool_use` when tools are given and it exists, else `default`.
@@ -209,6 +244,30 @@ fn normalize(m: &Message) -> Value {
     Value::Object(out)
 }
 
+/// Work a single render may do, in minijinja fuel (about one unit per instruction, 64 output
+/// bytes or two visited items; the namespace cycle check counts too). The costliest supported
+/// template, gemma's, uses about 440M at 10,000 messages; this is 20 times that. Memory is capped
+/// separately by `minijinja::patch::MAX_SIZE`. ponytail: a ceiling against runaway templates
+/// only; request deadlines replace it once the server lands.
+const FUEL: u64 = 9_000_000_000;
+
+/// Stack for parsing and rendering. Debug builds need about 16 MiB for values nested to
+/// `minijinja::patch::MAX_VALUE_DEPTH` and 5 MiB for `MAX_RECURSION` macro calls; release needs
+/// far less. Only the pages a template touches are committed.
+const RENDER_STACK: usize = 64 << 20;
+
+/// Runs `job` on a thread with [`RENDER_STACK`], so deep templates do not depend on the caller's
+/// stack.
+fn on_render_stack<T: Send>(job: impl FnOnce() -> T + Send) -> Result<T> {
+    std::thread::scope(|s| {
+        let h = std::thread::Builder::new()
+            .stack_size(RENDER_STACK)
+            .spawn_scoped(s, job)?;
+        h.join()
+            .map_err(|_| TurbonnxError::Model("chat template: rendering panicked".into()))
+    })
+}
+
 fn template_error(e: Error) -> TurbonnxError {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
     while let Some(c) = cause {
@@ -226,10 +285,22 @@ fn template_error(e: Error) -> TurbonnxError {
                     "unsupported: recursion this deep in chat template".into(),
                 );
             }
+            // minijinja's own caps on `*`, below what Python allows.
+            if matches!(
+                detail,
+                "repeated string is too large" | "repeated sequence is too large"
+            ) {
+                return TurbonnxError::Unsupported(
+                    "unsupported: chat template value is too large".into(),
+                );
+            }
         }
         cause = c.source();
     }
     match e.kind() {
+        ErrorKind::OutOfFuel => {
+            TurbonnxError::Unsupported("unsupported: chat template exceeds its work limit".into())
+        }
         ErrorKind::SyntaxError
         | ErrorKind::UnknownFilter
         | ErrorKind::UnknownTest
@@ -238,5 +309,37 @@ fn template_error(e: Error) -> TurbonnxError {
             "unsupported: chat template feature in config ({e})"
         )),
         _ => TurbonnxError::Model(format!("chat template: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_out_of_fuel_is_unsupported() {
+        let mut env = environment();
+        env.set_fuel(Some(10));
+        env.add_template("t", "{% for i in range(1000) %}x{% endfor %}")
+            .unwrap();
+        let e = env.get_template("t").unwrap().render(()).unwrap_err();
+        assert!(
+            matches!(template_error(e), TurbonnxError::Unsupported(m) if m.contains("work limit"))
+        );
+    }
+
+    #[test]
+    fn the_namespace_check_counts_as_work() {
+        let mut env = environment();
+        env.set_fuel(Some(2_000));
+        env.add_template("t", "{% set ns = namespace() %}{% set ns.v = items %}x")
+            .unwrap();
+        let t = env.get_template("t").unwrap();
+        assert!(t.render(minijinja::context! { items => [[1]] }).is_ok());
+        let items: Vec<[u32; 1]> = (0..10_000).map(|i| [i]).collect();
+        let e = t.render(minijinja::context! { items }).unwrap_err();
+        assert!(
+            matches!(template_error(e), TurbonnxError::Unsupported(m) if m.contains("work limit"))
+        );
     }
 }

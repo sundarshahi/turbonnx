@@ -518,7 +518,10 @@ impl<'template, 'env> State<'template, 'env> {
         #[cfg(feature = "fuel")]
         {
             if let Some(ref tracker) = self.fuel_tracker {
-                return tracker.consume(crate::vm::fuel::value_cost(_value));
+                let cost = crate::vm::fuel::value_cost(_value);
+                // turbonnx patch: no value is larger than `patch::MAX_SIZE`.
+                tracker.check_size(cost)?;
+                return tracker.consume(cost);
             }
         }
         Ok(())

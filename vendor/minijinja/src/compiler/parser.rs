@@ -12,6 +12,8 @@ use crate::syntax::SyntaxConfig;
 use crate::value::Value;
 
 const MAX_RECURSION: usize = 150;
+// turbonnx patch: how deeply chains (`a + b + ...`, `x|f|g`, `x.a.b`) may nest the tree, see `nest`.
+const MAX_CHAIN: usize = 1000;
 const RESERVED_NAMES: [&str; 8] = [
     "true", "True", "false", "False", "none", "None", "loop", "self",
 ];
@@ -183,6 +185,8 @@ struct Parser<'a> {
     #[cfg(feature = "multi_template")]
     blocks: BTreeSet<&'a str>,
     depth: usize,
+    // turbonnx patch: see `nest`.
+    chain: usize,
 }
 
 macro_rules! binop {
@@ -205,7 +209,7 @@ macro_rules! binop {
                     self.stream.expand_span(span),
                 ));
             }
-            self.depth -= wraps;
+            self.chain -= wraps;
             Ok(left)
         }
     };
@@ -269,6 +273,7 @@ impl<'a> Parser<'a> {
             #[cfg(feature = "multi_template")]
             blocks: BTreeSet::new(),
             depth: 0,
+            chain: 0,
         }
     }
 
@@ -304,12 +309,12 @@ impl<'a> Parser<'a> {
     }
 
     // turbonnx patch: a loop that wraps each new node around the last one nests the tree as
-    // deeply as recursion would, so each wrap counts toward `MAX_RECURSION` until the loop
-    // ends and releases its `wraps`.
+    // deeply as recursion would, which compiling and dropping the tree recurse through. Each wrap
+    // counts toward `MAX_CHAIN` until the loop ends and releases its `wraps`.
     fn nest(&mut self, wraps: &mut usize) -> Result<(), Error> {
         *wraps += 1;
-        self.depth += 1;
-        if self.depth > MAX_RECURSION {
+        self.chain += 1;
+        if self.chain > MAX_CHAIN {
             return Err(syntax_error(Cow::Borrowed(
                 "template exceeds maximum recursion limits",
             )));
@@ -344,7 +349,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.depth -= wraps;
+        self.chain -= wraps;
         Ok(expr)
     }
 
@@ -577,7 +582,7 @@ impl<'a> Parser<'a> {
             }
             span = next_span;
         }
-        self.depth -= wraps;
+        self.chain -= wraps;
         Ok(expr)
     }
 
@@ -678,7 +683,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        self.depth -= wraps;
+        self.chain -= wraps;
         Ok(expr)
     }
 
@@ -1231,7 +1236,7 @@ impl<'a> Parser<'a> {
             )));
         }
 
-        self.depth -= wraps;
+        self.chain -= wraps;
         filter.ok_or_else(|| syntax_error(Cow::Borrowed("expected a filter")))
     }
 

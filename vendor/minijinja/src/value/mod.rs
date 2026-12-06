@@ -675,8 +675,15 @@ impl fmt::Debug for ValueRepr {
     }
 }
 
+// turbonnx patch: every recursive operation goes through `crate::patch::nested`.
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        crate::patch::nested(|| (), || self.hash_unbounded(state))
+    }
+}
+
+impl Value {
+    fn hash_unbounded<H: Hasher>(&self, state: &mut H) {
         match self.0 {
             ValueRepr::None | ValueRepr::Undefined(..) => 0u8.hash(state),
             ValueRepr::String(ref s, _) => s.hash(state),
@@ -709,6 +716,12 @@ pub struct Value(pub(crate) ValueRepr);
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
+        crate::patch::nested(|| false, || self.eq_unbounded(other))
+    }
+}
+
+impl Value {
+    fn eq_unbounded(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (&ValueRepr::None, &ValueRepr::None) => true,
             (&ValueRepr::Undefined(..), &ValueRepr::Undefined(..)) => true,
@@ -893,6 +906,12 @@ fn cmp_uncoercible_numbers(left: &Value, right: &Value) -> Ordering {
 
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
+        crate::patch::nested(|| Ordering::Equal, || self.cmp_unbounded(other))
+    }
+}
+
+impl Value {
+    fn cmp_unbounded(&self, other: &Self) -> Ordering {
         match (&self.0, &other.0) {
             (&ValueRepr::Bool(a), _) if other.is_number() => {
                 return Value::from(a as i64).cmp(other)
@@ -976,17 +995,23 @@ impl Ord for Value {
 
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
-        fmt::Debug::fmt(&self.0, f)
+        crate::patch::nested(|| Ok(()), || fmt::Debug::fmt(&self.0, f))
     }
 }
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::patch::nested(|| Ok(()), || self.display_unbounded(f))
+    }
+}
+
+impl Value {
+    fn display_unbounded(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             ValueRepr::Undefined(..) => Ok(()),
             ValueRepr::Bool(val) => f.write_str(if val { "True" } else { "False" }),
-            ValueRepr::U64(val) => val.fmt(f),
-            ValueRepr::I64(val) => val.fmt(f),
+            ValueRepr::U64(val) => fmt::Display::fmt(&val, f),
+            ValueRepr::I64(val) => fmt::Display::fmt(&val, f),
             ValueRepr::F64(val) => {
                 if val.is_nan() {
                     f.write_str("NaN")
@@ -2030,6 +2055,23 @@ impl<T: serde::Serialize> From<Serde<T>> for Value {
 #[cfg(feature = "serde")]
 impl serde::Serialize for Value {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::ser::Serializer,
+    {
+        crate::patch::nested(
+            || {
+                Err(serde::ser::Error::custom(
+                    "unsupported: chat template value nests too deeply",
+                ))
+            },
+            || self.serialize_unbounded(serializer),
+        )
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Value {
+    fn serialize_unbounded<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::ser::Serializer,
     {

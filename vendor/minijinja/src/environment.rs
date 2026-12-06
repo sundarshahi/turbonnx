@@ -674,14 +674,8 @@ impl<'source> Environment<'source> {
     /// mean that in all cases stack can grow to the limits desired.  For instance in
     /// WASM the maximum limits are additionally enforced by the runtime.
     pub fn set_recursion_limit(&mut self, level: usize) {
-        #[cfg(not(feature = "stacker"))]
-        {
-            self.recursion_limit = level.min(MAX_RECURSION);
-        }
-        #[cfg(feature = "stacker")]
-        {
-            self.recursion_limit = level;
-        }
+        // turbonnx patch: the caller renders on a stack it sized for this limit.
+        self.recursion_limit = level;
     }
 
     /// Returns the current max recursion limit.

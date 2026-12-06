@@ -1,96 +1,189 @@
-//! turbonnx patch: Python semantics the transformers chat-template sandbox relies on, and a bound
-//! on how deeply values nest so the engine's recursive printing, comparing, hashing and dropping
-//! stay within a 2 MiB thread stack. Errors whose detail starts with `unsupported: ` mean Python
-//! would have produced output that this engine refuses to.
+//! turbonnx patch: Python semantics the transformers chat-template sandbox relies on, and a guard
+//! against namespaces that would hold themselves. Errors whose detail starts with `unsupported: `
+//! mean Python would have produced output that this engine refuses to.
 
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::error::{Error, ErrorKind};
-use crate::value::{DynObject, ObjectRepr, Value, ValueKind};
+use crate::value::merge_object::MergeSeq;
+use crate::value::namespace_object::Namespace;
+use crate::value::{DynObject, ObjectRepr, Tuple, Value, ValueKind, ValueMap};
 
-/// The deepest nesting of lists, maps, tuples and namespaces a template may build.
-pub const MAX_NESTING: usize = 256;
+type AddrSet = HashSet<usize, BuildHasherDefault<AddrHasher>>;
 
-/// Fails when `value` nests containers more than [`MAX_NESTING`] deep.
-pub fn check_nesting(value: &Value) -> Result<(), Error> {
-    height(value, None, true, 0, &mut HashMap::new()).map(|_| ())
+/// Hashes object addresses; they are already well spread, so one multiply mixes them enough.
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
 }
 
-/// [`check_nesting`] for the items of a new lazy iterable (a generator), which also fails when
-/// they hold another lazy iterable: the walk cannot see inside one, so generators nested in
-/// generators could hide values nested without limit.
-pub fn check_generator_items(items: &Value) -> Result<(), Error> {
-    height(items, None, false, 0, &mut HashMap::new()).map(|_| ())
+/// Render-local memo for [`check_no_cycle`]. Each cached object is kept alive so its address
+/// cannot be reused by a different object while it is cached.
+#[derive(Default)]
+pub(crate) struct CycleMemo {
+    /// Objects that hold no namespace. Only namespaces change after they are built, so this
+    /// stays true.
+    no_namespace: AddrSet,
+    /// Objects that hold a namespace but cannot reach `target`. Storing into `target` cannot
+    /// give them a path to it; storing into any other namespace can, so that starts a new set.
+    no_target: AddrSet,
+    target: Option<DynObject>,
+    keep: Vec<Value>,
+    /// Items (plus one per object) held by `keep`.
+    kept: usize,
 }
 
-/// [`check_nesting`] for a value about to be stored in the namespace `target`, which also
-/// fails when the value reaches `target`: a namespace may not hold itself.
-pub(crate) fn check_nesting_into(value: &Value, target: &DynObject) -> Result<(), Error> {
-    height(value, Some(target), true, 0, &mut HashMap::new()).map(|_| ())
-}
+/// Items the memo may keep alive before it starts over. Past it, the next walk revisits what
+/// it needs, so memory stays bounded and a loop that rebuilds a large value on every store
+/// (`ns.h = ns.h + [m]`) still walks each item only a few times.
+const MEMO_ITEMS: usize = 1 << 20;
 
-fn too_deep() -> Error {
-    Error::new(
-        ErrorKind::InvalidOperation,
-        format!("unsupported: values nested more than {MAX_NESTING} levels deep"),
-    )
-}
+/// Fuel units charged per object or item [`check_no_cycle`] looks at: about its cost in time
+/// relative to an instruction (64 units).
+pub(crate) const LOOK_COST: u64 = 640;
 
-/// Containers on the longest path down from `value`. `depth` counts the containers above it,
-/// so the walk never recurses deeper than [`MAX_NESTING`]; `seen` keeps shared parts from
-/// being walked twice.
-fn height(
+/// Fails when storing `value` in the namespace `target` would make `target` hold itself.
+/// Returns how many objects and items it looked at, for the caller to charge as work.
+///
+/// Printing, comparing, hashing and iterating only follow the items a value yields, so the walk
+/// follows those: lists, maps, tuples, namespaces and other re-iterable objects of known length.
+/// It skips iterables of unknown length, which in this engine's sandbox are one-shot generators
+/// that every traversal uses up, and plain objects (cyclers, macros, loops), which print, compare
+/// and hash without looking inside. Holding the namespace through those cannot make any
+/// operation recurse without end.
+pub(crate) fn check_no_cycle(
     value: &Value,
-    target: Option<&DynObject>,
-    lazy_ok: bool,
-    depth: usize,
-    seen: &mut HashMap<usize, usize>,
-) -> Result<usize, Error> {
-    let Some(obj) = value.as_object() else {
-        return Ok(0);
-    };
-    if target.is_some_and(|t| t.is_same_object(obj)) {
-        return Err(Error::new(
-            ErrorKind::InvalidOperation,
-            "unsupported: a namespace that holds itself",
-        ));
+    target: &DynObject,
+    memo: &mut CycleMemo,
+) -> Result<u64, Error> {
+    struct Frame {
+        obj: Value,
+        pending: Vec<Value>,
+        has_ns: bool,
     }
-    if let Some(&h) = seen.get(&obj.addr()) {
-        return if depth + h > MAX_NESTING {
-            Err(too_deep())
-        } else {
-            Ok(h)
-        };
+    if memo.kept > MEMO_ITEMS {
+        *memo = CycleMemo::default();
     }
-    let children: Box<dyn Iterator<Item = Value>> = match obj.repr() {
-        ObjectRepr::Map => match obj.try_iter_pairs() {
-            Some(pairs) => Box::new(pairs.flat_map(|(k, v)| [k, v])),
-            None => return Ok(0),
-        },
-        // an iterable of unknown length may be a one-shot generator: walking it would use it up.
-        ObjectRepr::Seq | ObjectRepr::Iterable if obj.enumerator_len().is_some() => {
-            match obj.try_iter() {
-                Some(items) => items,
-                None => return Ok(0),
+    if !memo
+        .target
+        .as_ref()
+        .is_some_and(|t| t.is_same_object(target))
+    {
+        memo.no_target.clear();
+        memo.target = Some(target.clone());
+    }
+    let mut visited = AddrSet::default();
+    let mut looked = 0u64;
+    // `Ok(None)`: nothing to walk; `Ok(Some(frame))`: walk its pending items.
+    let mut open =
+        |v: &Value, memo: &CycleMemo, has_ns: &mut bool| -> Result<Option<Frame>, Error> {
+            looked += 1;
+            let Some(obj) = v.as_object() else {
+                return Ok(None);
+            };
+            if obj.is_same_object(target) {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "unsupported: a namespace that holds itself",
+                ));
             }
-        }
-        ObjectRepr::Seq | ObjectRepr::Iterable if !lazy_ok => {
-            return Err(Error::new(
-                ErrorKind::InvalidOperation,
-                "unsupported: a generator inside a generator",
-            ));
-        }
-        _ => return Ok(0),
+            if memo.no_namespace.contains(&obj.addr()) {
+                return Ok(None);
+            }
+            if memo.no_target.contains(&obj.addr()) {
+                *has_ns = true;
+                return Ok(None);
+            }
+            // the walk sees a DAG; a node seen earlier in it and not memoised holds a namespace.
+            if !visited.insert(obj.addr()) {
+                *has_ns = true;
+                return Ok(None);
+            }
+            let mut frame = Frame {
+                obj: v.clone(),
+                pending: Vec::new(),
+                has_ns: obj.downcast_ref::<Namespace>().is_some(),
+            };
+            let mut push = |c: &Value| {
+                looked += 1;
+                if let Some(o) = c.as_object() {
+                    if o.is_same_object(target) || !memo.no_namespace.contains(&o.addr()) {
+                        frame.pending.push(c.clone());
+                    }
+                }
+            };
+            if let Some(seq) = obj.downcast_ref::<MergeSeq>() {
+                // `a + b` yields the items of `a` and `b`; walking the operands finds the same
+                // values without visiting every item of a long `a` again.
+                seq.operands().iter().for_each(&mut push);
+            } else if let Some(items) = obj.downcast_ref::<Vec<Value>>() {
+                items.iter().for_each(&mut push);
+            } else if let Some(items) = obj.downcast_ref::<Tuple>() {
+                items.iter().for_each(&mut push);
+            } else if let Some(map) = obj.downcast_ref::<ValueMap>() {
+                for (k, v) in map {
+                    push(k);
+                    push(v);
+                }
+            } else if obj.enumerator_len().is_some() {
+                match obj.repr() {
+                    ObjectRepr::Map => {
+                        for (k, v) in obj.try_iter_pairs().into_iter().flatten() {
+                            push(&k);
+                            push(&v);
+                        }
+                    }
+                    ObjectRepr::Seq | ObjectRepr::Iterable => {
+                        obj.try_iter().into_iter().flatten().for_each(|c| push(&c));
+                    }
+                    ObjectRepr::Plain => {}
+                }
+            }
+            Ok(Some(frame))
+        };
+    let mut ignored = false;
+    let Some(root) = open(value, memo, &mut ignored)? else {
+        return Ok(looked);
     };
-    if depth >= MAX_NESTING {
-        return Err(too_deep());
+    let mut frames = vec![root];
+    while let Some(top) = frames.last_mut() {
+        if let Some(child) = top.pending.pop() {
+            if let Some(frame) = open(&child, memo, &mut top.has_ns)? {
+                frames.push(frame);
+            }
+            continue;
+        }
+        let done = frames.pop().unwrap();
+        if let Some(parent) = frames.last_mut() {
+            parent.has_ns |= done.has_ns;
+        }
+        // the walk would have failed had `done` reached `target`.
+        let obj = done.obj.as_object().unwrap();
+        if done.has_ns {
+            memo.no_target.insert(obj.addr());
+        } else {
+            memo.no_namespace.insert(obj.addr());
+        }
+        memo.kept += 1 + obj.enumerator_len().unwrap_or(0);
+        memo.keep.push(done.obj);
     }
-    let mut deepest = 0;
-    for child in children {
-        deepest = deepest.max(height(&child, target, lazy_ok, depth + 1, seen)?);
-    }
-    seen.insert(obj.addr(), deepest + 1);
-    Ok(deepest + 1)
+    Ok(looked)
 }
 
 /// Python's `<`, `<=`, `>` and `>=` raise `TypeError` unless both sides are numbers (bools
@@ -98,16 +191,22 @@ fn height(
 pub fn check_orderable(a: &Value, b: &Value) -> Result<(), Error> {
     let number = |v: &Value| matches!(v.kind(), ValueKind::Number | ValueKind::Bool);
     let list = |v: &Value| v.is_tuple() || v.downcast_object_ref::<Vec<Value>>().is_some();
-    if (number(a) && number(b)) || (a.kind() == ValueKind::String && b.kind() == ValueKind::String)
-    {
-        return Ok(());
-    }
-    if list(a) && list(b) && a.is_tuple() == b.is_tuple() {
-        if let (Ok(xs), Ok(ys)) = (a.try_iter(), b.try_iter()) {
-            return match xs.zip(ys).find(|(x, y)| x != y) {
-                Some((x, y)) => check_orderable(&x, &y),
-                None => Ok(()),
-            };
+    let (mut a, mut b) = (a.clone(), b.clone());
+    loop {
+        if (number(&a) && number(&b))
+            || (a.kind() == ValueKind::String && b.kind() == ValueKind::String)
+        {
+            return Ok(());
+        }
+        if !(list(&a) && list(&b) && a.is_tuple() == b.is_tuple()) {
+            break;
+        }
+        let (Ok(xs), Ok(ys)) = (a.try_iter(), b.try_iter()) else {
+            break;
+        };
+        match xs.zip(ys).find(|(x, y)| x != y) {
+            Some((x, y)) => (a, b) = (x, y),
+            None => return Ok(()),
         }
     }
     Err(Error::new(
@@ -118,4 +217,106 @@ pub fn check_orderable(a: &Value, b: &Value) -> Result<(), Error> {
             b.kind()
         ),
     ))
+}
+
+/// How deep printing, comparing, hashing and serializing follow nested values. Python 3.13
+/// stops near 9,995 levels (older versions near 1,000), so a template that goes deeper does not
+/// render under transformers either.
+pub const MAX_VALUE_DEPTH: usize = 10_000;
+
+thread_local! {
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static TOO_DEEP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `body` one nesting level deeper. Past [`MAX_VALUE_DEPTH`] it returns `neutral()` instead
+/// and records that the result is incomplete; see [`take_too_deep`]. It never panics, so hosts
+/// built with `panic = "abort"` stay up.
+pub(crate) fn nested<R>(neutral: impl FnOnce() -> R, body: impl FnOnce() -> R) -> R {
+    let depth = DEPTH.get();
+    if depth >= MAX_VALUE_DEPTH {
+        TOO_DEEP.set(true);
+        return neutral();
+    }
+    DEPTH.set(depth + 1);
+    let _restore = Restore(&DEPTH, depth);
+    body()
+}
+
+/// Whether an operation on this thread gave up on a too deeply nested value since the last call.
+/// Output produced meanwhile is incomplete. Clears the flag.
+pub fn take_too_deep() -> bool {
+    TOO_DEEP.replace(false)
+}
+
+/// The most a render may hold in one value or allocation, in fuel units (a byte is 1, a list
+/// slot 32: 256 MiB of text or 8M list items), and the most bytes it may write, captured output
+/// included. Fuel alone would allow hundreds of gigabytes, and a value that doubles on every
+/// loop step reaches that within a second.
+pub const MAX_SIZE: u64 = 1 << 28;
+
+thread_local! {
+    static TOO_LARGE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Fails, and records it for [`take_too_large`], if `units` is more than [`MAX_SIZE`].
+pub fn check_size(units: u64) -> Result<(), Error> {
+    if units <= MAX_SIZE {
+        return Ok(());
+    }
+    TOO_LARGE.set(true);
+    Err(Error::new(
+        ErrorKind::InvalidOperation,
+        "unsupported: chat template value is too large",
+    ))
+}
+
+/// Whether [`check_size`] failed on this thread since the last call. Clears the flag.
+pub fn take_too_large() -> bool {
+    TOO_LARGE.replace(false)
+}
+
+struct Restore(&'static std::thread::LocalKey<Cell<usize>>, usize);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+/// Objects nested deeper than this inside a value being dropped are queued instead.
+const DROP_DEPTH: usize = 64;
+
+type Release = (*const (), fn(*const ()));
+
+thread_local! {
+    static DROPPING: Cell<usize> = const { Cell::new(0) };
+    static DROP_QUEUE: RefCell<Vec<Release>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Releases one reference to an object (`decref(ptr)`). Releases nested more than [`DROP_DEPTH`]
+/// deep go to a queue that the outermost release empties, so dropping a value of any depth uses
+/// bounded stack.
+pub(crate) fn release(ptr: *const (), decref: fn(*const ())) {
+    let depth = DROPPING.get();
+    if depth >= DROP_DEPTH {
+        if DROP_QUEUE
+            .try_with(|q| q.borrow_mut().push((ptr, decref)))
+            .is_err()
+        {
+            // ponytail: the thread is exiting and its queue is gone; values minijinja keeps in
+            // thread-locals are shallow, so this drops in place.
+            decref(ptr);
+        }
+        return;
+    }
+    DROPPING.set(depth + 1);
+    let _restore = Restore(&DROPPING, depth);
+    decref(ptr);
+    if depth == 0 {
+        while let Some((ptr, decref)) = DROP_QUEUE.try_with(|q| q.borrow_mut().pop()).ok().flatten()
+        {
+            decref(ptr);
+        }
+    }
 }

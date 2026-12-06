@@ -441,7 +441,22 @@ impl Unescaper {
                 match char_iter.next() {
                     None => return Err(ErrorKind::BadEscape.into()),
                     Some(d) => match d {
-                        '"' | '\\' | '/' | '\'' => ok!(self.push_char(d)),
+                        // turbonnx patch: Python's escapes: `\/` stays, `\a`, `\v` and `\U` decode.
+                        '"' | '\\' | '\'' => ok!(self.push_char(d)),
+                        'a' => ok!(self.push_char('\x07')),
+                        'v' => ok!(self.push_char('\x0B')),
+                        'U' => {
+                            let hexnum = char_iter.by_ref().take(8).collect::<String>();
+                            let c = Some(&hexnum)
+                                .filter(|h| {
+                                    h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                                })
+                                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                .and_then(char::from_u32);
+                            ok!(self.push_char(ok!(
+                                c.ok_or_else(|| Error::from(ErrorKind::BadEscape))
+                            )));
+                        }
                         'b' => ok!(self.push_char('\x08')),
                         'f' => ok!(self.push_char('\x0C')),
                         'n' => ok!(self.push_char('\n')),

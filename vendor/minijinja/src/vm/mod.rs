@@ -446,7 +446,8 @@ impl<'env> Executor<'env> {
                 ctx_ok!(tracker.track(instr));
                 let bytes = out.take_uncharged_bytes();
                 if bytes > 0 {
-                    ctx_ok!(tracker.consume(fuel::cost_of(bytes, fuel::BYTE_COST)));
+                    // turbonnx patch: output is capped as well as charged.
+                    ctx_ok!(tracker.consume_output(bytes));
                 }
             }
 
@@ -455,8 +456,6 @@ impl<'env> Executor<'env> {
                 ($value:expr) => {{
                     let value = $value;
                     ctx_ok!(state.charge_value(&value));
-                    // turbonnx patch: every value a template builds passes here.
-                    ctx_ok!(crate::patch::check_nesting(&value));
                     value
                 }};
             }
@@ -553,11 +552,13 @@ impl<'env> Executor<'env> {
                     b = stack.pop();
                     a = stack.pop();
                     if let Some(ns) = b.downcast_object_ref::<Namespace>() {
-                        // turbonnx patch: the value may neither hold `ns` nor nest too deeply.
-                        ctx_ok!(crate::patch::check_nesting_into(
+                        // turbonnx patch: a namespace may not hold itself; the check is work.
+                        let looked = ctx_ok!(crate::patch::check_no_cycle(
                             &a,
-                            b.as_object().unwrap()
+                            b.as_object().unwrap(),
+                            state.get_or_insert_extension(crate::patch::CycleMemo::default())
                         ));
+                        ctx_ok!(state.charge_fuel(looked.saturating_mul(crate::patch::LOOK_COST)));
                         ns.set_value(name, a);
                     } else {
                         bail!(Error::new(
@@ -1089,7 +1090,8 @@ impl<'env> Executor<'env> {
         #[cfg(feature = "fuel")]
         if let Some(ref tracker) = state.fuel_tracker {
             let bytes = out.take_uncharged_bytes();
-            ok!(tracker.consume(fuel::cost_of(bytes, fuel::BYTE_COST)));
+            // turbonnx patch: output is capped as well as charged.
+            ok!(tracker.consume_output(bytes));
         }
 
         Ok(stack.try_pop())

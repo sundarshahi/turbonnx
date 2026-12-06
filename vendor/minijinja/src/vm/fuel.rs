@@ -65,6 +65,8 @@ pub(crate) struct FuelTracker {
     initial: u64,
     // The remaining fuel in units.
     remaining: Cell<i64>,
+    // turbonnx patch: bytes written so far, captured output included.
+    output: Cell<u64>,
 }
 
 impl FuelTracker {
@@ -75,6 +77,7 @@ impl FuelTracker {
             remaining: Cell::new(
                 i64::try_from(fuel.saturating_mul(UNITS_PER_FUEL)).unwrap_or(i64::MAX),
             ),
+            output: Cell::new(0),
         }
     }
 
@@ -102,6 +105,8 @@ impl FuelTracker {
     /// fuel would run out, the tracker is exhausted immediately.
     #[inline]
     pub fn ensure(&self, units: u64) -> Result<(), Error> {
+        // turbonnx patch: no single allocation is larger than `patch::MAX_SIZE`.
+        self.check_size(units)?;
         let remaining = self.remaining.get();
         if remaining <= 0 || units >= remaining as u64 {
             self.remaining.set(0);
@@ -109,6 +114,19 @@ impl FuelTracker {
         } else {
             Ok(())
         }
+    }
+
+    /// turbonnx patch: fails and exhausts the fuel if `units` is past `patch::MAX_SIZE`.
+    pub fn check_size(&self, units: u64) -> Result<(), Error> {
+        crate::patch::check_size(units).inspect_err(|_| self.remaining.set(0))
+    }
+
+    /// turbonnx patch: charges `bytes` of output; a render writes at most `patch::MAX_SIZE`.
+    pub fn consume_output(&self, bytes: usize) -> Result<(), Error> {
+        let total = self.output.get().saturating_add(bytes as u64);
+        self.output.set(total);
+        self.check_size(total)?;
+        self.consume(cost_of(bytes, BYTE_COST))
     }
 
     /// Tracks an instruction.  If it runs out of fuel an error is returned.

@@ -171,12 +171,22 @@ streaming speech-to-text model (CTC).
 ## Chat template limits
 
 `turbonnx_llm::ChatTemplate` renders Hugging Face chat templates byte for byte or fails with
-`Unsupported`, including for values nested more than 256 levels deep and recursion past
-about 200 levels. The few known deviations (namespace key order, `~` on floats and
-namespaces, `sort`/`min`/`max` across types, range and generator identity, caller input
-nested thousands of levels deep) are listed at the top of
-`crates/turbonnx-llm/src/template.rs`. It uses a patched copy of MiniJinja 3.1.0 in
-`vendor/minijinja/`; the patches are listed in `vendor/minijinja/PATCHES.md`.
+`Unsupported`. Templates come from untrusted model files, so no template can crash the
+process: parsing and rendering run on their own 64 MiB thread stack, and every recursive
+engine path is bounded. Past a bound the render fails with `Unsupported`: values printed,
+compared, hashed or serialised past 10,000 levels of nesting (Python 3.13 stops near 9,995;
+nested namespaces print to about 1,000 levels, as in Python), macro calls past 195 levels,
+expression chains past 1,000, a namespace that holds itself, a single value or the output
+past 256 MiB, or more work than a fixed ceiling. Python itself fails on most of these, and the
+rest are far beyond any real prompt. The
+known deviations (recursive loops nest deeper than in Python, namespace key order, `~` on
+floats, namespaces, generators and cyclers, `sort`/`min`/`max` across types, range and
+generator identity, caller input nested thousands of levels deep) are listed at the top of
+`crates/turbonnx-llm/src/template.rs`.
+
+It uses a patched copy of MiniJinja 3.1.0 in `vendor/minijinja/`, listed in
+`vendor/minijinja/PATCHES.md`. `turbonnx-llm` needs that copy: it builds only inside this
+workspace, or in a project that adds the same `[patch.crates-io]` entry.
 
 ## License
 

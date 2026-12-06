@@ -342,6 +342,14 @@ fn a_namespace_that_would_hold_itself_is_unsupported() {
             "{% set ns = namespace(v=[]) %}{% for i in range(64) %}{% set ns.v = [ns.v, ns.v] %}{% endfor %}{{ ns.v | length }}",
             "2",
         ),
+        (
+            "{% set ns = namespace(a=1) %}{% set ns.x = [ns] + ([1] | select) %}x",
+            "!UNSUPPORTED",
+        ),
+        (
+            "{% set ns = namespace(a=1) %}{% set ns.x = ([1] + [2]) + [[ns]] %}x",
+            "!UNSUPPORTED",
+        ),
     ]);
 }
 
@@ -355,138 +363,270 @@ fn on_small_stack(f: impl FnOnce() + Send + 'static) {
         .unwrap();
 }
 
-/// The deepest value a template may build is 256 containers.
-const DEPTH: usize = 256;
+/// How deep transformers (Python 3.13) prints, compares, hashes and serialises nested values.
+const DEPTH: usize = 9_990;
+
+/// `{% set ns.v = <wrap> %}` and `{% set ns.w = <wrap> %}` `n` times (`X` is the old value),
+/// then `tail`.
+fn grow(wrap: &str, n: usize, tail: &str) -> String {
+    let (v, w) = (wrap.replace('X', "ns.v"), wrap.replace('X', "ns.w"));
+    format!(
+        "{{% set ns = namespace(v=[], w=[]) %}}{{% for i in range({n}) %}}{{% set ns.v = {v} %}}\
+         {{% set ns.w = {w} %}}{{% endfor %}}{tail}"
+    )
+}
+
+fn owned(cases: &[(String, String)]) -> Vec<(&str, &str)> {
+    cases
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect()
+}
 
 #[test]
-fn values_nested_past_the_depth_limit_are_unsupported() {
+fn values_nest_as_deep_as_python_handles_them() {
     on_small_stack(|| {
-        let mut cases = Vec::new();
-        let grow = |wrap: &str, n: usize, tail: &str| {
-            format!(
-                "{{% set ns = namespace(v=[]) %}}{{% for i in range({n}) %}}{{% set ns.v = {wrap} %}}{{% endfor %}}{tail}"
-            )
-        };
-        for wrap in ["[ns.v]", "namespace(p=ns.v)", "{'k': ns.v}"] {
-            for tail in ["x", "{{ ns.v }}", "{{ 'x' ~ ns.v }}", "{{ ns.v == [] }}"] {
-                cases.push((grow(wrap, 100_000, tail), "!UNSUPPORTED".to_string()));
-            }
-            cases.push((grow(wrap, DEPTH, "x"), "!UNSUPPORTED".to_string()));
-        }
         let lists = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-        let at_limit = grow("[ns.v]", DEPTH - 1, "");
-        cases.push((
-            format!("{at_limit}{{{{ ns.v }}}}|{{{{ ns.v | tojson }}}}|{{{{ 'x' ~ ns.v }}}}"),
-            format!("{0}|{0}|x{0}", lists(DEPTH)),
-        ));
-        cases.push((
-            format!(
-                "{at_limit}{{{{ ns.v == ns.v[0] }}}} {{{{ ns.v < [[]] }}}} {{{{ ns.v | length }}}}"
+        let cases = [
+            (
+                grow(
+                    "[X]",
+                    DEPTH - 1,
+                    "{{ ns.v }}|{{ ns.v | tojson }}|{{ 'x' ~ ns.v }}",
+                ),
+                format!("{0}|{0}|x{0}", lists(DEPTH)),
             ),
-            "False False 1".to_string(),
-        ));
-        cases.push((
-            format!("{}{{{{ ns.v }}}}", grow("namespace(p=ns.v)", DEPTH - 1, "")),
-            format!(
-                "{}[]{}",
-                "<Namespace {'p': ".repeat(DEPTH - 1),
-                "}>".repeat(DEPTH - 1)
+            (
+                grow(
+                    "[X]",
+                    DEPTH,
+                    "{{ ns.v == ns.w }} {{ ns.v < ns.w }} {{ ns.v in [ns.w] }} \
+                     {{ {ns.v | string: 1} | length }} {{ [ns.v, ns.w] | sort | length }}",
+                ),
+                "True False True 1 2".to_string(),
             ),
-        ));
-        cases.push((
-            format!("{at_limit}{{{{ [ns.v] }}}}"),
-            "!UNSUPPORTED".to_string(),
-        ));
-        let seq = |n: usize, tail: &str| {
-            format!(
-                "{{% set x = [] %}}{}{tail}",
-                format!("{{% set x = {}x{} %}}", "[".repeat(10), "]".repeat(10)).repeat(n)
-            )
-        };
-        cases.push((seq(25, "{{ x | length }}"), "1".to_string()));
-        cases.push((seq(300, "{{ 'a' ~ x }}"), "!UNSUPPORTED".to_string()));
-        cases.push((
-            format!(
-                "{{% set x = [1] %}}{{{{ 'a' ~ (x{}) }}}}",
-                "|batch(1)|list".repeat(3000)
+            (
+                grow(
+                    "{'k': X}",
+                    DEPTH - 1,
+                    "{{ ns.v == ns.w }} {{ ns.v | tojson | length }}",
+                ),
+                format!("True {}", 7 * (DEPTH - 1) + 2),
             ),
-            "!UNSUPPORTED".to_string(),
-        ));
-        cases.push((
-            format!(
-                "{{% set x = [[1]] %}}{{% for y in x{} %}}{{{{ 'a' ~ y }}}}{{% endfor %}}",
-                "|map('batch', 1)|map('list')".repeat(3000)
+            // Python prints namespaces through Python code, which stops near 995 levels.
+            (
+                grow("namespace(p=X)", 990, "{{ ns.v }}"),
+                format!("{}[]{}", "<Namespace {'p': ".repeat(990), "}>".repeat(990)),
             ),
-            "!UNSUPPORTED".to_string(),
-        ));
-        // each round adds a path 11 levels deeper to a value the walk has already measured.
-        cases.push((
-            grow(
-                &format!("[ns.v, {}ns.v{}]", "[".repeat(10), "]".repeat(10)),
-                60,
-                "x",
-            ),
-            "!UNSUPPORTED".to_string(),
-        ));
-        for tail in ["x", "{{ ns.v | list }}"] {
-            cases.push((
-                grow("[ns.v] | select", 100_000, tail),
+            (
+                grow("namespace(p=X)", 1000, "{{ ns.v }}"),
                 "!UNSUPPORTED".to_string(),
-            ));
+            ),
+        ];
+        check(&owned(&cases));
+    });
+}
+
+/// Values, lists and output past the size limit are unsupported, so a value that doubles on
+/// every loop step cannot use up memory (transformers runs out of it there).
+#[test]
+fn values_and_output_past_the_size_limit_are_unsupported() {
+    let double = |start: &str, step: &str| {
+        format!(
+            "{{% set ns = namespace(v={start}) %}}{{% for i in range(40) %}}\
+             {{% set ns.v = {step} %}}{{% endfor %}}x"
+        )
+    };
+    let big = "{% set big = 'x' * 100000000 %}";
+    let cases = [
+        double("'x'", "ns.v ~ ns.v"),
+        format!("{big}{{% set x = (big, big, big) | tojson %}}x"),
+        format!("{big}{{{{ big | replace('x', 'y' * 10000) }}}}"),
+        "{{ ([1] * 5000000) + ([1] * 5000000) }}".to_string(),
+        "{{ [1] * 10000000 }}".to_string(),
+        // minijinja's own cap on `*`.
+        "{{ 'x' * 200000000 }}".to_string(),
+        format!(
+            "{big}{{% set c %}}{{% for i in range(4) %}}{{{{ big }}}}{{% endfor %}}\
+             {{% endset %}}{{{{ c | length }}}}"
+        ),
+        format!("{big}{{% for i in range(4) %}}{{{{ big }}}}{{% endfor %}}"),
+        format!("{big}{{{{ big }}}}{{{{ big }}}}{{{{ big }}}}"),
+        // `~` prints through `Display`, which cannot fail, so the error is only recorded.
+        r"{% set b = '\\' * 100000000 %}{% set x = '' ~ {'a': b, 'b': b, 'c': b}.items() %}x"
+            .to_string(),
+    ];
+    for src in &cases {
+        match render_with(src, &[]) {
+            Err(TurbonnxError::Unsupported(m)) if m.contains("too large") => {}
+            other => panic!("{src}\n    got {:?}", other.map(|s| s.len())),
         }
-        let batches = |n: usize| {
-            format!(
-                "{{% set ns = namespace(v=[1]) %}}{{% for i in range({n}) %}}{{% set ns.v = ns.v | batch(1) %}}\
-                 {{% endfor %}}{{% for y in ns.v %}}{{{{ y }}}}{{% endfor %}}"
-            )
-        };
+    }
+}
+
+/// Telling a dict from a namespace must not print it: a growing chain of `dict_items` would
+/// then take quadratic time.
+#[test]
+fn telling_dicts_apart_does_not_print_them() {
+    let start = std::time::Instant::now();
+    let out = render(&grow(
+        "{'k': X}.items()",
+        10_000,
+        "{{ ns.v | list | length }}",
+    ));
+    assert_eq!(out, "1");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn values_nested_deeper_than_python_handles_are_unsupported() {
+    on_small_stack(|| {
+        let n = 12_000;
+        let mut cases = Vec::new();
+        for wrap in [
+            "[X]",
+            "{'k': X}",
+            "(X,)",
+            "namespace(p=X)",
+            "[X][0:]",
+            "[X][::1]",
+        ] {
+            for tail in [
+                "{{ ns.v }}",
+                "{{ 'x' ~ ns.v }}",
+                "{{ ns.v | string }}",
+                "{{ ns.v | tojson }}",
+                "{{ ns.v == ns.w }}",
+                "{{ ns.v in [ns.w] }}",
+                "{{ {ns.v: 1} | length }}",
+                "{{ [ns.v, ns.w] | sort | length }}",
+            ] {
+                // Python cannot serialise a namespace at any depth.
+                let want = if wrap.starts_with("namespace") && tail.contains("tojson") {
+                    "!ERR"
+                } else {
+                    "!UNSUPPORTED"
+                };
+                cases.push((grow(wrap, n, tail), want.to_string()));
+            }
+        }
         cases.push((
-            batches(DEPTH - 1),
-            format!("{}1{}", "[".repeat(DEPTH - 1), "]".repeat(DEPTH - 1)),
-        ));
-        cases.push((batches(DEPTH + 1), "!UNSUPPORTED".to_string()));
-        cases.push((
-            "{% for g in [[1, 2] | select] %}{{ g | list }}{% endfor %}".to_string(),
-            "[1, 2]".to_string(),
-        ));
-        cases.push((
-            "{% for x in [[]] recursive %}{% if loop.depth < 50 %}{{ loop([[[[[[[[[[[[[x]]]]]]]]]]]]]) }}\
-             {% else %}{{ 'a' ~ x }}{% endif %}{% endfor %}"
-                .to_string(),
+            grow("[X]", n, "{{ ns.v < ns.w }}"),
             "!UNSUPPORTED".to_string(),
         ));
-        let cases: Vec<(&str, &str)> = cases
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
-            .collect();
-        check(&cases);
+        check(&owned(&cases));
     });
 }
 
 #[test]
-fn deep_caller_values_print_or_are_unsupported() {
+fn values_of_any_depth_drop_without_overflowing() {
     on_small_stack(|| {
-        let nested = |n: usize| {
-            let mut v = serde_json::json!([]);
-            for _ in 0..n {
-                v = serde_json::json!([v]);
-            }
-            let mut m = Message::new("user", "hi");
-            m.0.insert("x".into(), v);
-            m
-        };
-        let lists = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-        for src in ["{{ messages[0].x }}", "{{ messages[0].x | tojson }}"] {
-            assert_eq!(render_with(src, &[nested(400)]).unwrap(), lists(401));
-            assert!(
-                matches!(
-                    render_with(src, &[nested(600)]),
-                    Err(TurbonnxError::Unsupported(_))
-                ),
-                "{src}"
-            );
+        let n = 100_000;
+        let mut cases = Vec::new();
+        for wrap in [
+            "[X]",
+            "{'k': X}",
+            "(X,)",
+            "namespace(p=X)",
+            "cycler(X)",
+            "[X] | select",
+            "[X][0:]",
+            "[X][::1]",
+            "[X][0:] + []",
+            "[X][1:][0:]",
+        ] {
+            cases.push((grow(wrap, n, "x"), "x".to_string()));
+            cases.push((
+                grow(wrap, n, "{% set ns.v = [] %}{% set ns.w = [] %}{{ ns.v }}"),
+                "[]".to_string(),
+            ));
         }
+        check(&owned(&cases));
     });
+}
+
+#[test]
+fn engine_operations_stop_at_the_depth_limit() {
+    use minijinja::Value as Jv;
+    use minijinja::patch::take_too_deep;
+    use std::hash::{DefaultHasher, Hash};
+    fn deep(n: usize) -> Jv {
+        (0..n).fold(Jv::from(Vec::<Jv>::new()), |v, _| Jv::from(vec![v]))
+    }
+    /// Renders its child with `Display`; lists render their items with `Debug`.
+    #[derive(Debug)]
+    struct Wrap(Jv);
+    impl minijinja::value::Object for Wrap {
+        fn render(
+            self: &std::sync::Arc<Self>,
+            f: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            write!(f, "<{}>", self.0)
+        }
+    }
+    on_small_stack(|| drop(deep(1_000_000)));
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let (a, b) = (deep(12_000), deep(12_000));
+            assert!(!take_too_deep());
+            assert!(a != b);
+            assert!(take_too_deep(), "eq");
+            let _ = a.cmp(&b);
+            assert!(take_too_deep(), "cmp");
+            a.hash(&mut DefaultHasher::new());
+            assert!(take_too_deep(), "hash");
+            let w = (0..12_000).fold(Jv::from(0), |v, _| Jv::from_object(Wrap(v)));
+            let _ = w.to_string();
+            assert!(take_too_deep(), "Display");
+            let _ = format!("{a:?}");
+            assert!(take_too_deep(), "Debug");
+            assert!(serde_json::to_string(&a).is_err());
+            assert!(take_too_deep(), "Serialize");
+            let (c, d) = (deep(100), deep(100));
+            assert!(c == d && c.to_string() == d.to_string());
+            assert!(serde_json::to_string(&c).is_ok());
+            assert!(!take_too_deep());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn deep_caller_values_print_or_are_unsupported() {
+    fn nested(n: usize) -> Message {
+        let mut v = serde_json::json!([]);
+        for _ in 0..n {
+            v = serde_json::json!([v]);
+        }
+        let mut m = Message::new("user", "hi");
+        m.0.insert("x".into(), v);
+        m
+    }
+    // serde_json clones and drops recursively, so the caller needs a large stack for this input.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let lists = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+            for src in ["{{ messages[0].x }}", "{{ messages[0].x | tojson }}"] {
+                assert_eq!(render_with(src, &[nested(2000)]).unwrap(), lists(2001));
+                assert!(
+                    matches!(
+                        render_with(src, &[nested(12_000)]),
+                        Err(TurbonnxError::Unsupported(_))
+                    ),
+                    "{src}"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -510,8 +650,8 @@ fn expressions_nested_past_the_parser_limit_are_unsupported() {
                 vec!["trim"; n].join("|")
             )),
             (
-                format!("{{{{ 1{} }}}}", " + 1".repeat(100)),
-                "101".to_string(),
+                format!("{{{{ 1{} }}}}", " + 1".repeat(400)),
+                "401".to_string(),
             ),
             (
                 format!("{{{{ 'x'{} }}}}", "|trim".repeat(100)),
@@ -524,6 +664,34 @@ fn expressions_nested_past_the_parser_limit_are_unsupported() {
             .collect();
         check(&cases);
     });
+}
+
+#[test]
+fn escapes_and_slices_work_like_python() {
+    check(&[
+        (
+            r"{{ '\U0001F600|\a|\v|\/|\q' }}",
+            "\u{1F600}|\u{7}|\u{b}|\\/|\\q",
+        ),
+        (r"{{ '\U0001F6' }}", "!ERR"),
+        (r"{{ '\UFFFFFFFF' }}", "!ERR"),
+        ("{{ none[1:] }}|{{ none[1:] is undefined }}", "|True"),
+        ("{{ nope[1:] }}", "!ERR"),
+        (
+            "{{ [1, 2, 3][1:] }} {{ (1, 2, 3)[::2] }} {{ [1, 2, 3][::-1] }} {{ ([1, 2] + [3])[1:] }} \
+             {{ ([1] * 3)[1:] }} {{ 'abc'[1:] }}",
+            "[2, 3] (1, 3) [3, 2, 1] [2, 3] [1, 1] bc",
+        ),
+    ]);
+}
+
+#[test]
+fn generators_of_generators_render() {
+    check(&[(
+        "{{ [{'a': 1}] | map('items') | map('list') | list }} {{ messages | map('items') | map('list') | list }} \
+         {{ [[1, 2]] | map('reverse') | map('list') | list }}",
+        "[[('a', 1)]] [[('role', 'user'), ('content', 'hi')]] [[2, 1]]",
+    )]);
 }
 
 #[test]
@@ -608,24 +776,23 @@ fn dictsort_takes_only_dicts() {
 #[test]
 fn recursion_deeper_than_supported_is_unsupported() {
     on_small_stack(|| {
-        check(&[
-            (
-                "{% macro f(n) %}{% if n %}{{ f(n-1) }}{% endif %}{% endmacro %}{{ f(20) }}x",
-                "x",
-            ),
-            (
-                "{% for x in [100] recursive %}{% if x %}{{ loop([x-1]) }}{% endif %}{% endfor %}x",
-                "x",
-            ),
-            (
-                "{% macro f(n) %}{% if n %}{{ f(n-1) }}{% endif %}{% endmacro %}{{ f(100) }}x",
-                "!UNSUPPORTED",
-            ),
-            (
-                "{% for x in [240] recursive %}{% if x %}{{ loop([x-1]) }}{% endif %}{% endfor %}x",
-                "!UNSUPPORTED",
-            ),
-        ]);
+        let f = |n: usize| {
+            format!(
+                "{{% macro f(n) %}}{{% if n %}}{{{{ f(n-1) }}}}{{% endif %}}{{% endmacro %}}{{{{ f({n}) }}}}x"
+            )
+        };
+        let walk = |n: usize| {
+            format!(
+                "{{% for x in [{n}] recursive %}}{{% if x %}}{{{{ loop([x-1]) }}}}{{% endif %}}{{% endfor %}}x"
+            )
+        };
+        let cases = [
+            (f(194), "x".to_string()),
+            (f(196), "!UNSUPPORTED".to_string()),
+            (walk(240), "x".to_string()),
+            (walk(2000), "!UNSUPPORTED".to_string()),
+        ];
+        check(&owned(&cases));
     });
 }
 
