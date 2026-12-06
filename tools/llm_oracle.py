@@ -3,8 +3,10 @@
     tools/.venv/bin/python -I tools/llm_oracle.py tokenize [repo ...]
     tools/.venv/bin/python -I tools/llm_oracle.py template [repo ...]
     tools/.venv/bin/python -I tools/llm_oracle.py kernels
+    tools/.venv/bin/python -I tools/llm_oracle.py dump --model <dir> --prompt-file <txt> --out <file> [--generate 64]
 
-Reads tokenizer files from $TURBONNX_HOME/models/<repo> (fetch them with
+`dump` runs one local model (Gemma 4 unified: its text decoder only) and writes per-layer
+activations for `turbonnx verify`; see dump(). Reads tokenizer files from $TURBONNX_HOME/models/<repo> (fetch them with
 `turbonnx fetch <repo> --no-weights`) and writes $TURBONNX_HOME/oracle/<repo>/tokens.json
 or templates.json. `kernels` needs only gemma-4's config.json (no weights): it runs transformers' own
 RoPE, norm, activation and eager-attention code on small seeded inputs and writes the committed fixture
@@ -320,11 +322,138 @@ def kernels():
     print(f"wrote {KERNEL_FIXTURE} ({KERNEL_FIXTURE.stat().st_size} bytes)")
 
 
+# Gemma 4 unified checkpoints keep the text decoder under model.language_model.* beside these
+# multimodal globals, which the text-only model does not use.
+MULTIMODAL_PREFIXES = ("model.vision_embedder.", "model.embed_vision.", "model.embed_audio.")
+DUMP_SEED = 0
+
+
+def first_hidden(output):
+    """Decoder layers return the hidden state, or a tuple led by it."""
+    return output[0] if isinstance(output, tuple) else output
+
+
+def dump(model_dir, prompt_file, out, generate):
+    """Per-layer reference activations for one prompt: f32, CPU, eager attention.
+
+    Tensors (batch dimension dropped): ids [T] int64; embed [T, H], the hidden state entering
+    layer 0, so it includes any embedding scale (Gemma's sqrt(hidden_size), Granite's
+    embedding_multiplier); layer.<i> [T, H], decoder layer i's output; final_norm [T, H];
+    logits [V] for the last position, after any final softcapping or logits scaling; and with
+    --generate N, greedy_ids [T + n], the prompt plus n <= N plain argmax tokens (stops at EOS).
+    """
+    import safetensors.torch
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    torch.manual_seed(DUMP_SEED)
+    torch.use_deterministic_algorithms(True)
+    config = AutoConfig.from_pretrained(model_dir, local_files_only=True)
+    extra = {}
+    if config.model_type == "gemma4_unified":
+        config = config.get_text_config()
+        extra["key_mapping"] = {r"^model\.language_model\.": "model."}
+    verbosity = transformers.logging.get_verbosity()
+    transformers.logging.set_verbosity_error()  # the load report; checked below instead
+    transformers.utils.logging.disable_progress_bar()
+    try:
+        model, info = AutoModelForCausalLM.from_pretrained(
+            model_dir, config=config, dtype=torch.float32, attn_implementation="eager",
+            local_files_only=True, output_loading_info=True, **extra)
+    finally:
+        transformers.logging.set_verbosity(verbosity)
+        transformers.utils.logging.enable_progress_bar()
+    # A missing weight would be randomly initialised and give a plausible but wrong reference.
+    unexpected = sorted(k for k in info["unexpected_keys"] if not ("key_mapping" in extra
+                                                                    and k.startswith(MULTIMODAL_PREFIXES)))
+    problems = {"missing": sorted(info["missing_keys"]), "unexpected": unexpected,
+                "mismatched": sorted(map(str, info["mismatched_keys"])), "errors": info["error_msgs"]}
+    if any(problems.values()):
+        sys.exit(f"{model_dir}: weights do not match {type(model).__name__}: {problems}")
+    model.eval()
+
+    tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    ids = tok(Path(prompt_file).read_text(encoding="utf-8"), return_tensors="pt").input_ids
+    if ids.shape[1] == 0:
+        sys.exit(f"{prompt_file}: prompt has no tokens")
+
+    decoder = model.get_decoder()
+    layers, norm = getattr(decoder, "layers", None), getattr(decoder, "norm", None)
+    if layers is None or norm is None:
+        sys.exit(f"{type(decoder).__name__} has no .layers or .norm to hook")
+    captured = {}
+
+    def keep(name, hidden):
+        if name in captured:
+            sys.exit(f"{name} ran twice in one forward pass")
+        captured[name] = hidden[0].detach().clone()
+
+    hooks = [layers[0].register_forward_pre_hook(
+        lambda m, args, kwargs: keep("embed", args[0] if args else kwargs["hidden_states"]), with_kwargs=True)]
+    for i, layer in enumerate(layers):
+        hooks.append(layer.register_forward_hook(lambda m, a, o, i=i: keep(f"layer.{i}", first_hidden(o))))
+    hooks.append(norm.register_forward_hook(lambda m, a, o: keep("final_norm", first_hidden(o))))
+    try:
+        with torch.no_grad():
+            logits = model(input_ids=ids, use_cache=False).logits[0, -1]
+    finally:
+        for hook in hooks:
+            hook.remove()
+    want = ["embed", *(f"layer.{i}" for i in range(len(layers))), "final_norm"]
+    if list(captured) != want:
+        sys.exit(f"hooks captured {list(captured)}, expected {want}")
+
+    tensors = {"ids": ids[0].clone(), **captured, "logits": logits.clone()}
+    gen = model.generation_config
+    eos = gen.eos_token_id if gen.eos_token_id is not None else model.config.eos_token_id
+    meta = {
+        "tool": "tools/llm_oracle.py dump",
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "model_class": type(model).__name__,
+        "model_type": model.config.model_type,
+        "config_sha256": sha256(Path(model_dir) / "config.json"),
+        "dtype": "float32",
+        "attn_implementation": "eager",
+        "embed": "hidden state entering layer 0, after any embedding scale",
+        "add_special_tokens": True,
+        "prompt_tokens": ids.shape[1],
+        "seed": DUMP_SEED,
+    }
+    if generate:
+        # Replaces the checkpoint's generation_config, whose sampling or repetition settings
+        # generate() would otherwise merge in: this is plain argmax, stopping at EOS.
+        pad = gen.pad_token_id if gen.pad_token_id is not None else eos
+        model.generation_config = GenerationConfig(
+            do_sample=False, num_beams=1, max_new_tokens=generate, eos_token_id=eos, pad_token_id=pad)
+        with torch.no_grad():
+            greedy = model.generate(ids, attention_mask=torch.ones_like(ids))[0]
+        tensors["greedy_ids"] = greedy.clone()
+        meta.update(generate=generate, generated=greedy.shape[0] - ids.shape[1], eos_token_id=eos)
+
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tensors = {k: v.contiguous() for k, v in tensors.items()}
+    # One metadata key: safetensors writes a multi-key map in hash order, so the bytes would vary.
+    safetensors.torch.save_file(tensors, out, metadata={"oracle": json.dumps(meta, sort_keys=True)})
+    print(f"wrote {out} ({len(tensors)} tensors, {ids.shape[1]} prompt tokens)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("what", choices=["tokenize", "template", "kernels"])
+    parser.add_argument("what", choices=["tokenize", "template", "kernels", "dump"])
     parser.add_argument("repos", nargs="*", default=MODELS)
+    parser.add_argument("--model", help="dump: model directory (config, safetensors, tokenizer)")
+    parser.add_argument("--prompt-file", help="dump: UTF-8 prompt text, encoded as is")
+    parser.add_argument("--out", help="dump: output .safetensors file")
+    parser.add_argument("--generate", type=int, default=0, metavar="N", help="dump: also save N greedy tokens")
     args = parser.parse_args()
+    if args.what == "dump":
+        if not (args.model and args.prompt_file and args.out) or args.repos != MODELS or args.generate < 0:
+            parser.error("dump takes --model, --prompt-file, --out and an optional --generate N >= 0")
+        dump(args.model, args.prompt_file, args.out, args.generate)
+        return
     if args.what == "kernels":
         kernels()
         return

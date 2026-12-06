@@ -1,0 +1,204 @@
+"""Test for `tools/llm_oracle.py dump` on tiny randomly initialised models that transformers
+builds into a scratch dir, one per L1 family (Qwen3, Granite, Seed-OSS, gpt-oss, Gemma 4
+unified), each with a small word-level tokenizer. Never downloads.
+
+Run: tools/.venv/bin/python -I tools/test_llm_oracle.py
+"""
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+from tokenizers import Tokenizer, models, pre_tokenizers
+import transformers
+from transformers import AutoModelForCausalLM, GenerationConfig, PreTrainedTokenizerFast
+from transformers.models.gemma4_unified import Gemma4UnifiedConfig, Gemma4UnifiedForConditionalGeneration
+from transformers.models.gpt_oss import GptOssConfig, GptOssForCausalLM
+from transformers.models.granite import GraniteConfig, GraniteForCausalLM
+from transformers.models.qwen3 import Qwen3Config, Qwen3ForCausalLM
+from transformers.models.seed_oss import SeedOssConfig, SeedOssForCausalLM
+
+TOOLS = Path(__file__).resolve().parent
+ORACLE = TOOLS / "llm_oracle.py"
+sys.path.insert(0, str(TOOLS))
+import llm_oracle  # noqa: E402
+
+VOCAB, HIDDEN, EOS, GENERATE = 128, 64, 1, 64
+# sqrt(48) is not exact in f32, so the embed check pins how Gemma's scale is rounded.
+GEMMA_HIDDEN = 48
+PROMPT = " ".join(f"w{i}" for i in range(1, 12))  # 11 tokens, longer than the sliding windows
+SPECIAL = dict(vocab_size=VOCAB, pad_token_id=0, eos_token_id=EOS, bos_token_id=2)
+DECODER = dict(hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
+               num_key_value_heads=2, head_dim=16, **SPECIAL)
+
+
+def tiny_gemma():
+    """The google/gemma-4-12B-it text features at toy size: 5:1-style sliding/full layers,
+    k = v on full layers with their own head dim and kv heads, proportional rope, softcapping."""
+    cfg = Gemma4UnifiedConfig(
+        text_config=dict(
+            hidden_size=GEMMA_HIDDEN, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
+            num_key_value_heads=2, head_dim=16, global_head_dim=32, num_global_key_value_heads=1,
+            attention_k_eq_v=True, vocab_size_per_layer_input=VOCAB, sliding_window=4,
+            layer_types=["sliding_attention", "full_attention"], final_logit_softcapping=30.0,
+            rope_parameters={
+                "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1e6, "rope_type": "proportional"},
+                "sliding_attention": {"rope_theta": 1e4, "rope_type": "default"}},
+            hidden_size_per_layer_input=0, num_kv_shared_layers=0, tie_word_embeddings=True, **SPECIAL),
+        vision_config=dict(mm_embed_dim=GEMMA_HIDDEN, output_proj_dims=GEMMA_HIDDEN, mm_posemb_size=8, model_patch_size=8,
+                           patch_size=4, pooling_kernel_size=2, num_soft_tokens=4),
+        audio_config=dict(hidden_size=16, audio_embed_dim=16, output_proj_dims=16, audio_samples_per_token=16),
+        tie_word_embeddings=True, eos_token_id=[EOS], image_token_id=120, audio_token_id=121, video_token_id=122,
+        boi_token_id=123, eoi_token_id=124, boa_token_id=125, eoa_token_index=126)
+    model = Gemma4UnifiedForConditionalGeneration(cfg)
+    with torch.no_grad():  # not 1.0, so a layer_scalar that failed to load would show
+        for i, layer in enumerate(model.model.language_model.layers):
+            layer.layer_scalar.fill_(0.5 + 0.25 * i)
+    return model
+
+
+FAMILIES = {
+    "qwen3": lambda: Qwen3ForCausalLM(Qwen3Config(**DECODER)),
+    "granite": lambda: GraniteForCausalLM(GraniteConfig(
+        **DECODER, embedding_multiplier=12.0, residual_multiplier=0.22, attention_multiplier=0.0625,
+        logits_scaling=8.0)),
+    "seed_oss": lambda: SeedOssForCausalLM(SeedOssConfig(**DECODER, attention_bias=True)),
+    "gpt_oss": lambda: GptOssForCausalLM(GptOssConfig(
+        **{**DECODER, "intermediate_size": 64}, num_local_experts=4, num_experts_per_tok=2, sliding_window=4,
+        layer_types=["sliding_attention", "full_attention"])),
+    "gemma4_unified": tiny_gemma,
+}
+TEXT_CLASS = {"qwen3": "Qwen3ForCausalLM", "granite": "GraniteForCausalLM", "seed_oss": "SeedOssForCausalLM",
+              "gpt_oss": "GptOssForCausalLM", "gemma4_unified": "Gemma4UnifiedForCausalLM"}
+
+
+def save_tokenizer(model_dir):
+    vocab = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, **{f"w{i}": i + 4 for i in range(VOCAB - 4)}}
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="<pad>", eos_token="<eos>", bos_token="<bos>",
+                            unk_token="<unk>").save_pretrained(model_dir)
+
+
+def run_dump(model_dir, prompt, out, generate=GENERATE):
+    return subprocess.run(
+        [sys.executable, "-I", str(ORACLE), "dump", "--model", str(model_dir), "--prompt-file", str(prompt),
+         "--out", str(out), "--generate", str(generate)],
+        capture_output=True, text=True)
+
+
+def check_family(family, tmp, prompt):
+    torch.manual_seed(7)
+    model = FAMILIES[family]().eval()
+    model_dir = tmp / family
+    model.save_pretrained(model_dir)
+    save_tokenizer(model_dir)
+    if family == "qwen3":  # sampling and penalty settings that a plain greedy dump must ignore
+        GenerationConfig(do_sample=True, temperature=0.6, top_k=20, repetition_penalty=5.0,
+                         eos_token_id=EOS).save_pretrained(model_dir)
+
+    out = tmp / f"{family}.safetensors"
+    run = run_dump(model_dir, prompt, out)
+    assert run.returncode == 0, (family, run.stderr)
+    assert run.stderr == "", (family, run.stderr)
+    t = load_file(out)
+    with safe_open(out, "pt") as f:
+        meta = json.loads(f.metadata()["oracle"])
+
+    n_layers, hidden = 2, GEMMA_HIDDEN if family == "gemma4_unified" else HIDDEN
+    ids = t["ids"]
+    n = ids.shape[0]
+    assert ids.dtype == torch.int64 and ids.tolist() == list(range(5, 16)), ids
+    names = ["ids", "embed", "layer.0", "layer.1", "final_norm", "logits", "greedy_ids"]
+    assert sorted(t) == sorted(names), (family, sorted(t))
+    for name in ["embed", *(f"layer.{i}" for i in range(n_layers)), "final_norm"]:
+        assert t[name].dtype == torch.float32 and t[name].shape == (n, hidden), (family, name, t[name].shape)
+    assert t["logits"].dtype == torch.float32 and t["logits"].shape == (VOCAB,), (family, t["logits"].shape)
+
+    greedy = t["greedy_ids"]
+    assert greedy.dtype == torch.int64 and greedy[:n].tolist() == ids.tolist(), family
+    generated = greedy.shape[0] - n
+    assert generated == GENERATE or (0 < generated < GENERATE and greedy[-1] == EOS), (family, generated)
+    assert greedy[n] == t["logits"].argmax(), family  # first generated token is the dumped logits' argmax
+
+    assert meta["model_class"] == TEXT_CLASS[family], meta
+    assert meta["prompt_tokens"] == n and meta["dtype"] == "float32" and meta["generated"] == generated, meta
+    assert meta["transformers"] and meta["torch"] and meta["attn_implementation"] == "eager", meta
+
+    # embed is the hidden state entering layer 0: the embedding rows times any scale.
+    weights = load_file(model_dir / "model.safetensors")
+    table = weights["model.language_model.embed_tokens.weight" if family == "gemma4_unified"
+                    else "model.embed_tokens.weight"]
+    scale = {"granite": 12.0, "gemma4_unified": torch.tensor(GEMMA_HIDDEN ** 0.5, dtype=torch.float32)}.get(family, 1.0)
+    assert torch.equal(t["embed"], table[ids] * scale), family
+
+    if family == "qwen3":  # untied head: logits are the last position's final_norm through lm_head
+        assert torch.allclose(t["logits"], weights["lm_head.weight"] @ t["final_norm"][-1], atol=1e-6)
+        assert greedy.tolist() == argmax_decode(model_dir, ids), "greedy_ids is not plain argmax"
+        again = tmp / "qwen3-again.safetensors"
+        assert run_dump(model_dir, prompt, again).returncode == 0
+        assert out.read_bytes() == again.read_bytes(), "dump is not deterministic"
+    if family == "gemma4_unified":
+        # The text-only model gives the full multimodal model's text logits, so every text weight
+        # (layer_scalar included) loaded under the remapped prefix.
+        with torch.no_grad():
+            full = model(input_ids=ids[None]).logits[0, -1]
+        assert torch.allclose(t["logits"], full, atol=1e-5), (t["logits"] - full).abs().max()
+        assert not any(k.startswith(("vision", "audio")) for k in t)
+        again = tmp / "gemma-again.safetensors"
+        assert run_dump(model_dir, prompt, again).returncode == 0
+        assert out.read_bytes() == again.read_bytes(), "dump is not deterministic"
+    return model_dir, {k: list(v.shape) for k, v in t.items()}
+
+
+def argmax_decode(model_dir, ids):
+    """Greedy by hand: a full forward per step, argmax of the last position, stop at EOS."""
+    ref = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, attn_implementation="eager").eval()
+    seq = ids.tolist()
+    with torch.no_grad():
+        for _ in range(GENERATE):
+            seq.append(int(ref(input_ids=torch.tensor([seq])).logits[0, -1].argmax()))
+            if seq[-1] == EOS:
+                break
+    return seq
+
+
+def check_missing_weight_refused(tmp, model_dir, prompt):
+    broken = tmp / "qwen3-missing"
+    broken.mkdir()
+    for f in model_dir.iterdir():
+        if f.name != "model.safetensors":
+            (broken / f.name).write_bytes(f.read_bytes())
+    weights = load_file(model_dir / "model.safetensors")
+    del weights["model.layers.1.mlp.down_proj.weight"]
+    save_file(weights, broken / "model.safetensors", metadata={"format": "pt"})
+    run = run_dump(broken, prompt, tmp / "broken.safetensors", generate=0)
+    assert run.returncode != 0 and "model.layers.1.mlp.down_proj.weight" in run.stderr, run.stderr
+    assert not (tmp / "broken.safetensors").exists()
+
+
+def main():
+    transformers.utils.logging.disable_progress_bar()
+    assert llm_oracle.first_hidden(torch.ones(2)).shape == (2,)
+    assert llm_oracle.first_hidden((torch.ones(3), None)).shape == (3,)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        prompt = tmp / "prompt.txt"
+        prompt.write_text(PROMPT, encoding="utf-8")
+        shapes = {}
+        for family in FAMILIES:
+            model_dir, shapes[family] = check_family(family, tmp, prompt)
+            if family == "qwen3":
+                check_missing_weight_refused(tmp, model_dir, prompt)
+    for family, s in shapes.items():
+        print(f"{family}: {s}")
+    print("llm oracle dump test: ok")
+
+
+if __name__ == "__main__":
+    main()

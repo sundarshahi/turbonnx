@@ -3,6 +3,7 @@ pub mod fetch;
 mod pyjinja;
 mod template;
 mod tokenizer;
+pub mod verify;
 mod weights;
 
 pub use error::{Result, TurbonnxError};
