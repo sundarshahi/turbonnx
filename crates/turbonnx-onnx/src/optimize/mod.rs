@@ -256,6 +256,22 @@ impl Ctx<'_> {
         }
     }
 
+    /// Node `i`'s one output: the first, named, with any others empty
+    /// (unused optional outputs).
+    fn sole_output(&self, i: usize) -> Option<&str> {
+        let out = &self.graph.node[i].output;
+        let first = out.first().filter(|o| !o.is_empty())?;
+        out.iter()
+            .skip(1)
+            .all(String::is_empty)
+            .then_some(first.as_str())
+    }
+
+    /// Node `i` has between `lo` and `hi` inputs.
+    fn arity(&self, i: usize, lo: usize, hi: usize) -> bool {
+        (lo..=hi).contains(&self.graph.node[i].input.len())
+    }
+
     fn producer(&self, name: &str) -> Option<usize> {
         self.producer.get(name).copied()
     }

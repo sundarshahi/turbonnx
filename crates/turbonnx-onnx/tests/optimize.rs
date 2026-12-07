@@ -461,3 +461,239 @@ fn unknown_pass_name_is_an_error() {
         other => panic!("expected Model error, got {other:?}"),
     }
 }
+
+/// Nodes after a conv with the wrong number of inputs or outputs: each
+/// pattern refuses them and leaves the graph as it is, so the session loads
+/// (or fails) exactly as it does with the optimiser off, and never panics.
+#[test]
+fn malformed_neighbours_are_left_alone() {
+    let mut w = weights();
+    w.push(f32_init("k", &[1, C, 1, 1], noise(C, 13)));
+    let tail = || node("Sigmoid", &["x"], &["g"], vec![]);
+    let cases: Vec<(&str, Vec<NodeProto>)> = vec![
+        (
+            "Relu with no output",
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Relu", &["c"], &[], vec![]),
+                tail(),
+            ],
+        ),
+        (
+            "Relu with two outputs",
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Relu", &["c"], &["r", "r2"], vec![]),
+                tail(),
+            ],
+        ),
+        (
+            "Relu with two inputs",
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Relu", &["c", "x"], &["r"], vec![]),
+                tail(),
+            ],
+        ),
+        (
+            "BN with no output",
+            vec![conv("x", "w1", None, "c"), bn("c", "", vec![]), tail()],
+        ),
+        (
+            "per-channel Add with no output",
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Add", &["c", "k"], &[], vec![]),
+                tail(),
+            ],
+        ),
+        (
+            "per-channel Add with three inputs",
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Add", &["c", "k", "k"], &["r"], vec![]),
+                tail(),
+            ],
+        ),
+        (
+            "residual Add with no output",
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Add", &["c", "x"], &[], vec![]),
+                tail(),
+            ],
+        ),
+        (
+            "conv with two outputs",
+            vec![
+                node(
+                    "Conv",
+                    &["x", "w2", "b2"],
+                    &["c", "c2"],
+                    vec![ints("pads", &[1, 1, 1, 1])],
+                ),
+                node("Relu", &["c"], &["r"], vec![]),
+                tail(),
+            ],
+        ),
+    ];
+    for (label, nodes) in cases {
+        let m = model(nodes, w.clone(), &["x"], &["g"]);
+        let fused = session(&m, None);
+        let unfused = session(&m, Some("all"));
+        match (&fused, &unfused) {
+            (Ok(f), Ok(u)) => {
+                let total: usize = f.opt_stats().0.values().sum();
+                assert_eq!(total, 0, "{label}: {:?}", counts(f));
+                let feed = || x_feed(&[1, C, 6, 6]);
+                if let (Ok(g), Ok(w)) = (f.run(feed()), u.run(feed())) {
+                    assert_same(label, &g, &w);
+                }
+            }
+            (Err(_), Err(_)) => {}
+            _ => panic!(
+                "{label}: on {:?} vs off {:?}",
+                fused.is_ok(),
+                unfused.is_ok()
+            ),
+        }
+    }
+}
+
+fn float(name: &str, v: f32) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        f: v,
+        r#type: 1, // FLOAT
+        ..Default::default()
+    }
+}
+
+/// Conv -> `act` at `opset`, fused (`conv_activation` fires `fuses` times)
+/// against the unfused graph.
+fn check_activation(
+    label: &str,
+    opset: i64,
+    act: NodeProto,
+    extra: Vec<TensorProto>,
+    inputs: &[&str],
+    fuses: usize,
+) {
+    let mut w = weights();
+    w.extend(extra);
+    let mut m = model(
+        vec![conv("x", "w2", Some("b2"), "c"), act],
+        w,
+        inputs,
+        &["y"],
+    );
+    m.opset_import[0].version = opset;
+    let mut feed = x_feed(&[1, C, 6, 6]);
+    for &name in &inputs[1..] {
+        feed.push((name.to_string(), t_f32(&[], vec![-0.25])));
+    }
+    let fused = session(&m, None).expect(label);
+    assert_eq!(fused.opt_stats().0["conv_activation"], fuses, "{label}");
+    let want = run(&session(&m, Some("all")).expect(label), feed.clone());
+    assert_same(label, &run(&fused, feed), &want);
+}
+
+#[test]
+fn each_activation_fuses_with_its_parameters() {
+    let scalar = |name: &str, v: f32| t_f32(&[], vec![v]).to_proto(name);
+    // Clip before opset 11: bounds are attributes, an absent one unbounded.
+    check_activation(
+        "Clip attrs",
+        10,
+        node("Clip", &["c"], &["y"], vec![float("min", -0.3)]),
+        vec![],
+        &["x"],
+        1,
+    );
+    // From opset 11: constant inputs, an absent one unbounded.
+    check_activation(
+        "Clip inputs",
+        13,
+        node("Clip", &["c", "lo", "hi"], &["y"], vec![]),
+        vec![scalar("lo", -0.3), scalar("hi", 0.4)],
+        &["x"],
+        1,
+    );
+    check_activation(
+        "Clip max only",
+        13,
+        node("Clip", &["c", "", "hi"], &["y"], vec![]),
+        vec![scalar("hi", 0.4)],
+        &["x"],
+        1,
+    );
+    // A bound a feed supplies is not a constant: the Clip stays a node.
+    check_activation(
+        "Clip with a fed bound",
+        13,
+        node("Clip", &["c", "lo"], &["y"], vec![]),
+        vec![],
+        &["x", "lo"],
+        0,
+    );
+    // HardSigmoid with its defaults, alpha 0.2 and beta 0.5.
+    check_activation(
+        "HardSigmoid",
+        17,
+        node("HardSigmoid", &["c"], &["y"], vec![]),
+        vec![],
+        &["x"],
+        1,
+    );
+    check_activation(
+        "Sigmoid",
+        17,
+        node("Sigmoid", &["c"], &["y"], vec![]),
+        vec![],
+        &["x"],
+        1,
+    );
+}
+
+/// Peak RSS of this process in bytes (`ru_maxrss`: bytes on macOS, KiB
+/// elsewhere).
+fn max_rss_bytes() -> u64 {
+    // SAFETY: `getrusage` only writes the plain-integer struct we pass.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+        usage
+    };
+    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+    if cfg!(target_vendor = "apple") {
+        raw
+    } else {
+        raw * 1024
+    }
+}
+
+/// A constant Tile that would make 1 GiB is skipped on its estimate, before
+/// it runs: loading never touches that memory.
+#[test]
+fn const_fold_estimates_before_running() {
+    let m = model(
+        vec![
+            node("Tile", &["one", "reps"], &["k"], vec![]),
+            node("Add", &["x", "k"], &["y"], vec![]),
+        ],
+        vec![
+            f32_init("one", &[1], vec![1.0]),
+            t_i64(&[1], vec![1 << 28]).to_proto("reps"),
+        ],
+        &["x"],
+        &["y"],
+    );
+    let s = session(&m, None).expect("session");
+    assert_eq!(s.opt_stats().0["const_fold"], 0);
+    let peak = max_rss_bytes();
+    assert!(
+        peak < 512 << 20,
+        "peak RSS {} MiB: the Tile ran at load",
+        peak >> 20
+    );
+}

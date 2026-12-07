@@ -354,3 +354,39 @@ fn epilogue_matches_the_standalone_ops() {
         assert_eq!(bits(&got), bits(&want), "{epi:?}");
     }
 }
+
+/// `apply_rows` is `act(y + bias[row] + z)` per element, in that order, bit for bit the
+/// separate Add, Add and activation, at 1 and 4 threads. Rows of 1000 do not line up with
+/// the rayon chunks, so chunks start mid-row.
+#[test]
+fn apply_rows_matches_separate_adds_at_any_thread_count() {
+    use turbonnx_cpu::Epilogue;
+    let (rows, row_len) = (1300usize, 1000usize);
+    let y = values(rows * row_len);
+    let z: Vec<f32> = y.iter().rev().copied().collect();
+    let bias: Vec<f32> = (0..rows).map(|r| r as f32 * 0.37 - 200.0).collect();
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    for epi in [Epilogue::Relu, Epilogue::Sigmoid, Epilogue::None] {
+        for (b, zz) in [
+            (Some(&bias[..]), Some(&z[..])),
+            (None, Some(&z[..])),
+            (Some(&bias[..]), None),
+        ] {
+            let mut want = y.clone();
+            for (j, v) in want.iter_mut().enumerate() {
+                if let Some(b) = b {
+                    *v += b[j / row_len];
+                }
+                if let Some(z) = zz {
+                    *v += z[j];
+                }
+            }
+            epi.apply(&mut want);
+            for threads in [1, 4] {
+                let mut got = y.clone();
+                pool(threads).install(|| epi.apply_rows(&mut got, row_len, b, zz));
+                assert_eq!(bits(&got), bits(&want), "{epi:?} at {threads} threads");
+            }
+        }
+    }
+}

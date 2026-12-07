@@ -22,6 +22,9 @@ fn vec1(v: Vec<f32>) -> Tensor {
 /// `Some(None)` when it has none, `None` when it has one that is not a
 /// constant F32 `[M]`.
 fn conv_consts<'a>(cx: &'a Ctx, i: usize) -> Option<(&'a ArrayD<f32>, Option<&'a ArrayD<f32>>)> {
+    if !cx.arity(i, 2, 3) {
+        return None;
+    }
     let ins = &cx.node(i).input;
     let w = cx.f32_constant(ins.get(1)?)?;
     if w.ndim() <= 2 {
@@ -34,21 +37,27 @@ fn conv_consts<'a>(cx: &'a Ctx, i: usize) -> Option<(&'a ArrayD<f32>, Option<&'a
     Some((w, b))
 }
 
-/// The one node that reads Conv `i`'s output, at slot 0, if it is the ONNX
-/// op `op` at opset `since` or later.
-fn lone_next(cx: &Ctx, i: usize, op: &str, since: i64) -> Option<usize> {
-    let out = cx.node(i).output.first()?;
-    match cx.lone_reader(out)? {
-        (n, 0) if cx.is_op(n, op, since) => Some(n),
+/// The node that alone reads Conv `i`'s one output, at slot 0, when it is
+/// the ONNX op `op` at opset `since` or later with one output of its own:
+/// that node and its output.
+fn lone_next(cx: &Ctx, i: usize, op: &str, since: i64) -> Option<(usize, String)> {
+    let n = conv_reader(cx, i)?;
+    cx.is_op(n, op, since)
+        .then(|| cx.sole_output(n).map(|o| (n, o.to_string())))?
+}
+
+/// The node that alone reads Conv `i`'s one output, at slot 0.
+fn conv_reader(cx: &Ctx, i: usize) -> Option<usize> {
+    match cx.lone_reader(cx.sole_output(i)?)? {
+        (n, 0) => Some(n),
         _ => None,
     }
 }
 
-/// Moves node `from`'s first output onto node `to` and removes `from`.
-fn take_output(cx: &mut Ctx, to: usize, from: usize) {
-    let out = cx.node(from).output[0].clone();
+/// Node `from` goes, and node `to` writes `out` (`from`'s output) instead.
+fn take_output(cx: &mut Ctx, to: usize, from: usize, out: &str) {
     cx.remove(from);
-    cx.set_output(to, &out);
+    cx.set_output(to, out);
 }
 
 fn set_bias(cx: &mut Ctx, conv: usize, base: &str, b: Vec<f32>) {
@@ -66,12 +75,16 @@ pub(super) fn bn_into_conv(cx: &mut Ctx) -> Result<usize> {
         if !cx.is_op(i, "Conv", 1) {
             continue;
         }
-        let Some(bn) = lone_next(cx, i, "BatchNormalization", 7) else {
+        let Some((bn, out)) = lone_next(cx, i, "BatchNormalization", 7) else {
             continue;
         };
         let Some((w, b, eps, p)) = bn_params(cx, i, bn) else {
             continue;
         };
+        let (Some(w_name), Some(bn_b)) = (cx.node(i).input.get(1), cx.node(bn).input.get(2)) else {
+            continue;
+        };
+        let (w_name, bn_b) = (w_name.clone(), bn_b.clone());
         let [scale, beta, mean, var] = p;
         let s: Vec<f32> = (0..scale.len())
             .map(|k| scale[k] / (var[k] + eps).sqrt())
@@ -87,11 +100,10 @@ pub(super) fn bn_into_conv(cx: &mut Ctx) -> Result<usize> {
                 None => beta[k] - mean[k] * s[k],
             })
             .collect();
-        let (w_name, bn_b) = (cx.node(i).input[1].clone(), cx.node(bn).input[2].clone());
         let w_new = cx.add_initializer(&w_name, Tensor::F32(w2));
         cx.set_input(i, 1, &w_new);
         set_bias(cx, i, &bn_b, b2);
-        take_output(cx, i, bn);
+        take_output(cx, i, bn, &out);
         fused += 1;
     }
     Ok(fused)
@@ -106,7 +118,7 @@ type BnParams<'a> = (
 
 fn bn_params<'a>(cx: &'a Ctx, conv: usize, bn: usize) -> Option<BnParams<'a>> {
     let node = cx.node(bn);
-    if node.input.len() != 5 || node.output.iter().skip(1).any(|o| !o.is_empty()) {
+    if node.input.len() != 5 {
         return None;
     }
     if cx.opset >= 14 && cx.attr(bn, "training_mode").is_some_and(|a| a.i != 0) {
@@ -136,21 +148,26 @@ pub(super) fn conv_bias_add(cx: &mut Ctx) -> Result<usize> {
         if !cx.is_op(i, "Conv", 1) {
             continue;
         }
-        let Some(add) = lone_next(cx, i, "Add", 7) else {
+        let Some((add, out)) = lone_next(cx, i, "Add", 7) else {
             continue;
         };
         let Some(b2) = bias_add(cx, i, add) else {
             continue;
         };
-        let base = cx.node(add).input[1].clone();
+        let Some(base) = cx.node(add).input.get(1).cloned() else {
+            continue;
+        };
         set_bias(cx, i, &base, b2);
-        take_output(cx, i, add);
+        take_output(cx, i, add, &out);
         fused += 1;
     }
     Ok(fused)
 }
 
 fn bias_add(cx: &Ctx, conv: usize, add: usize) -> Option<Vec<f32>> {
+    if !cx.arity(add, 2, 2) {
+        return None;
+    }
     let (w, b) = conv_consts(cx, conv)?;
     let k = cx.f32_constant(cx.node(add).input.get(1)?)?;
     let m = w.shape()[0];
@@ -178,12 +195,17 @@ fn bias_add(cx: &Ctx, conv: usize, add: usize) -> Option<Vec<f32>> {
 /// when ORT's CPU fusion takes it: Relu, Sigmoid, HardSigmoid, or Clip with
 /// constant bounds. (HardSwish and the rest stay separate nodes, as in ORT.)
 fn activation(cx: &Ctx, a: usize) -> Option<(&'static str, Vec<f32>)> {
+    let clip_inputs = if cx.opset < 11 { 1 } else { 3 };
+    let one_input = |op: &str| cx.is_op(a, op, 6) && cx.arity(a, 1, 1);
+    if cx.sole_output(a).is_none() || (cx.is_op(a, "Clip", 6) && !cx.arity(a, 1, clip_inputs)) {
+        return None;
+    }
     let attr_f = |name: &str, default: f32| cx.attr(a, name).map_or(default, |x| x.f);
-    if cx.is_op(a, "Relu", 6) {
+    if one_input("Relu") {
         Some(("Relu", vec![]))
-    } else if cx.is_op(a, "Sigmoid", 6) {
+    } else if one_input("Sigmoid") {
         Some(("Sigmoid", vec![]))
-    } else if cx.is_op(a, "HardSigmoid", 6) {
+    } else if one_input("HardSigmoid") {
         Some((
             "HardSigmoid",
             vec![attr_f("alpha", 0.2), attr_f("beta", 0.5)],
@@ -243,17 +265,17 @@ pub(super) fn conv_activation(cx: &mut Ctx) -> Result<usize> {
         if !cx.is_op(i, "Conv", 1) {
             continue;
         }
-        let Some(out) = cx.node(i).output.first() else {
-            continue;
-        };
-        let Some((a, 0)) = cx.lone_reader(out) else {
+        let Some(a) = conv_reader(cx, i) else {
             continue;
         };
         let Some(act) = activation(cx, a) else {
             continue;
         };
+        let Some(out) = cx.sole_output(a).map(str::to_string) else {
+            continue;
+        };
         make_fused(cx, i, Some(act));
-        take_output(cx, i, a);
+        take_output(cx, i, a, &out);
         fused += 1;
     }
     Ok(fused)
@@ -282,15 +304,20 @@ pub(super) fn conv_residual_add(cx: &mut Ctx) -> Result<usize> {
         else {
             continue;
         };
-        let out = cx.node(add).output[0].clone();
+        let Some(out) = cx.sole_output(add).map(str::to_string) else {
+            continue;
+        };
         let act = cx
             .lone_reader(&out)
             .filter(|&(_, slot)| slot == 0)
-            .and_then(|(a, _)| activation(cx, a).map(|act| (a, act)));
-        let last = act.as_ref().map_or(add, |(a, _)| *a);
-        make_fused(cx, conv, act.map(|(_, act)| act));
+            .and_then(|(a, _)| Some((a, activation(cx, a)?, cx.sole_output(a)?.to_string())));
+        let (last, out) = match &act {
+            Some((a, _, a_out)) => (*a, a_out.clone()),
+            None => (add, out),
+        };
+        make_fused(cx, conv, act.map(|(_, act, _)| act));
         cx.put_input(conv, 3, &z);
-        take_output(cx, conv, last);
+        take_output(cx, conv, last, &out);
         if last != add {
             cx.remove(add);
         }
@@ -304,15 +331,14 @@ pub(super) fn conv_residual_add(cx: &mut Ctx) -> Result<usize> {
 fn residual_conv(cx: &Ctx, add: usize, c: &str, z: &str, slot: usize) -> Option<usize> {
     let conv = cx.producer(c)?;
     let ins = &cx.node(conv).input;
-    let has_bias = ins.get(2).is_some_and(|b| !b.is_empty());
     let w_4d = cx
         .constant(ins.get(1)?)
         .is_some_and(|w| w.shape().len() == 4);
     let z_ok = cx.constant(z).is_none_or(|z| z.shape().len() == 4);
     let ok = cx.is_op(conv, "Conv", 1)
         && cx.attr(conv, "activation").is_none()
-        && ins.len() == 3
-        && has_bias
+        && matches!(ins.as_slice(), [_, _, b] if !b.is_empty())
+        && cx.sole_output(conv) == Some(c)
         && w_4d
         && z_ok
         && cx.lone_reader(c) == Some((add, slot));

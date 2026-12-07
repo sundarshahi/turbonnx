@@ -139,19 +139,23 @@ fn initializer_and_graph_output_never_owned() {
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
     // `w` is an initializer and `t` a graph output that is also read later:
     // both must be lent (each Identity on them copies); `x` is neither, so
-    // its one consumer takes it. `w` is also a graph input, so the load-time
-    // optimiser can't fold its Identity away.
+    // its one consumer takes it. The optimiser is off for this session, so
+    // constant folding leaves `Identity(w)` to run. `COUNTER` serialises this
+    // file's sessions, so no other test sees the variable.
     let w = ramp(&[2, 2]);
+    // SAFETY: every test in this file builds its sessions under `COUNTER`.
+    unsafe { std::env::set_var(turbonnx_onnx::DISABLE_OPT_ENV, "all") };
     let s = session(
         vec![
             node("Identity", &["w"], &["p"]),
             node("Identity", &["x"], &["t"]),
             node("Identity", &["t"], &["u"]),
         ],
-        &["x", "w"],
+        &["x"],
         &["p", "t", "u"],
         vec![w.to_proto("w")],
     );
+    unsafe { std::env::remove_var(turbonnx_onnx::DISABLE_OPT_ENV) };
     for _ in 0..2 {
         let x = ramp(&[3]);
         let (out, copied) = run_counted(&s, vec![("x", x.clone())]);

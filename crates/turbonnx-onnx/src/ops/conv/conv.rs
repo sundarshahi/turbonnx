@@ -29,9 +29,10 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
 /// ORT's own fast path (`conv.cc`'s `HasStridesOneAndNoPadding` check).
 ///
 /// Each group's output rows get `act(y + bias + z)` right after its
-/// `sgemm`, while they are still in cache: the bias, then `z`'s element,
-/// then the activation, the same f32 operations in the same order as
-/// separate Conv, Add and activation nodes. `z` applies only when it has
+/// `sgemm` (`Epilogue::apply_rows`, threaded over independent chunks like
+/// the standalone ops): the bias, then `z`'s element, then the activation,
+/// the same f32 operations in the same order as separate Conv, Add and
+/// activation nodes. `z` applies only when it has
 /// exactly the output's shape and the output is 4-D (ORT's FusedConv
 /// condition); otherwise neither `z` nor `act` is applied and the flag
 /// returned is false, so the caller can run them unfused.
@@ -61,14 +62,10 @@ pub(crate) fn conv_epilogue(
 
     let mut shape = vec![n, m];
     shape.extend_from_slice(&out_dims);
-    let z = z.map(|z| z.as_standard_layout());
-    let fused = match &z {
-        Some(z) => shape.len() == 4 && z.shape() == shape.as_slice(),
-        None => true,
-    };
+    let fused = z.is_none_or(|z| shape.len() == 4 && z.shape() == shape.as_slice());
+    let z = z.filter(|_| fused).map(|z| z.as_standard_layout());
     let z_data = z
         .as_ref()
-        .filter(|_| fused)
         .map(|z| z.as_slice().expect("standard layout is contiguous"));
     let act = if fused { act } else { Epilogue::None };
 
@@ -87,6 +84,10 @@ pub(crate) fn conv_epilogue(
     let x_data = x_cow.as_slice().expect("standard layout is contiguous");
     let w_cow = p.wa.as_standard_layout();
     let w_data = w_cow.as_slice().expect("standard layout is contiguous");
+    let b_cow = p.bias.map(|b| b.as_standard_layout());
+    let b_data = b_cow
+        .as_ref()
+        .map(|b| b.as_slice().expect("standard layout is contiguous"));
 
     let fast_path = kernel_size == 1
         && p.strides.iter().all(|&s| s == 1)
@@ -149,22 +150,12 @@ pub(crate) fn conv_epilogue(
                 1.0,
                 0.0,
             );
-            if out_spatial == 0 {
-                continue;
-            }
-            for (r, row) in y_group.chunks_mut(out_spatial).enumerate() {
-                if let Some(bias) = p.bias {
-                    let bv = bias[g * m_per_group + r];
-                    row.iter_mut().for_each(|v| *v += bv);
-                }
-                if let Some(z) = z_data {
-                    let off = y_off + r * out_spatial;
-                    for (v, &zv) in row.iter_mut().zip(&z[off..off + out_spatial]) {
-                        *v += zv;
-                    }
-                }
-                act.apply(row);
-            }
+            act.apply_rows(
+                y_group,
+                out_spatial,
+                b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
+                z_data.map(|z| &z[y_off..y_off + m_per_group * out_spatial]),
+            );
         }
     }
 

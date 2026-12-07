@@ -7,9 +7,10 @@ use std::borrow::Cow;
 
 use super::Ctx;
 use crate::error::Result;
+use crate::onnx::NodeProto;
 use crate::ops::{self, Node};
 use crate::session::topological_order;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 
 /// The largest total output a node may fold to.
 const FOLD_MAX_BYTES: usize = 64 << 20;
@@ -24,19 +25,111 @@ const NON_DETERMINISTIC: &[&str] = &[
     "Bernoulli",
 ];
 
+fn elem_bytes(d: DType) -> usize {
+    match d {
+        DType::F64 | DType::I64 => 8,
+        DType::F32 | DType::I32 => 4,
+        DType::I8 | DType::U8 | DType::Bool => 1,
+    }
+}
+
 fn bytes(t: &Tensor) -> usize {
-    let size = match t {
-        Tensor::F64(_) | Tensor::I64(_) => 8,
-        Tensor::F32(_) | Tensor::I32(_) => 4,
-        Tensor::I8(_) | Tensor::U8(_) | Tensor::Bool(_) => 1,
+    t.len().saturating_mul(elem_bytes(t.dtype()))
+}
+
+fn product(dims: impl IntoIterator<Item = usize>) -> usize {
+    dims.into_iter().fold(1, usize::saturating_mul)
+}
+
+fn dims(t: &Tensor) -> Option<Vec<usize>> {
+    Some(
+        t.as_i64_vec()
+            .ok()?
+            .into_iter()
+            .map(|d| d.max(0) as usize)
+            .collect(),
+    )
+}
+
+fn scalar(t: &Tensor) -> Option<f64> {
+    match t {
+        Tensor::F32(a) => a.iter().next().map(|&v| f64::from(v)),
+        Tensor::F64(a) => a.iter().next().copied(),
+        Tensor::I64(a) => a.iter().next().map(|&v| v as f64),
+        Tensor::I32(a) => a.iter().next().map(|&v| f64::from(v)),
+        _ => None,
+    }
+}
+
+/// Right-aligned broadcast of two shapes, each dim the larger: the output
+/// shape when they broadcast, an upper bound on it otherwise.
+fn broadcast(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let n = a.len().max(b.len());
+    let at = |s: &[usize], k: usize| (k + s.len()).checked_sub(n).map_or(1, |j| s[j]);
+    (0..n).map(|k| at(a, k).max(at(b, k))).collect()
+}
+
+/// The output size in bytes of an op that can make a large tensor from
+/// small constant inputs, worked out before running it, as ORT's
+/// `EstimateNodeOutputSizeInBytes`. `None` for any other op, or inputs it
+/// can't read, which the run then checks after the fact.
+fn estimate_bytes(node: &NodeProto, ins: &[Option<Cow<'_, Tensor>>]) -> Option<usize> {
+    let get = |k: usize| ins.get(k)?.as_deref();
+    let (elems, dtype) = match node.op_type.as_str() {
+        "ConstantOfShape" => {
+            let dtype = match node.attribute.iter().find(|a| a.name == "value") {
+                Some(a) => DType::from_onnx(a.t.as_ref()?.data_type).ok()?,
+                None => DType::F32,
+            };
+            (product(dims(get(0)?)?), dtype)
+        }
+        "Expand" => {
+            let x = get(0)?;
+            (product(broadcast(x.shape(), &dims(get(1)?)?)), x.dtype())
+        }
+        "Tile" => {
+            let x = get(0)?;
+            (x.len().saturating_mul(product(dims(get(1)?)?)), x.dtype())
+        }
+        "Range" => {
+            let start = get(0)?;
+            let (s, l, d) = (scalar(start)?, scalar(get(1)?)?, scalar(get(2)?)?);
+            let n = ((l - s) / d).ceil();
+            if !n.is_finite() {
+                return None;
+            }
+            (n.max(0.0).min(usize::MAX as f64) as usize, start.dtype())
+        }
+        "MatMul" => {
+            let (a, b) = (get(0)?, get(1)?);
+            let (sa, sb) = (a.shape(), b.shape());
+            let (&m, &n) = match (sa.len(), sb.len()) {
+                (0, _) | (_, 0) => return None,
+                (1, 1) => (&1, &1),
+                (1, _) => (&1, sb.last()?),
+                (_, 1) => (sa.get(sa.len() - 2)?, &1),
+                _ => (sa.get(sa.len() - 2)?, sb.last()?),
+            };
+            let batch = broadcast(
+                &sa[..sa.len().saturating_sub(2)],
+                &sb[..sb.len().saturating_sub(2)],
+            );
+            (
+                product(batch).saturating_mul(m).saturating_mul(n),
+                a.dtype(),
+            )
+        }
+        _ => return None,
     };
-    t.len().saturating_mul(size)
+    Some(elems.saturating_mul(elem_bytes(dtype)))
 }
 
 /// Runs, once, each node every input of which is a constant (a Constant
 /// node, once folded, is one), in topological order so chains fold whole,
 /// and makes its outputs initializers. A node that fails to run, or whose
-/// outputs come to more than 64 MiB, is left to run as it is.
+/// outputs come to more than 64 MiB, is left to run as it is; for the ops
+/// that can make a large tensor from small inputs, the size is estimated
+/// first, so the node never runs at load.
 pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
     let mut folded = 0;
     for i in topological_order(cx.graph)? {
@@ -52,11 +145,14 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
         {
             continue;
         }
-        let ins = node
+        let ins: Vec<_> = node
             .input
             .iter()
             .map(|n| cx.constant(n).map(Cow::Borrowed))
             .collect();
+        if estimate_bytes(node, &ins).is_some_and(|b| b > FOLD_MAX_BYTES) {
+            continue;
+        }
         let Ok(outs) = ops::run_op(&Node::new(&node.op_type, cx.opset, node), ins) else {
             continue;
         };
@@ -117,4 +213,74 @@ pub(super) fn identity(cx: &mut Ctx) -> Result<usize> {
         removed += 1;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use ndarray::{ArrayD, IxDyn};
+
+    use super::{bytes, estimate_bytes};
+    use crate::onnx::{AttributeProto, NodeProto};
+    use crate::ops::{self, Node};
+    use crate::tensor::Tensor;
+
+    fn f32s(shape: &[usize]) -> Tensor {
+        let n = shape.iter().product();
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), vec![0.5; n]).unwrap())
+    }
+
+    fn i64s(v: &[i64]) -> Tensor {
+        Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[v.len()]), v.to_vec()).unwrap())
+    }
+
+    fn scalar_i64(v: i64) -> Tensor {
+        Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[]), vec![v]).unwrap())
+    }
+
+    /// Each estimate equals the bytes the op then makes.
+    #[test]
+    fn estimates_equal_the_outputs() {
+        let u8_value = AttributeProto {
+            name: "value".to_string(),
+            t: Some(Tensor::U8(ArrayD::from_shape_vec(IxDyn(&[1]), vec![7]).unwrap()).to_proto("")),
+            r#type: 4,
+            ..Default::default()
+        };
+        let cases: Vec<(&str, Vec<AttributeProto>, Vec<Tensor>)> = vec![
+            ("ConstantOfShape", vec![], vec![i64s(&[3, 5])]),
+            ("ConstantOfShape", vec![u8_value], vec![i64s(&[3, 5])]),
+            ("Expand", vec![], vec![f32s(&[3, 1]), i64s(&[2, 1, 4])]),
+            ("Tile", vec![], vec![f32s(&[2, 3]), i64s(&[4, 2])]),
+            (
+                "Range",
+                vec![],
+                vec![scalar_i64(2), scalar_i64(17), scalar_i64(4)],
+            ),
+            (
+                "Range",
+                vec![],
+                vec![scalar_i64(5), scalar_i64(1), scalar_i64(1)],
+            ),
+            (
+                "MatMul",
+                vec![],
+                vec![f32s(&[2, 1, 3, 4]), f32s(&[5, 4, 6])],
+            ),
+            ("MatMul", vec![], vec![f32s(&[4]), f32s(&[3, 4, 6])]),
+            ("MatMul", vec![], vec![f32s(&[3, 4]), f32s(&[4])]),
+        ];
+        for (op, attribute, ins) in cases {
+            let node = NodeProto {
+                op_type: op.to_string(),
+                attribute,
+                ..Default::default()
+            };
+            let ins: Vec<_> = ins.into_iter().map(|t| Some(Cow::Owned(t))).collect();
+            let est = estimate_bytes(&node, &ins);
+            let outs = ops::run_op(&Node::new(op, 17, &node), ins).expect(op);
+            assert_eq!(est, Some(bytes(&outs[0])), "{op}");
+        }
+    }
 }

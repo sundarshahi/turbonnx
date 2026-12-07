@@ -67,11 +67,11 @@ pub enum UnaryOp {
 
 /// Outputs at least this long are split across rayon threads, for an op that costs a libm
 /// call or more per element (Pow, Sigmoid, Exp, Erf, Tanh): 64 Ki of those is ~150 us.
-const PAR_MIN: usize = 64 * 1024;
+pub(crate) const PAR_MIN: usize = 64 * 1024;
 /// The same for an op the compiler vectorises, which runs at memory speed (~0.1 ns per
 /// element on one core). Measured on an M2 Pro: below about 1 Mi elements, waking the pool
 /// costs more than the split saves, and a 1-thread run beats the default one.
-const PAR_MIN_CHEAP: usize = 1024 * 1024;
+pub(crate) const PAR_MIN_CHEAP: usize = 1024 * 1024;
 
 /// The pattern that broadcasts `a` and `b` to `out`, or `None` when the general path must
 /// run: a shape that does not broadcast to `out`, or one that needs more than three runs
@@ -214,7 +214,7 @@ impl Plan {
 /// Runs `f(start, chunk)` over `out`, on rayon threads when it has at least `par_min`
 /// elements, in chunks of `par_min / 4`. Every chunk owns its elements, so the split never
 /// changes a value.
-fn for_chunks(out: &mut [f32], par_min: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+pub(crate) fn for_chunks(out: &mut [f32], par_min: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     if out.len() >= par_min && rayon::current_num_threads() > 1 {
         let chunk = par_min / 4;
         out.par_chunks_mut(chunk)
