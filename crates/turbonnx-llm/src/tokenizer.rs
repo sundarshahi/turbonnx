@@ -337,6 +337,18 @@ fn check_patterns(v: &Value, in_pre_tokenizer: bool, out: &mut Vec<Regex>) -> Re
     }
 }
 
+/// The model types in transformers 5.26's `MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS` that
+/// register a class of their own: transformers loads that class whatever is declared.
+const FORCED_CLASSES: [(&str, &str); 7] = [
+    ("hyperclovax_vision_v2", "GPT2Tokenizer"),
+    ("qwen2", "Qwen2Tokenizer"),
+    ("qwen3_5", "Qwen3_5Tokenizer"),
+    ("qwen3_5_moe", "Qwen3_5Tokenizer"),
+    ("qwen3_5_moe_text", "Qwen3_5Tokenizer"),
+    ("qwen4_exp", "Qwen3_5Tokenizer"),
+    ("siglip2", "Siglip2Tokenizer"),
+];
+
 /// Refuses a tokenizer transformers would not build from `tokenizer.json` as written: a class
 /// outside [`VERBATIM_CLASSES`] that rebuilds a pipeline other than the one proven for it, or
 /// added tokens listed only in `tokenizer_config.json`, which transformers adds and we would not.
@@ -350,12 +362,19 @@ fn check_class(
     }
     let declared =
         str_of(Some(config), "tokenizer_class").or_else(|| str_of(model_config, "tokenizer_class"));
-    // transformers 5.26 takes the class from the model type for qwen2 whatever is declared, and
-    // for qwen3 when nothing is; any other undeclared class depends on its model-type table.
-    let class = match (str_of(model_config, "model_type"), declared) {
-        (Some("qwen2"), _) | (Some("qwen3"), None) => "Qwen2Tokenizer",
-        (_, Some(class)) => class,
-        (_, None) => {
+    // transformers 5.26 takes the class from the model type for FORCED_CLASSES whatever is
+    // declared, and for qwen3 when nothing is; any other undeclared class depends on its
+    // model-type table.
+    let model_type = str_of(model_config, "model_type");
+    let forced = FORCED_CLASSES
+        .iter()
+        .find(|(t, _)| Some(*t) == model_type)
+        .map(|(_, class)| *class);
+    let class = match (forced, model_type, declared) {
+        (Some(class), _, _) => class,
+        (None, Some("qwen3"), None) => "Qwen2Tokenizer",
+        (None, _, Some(class)) => class,
+        (None, _, None) => {
             return Err(TurbonnxError::Unsupported(
                 "unsupported: no tokenizer class in config".into(),
             ));

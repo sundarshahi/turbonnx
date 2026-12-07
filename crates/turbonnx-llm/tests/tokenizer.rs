@@ -436,6 +436,50 @@ fn tokenizer_classes_transformers_rebuilds_are_unsupported() {
     );
 }
 
+/// For the model types in transformers 5.26's `MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS` that
+/// register a class of their own, transformers loads that class whatever tokenizer_config.json
+/// declares (checked with AutoTokenizer); other types keep the declared class.
+#[test]
+fn model_types_transformers_forces_a_class_on_use_that_class() {
+    let split = r"\S+";
+    for (model_type, class) in [
+        ("qwen2", "Qwen2Tokenizer"),
+        ("qwen3_5", "Qwen3_5Tokenizer"),
+        ("qwen3_5_moe", "Qwen3_5Tokenizer"),
+        ("qwen3_5_moe_text", "Qwen3_5Tokenizer"),
+        ("qwen4_exp", "Qwen3_5Tokenizer"),
+        ("hyperclovax_vision_v2", "GPT2Tokenizer"),
+        ("siglip2", "Siglip2Tokenizer"),
+    ] {
+        let dir = json_dir(
+            serde_json::json!({"tokenizer_class": "TokenizersBackend"}),
+            split,
+        );
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"model_type": model_type}).to_string(),
+        )
+        .unwrap();
+        let m = unsupported(dir.path());
+        assert!(
+            m.starts_with(&format!("unsupported: tokenizer class {class} in config")),
+            "{model_type}: {m}"
+        );
+    }
+    for model_type in ["phi3", "qwen3", "llama"] {
+        let dir = json_dir(
+            serde_json::json!({"tokenizer_class": "TokenizersBackend"}),
+            split,
+        );
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"model_type": model_type}).to_string(),
+        )
+        .unwrap();
+        assert!(Tokenizer::from_dir(dir.path()).is_ok(), "{model_type}");
+    }
+}
+
 /// The real tokenizers each pass as the class they declare, with their pipeline.
 #[test]
 #[ignore = "needs $TURBONNX_HOME tokenizer files"]
