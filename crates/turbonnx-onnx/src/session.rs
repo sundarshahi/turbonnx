@@ -409,7 +409,7 @@ impl Session {
 
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
         let owned_at = compute_owned_plan(&graph, &order, &drop_at);
-        let caches = prepare_nodes(&graph, &mut initializers);
+        let caches = prepare_nodes(&graph, &mut initializers)?;
 
         Ok(Session {
             graph,
@@ -641,7 +641,10 @@ pub(crate) fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
 /// also a graph input or output, or that some reader takes as is, stays.
 /// Drops go one weight at a time, so the decoded and packed copies of all
 /// the weights never coexist.
-fn prepare_nodes(graph: &GraphProto, initializers: &mut HashMap<String, Tensor>) -> Vec<NodeCache> {
+fn prepare_nodes(
+    graph: &GraphProto,
+    initializers: &mut HashMap<String, Tensor>,
+) -> Result<Vec<NodeCache>> {
     let in_graph_io = |name: &str| {
         graph.input.iter().any(|vi| vi.name == name)
             || graph.output.iter().any(|vi| vi.name == name)
@@ -664,6 +667,14 @@ fn prepare_nodes(graph: &GraphProto, initializers: &mut HashMap<String, Tensor>)
             (!fed).then(|| initializers.get(name)).flatten()
         };
         let cache = ops::node_cache(node, fixed);
+        // Only an op that never reads a weight it holds packed may let the
+        // weight go.
+        if cache.packed_b.is_some() && !ops::reads_weight_only_packed(node) {
+            return Err(TurbonnxError::Model(format!(
+                "node '{}' ({}) holds a packed weight but is not listed as running from it alone",
+                node.name, node.op_type
+            )));
+        }
         for (i, name) in node.input.iter().enumerate() {
             let Some((left, packed)) = readers.get_mut(name.as_str()) else {
                 continue;
@@ -676,7 +687,7 @@ fn prepare_nodes(graph: &GraphProto, initializers: &mut HashMap<String, Tensor>)
         }
         caches.push(cache);
     }
-    caches
+    Ok(caches)
 }
 
 /// Precomputes, for each position in `order`, the non-output,

@@ -8,7 +8,7 @@ use safetensors::{Dtype, SafeTensors};
 use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
     AttnOpts, RopeKind, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, layer_norm,
-    matmul_f32, rms_norm, rope_apply, silu,
+    layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
 };
 
 const EPS: f32 = f32::EPSILON;
@@ -697,4 +697,115 @@ fn threads_do_not_change_bits() {
             "attention n_q {n_q} window {window:?}"
         );
     }
+}
+
+/// ORT's arm64 `ComputeJob` (`layer_norm_impl.cc`), one row at a time: the order
+/// `layer_norm_welford` must keep for every row.
+fn welford_row(x: &[f32], s: &[f32], b: Option<&[f32]>, eps: f32, out: &mut [f32]) -> (f32, f32) {
+    let (mut mean, mut m2) = (0.0f32, 0.0f32);
+    for (h, &v) in x.iter().enumerate() {
+        let delta = v - mean;
+        mean += delta / (h + 1) as f32;
+        m2 = delta.mul_add(v - mean, m2);
+    }
+    let std_dev = (m2 / x.len() as f32 + eps).sqrt();
+    for (i, o) in out.iter_mut().enumerate() {
+        let q = (x[i] - mean) / std_dev;
+        *o = b.map_or(q * s[i], |b| q.mul_add(s[i], b[i]));
+    }
+    (mean, 1.0 / std_dev)
+}
+
+/// Rows run four at a time and, past 32 Ki values, on rayon threads: every row still gives
+/// the one-row loop's bits, whole groups and leftover rows alike, on one thread or eight.
+#[test]
+fn layer_norm_welford_is_ort_row_by_row() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let many = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32 * 6.0 - 2.0
+    };
+    let mut cases: Vec<(usize, usize)> = [1, 2, 3, 4, 5, 7, 8, 9]
+        .into_iter()
+        .flat_map(|r| [1, 3, 48, 513].map(|n| (r, n)))
+        .collect();
+    cases.extend([(97, 512), (1030, 48), (65, 1024)]);
+    for (rows, n) in cases {
+        let x: Vec<f32> = (0..rows * n).map(|_| rand()).collect();
+        let s: Vec<f32> = (0..n).map(|_| rand()).collect();
+        let b: Vec<f32> = (0..n).map(|_| rand()).collect();
+        for bias in [None, Some(b.as_slice())] {
+            let mut want = vec![0.0; rows * n];
+            let mut want_stats = Vec::new();
+            for (xr, or) in x.chunks_exact(n).zip(want.chunks_exact_mut(n)) {
+                want_stats.push(welford_row(xr, &s, bias, 1e-5, or));
+            }
+            for pool in [&one, &many] {
+                let (mut out, mut mean, mut inv) = (
+                    vec![f32::NAN; rows * n],
+                    vec![f32::NAN; rows],
+                    vec![f32::NAN; rows],
+                );
+                pool.install(|| {
+                    layer_norm_welford(&x, &s, bias, 1e-5, &mut out, &mut mean, &mut inv)
+                })
+                .unwrap();
+                let what = format!(
+                    "{rows}x{n} bias {} threads {}",
+                    bias.is_some(),
+                    pool.current_num_threads()
+                );
+                assert_eq!(bits(&out), bits(&want), "{what}");
+                assert_eq!(
+                    bits(&mean),
+                    bits(&want_stats.iter().map(|t| t.0).collect::<Vec<_>>()),
+                    "{what}"
+                );
+                assert_eq!(
+                    bits(&inv),
+                    bits(&want_stats.iter().map(|t| t.1).collect::<Vec<_>>()),
+                    "{what}"
+                );
+            }
+        }
+    }
+    let shape = |r: Result<(), TurbonnxError>| matches!(r, Err(TurbonnxError::Shape(_)));
+    let (mut out, mut m, mut r) = (vec![0.0; 8], vec![0.0; 2], vec![0.0; 2]);
+    assert!(shape(layer_norm_welford(
+        &[1.0; 8],
+        &[1.0; 4],
+        Some(&[0.0; 3]),
+        1e-5,
+        &mut out,
+        &mut m,
+        &mut r
+    )));
+    assert!(shape(layer_norm_welford(
+        &[1.0; 8],
+        &[1.0; 4],
+        None,
+        1e-5,
+        &mut out,
+        &mut m[..1],
+        &mut r
+    )));
+    assert!(shape(layer_norm_welford(
+        &[1.0; 8],
+        &[],
+        None,
+        1e-5,
+        &mut out,
+        &mut m,
+        &mut r
+    )));
 }

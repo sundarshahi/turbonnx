@@ -152,6 +152,26 @@ fn reference(op: UnaryOp) -> Box<dyn Fn(f32) -> f32> {
         UnaryOp::Abs => Box::new(f32::abs),
         UnaryOp::Erf => Box::new(erf_scalar),
         UnaryOp::Tanh => Box::new(f32::tanh),
+        // The decomposed graphs, one op at a time.
+        UnaryOp::Gelu {
+            c,
+            divide,
+            half_first,
+        } => Box::new(move |x: f32| {
+            let d = if divide { x / c } else { x * c };
+            let t = erf_scalar(d) + 1.0;
+            if half_first {
+                let h = x * 0.5;
+                h * t
+            } else {
+                let p = x * t;
+                p * 0.5
+            }
+        }),
+        UnaryOp::QuickGelu => Box::new(|x: f32| {
+            let s = 1.0 / (1.0 + (-x).exp());
+            x * s
+        }),
     }
 }
 
@@ -194,6 +214,27 @@ fn fast_unary_is_bit_identical() {
         UnaryOp::Abs,
         UnaryOp::Erf,
         UnaryOp::Tanh,
+        UnaryOp::Gelu {
+            c: std::f32::consts::SQRT_2,
+            divide: true,
+            half_first: false,
+        },
+        UnaryOp::Gelu {
+            c: std::f32::consts::FRAC_1_SQRT_2,
+            divide: false,
+            half_first: true,
+        },
+        UnaryOp::Gelu {
+            c: std::f32::consts::SQRT_2,
+            divide: true,
+            half_first: true,
+        },
+        UnaryOp::Gelu {
+            c: std::f32::consts::FRAC_1_SQRT_2,
+            divide: false,
+            half_first: false,
+        },
+        UnaryOp::QuickGelu,
     ];
     for op in ops {
         let f = reference(op);

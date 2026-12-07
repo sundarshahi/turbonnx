@@ -4,6 +4,7 @@
 mod cast;
 mod conv;
 mod elementwise;
+mod fused;
 mod fused_conv;
 mod layer_norm;
 mod matmul;
@@ -48,7 +49,11 @@ pub(crate) fn node_cache<'t>(
     let Some(weight) = proto.input.get(1).and_then(|name| fixed(name)) else {
         return NodeCache::default();
     };
+    let internal = proto.domain == INTERNAL_DOMAIN;
     let packed_b = match proto.op_type.as_str() {
+        "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" if internal => {
+            quant::pack_matmul_b(weight)
+        }
         _ if !is_onnx_domain(&proto.domain) => None,
         "MatMulInteger" => quant::pack_matmul_b(weight),
         "ConvInteger" => {
@@ -69,6 +74,26 @@ pub(crate) fn node_cache<'t>(
         packed_b,
         weight_shape,
     }
+}
+
+/// The ops that, holding their input 1 packed (`NodeCache::packed_b`),
+/// never read the input itself, so the session may drop it. `Session::new`
+/// refuses a node outside this list that holds a packed weight.
+const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
+    ("", "MatMulInteger"),
+    ("", "ConvInteger"),
+    (INTERNAL_DOMAIN, "MatMulIntegerToFloat"),
+    (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
+];
+
+/// Whether `proto` runs from its packed input 1 alone once it holds one.
+pub(crate) fn reads_weight_only_packed(proto: &NodeProto) -> bool {
+    let domain = if is_onnx_domain(&proto.domain) {
+        ""
+    } else {
+        proto.domain.as_str()
+    };
+    PACKED_WEIGHT_OPS.contains(&(domain, proto.op_type.as_str()))
 }
 
 /// A graph node paired with the opset version resolved for its domain (see
@@ -451,8 +476,13 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
 /// output), so an op may reuse that buffer; every other op just borrows.
 pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
     if node.proto.domain == INTERNAL_DOMAIN {
+        let lend = elementwise::lend;
         return match node.op_type {
             "FusedConv" => fused_conv::fused_conv(node, inputs),
+            "Gelu" => fused::gelu(node, inputs),
+            "QuickGelu" => fused::quick_gelu(node, inputs),
+            "MatMulIntegerToFloat" => fused::matmul_integer_to_float(node, &lend(&inputs)),
+            "DynamicQuantizeMatMul" => fused::dynamic_quantize_matmul(node, &lend(&inputs)),
             other => Err(TurbonnxError::Unsupported {
                 op: other.to_string(),
                 domain: INTERNAL_DOMAIN.to_string(),

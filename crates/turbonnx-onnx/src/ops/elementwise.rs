@@ -23,7 +23,7 @@ use turbonnx_cpu::{
 /// An op's general (ndarray) implementation.
 pub(crate) type OpFn = fn(&Node, &[Option<&Tensor>]) -> Result<Vec<Tensor>>;
 
-fn lend<'a>(inputs: &'a [Option<Cow<'_, Tensor>>]) -> Vec<Option<&'a Tensor>> {
+pub(crate) fn lend<'a>(inputs: &'a [Option<Cow<'_, Tensor>>]) -> Vec<Option<&'a Tensor>> {
     inputs.iter().map(|t| t.as_deref()).collect()
 }
 

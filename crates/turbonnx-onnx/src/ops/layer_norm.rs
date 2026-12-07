@@ -4,8 +4,11 @@
 
 //! LayerNormalization and BatchNormalization.
 
+use std::borrow::Cow;
+
 use ndarray::{ArrayD, IxDyn};
 
+use super::quant::cpu_err;
 use super::{Node, norm_axis};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
@@ -82,6 +85,35 @@ fn broadcast_row<T: Clone>(a: &ArrayD<T>, dims: &[usize], norm_shape: &[usize]) 
     Ok(view.iter().cloned().collect())
 }
 
+/// `turbonnx_cpu::layer_norm_welford` in f64, on one thread.
+fn welford_f64(
+    x: &[f64],
+    scale: &[f64],
+    bias: Option<&[f64]>,
+    eps: f64,
+    out: &mut [f64],
+    means: &mut [f32],
+    inv_std: &mut [f32],
+) -> Result<()> {
+    let n = scale.len();
+    for (r, (row, y_row)) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)).enumerate() {
+        let (mut mean, mut m2) = (0.0f64, 0.0f64);
+        for (h, &v) in row.iter().enumerate() {
+            let delta = v - mean;
+            mean += delta / (h + 1) as f64;
+            m2 = delta.mul_add(v - mean, m2);
+        }
+        let std_dev = (m2 / n as f64 + eps).sqrt();
+        for (i, o) in y_row.iter_mut().enumerate() {
+            let q = (row[i] - mean) / std_dev;
+            *o = bias.map_or(q * scale[i], |b| q.mul_add(scale[i], b[i]));
+        }
+        means[r] = mean as f32;
+        inv_std[r] = (1.0 / std_dev) as f32;
+    }
+    Ok(())
+}
+
 pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     let scale = Node::input(inputs, 1)?;
@@ -116,7 +148,7 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
     let n_out = node.proto.output.len();
 
     macro_rules! arm {
-        ($Variant:ident, $T:ty) => {{
+        ($Variant:ident, $T:ty, $welford:path) => {{
             let (Tensor::$Variant(xa), Tensor::$Variant(sa)) = (x, scale) else {
                 return Err(TurbonnxError::Type(
                     "LayerNormalization: 'scale' dtype must match 'X'".to_string(),
@@ -134,7 +166,9 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
             };
 
             let num_rows = xa.len() / norm_size;
-            let x_flat: Vec<$T> = xa.iter().cloned().collect();
+            let x_flat: Cow<[$T]> = xa
+                .as_slice()
+                .map_or_else(|| Cow::Owned(xa.iter().cloned().collect()), Cow::Borrowed);
             let s_flat: Vec<$T> = broadcast_row(sa, &scale_dims, norm_shape)?;
             let b_flat: Option<Vec<$T>> = match (ba, &bias_dims) {
                 (Some(b), Some(dims)) => Some(broadcast_row(b, dims, norm_shape)?),
@@ -148,6 +182,18 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
             let mut means = vec![0.0f32; num_rows];
             let mut inv_std = vec![0.0f32; num_rows];
 
+            if !generic {
+                $welford(
+                    &x_flat,
+                    &s_flat,
+                    b_flat.as_deref(),
+                    epsilon as $T,
+                    &mut y,
+                    &mut means,
+                    &mut inv_std,
+                )
+                .map_err(cpu_err)?;
+            }
             for (r, (row, y_row)) in x_flat
                 .chunks_exact(norm_size)
                 .zip(y.chunks_exact_mut(norm_size))
@@ -170,27 +216,7 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
                     }
                     means[r] = mean as f32;
                     inv_std[r] = (1.0 / denom) as f32;
-                    continue;
                 }
-                let mut mean: $T = 0.0;
-                let mut m2: $T = 0.0;
-                for (h, &v) in row.iter().enumerate() {
-                    let delta = v - mean;
-                    mean += delta / (h + 1) as $T;
-                    let delta2 = v - mean;
-                    m2 = delta.mul_add(delta2, m2);
-                }
-                let std_dev = (m2 / norm_size as $T + epsilon as $T).sqrt();
-
-                for (i, out) in y_row.iter_mut().enumerate() {
-                    let q = (row[i] - mean) / std_dev;
-                    *out = match &b_flat {
-                        Some(b) => q.mul_add(s_flat[i], b[i]),
-                        None => q * s_flat[i],
-                    };
-                }
-                means[r] = mean as f32;
-                inv_std[r] = (1.0 / std_dev) as f32;
             }
 
             let y_t = Tensor::$Variant(
@@ -207,8 +233,8 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
     }
 
     let (y, mean_out, inv_out) = match x {
-        Tensor::F32(_) => arm!(F32, f32),
-        Tensor::F64(_) => arm!(F64, f64),
+        Tensor::F32(_) => arm!(F32, f32, turbonnx_cpu::layer_norm_welford),
+        Tensor::F64(_) => arm!(F64, f64, welford_f64),
         other => {
             return Err(TurbonnxError::Type(format!(
                 "LayerNormalization does not support {:?}",

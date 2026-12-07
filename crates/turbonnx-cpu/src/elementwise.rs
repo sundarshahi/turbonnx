@@ -63,6 +63,16 @@ pub enum UnaryOp {
     Abs,
     Erf,
     Tanh,
+    /// GELU as its decomposed graph computes it: `t = erf(x / c) + 1` (`x * c`
+    /// when `divide` is false), then `(x * 0.5) * t` when `half_first`, else
+    /// `(x * t) * 0.5`.
+    Gelu {
+        c: f32,
+        divide: bool,
+        half_first: bool,
+    },
+    /// `x * sigmoid(x)`.
+    QuickGelu,
 }
 
 /// Outputs at least this long are split across rayon threads, for an op that costs a libm
@@ -391,6 +401,34 @@ pub fn unary_f32_in_place(op: UnaryOp, x: &mut [f32]) {
         UnaryOp::Abs => map(x, f32::abs),
         UnaryOp::Erf => map_costly(x, erf_f32),
         UnaryOp::Tanh => map_costly(x, f32::tanh),
+        UnaryOp::Gelu {
+            c,
+            divide,
+            half_first,
+        } => for_chunks(x, PAR_MIN, |_, chunk| {
+            // Erf's own loop between two plain passes, a cache-hot block at a time: measured
+            // faster than one loop doing all three, which the compiler leaves scalar.
+            let mut buf = [0.0f32; 256];
+            for xs in chunk.chunks_mut(buf.len()) {
+                let t = &mut buf[..xs.len()];
+                if divide {
+                    t.iter_mut().zip(&*xs).for_each(|(t, &v)| *t = v / c);
+                } else {
+                    t.iter_mut().zip(&*xs).for_each(|(t, &v)| *t = v * c);
+                }
+                t.iter_mut().for_each(|t| *t = erf_f32(*t));
+                if half_first {
+                    xs.iter_mut()
+                        .zip(&*t)
+                        .for_each(|(v, &t)| *v = *v * 0.5 * (t + 1.0));
+                } else {
+                    xs.iter_mut()
+                        .zip(&*t)
+                        .for_each(|(v, &t)| *v = *v * (t + 1.0) * 0.5);
+                }
+            }
+        }),
+        UnaryOp::QuickGelu => map_costly(x, |v| v * (1.0 / (1.0 + (-v).exp()))),
     }
 }
 

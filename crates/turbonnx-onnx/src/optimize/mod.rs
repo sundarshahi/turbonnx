@@ -8,15 +8,19 @@
 //!
 //! Order, as ORT's levels: constant folding, Identity removal, Conv+BN and
 //! Conv+Add (level 1, repeated until a round changes nothing, at most 10
-//! rounds); then Conv+activation (level 2); then Conv+Add+activation
-//! (level 3).
+//! rounds); then dynamic-int8 MatMul, Conv+activation, GELU, LayerNorm and
+//! QuickGelu (level 2); then Conv+Add+activation (level 3).
 
 mod conv;
+mod dq_matmul;
 mod fold;
+mod gelu;
+mod layer_norm;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{Result, TurbonnxError};
+use crate::onnx::attribute_proto::AttributeType;
 use crate::onnx::{AttributeProto, GraphProto, NodeProto};
 use crate::ops;
 use crate::tensor::Tensor;
@@ -25,12 +29,16 @@ use crate::tensor::Tensor;
 pub const DISABLE_OPT_ENV: &str = "TURBONNX_DISABLE_OPT";
 
 /// Every pass, in the order they run.
-const PASSES: [&str; 6] = [
+const PASSES: [&str; 10] = [
     "const_fold",
     "identity",
     "bn_into_conv",
     "conv_bias_add",
+    "dq_matmul",
     "conv_activation",
+    "gelu",
+    "layer_norm",
+    "quick_gelu",
     "conv_residual_add",
 ];
 
@@ -72,7 +80,11 @@ pub(crate) fn optimize(
             break;
         }
     }
+    run(&mut cx, "dq_matmul", dq_matmul::dq_matmul)?;
     run(&mut cx, "conv_activation", conv::conv_activation)?;
+    run(&mut cx, "gelu", gelu::gelu)?;
+    run(&mut cx, "layer_norm", layer_norm::layer_norm)?;
+    run(&mut cx, "quick_gelu", gelu::quick_gelu)?;
     run(&mut cx, "conv_residual_add", conv::conv_residual_add)?;
     cx.compact();
     cx.drop_unread_initializers();
@@ -215,6 +227,31 @@ impl Ctx<'_> {
         self.producer.insert(new.to_string(), i);
     }
 
+    /// Makes node `i` the op `domain::op` reading `inputs` and writing `out`
+    /// alone, with `attribute` as its attributes. The nodes it absorbs must
+    /// be removed first.
+    fn rewrite(
+        &mut self,
+        i: usize,
+        (domain, op): (&str, &str),
+        inputs: Vec<String>,
+        attribute: Vec<AttributeProto>,
+        out: &str,
+    ) {
+        for s in 0..self.graph.node[i].input.len() {
+            self.set_input(i, s, "");
+        }
+        let n = &mut self.graph.node[i];
+        n.domain = domain.to_string();
+        n.op_type = op.to_string();
+        n.attribute = attribute;
+        n.input = inputs;
+        for (s, name) in n.input.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
+            self.readers.entry(name.clone()).or_default().push((i, s));
+        }
+        self.set_output(i, out);
+    }
+
     fn is_input(&self, name: &str) -> bool {
         self.inputs.contains(name)
     }
@@ -272,6 +309,13 @@ impl Ctx<'_> {
         (lo..=hi).contains(&self.graph.node[i].input.len())
     }
 
+    /// The value of `name` when it is a constant F32 holding one element in at
+    /// most `max_rank` dims.
+    fn scalar(&self, name: &str, max_rank: usize) -> Option<f32> {
+        let t = self.f32_constant(name)?;
+        (t.ndim() <= max_rank && t.len() == 1).then(|| t.iter().next().copied())?
+    }
+
     fn producer(&self, name: &str) -> Option<usize> {
         self.producer.get(name).copied()
     }
@@ -314,6 +358,24 @@ impl Ctx<'_> {
                 || inputs.contains(k)
                 || outputs.contains(k)
         });
+    }
+}
+
+fn float_attr(name: &str, f: f32) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        f,
+        r#type: AttributeType::Float as i32,
+        ..Default::default()
+    }
+}
+
+fn int_attr(name: &str, i: i64) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        i,
+        r#type: AttributeType::Int as i32,
+        ..Default::default()
     }
 }
 

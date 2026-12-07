@@ -1,3 +1,7 @@
+// `layer_norm_welford` is ported from onnxruntime v1.32.0
+// onnxruntime/core/providers/cpu/nn/layer_norm_impl.cc. Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 //! f32 CPU kernels for the LLM decoder: matmul, norms, activations, RoPE and attention.
 //! Each mirrors the transformers op it replaces, so the decoder matches it numerically.
 //! `elementwise` holds the ONNX runtime's broadcast and unary kernels, `qgemm` its int8 GEMM.
@@ -181,6 +185,95 @@ pub fn layer_norm(
         for (i, (o, &v)) in or.iter_mut().zip(xr).enumerate() {
             *o = (v - mean) * r * w[i] + b.map_or(0.0, |b| b[i]);
         }
+    }
+    Ok(())
+}
+
+/// Fewest values per rayon task in `layer_norm_welford` (~16 cycles each, Welford's divide
+/// sits on its carried chain), so waking the pool costs less than the split saves.
+const WELFORD_PAR_MIN: usize = 16 * 1024;
+
+/// ONNX LayerNormalization over rows of `scale.len()`, as ORT's arm64 `ComputeJob`
+/// (`layer_norm_impl.cc`): Welford's single pass, `std_dev = sqrt(M2 / n + eps)`, then
+/// `(x - mean) / std_dev * scale + bias`, with the multiply-adds fused as ORT's arm64 build
+/// contracts them. Writes each row's mean and `1 / std_dev`. Rows run on rayon threads, each
+/// whole on one, so the split never changes a value.
+pub fn layer_norm_welford(
+    x: &[f32],
+    scale: &[f32],
+    bias: Option<&[f32]>,
+    eps: f32,
+    out: &mut [f32],
+    mean: &mut [f32],
+    inv_std: &mut [f32],
+) -> Result<()> {
+    rows_of("layer_norm_welford", x.len(), out.len(), scale.len())?;
+    let n = scale.len();
+    if let Some(b) = bias {
+        expect_len("layer_norm_welford bias", b.len(), n)?;
+    }
+    expect_len("layer_norm_welford mean", mean.len(), x.len() / n)?;
+    expect_len("layer_norm_welford inv_std", inv_std.len(), x.len() / n)?;
+    // Up to four rows at a time: their Welford chains are independent, so the core runs them
+    // side by side, and each row still takes exactly its own steps.
+    let group = |xg: &[f32], og: &mut [f32], mg: &mut [f32], rg: &mut [f32]| {
+        let mut stats = [(0.0f32, 0.0f32); 4];
+        if xg.len() == 4 * n {
+            let (r0, r1, r2, r3) = (&xg[..n], &xg[n..2 * n], &xg[2 * n..3 * n], &xg[3 * n..]);
+            let (mut mu, mut m2) = ([0.0f32; 4], [0.0f32; 4]);
+            for (h, (((&a, &b), &c), &d)) in r0.iter().zip(r1).zip(r2).zip(r3).enumerate() {
+                for (k, v) in [a, b, c, d].into_iter().enumerate() {
+                    let delta = v - mu[k];
+                    mu[k] += delta / (h + 1) as f32;
+                    m2[k] = delta.mul_add(v - mu[k], m2[k]);
+                }
+            }
+            for k in 0..4 {
+                stats[k] = (mu[k], m2[k]);
+            }
+        } else {
+            for (xr, st) in xg.chunks_exact(n).zip(&mut stats) {
+                for (h, &v) in xr.iter().enumerate() {
+                    let delta = v - st.0;
+                    st.0 += delta / (h + 1) as f32;
+                    st.1 = delta.mul_add(v - st.0, st.1);
+                }
+            }
+        }
+        for ((((xr, or), m), r), &(mu, m2)) in xg
+            .chunks_exact(n)
+            .zip(og.chunks_exact_mut(n))
+            .zip(mg)
+            .zip(rg)
+            .zip(&stats)
+        {
+            let std_dev = (m2 / n as f32 + eps).sqrt();
+            match bias {
+                Some(b) => {
+                    for (((o, &v), &s), &b) in or.iter_mut().zip(xr).zip(scale).zip(b) {
+                        *o = ((v - mu) / std_dev).mul_add(s, b);
+                    }
+                }
+                None => {
+                    for ((o, &v), &s) in or.iter_mut().zip(xr).zip(scale) {
+                        *o = (v - mu) / std_dev * s;
+                    }
+                }
+            }
+            (*m, *r) = (mu, 1.0 / std_dev);
+        }
+    };
+    if x.len() >= 2 * WELFORD_PAR_MIN && rayon::current_num_threads() > 1 {
+        x.par_chunks(4 * n)
+            .zip(out.par_chunks_mut(4 * n))
+            .zip(mean.par_chunks_mut(4).zip(inv_std.par_chunks_mut(4)))
+            .with_min_len(WELFORD_PAR_MIN.div_ceil(4 * n))
+            .for_each(|((xg, og), (mg, rg))| group(xg, og, mg, rg));
+    } else {
+        x.chunks(4 * n)
+            .zip(out.chunks_mut(4 * n))
+            .zip(mean.chunks_mut(4).zip(inv_std.chunks_mut(4)))
+            .for_each(|((xg, og), (mg, rg))| group(xg, og, mg, rg));
     }
     Ok(())
 }

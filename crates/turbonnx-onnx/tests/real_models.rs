@@ -86,6 +86,12 @@ fn run_int_node(model: &ModelProto, node: &NodeProto, dir: &Path) -> Result<(), 
         ..Default::default()
     };
     let session = Session::new(one).map_err(|e| format!("Session::new: {e}"))?;
+    // The node is checked on its own, never fused: a lone node gives no
+    // rewrite a pattern to match.
+    let rewrites: usize = session.opt_stats().0.values().sum();
+    if rewrites != 0 {
+        return Err(format!("{rewrites} optimiser rewrites in a one-node graph"));
+    }
     let got = session.run(feed).map_err(|e| format!("run: {e}"))?;
     for (i, name) in outputs.iter().enumerate() {
         let want = try_read_pb(dir.join(format!("output_{i}.pb")))?;
@@ -495,6 +501,18 @@ fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
         Ok(s) => s,
         Err(e) => return failed(e),
     };
+    check_session(name, model_dir, &meta, &session)
+}
+
+/// Runs every data set of one model directory through `session`. Returns
+/// its table row and every failure.
+fn check_session(
+    name: &str,
+    model_dir: &Path,
+    meta: &str,
+    session: &Session,
+) -> (String, Vec<String>) {
+    let failed = |e: String| (format!("{name:<20} FAIL"), vec![format!("{name}: {e}")]);
     let input_names = session.input_names();
     let mut sets = match try_subdirs(model_dir, |n| n.starts_with("test_data_set_")) {
         Ok(s) => s,
@@ -554,7 +572,7 @@ fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
         for ((_, got), w) in outputs.iter().zip(&want) {
             worst = worst.max(max_abs_diff(got, w));
         }
-        match check_set(&meta, k, &outputs, &want) {
+        match check_set(meta, k, &outputs, &want) {
             Ok(note) => notes.push(format!("set {k}: {note}")),
             Err(e) => failures.push(format!("{name} set {k}: {e}")),
         }
@@ -783,20 +801,31 @@ fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
 }
 
 /// The int8 models' weights are held once: every prepacked weight's decoded
-/// initializer is gone after load.
+/// initializer is gone after load, the MatMuls holding them are the fused
+/// dynamic-int8 ones, and that same session matches ORT.
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
 fn int8_weights_are_held_once() {
     let root =
         PathBuf::from(std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES is unset"));
     for name in ["stt_int8", "rfdetr_nano_int8"] {
-        let session = Session::from_path(&root.join(name).join("model.onnx")).expect("load");
+        let dir = root.join(name);
+        let session = Session::from_path(&dir.join("model.onnx")).expect("load");
         let (packed, held) = session.prepacked_weights();
         assert!(packed > 0, "{name}: no weight was prepacked");
         assert_eq!(
             held, 0,
             "{name}: {held} of {packed} prepacked weights are held twice"
         );
-        println!("{name}: {packed} prepacked weights, none held twice");
+        // The weights are packed into the fused dynamic-int8 MatMuls, which
+        // still match ORT.
+        let fused = session.opt_stats().0["dq_matmul"];
+        assert!(fused > 0, "{name}: no MatMulInteger was fused");
+        let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
+        let (row, failures) = check_session(name, &dir, &meta, &session);
+        assert!(failures.is_empty(), "{row}\n{}", failures.join("\n"));
+        println!(
+            "{name}: {packed} prepacked weights, none held twice; {fused} MatMuls fused; {row}"
+        );
     }
 }
