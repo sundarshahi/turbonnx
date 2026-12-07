@@ -225,6 +225,87 @@ fn matmul_and_gemm_never_copy_an_initializer() {
     assert_eq!(values(&out[1]), (vec![1, 2], vec![50.0, 14.0]));
 }
 
+#[test]
+fn unsqueeze_squeeze_flatten_reuse_the_buffer() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let axes = Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[1]), vec![0]).unwrap());
+    let s = session(
+        vec![
+            node("Unsqueeze", &["x", "axes"], &["u"]),
+            node("Squeeze", &["u", "axes"], &["q"]),
+            node("Flatten", &["q"], &["f"]),
+            node("Relu", &["f"], &["y"]),
+        ],
+        &["x"],
+        &["y"],
+        vec![axes.to_proto("axes")],
+    );
+    let x = ramp(&[2, 3, 4]);
+    let (_, xs) = values(&x);
+    let (out, copied) = run_counted(&s, vec![("x", x)]);
+    assert_eq!(
+        copied, 0,
+        "Unsqueeze, Squeeze and Flatten must move, not copy"
+    );
+    let want: Vec<f32> = xs.iter().map(|v| v.max(0.0)).collect();
+    assert_eq!(values(&out[0]), (vec![2, 12], want));
+}
+
+#[test]
+fn from_path_closes_the_mapping_before_it_returns() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    // An initializer and a Constant both live in the file; neither may keep
+    // the mapping open once the session exists.
+    let w = ramp(&[64, 64]);
+    let mut constant = node("Constant", &[], &["c"]);
+    constant
+        .attribute
+        .push(turbonnx_onnx::onnx::AttributeProto {
+            name: "value".to_string(),
+            r#type: 4, // TENSOR
+            t: Some(ramp(&[3]).to_proto("")),
+            ..Default::default()
+        });
+    let graph = GraphProto {
+        node: vec![
+            constant,
+            node("Add", &["c", "x"], &["y"]),
+            node("Identity", &["w"], &["z"]),
+        ],
+        input: vec![value_info("x")],
+        output: vec![value_info("y"), value_info("z")],
+        initializer: vec![w.to_proto("w")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("model.onnx");
+    std::fs::write(&path, prost::Message::encode_to_vec(&model)).expect("write model");
+
+    let s = Session::from_path(&path).expect("from_path");
+    assert_eq!(
+        turbonnx_onnx::onnx::live_mappings(),
+        0,
+        "the file is still mapped"
+    );
+
+    // The session never reads the file again: it runs after the file is gone.
+    std::fs::write(&path, b"").expect("truncate");
+    let out = s
+        .run(vec![("x".to_string(), ramp(&[3]))])
+        .expect("run after truncation");
+    assert_eq!(values(&out[0].1), (vec![3], vec![-10.0, -8.0, -6.0]));
+    assert_eq!(values(&out[1].1), values(&w));
+}
+
 /// Set by `load_peak_rss_is_near_weight_size` for the child it spawns.
 const CHILD_ENV: &str = "TURBONNX_OWNERSHIP_LOAD_CHILD";
 
@@ -253,8 +334,7 @@ fn load_rss_child() {
     let Some(path) = std::env::var_os(CHILD_ENV) else {
         return;
     };
-    let model = turbonnx_onnx::onnx::load_model(&PathBuf::from(path)).expect("load");
-    let session = Session::new(model).expect("session");
+    let session = Session::from_path(&PathBuf::from(path)).expect("load");
     println!("LOAD_MAX_RSS={}", max_rss_bytes());
     drop(session);
 }
@@ -267,6 +347,7 @@ fn load_peak_rss_is_near_weight_size() {
         .map(PathBuf::from)
         .expect("TURBONNX_FIXTURES is unset or empty");
     let exe = std::env::current_exe().expect("test binary path");
+    let mut over = Vec::new();
     for name in ["auraface", "stt_int8"] {
         let model = root.join(name).join("model.onnx");
         // The file holds the weights plus a little protobuf framing, so
@@ -294,11 +375,14 @@ fn load_peak_rss_is_near_weight_size() {
             mib(weights),
             mib(bar)
         );
-        assert!(
-            rss <= bar,
-            "{name}: load peak {:.1} MiB > 1.3 x {:.1} MiB + 30 MiB",
-            mib(rss),
-            mib(weights)
-        );
+        if rss > bar {
+            over.push(format!(
+                "{name}: load peak {:.1} MiB > 1.3 x {:.1} MiB + 30 MiB",
+                mib(rss),
+                mib(weights)
+            ));
+        }
     }
+    // Both models are measured before failing, so a revert shows both.
+    assert!(over.is_empty(), "{over:?}");
 }

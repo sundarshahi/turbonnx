@@ -7,12 +7,15 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::path::Path;
 use std::time::Instant;
 
 use ndarray::{ArrayD, IxDyn};
 
 use crate::error::{Result, TurbonnxError};
-use crate::onnx::{self, GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto};
+use crate::onnx::{
+    self, GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto, ValueInfoProto,
+};
 use crate::ops::{self, Node, NodeCache};
 use crate::tensor::Tensor;
 
@@ -382,6 +385,22 @@ impl Session {
             drop_at,
             owned_at,
         })
+    }
+
+    /// Loads the model at `path` and builds its session, decoding the
+    /// weights straight from a read-only mapping of the file one tensor at a
+    /// time and releasing each one's pages as it goes, so the load peaks
+    /// near 1x the weight bytes (`onnx::load_model` + `Session::new` peaks
+    /// near 2x: the whole file stays in memory until the last weight is
+    /// decoded). The mapping is closed before this returns; the session
+    /// never reads the file again.
+    pub fn from_path(path: &Path) -> Result<Session> {
+        Session::new(onnx::load_model_mapped(path)?)
+    }
+
+    /// The graph's declared inputs, initializer-backed ones included.
+    pub fn graph_inputs(&self) -> &[ValueInfoProto] {
+        &self.graph.input
     }
 
     /// Graph inputs that are not initializers.

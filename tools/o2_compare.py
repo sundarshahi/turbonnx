@@ -10,9 +10,9 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
 
 - Input: each fixture's test_data_set_0/input_<i>.pb, fed to the i-th
   non-initializer graph input, the same tensors for both runtimes.
-- turbonnx: `cargo build --release -p turbonnx-cli` first (the binary is
-  $CARGO_TARGET_DIR/release/turbonnx when that is set; a binary older than any
-  crates/**/*.rs is refused), then
+- turbonnx: `cargo build --release -p turbonnx-cli --message-format=json`
+  first; the binary is the `executable` cargo reports for it, so cargo's own
+  fingerprint decides it is current. Then
   `turbonnx bench --inputs <set> --profile --json`: 2 warm-ups + 7 timed runs
   (1 + 5 for the big four). 1T is RAYON_NUM_THREADS=1; default leaves it unset.
   Each op type's figure is the median over runs of its per-run sum;
@@ -60,49 +60,59 @@ FIXTURES = Path(
 ).expanduser()
 
 
-def turbonnx_binary(env=os.environ) -> Path:
-    """The release binary cargo builds: under $CARGO_TARGET_DIR when set
-    (relative to the cwd, as cargo reads it), else the repo's target/."""
-    target = env.get("CARGO_TARGET_DIR")
-    base = Path(target).absolute() if target else REPO / "target"
-    return base / "release" / "turbonnx"
+def build_turbonnx() -> Path:
+    """Builds turbonnx-cli and returns the binary cargo says it produced.
+    Cargo's own fingerprint decides freshness, and its JSON names the path,
+    so $CARGO_TARGET_DIR and `build.target-dir` are both honoured."""
+    out = subprocess.run(
+        ["cargo", "build", "--release", "-p", "turbonnx-cli", "--message-format=json",
+         "--manifest-path", str(REPO / "Cargo.toml")],
+        stdout=subprocess.PIPE, text=True, check=True,
+    )
+    return binary_from_cargo_messages(out.stdout.splitlines())
 
 
-def check_fresh(binary: Path, repo: Path = REPO) -> None:
-    """Refuse a missing binary, or one older than any crates/**/*.rs."""
-    if not binary.is_file():
-        raise SystemExit(f"no turbonnx binary at {binary}")
-    built = binary.stat().st_mtime
-    newer = [p for p in (repo / "crates").rglob("*.rs") if p.stat().st_mtime > built]
-    if newer:
-        raise SystemExit(f"{binary} is older than {len(newer)} source file(s), e.g. {newer[0]}")
+def binary_from_cargo_messages(lines: list[str]) -> Path:
+    """The `turbonnx` executable in cargo's `compiler-artifact` messages."""
+    exe = None
+    for line in lines:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if (msg.get("reason") == "compiler-artifact"
+                and msg.get("target", {}).get("name") == "turbonnx"
+                and msg.get("executable")):
+            exe = Path(msg["executable"])
+    if exe is None or not exe.is_file():
+        raise SystemExit(f"cargo build reported no turbonnx executable (got {exe})")
+    return exe
 
 
 def self_check() -> None:
-    """`--self-check`: the binary path and the freshness gate, on a temp tree."""
-    assert turbonnx_binary({}) == REPO / "target" / "release" / "turbonnx"
-    assert turbonnx_binary({"CARGO_TARGET_DIR": "/x/t"}) == Path("/x/t/release/turbonnx")
+    """`--self-check`: picking the binary out of cargo's JSON messages."""
     with tempfile.TemporaryDirectory() as tmp:
-        repo = Path(tmp)
-        (repo / "crates" / "c" / "src").mkdir(parents=True)
-        src = repo / "crates" / "c" / "src" / "lib.rs"
-        src.write_text("")
-        binary = repo / "turbonnx"
-        try:
-            check_fresh(binary, repo)
-            raise AssertionError("a missing binary must be refused")
-        except SystemExit:
-            pass
-        binary.write_text("")
-        os.utime(src, (1000, 1000))
-        os.utime(binary, (2000, 2000))
-        check_fresh(binary, repo)
-        os.utime(src, (3000, 3000))
-        try:
-            check_fresh(binary, repo)
-            raise AssertionError("a binary older than a .rs file must be refused")
-        except SystemExit as e:
-            assert "older than 1 source file" in str(e), e
+        exe = Path(tmp) / "turbonnx"
+        exe.write_text("")
+
+        def art(name, path):
+            return json.dumps({
+                "reason": "compiler-artifact", "target": {"name": name}, "executable": path,
+            })
+
+        lines = [
+            "not json",
+            art("turbonnx_onnx", None),
+            art("turbonnx", str(exe)),
+            json.dumps({"reason": "build-finished", "success": True}),
+        ]
+        assert binary_from_cargo_messages(lines) == exe
+        for bad in ([art("turbonnx_onnx", None)], [art("turbonnx", str(Path(tmp) / "gone"))]):
+            try:
+                binary_from_cargo_messages(bad)
+                raise AssertionError(f"must refuse {bad}")
+            except SystemExit:
+                pass
     print("o2_compare self-check: ok")
 
 # Recon order and display names.
@@ -152,14 +162,14 @@ def read_inputs(set_dir: Path, names: list[str]) -> dict:
     return feed
 
 
-def run_turbonnx(model_dir: Path, mode: str, big: bool) -> dict:
+def run_turbonnx(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
     warmup, iters = (1, 5) if big else (2, 7)
     env = dict(os.environ)
     env.pop("RAYON_NUM_THREADS", None)
     if mode == "1":
         env["RAYON_NUM_THREADS"] = "1"
     cmd = [
-        str(turbonnx_binary()), "bench", str(model_dir / "model.onnx"),
+        str(binary), "bench", str(model_dir / "model.onnx"),
         "--inputs", str(model_dir / "test_data_set_0"),
         "--profile", "--json", "--warmup", str(warmup), "--iters", str(iters),
     ]
@@ -314,12 +324,7 @@ def main() -> int:
     if not out_path.is_absolute():
         out_path = REPO / out_path
 
-    subprocess.run(
-        ["cargo", "build", "--release", "-p", "turbonnx-cli",
-         "--manifest-path", str(REPO / "Cargo.toml")],
-        check=True,
-    )
-    check_fresh(turbonnx_binary())
+    binary = build_turbonnx()
 
     results = {}
     for m in models:
@@ -327,7 +332,7 @@ def main() -> int:
         r = {"tnx": {}, "ort": {}, "load": os.getloadavg()[0]}
         for mode in modes:
             print(f"{m}: turbonnx {mode} (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
-            r["tnx"][mode] = run_turbonnx(d, mode, big)
+            r["tnx"][mode] = run_turbonnx(binary, d, mode, big)
             print(f"{m}: ORT {mode} (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
             r["ort"][mode] = run_ort(d, mode, big)
         r["load_end"] = os.getloadavg()[0]

@@ -3,7 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-use turbonnx_onnx::onnx;
 use turbonnx_onnx::{Session, Tensor};
 
 use crate::CliError;
@@ -13,8 +12,7 @@ pub(crate) fn run_cmd(
     feeds: &[(String, PathBuf)],
     out: &Path,
 ) -> Result<(), CliError> {
-    let model = onnx::load_model(model_path)?;
-    let session = Session::new(model)?;
+    let session = Session::from_path(model_path)?;
 
     let mut feed = Vec::with_capacity(feeds.len());
     for (name, file) in feeds {

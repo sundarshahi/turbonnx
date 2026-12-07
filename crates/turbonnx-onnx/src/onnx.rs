@@ -12,14 +12,11 @@ use prost::bytes::Bytes;
 use std::path::{Component, Path};
 use std::sync::Mutex;
 
-/// Loads an ONNX model from `path`.
-///
-/// The file is memory-mapped, and every tensor's `raw_data` is a slice of
-/// that mapping, not a copy: `Session::new` decodes the tensors one at a
-/// time and hands each one's pages back to the OS (`release_pages`), so the
-/// weights are never held twice. The mapping assumes the file is not
-/// changed while the returned `ModelProto` is alive; `Session::new` copies
-/// whatever it still needs, so a `Session` never reads the file again.
+/// Loads an ONNX model from `path` into memory the returned `ModelProto`
+/// owns: every tensor's `raw_data` is a slice of one heap copy of the file.
+/// `Session::new` on it therefore peaks near 2x the weight bytes (the file
+/// plus the decoded tensors); `Session::from_path` maps the file instead
+/// and peaks near 1x.
 ///
 /// Any initializer tensor stored with `data_location == EXTERNAL` has its
 /// bytes read from the referenced external file and inlined into
@@ -29,7 +26,30 @@ use std::sync::Mutex;
 /// inlining applies to a sparse initializer's `values` and `indices`
 /// tensors.
 pub fn load_model(path: &Path) -> Result<ModelProto> {
-    let bytes = map_file(path)?;
+    load(path, false)
+}
+
+/// `load_model`, except every tensor's `raw_data` borrows a read-only
+/// mapping of the file (and of any external-data file) instead of a heap
+/// copy. Crate-private: only `Session::from_path` calls it, and it drops
+/// the model, and with it the mapping, before returning. A file truncated
+/// while it is mapped faults the process (SIGBUS), so no mapped model may
+/// outlive that one call.
+pub(crate) fn load_model_mapped(path: &Path) -> Result<ModelProto> {
+    load(path, true)
+}
+
+/// The file's bytes: a mapping when `mapped`, else a heap copy.
+fn open(path: &Path, mapped: bool) -> Result<Bytes> {
+    if mapped {
+        map_file(path)
+    } else {
+        Ok(Bytes::from(std::fs::read(path)?))
+    }
+}
+
+fn load(path: &Path, mapped: bool) -> Result<ModelProto> {
+    let bytes = open(path, mapped)?;
     let mut model = ModelProto::decode(bytes)
         .map_err(|e| TurbonnxError::Model(format!("invalid ONNX model: {e}")))?;
 
@@ -41,7 +61,7 @@ pub fn load_model(path: &Path) -> Result<ModelProto> {
     let canonical_model_dir = model_dir.canonicalize()?;
 
     if let Some(graph) = model.graph.as_mut() {
-        inline_external_data_in_graph(graph, model_dir, &canonical_model_dir)?;
+        inline_external_data_in_graph(graph, model_dir, &canonical_model_dir, mapped)?;
     }
 
     Ok(model)
@@ -51,25 +71,26 @@ fn inline_external_data_in_graph(
     graph: &mut GraphProto,
     model_dir: &Path,
     canonical_model_dir: &Path,
+    mapped: bool,
 ) -> Result<()> {
     for tensor in &mut graph.initializer {
-        inline_external_data_in_tensor(tensor, model_dir, canonical_model_dir)?;
+        inline_external_data_in_tensor(tensor, model_dir, canonical_model_dir, mapped)?;
     }
     for sparse in &mut graph.sparse_initializer {
         if let Some(values) = sparse.values.as_mut() {
-            inline_external_data_in_tensor(values, model_dir, canonical_model_dir)?;
+            inline_external_data_in_tensor(values, model_dir, canonical_model_dir, mapped)?;
         }
         if let Some(indices) = sparse.indices.as_mut() {
-            inline_external_data_in_tensor(indices, model_dir, canonical_model_dir)?;
+            inline_external_data_in_tensor(indices, model_dir, canonical_model_dir, mapped)?;
         }
     }
     for node in &mut graph.node {
         for attr in &mut node.attribute {
             if let Some(subgraph) = attr.g.as_mut() {
-                inline_external_data_in_graph(subgraph, model_dir, canonical_model_dir)?;
+                inline_external_data_in_graph(subgraph, model_dir, canonical_model_dir, mapped)?;
             }
             for subgraph in &mut attr.graphs {
-                inline_external_data_in_graph(subgraph, model_dir, canonical_model_dir)?;
+                inline_external_data_in_graph(subgraph, model_dir, canonical_model_dir, mapped)?;
             }
         }
     }
@@ -80,6 +101,7 @@ fn inline_external_data_in_tensor(
     tensor: &mut TensorProto,
     model_dir: &Path,
     canonical_model_dir: &Path,
+    mapped: bool,
 ) -> Result<()> {
     if tensor.data_location() != tensor_proto::DataLocation::External {
         return Ok(());
@@ -114,7 +136,7 @@ fn inline_external_data_in_tensor(
     }
     let canonical_target = resolve_external_data_path(location, model_dir, canonical_model_dir)?;
 
-    let file_bytes = map_file(&canonical_target)?;
+    let file_bytes = open(&canonical_target, mapped)?;
     let start = offset as usize;
     let end = match length {
         Some(len) => start.saturating_add(len as usize),
@@ -127,7 +149,13 @@ fn inline_external_data_in_tensor(
         )));
     }
 
-    tensor.raw_data = file_bytes.slice(start..end);
+    // A heap read is copied down to the range, as in M1, so several tensors
+    // in one external file never each keep the whole file alive.
+    tensor.raw_data = if mapped {
+        file_bytes.slice(start..end)
+    } else {
+        Bytes::copy_from_slice(&file_bytes[start..end])
+    };
     tensor.data_location = tensor_proto::DataLocation::Default as i32;
     tensor.external_data.clear();
 
@@ -195,14 +223,21 @@ fn mapped() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     MAPPED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How many model files are mapped right now: 0 whenever no
+/// `Session::from_path` call is in progress.
+#[doc(hidden)]
+pub fn live_mappings() -> usize {
+    mapped().len()
+}
+
 /// Maps `path` read-only; the returned `Bytes` (and every slice of it)
 /// keeps the mapping alive.
 fn map_file(path: &Path) -> Result<Bytes> {
     let file = std::fs::File::open(path)?;
     // SAFETY: the mapping is read-only; it is undefined behaviour only if
     // another process truncates or rewrites the file while it is mapped,
-    // the same contract as any mmap-based loader. `load_model` documents it, and `Session::new` stops reading
-    // the file before it returns.
+    // the same contract as any mmap-based loader. The only caller chain is
+    // `Session::from_path`, which closes the mapping before it returns.
     let mmap = unsafe { memmap2::Mmap::map(&file)? };
     if mmap.is_empty() {
         return Ok(Bytes::new());
@@ -213,7 +248,7 @@ fn map_file(path: &Path) -> Result<Bytes> {
 }
 
 /// Hands the pages under `bytes` back to the OS when `bytes` lies in a file
-/// `load_model` mapped, so they stop counting towards RSS; a later read
+/// `map_file` mapped, so they stop counting towards RSS; a later read
 /// faults them back in from the file. A no-op for any other memory.
 pub(crate) fn release_pages(bytes: &[u8]) {
     if bytes.is_empty() {
@@ -262,7 +297,8 @@ fn advise_dont_need(addr: usize, len: usize) {
     // macOS keeps a file mapping's pages resident through
     // madvise(MADV_DONTNEED); msync(MS_INVALIDATE) is what evicts them
     // there. Linux does the opposite: MS_INVALIDATE is a no-op and
-    // MADV_DONTNEED evicts.
+    // MADV_DONTNEED evicts. Note MS_INVALIDATE drops the pages from the
+    // shared file cache too, so the next load of this model reads disk.
     // SAFETY: `release_pages` only passes a page-aligned range inside a
     // live read-only mapping (it holds `MAPPED`'s lock, and the caller's
     // slice keeps the mapping alive); evicting clean file-backed pages
@@ -311,5 +347,121 @@ pub(crate) fn detach_from_file(graph: &mut GraphProto) {
                 .chain(a.graphs.iter_mut())
                 .for_each(detach_from_file);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `Rss:` of the `/proc/self/smaps` block whose range holds `addr`.
+    fn smaps_rss_bytes(smaps: &str, addr: usize) -> Option<u64> {
+        let mut inside = false;
+        for line in smaps.lines() {
+            let head = line.split_whitespace().next().unwrap_or("");
+            if let Some((lo, hi)) = head.split_once('-')
+                && let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+            {
+                inside = lo <= addr && addr < hi;
+            } else if inside && let Some(kb) = line.strip_prefix("Rss:") {
+                return kb
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .map(|k| k * 1024);
+            }
+        }
+        None
+    }
+
+    /// Resident bytes of the mapping `bytes` lies in (all of it).
+    #[cfg(target_os = "linux")]
+    fn resident_bytes(bytes: &[u8]) -> u64 {
+        // mincore reports the page cache on Linux, not this process's page
+        // table, so it would still say "resident" after MADV_DONTNEED.
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
+        smaps_rss_bytes(&smaps, bytes.as_ptr() as usize).expect("mapping in smaps")
+    }
+
+    /// Resident bytes of `bytes` (whole pages).
+    #[cfg(target_vendor = "apple")]
+    fn resident_bytes(bytes: &[u8]) -> u64 {
+        let page = page_size();
+        let pages = bytes.len().div_ceil(page);
+        let mut vec = vec![0 as libc::c_char; pages];
+        // SAFETY: `bytes` is a live, page-aligned mapping; `vec` has one
+        // byte per page of it.
+        let rc = unsafe { libc::mincore(bytes.as_ptr().cast(), bytes.len(), vec.as_mut_ptr()) };
+        assert_eq!(rc, 0, "mincore failed");
+        vec.iter()
+            .filter(|&&v| v & libc::MINCORE_INCORE as libc::c_char != 0)
+            .count() as u64
+            * page as u64
+    }
+
+    #[test]
+    fn smaps_rss_is_read_from_the_block_holding_the_address() {
+        let smaps = "\
+1000-2000 r--p 00000000 08:01 1 /a
+Size:                  4 kB
+Rss:                   4 kB
+7f0000000000-7f0002000000 r--s 00000000 08:01 2 /model.onnx
+Size:              32768 kB
+Rss:               16384 kB
+";
+        assert_eq!(smaps_rss_bytes(smaps, 0x7f0000001000), Some(16384 * 1024));
+        assert_eq!(smaps_rss_bytes(smaps, 0x1800), Some(4096));
+        assert_eq!(smaps_rss_bytes(smaps, 0x3000), None);
+    }
+
+    /// Deterministic guard for `release_pages`: map a 32 MiB file, fault
+    /// every page in, release the middle half, and the mapping's residency
+    /// must fall by (nearly) that half -- while the bytes still read back.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn release_pages_evicts_the_range_from_residency() {
+        use std::io::Write;
+        const LEN: usize = 32 << 20;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("weights.bin");
+        let mut file = std::fs::File::create(&path).expect("create");
+        let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        file.write_all(&data).expect("write");
+        file.sync_all().expect("sync");
+        drop(file);
+
+        let bytes = map_file(&path).expect("map");
+        let page = page_size();
+        let touched: u64 = (0..LEN).step_by(page).map(|i| u64::from(bytes[i])).sum();
+        std::hint::black_box(touched);
+        let before = resident_bytes(&bytes);
+        assert!(
+            before >= (LEN as u64) * 9 / 10,
+            "only {before} of {LEN} bytes faulted in"
+        );
+
+        let (lo, hi) = (LEN / 4, LEN / 4 * 3);
+        release_pages(&bytes[lo..hi]);
+        let after = resident_bytes(&bytes);
+        let released = before.saturating_sub(after);
+        assert!(
+            released >= (hi - lo) as u64 * 9 / 10,
+            "release_pages freed {released} of {} bytes (resident {before} -> {after})",
+            hi - lo
+        );
+        assert_eq!(
+            bytes[lo + 7],
+            ((lo + 7) % 251) as u8,
+            "released pages read back"
+        );
+        // Dropping the last slice unmaps the file and unlists it.
+        let addr = bytes.as_ptr() as usize;
+        let listed = || mapped().iter().any(|&(s, e)| s <= addr && addr < e);
+        assert!(listed());
+        drop(bytes);
+        assert!(!listed());
     }
 }

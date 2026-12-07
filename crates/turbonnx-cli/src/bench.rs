@@ -33,20 +33,12 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
         inputs,
         profile,
     } = args;
-    let model = onnx::load_model(model_path)?;
-    let graph_inputs: Vec<onnx::ValueInfoProto> = model
-        .graph
-        .as_ref()
-        .ok_or_else(|| CliError::Runtime("model has no graph".to_string()))?
-        .input
-        .clone();
-
-    let session = Session::new(model)?;
+    let session = Session::from_path(model_path)?;
     let load_max_rss_bytes = max_rss_bytes();
 
     let base_inputs = match &inputs {
         Some(dir) => fixture_inputs(&session, dir)?,
-        None => noise_inputs(&session, &graph_inputs, &dims_map, seed)?,
+        None => noise_inputs(&session, session.graph_inputs(), &dims_map, seed)?,
     };
 
     for _ in 0..warmup {
