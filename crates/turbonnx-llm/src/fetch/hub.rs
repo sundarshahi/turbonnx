@@ -479,25 +479,6 @@ fn min_free_bytes(gib: Option<&str>) -> Result<u64> {
         })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hf_token_is_trimmed() {
-        assert_eq!(clean_token(Some(" hf_x\r\n".into())), Some("hf_x".into()));
-        assert_eq!(clean_token(Some(" \n".into())), None);
-    }
-
-    #[test]
-    fn the_free_space_floor_can_be_set_in_gib() {
-        assert_eq!(min_free_bytes(None).unwrap(), 20 << 30);
-        assert_eq!(min_free_bytes(Some(" 0 ")).unwrap(), 0);
-        assert_eq!(min_free_bytes(Some("3")).unwrap(), 3 << 30);
-        assert!(min_free_bytes(Some("1.5")).is_err());
-    }
-}
-
 fn to_usize(n: u64) -> Result<usize> {
     usize::try_from(n)
         .map_err(|_| TurbonnxError::Model(format!("{n} bytes does not fit in memory")))
@@ -536,4 +517,23 @@ fn resolve_location(current: &Uri, location: &str) -> Option<String> {
 /// A URL for error messages: signed CDN query strings are dropped.
 fn without_query(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hf_token_is_trimmed() {
+        assert_eq!(clean_token(Some(" hf_x\r\n".into())), Some("hf_x".into()));
+        assert_eq!(clean_token(Some(" \n".into())), None);
+    }
+
+    #[test]
+    fn the_free_space_floor_can_be_set_in_gib() {
+        assert_eq!(min_free_bytes(None).unwrap(), 20 << 30);
+        assert_eq!(min_free_bytes(Some(" 0 ")).unwrap(), 0);
+        assert_eq!(min_free_bytes(Some("3")).unwrap(), 3 << 30);
+        assert!(min_free_bytes(Some("1.5")).is_err());
+    }
 }
