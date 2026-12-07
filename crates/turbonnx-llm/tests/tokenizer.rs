@@ -527,3 +527,31 @@ fn a_split_regex_that_gives_up_is_refused() {
     let short = format!("{}a", " ".repeat(100_000));
     assert_eq!(tok.encode(&short, false).unwrap().len(), 100_001);
 }
+
+/// The check runs on what the split regex sees: the text after the normalizer, here one that
+/// turns every `x` into a space.
+#[test]
+fn a_split_regex_that_gives_up_after_the_normalizer_is_refused() {
+    let split = r"\s+(?!\S)|\s+|\S+";
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "TokenizersBackend"}),
+        split,
+    );
+    let path = dir.path().join("tokenizer.json");
+    let mut json: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    json["normalizer"] = serde_json::json!(
+        {"type": "Replace", "pattern": {"String": "x"}, "content": " "}
+    );
+    fs::write(&path, json.to_string()).unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    let long = format!("{}a", "x".repeat(1_000_000));
+    let re = fancy_regex::Regex::new(split).unwrap();
+    assert!(
+        re.find_iter(&long).all(|m| m.is_ok()),
+        "the raw text is fine"
+    );
+    assert!(matches!(
+        tok.encode(&long, false),
+        Err(TurbonnxError::Unsupported(_))
+    ));
+}

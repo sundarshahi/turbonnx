@@ -6,6 +6,7 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use base64::Engine;
 use fancy_regex::Regex;
 use serde_json::{Map, Value};
+use tokenizers::{OffsetReferential, OffsetType};
 
 use crate::{Result, TurbonnxError};
 
@@ -119,12 +120,23 @@ impl Tokenizer {
     pub fn encode(&self, text: &str, add_special: bool) -> Result<Vec<u32>> {
         match &self.inner {
             Inner::Hf(t, patterns) => {
-                // ponytail: checks the whole text, not each piece tokenizers splits it into; a
-                // piece is part of the text, so it can only backtrack less.
-                if patterns
-                    .iter()
-                    .any(|re| re.find_iter(text).any(|m| m.is_err()))
-                {
+                // ponytail: the pieces checked are what the first split sees, as tokenizers makes
+                // them (added tokens cut out, the rest normalized); a later split in a sequence
+                // sees parts of them, so it can only backtrack less.
+                let gives_up = !patterns.is_empty() && {
+                    let pieces = t
+                        .get_added_vocabulary()
+                        .extract_and_normalize(t.get_normalizer(), text);
+                    pieces
+                        .get_splits(OffsetReferential::Original, OffsetType::None)
+                        .iter()
+                        .any(|(piece, _, _)| {
+                            patterns
+                                .iter()
+                                .any(|re| re.find_iter(piece).any(|m| m.is_err()))
+                        })
+                };
+                if gives_up {
                     return Err(TurbonnxError::Unsupported(
                         "unsupported: text the tokenizer's split regex gives up on \
                          (a run of about a million similar characters)"
