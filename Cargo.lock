@@ -1803,6 +1803,8 @@ name = "turbonnx-onnx"
 version = "0.2.0"
 dependencies = [
  "gemm",
+ "libc",
+ "memmap2",
  "ndarray",
  "prost",
  "prost-build",

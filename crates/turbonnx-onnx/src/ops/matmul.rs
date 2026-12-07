@@ -7,10 +7,10 @@
 //! safe wrapper around the `gemm` crate's single `unsafe` call (Conv's
 //! im2col path reuses it).
 
-use ndarray::{ArrayD, Axis, IxDyn};
+use ndarray::{ArrayD, ArrayViewD, Axis, CowArray, IxDyn};
 
 use super::elementwise::broadcast_shape;
-use super::{Node, checked_product, try_filled_vec};
+use super::{Node, checked_product, count_copy, try_filled_vec};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -106,18 +106,27 @@ pub(crate) fn sgemm(
 /// A 1-D operand gets a 1 prepended (`append = false`, for `A`) or appended
 /// (`append = true`, for `B`) before broadcasting. `ndarray`'s own
 /// `broadcast` only pads missing dims on the left (like numpy), so `B`'s
-/// trailing 1 must be materialized explicitly -- `A`'s leading 1 would
-/// already be implied by right-aligned broadcasting, but this keeps both
-/// paths symmetric and obviously correct.
-fn promote_1d<T: Clone>(arr: &ArrayD<T>, append: bool) -> ArrayD<T> {
-    if arr.ndim() != 1 {
-        return arr.clone();
+/// trailing 1 must be added explicitly -- `A`'s leading 1 would already be
+/// implied by right-aligned broadcasting, but this keeps both paths
+/// symmetric and obviously correct. A view: nothing is copied.
+fn promote_1d<T>(arr: &ArrayD<T>, append: bool) -> ArrayViewD<'_, T> {
+    let view = arr.view();
+    match (arr.ndim(), append) {
+        (1, true) => view.insert_axis(Axis(1)),
+        (1, false) => view.insert_axis(Axis(0)),
+        _ => view,
     }
-    if append {
-        let rank = arr.ndim();
-        arr.clone().insert_axis(Axis(rank))
+}
+
+/// `v` itself when it is already standard layout (the usual case: every
+/// op's output and every initializer is), else a counted standard-layout
+/// copy -- so an operand is never copied just to read it.
+fn standard<T: Clone>(v: ArrayViewD<'_, T>) -> CowArray<'_, T, IxDyn> {
+    if v.is_standard_layout() {
+        CowArray::from(v)
     } else {
-        arr.clone().insert_axis(Axis(0))
+        count_copy(v.len());
+        CowArray::from(v.as_standard_layout().into_owned())
     }
 }
 
@@ -189,8 +198,8 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
     }
     let a_was_1d = aa.ndim() == 1;
     let b_was_1d = bb.ndim() == 1;
-    let a_eff = promote_1d(aa, false).as_standard_layout().into_owned();
-    let b_eff = promote_1d(bb, true).as_standard_layout().into_owned();
+    let a_eff = standard(promote_1d(aa, false));
+    let b_eff = standard(promote_1d(bb, true));
 
     let a_rank = a_eff.ndim();
     let b_rank = b_eff.ndim();
@@ -213,10 +222,10 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
 
     let a_data = a_eff
         .as_slice()
-        .expect("as_standard_layout().into_owned() is always contiguous");
+        .expect("a standard-layout array is contiguous");
     let b_data = b_eff
         .as_slice()
-        .expect("as_standard_layout().into_owned() is always contiguous");
+        .expect("a standard-layout array is contiguous");
     let a_strides = broadcast_batch_strides(a_batch, batch_shape.len());
     let b_strides = broadcast_batch_strides(b_batch, batch_shape.len());
 
@@ -385,15 +394,20 @@ pub(crate) fn gemm(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
         }
     };
 
-    let a_flat: Vec<f32> = aa.iter().cloned().collect();
-    let b_flat: Vec<f32> = bb.iter().cloned().collect();
+    let (a_std, b_std) = (standard(aa.view()), standard(bb.view()));
+    let a_flat = a_std
+        .as_slice()
+        .expect("a standard-layout array is contiguous");
+    let b_flat = b_std
+        .as_slice()
+        .expect("a standard-layout array is contiguous");
     sgemm(
         m,
         n,
         k,
-        &a_flat,
+        a_flat,
         trans_a,
-        &b_flat,
+        b_flat,
         trans_b,
         &mut c_buf,
         alpha,

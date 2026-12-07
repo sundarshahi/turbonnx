@@ -10,10 +10,12 @@
 //! Unsqueeze, Concat, Split, Slice, Gather, GatherElements, Expand, Tile,
 //! Range, ConstantOfShape, ScatterND.
 
+use std::borrow::Cow;
+
 use ndarray::{ArrayD, Axis, IxDyn, concatenate};
 
 use super::elementwise::broadcast_shape;
-use super::{Node, check_out, norm_axis};
+use super::{Node, check_out, count_copy, norm_axis, take_input};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -112,6 +114,30 @@ fn reshape_to<T: Clone>(a: &ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
         .map_err(|e| {
             TurbonnxError::Shape(format!("cannot reshape {:?} to {shape:?}: {e}", a.shape()))
         })
+}
+
+/// `a` relabeled to `shape` in place: a standard-layout buffer is moved,
+/// anything else is copied once (and counted).
+fn move_to_shape<T: Clone>(a: ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+    if !a.is_standard_layout() {
+        count_copy(a.len());
+        return reshape_to(&a, shape);
+    }
+    let from = a.shape().to_vec();
+    a.into_shape_with_order(IxDyn(shape))
+        .map_err(|e| TurbonnxError::Shape(format!("cannot reshape {from:?} to {shape:?}: {e}")))
+}
+
+/// The output of Reshape, Flatten, Squeeze and Unsqueeze: `x`'s elements
+/// under `shape`. An owned `x` keeps its buffer; a borrowed one is copied.
+fn relabel(x: Cow<'_, Tensor>, shape: &[usize]) -> Result<Tensor> {
+    Ok(match x {
+        Cow::Owned(t) => dispatch!(t, |a| move_to_shape(a, shape)?),
+        Cow::Borrowed(t) => {
+            count_copy(t.len());
+            dispatch!(t, |a| reshape_to(a, shape)?)
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -242,23 +268,28 @@ fn resolve_reshape(
         .collect()
 }
 
-pub(crate) fn reshape(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let x = Node::input(inputs, 0)?;
-    let requested = Node::input(inputs, 1)?.as_i64_vec()?;
+pub(crate) fn reshape(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
+    let requested = take_input(&mut inputs, 1)?.as_i64_vec()?;
     // `allowzero` is an opset 14 addition (`reshape_helper.h`); below that
     // it doesn't exist on the node and must behave as 0, like Squeeze/
     // Unsqueeze/Split's own explicit opset gates on their newer attributes.
     let allow_zero = node.opset >= 14 && node.attr_i("allowzero").unwrap_or(0) != 0;
     let shape = resolve_reshape(x.shape(), &requested, allow_zero)?;
-    let out = dispatch!(x, |a| reshape_to(a, &shape)?);
-    Ok(vec![out])
+    Ok(vec![relabel(x, &shape)?])
 }
 
 // ---------------------------------------------------------------------------
 // Flatten.
 
-pub(crate) fn flatten(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let x = Node::input(inputs, 0)?;
+pub(crate) fn flatten(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
     let rank = x.shape().len();
     let axis_attr = node.attr_i("axis").unwrap_or(1);
     // Flatten's valid range is [-rank, rank] (axis == rank is allowed, unlike
@@ -277,8 +308,7 @@ pub(crate) fn flatten(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
     };
     let dim0: usize = x.shape()[..axis].iter().product();
     let dim1: usize = x.shape()[axis..].iter().product();
-    let out = dispatch!(x, |a| reshape_to(a, &[dim0, dim1])?);
-    Ok(vec![out])
+    Ok(vec![relabel(x, &[dim0, dim1])?])
 }
 
 // ---------------------------------------------------------------------------
@@ -311,18 +341,27 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
         }
         None => (0..rank).rev().collect(),
     };
-    let out = dispatch!(x, |a| a.clone().permuted_axes(IxDyn(&perm)));
+    // Materialized in standard layout here, once, so no consumer has to
+    // copy it again to get a contiguous buffer.
+    let out = dispatch!(x, |a| a
+        .view()
+        .permuted_axes(IxDyn(&perm))
+        .as_standard_layout()
+        .into_owned());
     Ok(vec![out])
 }
 
 // ---------------------------------------------------------------------------
 // Squeeze (opset 13's axes-as-input).
 
-pub(crate) fn squeeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let x = Node::input(inputs, 0)?;
+pub(crate) fn squeeze(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
     let rank = x.shape().len();
     let axes: Option<Vec<i64>> = if node.opset >= 13 {
-        match inputs.get(1).copied().flatten() {
+        match inputs.get(1).and_then(|t| t.as_deref()) {
             Some(t) => Some(t.as_i64_vec()?),
             None => None,
         }
@@ -366,19 +405,21 @@ pub(crate) fn squeeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
         .map(|(_, &d)| d)
         .collect();
 
-    let out = dispatch!(x, |a| reshape_to(a, &new_shape)?);
-    Ok(vec![out])
+    Ok(vec![relabel(x, &new_shape)?])
 }
 
 // ---------------------------------------------------------------------------
 // Unsqueeze (opset 13's axes-as-input; axes normalize against the *output*
 // rank, as the ONNX spec defines them).
 
-pub(crate) fn unsqueeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let x = Node::input(inputs, 0)?;
+pub(crate) fn unsqueeze(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
     let in_rank = x.shape().len();
     let axes_raw: Vec<i64> = if node.opset >= 13 {
-        Node::input(inputs, 1)?.as_i64_vec()?
+        take_input(&mut inputs, 1)?.as_i64_vec()?
     } else {
         node.attr_ints("axes").ok_or_else(|| {
             TurbonnxError::Model("Unsqueeze requires an 'axes' attribute".to_string())
@@ -418,8 +459,7 @@ pub(crate) fn unsqueeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
         }
     }
 
-    let out = dispatch!(x, |a| reshape_to(a, &out_shape)?);
-    Ok(vec![out])
+    Ok(vec![relabel(x, &out_shape)?])
 }
 
 // ---------------------------------------------------------------------------

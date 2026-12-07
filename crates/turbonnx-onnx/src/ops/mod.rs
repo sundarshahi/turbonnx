@@ -14,10 +14,21 @@ mod shape;
 mod softmax;
 mod topk;
 
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
+
+/// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
+/// Empty for now: later fast paths add their fields here.
+#[derive(Debug, Default)]
+pub(crate) struct NodeCache {}
+
+/// The cache of a node run outside a `Session` (`Node::new`).
+static EMPTY_CACHE: NodeCache = NodeCache {};
 
 /// A graph node paired with the opset version resolved for its domain (see
 /// `Session::new`'s per-domain lookup), for opset-gated or attribute-driven
@@ -26,9 +37,62 @@ pub struct Node<'a> {
     pub op_type: &'a str,
     pub opset: i64,
     pub proto: &'a NodeProto,
+    // ponytail: no op reads it yet; the fast paths that fill it will.
+    #[allow(dead_code)]
+    pub(crate) cache: &'a NodeCache,
+}
+
+/// Elements copied out of whole input tensors so far, by every op in this
+/// process: the probe tests use to prove a value was moved, not copied.
+static COPIED: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn copied_elements() -> u64 {
+    COPIED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn count_copy(elements: usize) {
+    COPIED.fetch_add(elements as u64, Ordering::Relaxed);
+}
+
+/// The tensor itself when this node owns it, else a counted copy.
+pub(crate) fn into_owned(t: Cow<'_, Tensor>) -> Tensor {
+    match t {
+        Cow::Owned(t) => t,
+        Cow::Borrowed(t) => {
+            count_copy(t.len());
+            t.clone()
+        }
+    }
+}
+
+/// Takes input `i` out of `inputs`, with `Node::input`'s error when it is
+/// missing.
+pub(crate) fn take_input<'t>(
+    inputs: &mut [Option<Cow<'t, Tensor>>],
+    i: usize,
+) -> Result<Cow<'t, Tensor>> {
+    inputs
+        .get_mut(i)
+        .and_then(Option::take)
+        .ok_or_else(|| missing_input(i))
+}
+
+fn missing_input(i: usize) -> TurbonnxError {
+    TurbonnxError::Model(format!("required input #{i} is missing"))
 }
 
 impl<'a> Node<'a> {
+    /// A node with an empty cache, for running one op outside a `Session`.
+    pub fn new(op_type: &'a str, opset: i64, proto: &'a NodeProto) -> Node<'a> {
+        Node {
+            op_type,
+            opset,
+            proto,
+            cache: &EMPTY_CACHE,
+        }
+    }
+
     fn attr(&self, name: &str) -> Option<&AttributeProto> {
         self.proto.attribute.iter().find(|a| a.name == name)
     }
@@ -69,9 +133,7 @@ impl<'a> Node<'a> {
     pub fn input<'b>(inputs: &[Option<&'b Tensor>], i: usize) -> Result<&'b Tensor> {
         match inputs.get(i) {
             Some(Some(t)) => Ok(*t),
-            _ => Err(TurbonnxError::Model(format!(
-                "required input #{i} is missing"
-            ))),
+            _ => Err(missing_input(i)),
         }
     }
 }
@@ -318,11 +380,7 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
     if !is_supported(&proto.domain, &proto.op_type) {
         return Err(unsupported(&proto.op_type));
     }
-    let node = Node {
-        op_type: &proto.op_type,
-        opset,
-        proto,
-    };
+    let node = Node::new(&proto.op_type, opset, proto);
     let err = match node.op_type {
         "Resize" => resize::static_unsupported(&node),
         "GridSample" => resize::grid_sample_static_unsupported(&node),
@@ -338,9 +396,22 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
 /// Dispatches a single node to its implementation. `inputs[i]` is `None`
 /// when input `i` is absent (an empty name, or past the end of the node's
 /// own input list).
-pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+///
+/// `Cow::Owned` hands the node a value no one reads after it (`Session`
+/// moves a value into its last reader, never an initializer or a graph
+/// output), so an op may reuse that buffer; every other op just borrows.
+pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
     match node.op_type {
-        "Identity" => identity(node, inputs),
+        "Identity" => return Ok(vec![into_owned(take_input(&mut inputs, 0)?)]),
+        "Reshape" => return shape::reshape(node, inputs),
+        "Flatten" => return shape::flatten(node, inputs),
+        "Squeeze" => return shape::squeeze(node, inputs),
+        "Unsqueeze" => return shape::unsqueeze(node, inputs),
+        _ => {}
+    }
+    let refs: Vec<Option<&Tensor>> = inputs.iter().map(|t| t.as_deref()).collect();
+    let inputs = refs.as_slice();
+    match node.op_type {
         "Constant" => constant(node, inputs),
         "Clip" => elementwise::clip(node, inputs),
         "Add" => elementwise::add(node, inputs),
@@ -367,11 +438,7 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "Where" => elementwise::where_op(node, inputs),
         "Cast" => cast::cast(node, inputs),
         "Shape" => shape::shape(node, inputs),
-        "Reshape" => shape::reshape(node, inputs),
-        "Flatten" => shape::flatten(node, inputs),
         "Transpose" => shape::transpose(node, inputs),
-        "Squeeze" => shape::squeeze(node, inputs),
-        "Unsqueeze" => shape::unsqueeze(node, inputs),
         "Concat" => shape::concat(node, inputs),
         "Split" => shape::split(node, inputs),
         "Slice" => shape::slice(node, inputs),
@@ -407,10 +474,6 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
             opset: node.opset,
         }),
     }
-}
-
-fn identity(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    Ok(vec![Node::input(inputs, 0)?.clone()])
 }
 
 fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {

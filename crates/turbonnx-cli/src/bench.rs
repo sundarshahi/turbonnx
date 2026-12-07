@@ -428,7 +428,7 @@ fn build_uniform_tensor(
     let proto = onnx::TensorProto {
         dims,
         data_type: dtype.onnx_code(),
-        raw_data: raw,
+        raw_data: raw.into(),
         ..Default::default()
     };
     Tensor::from_proto(&proto).map_err(CliError::from)

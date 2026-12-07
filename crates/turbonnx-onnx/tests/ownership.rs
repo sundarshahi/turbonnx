@@ -1,0 +1,304 @@
+//! The executor moves a value into its last consumer, shape ops relabel an
+//! owned buffer instead of copying it, and a model loads without extra
+//! copies of its weights.
+//!
+//! `ops::copied_elements()` counts every element an op copies out of a whole
+//! input tensor. Identity copies exactly when its input was lent, not moved,
+//! so it doubles as the probe for which values the executor moved.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+
+use ndarray::{ArrayD, IxDyn};
+use turbonnx_onnx::onnx::{
+    GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto, ValueInfoProto,
+};
+use turbonnx_onnx::{Session, Tensor, ops};
+
+/// The copy counter is process-wide: tests that read it run one at a time.
+static COUNTER: Mutex<()> = Mutex::new(());
+
+fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> NodeProto {
+    NodeProto {
+        input: inputs.iter().map(|s| s.to_string()).collect(),
+        output: outputs.iter().map(|s| s.to_string()).collect(),
+        op_type: op.to_string(),
+        ..Default::default()
+    }
+}
+
+fn value_info(name: &str) -> ValueInfoProto {
+    ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    }
+}
+
+fn session(
+    nodes: Vec<NodeProto>,
+    inputs: &[&str],
+    outputs: &[&str],
+    initializers: Vec<TensorProto>,
+) -> Session {
+    let graph = GraphProto {
+        node: nodes,
+        input: inputs.iter().map(|n| value_info(n)).collect(),
+        output: outputs.iter().map(|n| value_info(n)).collect(),
+        initializer: initializers,
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    Session::new(model).expect("valid model")
+}
+
+fn f32s(shape: &[usize], data: Vec<f32>) -> Tensor {
+    Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data"))
+}
+
+fn ramp(shape: &[usize]) -> Tensor {
+    let n: usize = shape.iter().product();
+    f32s(shape, (0..n).map(|i| i as f32 - 5.0).collect())
+}
+
+fn values(t: &Tensor) -> (Vec<usize>, Vec<f32>) {
+    match t {
+        Tensor::F32(a) => (a.shape().to_vec(), a.iter().copied().collect()),
+        other => panic!("expected F32, got {other:?}"),
+    }
+}
+
+/// Runs `session` once and returns its outputs plus the elements ops copied.
+fn run_counted(session: &Session, feeds: Vec<(&str, Tensor)>) -> (Vec<Tensor>, u64) {
+    let feeds = feeds.into_iter().map(|(n, t)| (n.to_string(), t)).collect();
+    let before = ops::copied_elements();
+    let out = session.run(feeds).expect("run");
+    let copied = ops::copied_elements() - before;
+    (out.into_iter().map(|(_, t)| t).collect(), copied)
+}
+
+#[test]
+fn identity_and_reshape_reuse_the_buffer() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let shape = Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[2]), vec![6, 4]).unwrap());
+    let s = session(
+        vec![
+            node("Identity", &["x"], &["a"]),
+            node("Reshape", &["a", "shape"], &["b"]),
+            node("Relu", &["b"], &["y"]),
+        ],
+        &["x"],
+        &["y"],
+        vec![shape.to_proto("shape")],
+    );
+    let x = ramp(&[2, 3, 4]);
+    let (_, want) = values(&x);
+    let (out, copied) = run_counted(&s, vec![("x", x)]);
+    assert_eq!(copied, 0, "Identity and Reshape must move, not copy");
+    let (got_shape, got) = values(&out[0]);
+    assert_eq!(got_shape, vec![6, 4]);
+    let want: Vec<f32> = want.iter().map(|v| v.max(0.0)).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn shared_value_is_not_moved() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    // `x` feeds two nodes: the first must borrow it (one copy), the last
+    // may take it (no copy). Taking it early would starve the second node.
+    let s = session(
+        vec![
+            node("Identity", &["x"], &["a"]),
+            node("Identity", &["x"], &["b"]),
+        ],
+        &["x"],
+        &["a", "b"],
+        vec![],
+    );
+    let x = ramp(&[3, 5]);
+    let want = values(&x);
+    let (out, copied) = run_counted(&s, vec![("x", x)]);
+    assert_eq!(
+        copied, 15,
+        "borrowed by the first Identity, moved into the last"
+    );
+    assert_eq!(values(&out[0]), want);
+    assert_eq!(values(&out[1]), want);
+}
+
+#[test]
+fn initializer_and_graph_output_never_owned() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    // `w` is an initializer and `t` a graph output that is also read later:
+    // both must be lent (each Identity on them copies); `x` is neither, so
+    // its one consumer takes it.
+    let w = ramp(&[2, 2]);
+    let s = session(
+        vec![
+            node("Identity", &["w"], &["p"]),
+            node("Identity", &["x"], &["t"]),
+            node("Identity", &["t"], &["u"]),
+        ],
+        &["x"],
+        &["p", "t", "u"],
+        vec![w.to_proto("w")],
+    );
+    for _ in 0..2 {
+        let x = ramp(&[3]);
+        let (out, copied) = run_counted(&s, vec![("x", x.clone())]);
+        assert_eq!(copied, 4 + 3, "w and t lent, x moved");
+        assert_eq!(values(&out[0]), values(&w));
+        assert_eq!(values(&out[1]), values(&x));
+        assert_eq!(values(&out[2]), values(&x));
+    }
+}
+
+#[test]
+fn same_input_twice_is_borrowed() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let s = session(
+        vec![node("Add", &["x", "x"], &["y"])],
+        &["x"],
+        &["y"],
+        vec![],
+    );
+    let x = ramp(&[4]);
+    let (_, xs) = values(&x);
+    let (out, _) = run_counted(&s, vec![("x", x)]);
+    let want: Vec<f32> = xs.iter().map(|v| 2.0 * v).collect();
+    assert_eq!(values(&out[0]), (vec![4], want));
+}
+
+#[test]
+fn transpose_output_is_standard_layout() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    // A non-standard Transpose output would force the Reshape after it to
+    // copy; a standard one is relabeled in place.
+    let shape = Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[1]), vec![6]).unwrap());
+    let s = session(
+        vec![
+            node("Transpose", &["x"], &["t"]),
+            node("Reshape", &["t", "shape"], &["y"]),
+        ],
+        &["x"],
+        &["y"],
+        vec![shape.to_proto("shape")],
+    );
+    let (out, copied) = run_counted(&s, vec![("x", ramp(&[2, 3]))]);
+    assert_eq!(copied, 0);
+    // [[-5,-4,-3],[-2,-1,0]] transposed, row-major.
+    assert_eq!(
+        values(&out[0]),
+        (vec![6], vec![-5.0, -2.0, -4.0, -1.0, -3.0, 0.0])
+    );
+}
+
+#[test]
+fn matmul_and_gemm_never_copy_an_initializer() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let w = ramp(&[3, 2]);
+    let mut gemm = node("Gemm", &["x", "w2"], &["g"]);
+    gemm.attribute.push(turbonnx_onnx::onnx::AttributeProto {
+        name: "transB".to_string(),
+        r#type: 2, // INT
+        i: 1,
+        ..Default::default()
+    });
+    let s = session(
+        vec![node("MatMul", &["x", "w"], &["m"]), gemm],
+        &["x"],
+        &["m", "g"],
+        vec![w.to_proto("w"), ramp(&[2, 3]).to_proto("w2")],
+    );
+    let (out, copied) = run_counted(&s, vec![("x", ramp(&[1, 3]))]);
+    assert_eq!(copied, 0);
+    // x = [-5,-4,-3]; w = [[-5,-4],[-3,-2],[-1,0]]; w2^T = w2 = [[-5,-4,-3],[-2,-1,0]]^T.
+    assert_eq!(values(&out[0]), (vec![1, 2], vec![40.0, 28.0]));
+    assert_eq!(values(&out[1]), (vec![1, 2], vec![50.0, 14.0]));
+}
+
+/// Set by `load_peak_rss_is_near_weight_size` for the child it spawns.
+const CHILD_ENV: &str = "TURBONNX_OWNERSHIP_LOAD_CHILD";
+
+/// Peak RSS of this process in bytes (`ru_maxrss`: bytes on macOS, KiB
+/// elsewhere).
+fn max_rss_bytes() -> u64 {
+    // SAFETY: `getrusage` only writes the plain-integer struct we pass.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+        usage
+    };
+    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+    if cfg!(target_vendor = "apple") {
+        raw
+    } else {
+        raw * 1024
+    }
+}
+
+/// The child half of the load test: loads one model and prints its peak.
+/// A no-op unless the parent set `CHILD_ENV`.
+#[test]
+#[ignore = "spawned by load_peak_rss_is_near_weight_size"]
+fn load_rss_child() {
+    let Some(path) = std::env::var_os(CHILD_ENV) else {
+        return;
+    };
+    let model = turbonnx_onnx::onnx::load_model(&PathBuf::from(path)).expect("load");
+    let session = Session::new(model).expect("session");
+    println!("LOAD_MAX_RSS={}", max_rss_bytes());
+    drop(session);
+}
+
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES (auraface, stt_int8); run with --release"]
+fn load_peak_rss_is_near_weight_size() {
+    let root = std::env::var_os("TURBONNX_FIXTURES")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .expect("TURBONNX_FIXTURES is unset or empty");
+    let exe = std::env::current_exe().expect("test binary path");
+    for name in ["auraface", "stt_int8"] {
+        let model = root.join(name).join("model.onnx");
+        // The file holds the weights plus a little protobuf framing, so
+        // its size is a (slightly generous) stand-in for the weight bytes.
+        let weights = std::fs::metadata(&model).expect("fixture model").len();
+        let out = Command::new(&exe)
+            .args(["--exact", "load_rss_child", "--ignored", "--nocapture"])
+            .env(CHILD_ENV, &model)
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{name} child failed: {stdout}");
+        let rss: u64 = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("LOAD_MAX_RSS="))
+            .unwrap_or_else(|| panic!("{name}: no LOAD_MAX_RSS in {stdout}"))
+            .trim()
+            .parse()
+            .expect("integer");
+        let bar = weights * 13 / 10 + (30 << 20);
+        let mib = |b: u64| b as f64 / 1048576.0;
+        println!(
+            "{name}: load peak {:.1} MiB, weights {:.1} MiB, bar {:.1} MiB",
+            mib(rss),
+            mib(weights),
+            mib(bar)
+        );
+        assert!(
+            rss <= bar,
+            "{name}: load peak {:.1} MiB > 1.3 x {:.1} MiB + 30 MiB",
+            mib(rss),
+            mib(weights)
+        );
+    }
+}

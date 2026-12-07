@@ -4,6 +4,7 @@
 //! `Session`: validates a loaded `ModelProto`, computes an execution order,
 //! and runs it by dispatching each node to `crate::ops::run_op`.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
@@ -11,8 +12,8 @@ use std::time::Instant;
 use ndarray::{ArrayD, IxDyn};
 
 use crate::error::{Result, TurbonnxError};
-use crate::onnx::{GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto};
-use crate::ops::{self, Node};
+use crate::onnx::{self, GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto};
+use crate::ops::{self, Node, NodeCache};
 use crate::tensor::Tensor;
 
 /// One executed node's kernel time, from `Session::run_profiled`.
@@ -35,6 +36,8 @@ pub struct Session {
     initializers: HashMap<String, Tensor>,
     /// Resolved opset version per node, parallel to `graph.node`.
     node_opset: Vec<i64>,
+    /// Per-node prepared data, parallel to `graph.node`.
+    caches: Vec<NodeCache>,
     /// Node indices (into `graph.node`) in execution order.
     order: Vec<usize>,
     /// `drop_at[pos]`: the non-output, non-initializer value names to evict
@@ -42,6 +45,9 @@ pub struct Session {
     /// Precomputed once here (see `compute_drop_plan`), not rebuilt by
     /// every `run` call.
     drop_at: Vec<Vec<String>>,
+    /// `owned_at[pos]`: the input indices the node at `order[pos]` takes by
+    /// value (see `compute_owned_plan`).
+    owned_at: Vec<Vec<usize>>,
 }
 
 /// The `opset_import` version for `domain`, treating an empty domain and
@@ -343,32 +349,38 @@ impl Session {
 
         let order = topological_order(&graph)?;
 
-        // Decode initializers once, here, instead of on every `run`.
+        // Decode initializers once, here, instead of on every `run`, one at
+        // a time: each raw TensorProto is dropped, and its pages of a
+        // mapped model file released, right after its own decode, so the
+        // encoded and decoded copies of the weights never coexist.
+        // `input_names` reads `initializers`' keys, not these protos.
         let mut initializers = HashMap::with_capacity(graph.initializer.len());
-        for t in &graph.initializer {
-            initializers.insert(t.name.clone(), Tensor::from_proto(t)?);
+        for t in std::mem::take(&mut graph.initializer) {
+            let tensor = Tensor::from_proto(&t)?;
+            onnx::release_pages(&t.raw_data);
+            initializers.insert(t.name, tensor);
         }
-        for sparse in &graph.sparse_initializer {
-            let (name, tensor) = densify_sparse_initializer(sparse)?;
+        for sparse in std::mem::take(&mut graph.sparse_initializer) {
+            let (name, tensor) = densify_sparse_initializer(&sparse)?;
+            for part in sparse.values.iter().chain(sparse.indices.iter()) {
+                onnx::release_pages(&part.raw_data);
+            }
             initializers.insert(name, tensor);
         }
+        onnx::detach_from_file(&mut graph);
 
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
-
-        // The raw TensorProtos are no longer needed: `initializers` above
-        // holds the decoded values, and `input_names` below reads
-        // `initializers`' keys instead of `graph.initializer`/
-        // `graph.sparse_initializer`. Dropping them here avoids holding
-        // both the encoded and decoded copies of a model's weights at once.
-        graph.initializer.clear();
-        graph.sparse_initializer.clear();
+        let owned_at = compute_owned_plan(&graph, &order, &drop_at);
+        let caches = graph.node.iter().map(|_| NodeCache::default()).collect();
 
         Ok(Session {
             graph,
             initializers,
             node_opset,
+            caches,
             order,
             drop_at,
+            owned_at,
         })
     }
 
@@ -436,24 +448,32 @@ impl Session {
                 op_type: node_proto.op_type.as_str(),
                 opset: self.node_opset[idx],
                 proto: node_proto,
+                cache: &self.caches[idx],
             };
-            let in_refs: Vec<Option<&Tensor>> = node_proto
+            // This node is the last reader of these: move them in.
+            let mut moved: Vec<Option<Tensor>> = node_proto.input.iter().map(|_| None).collect();
+            for &i in &self.owned_at[pos] {
+                moved[i] = values.remove(&node_proto.input[i]);
+            }
+            let ins: Vec<Option<Cow<'_, Tensor>>> = node_proto
                 .input
                 .iter()
-                .map(|name| {
-                    if name.is_empty() {
-                        None
-                    } else {
-                        values.get(name).or_else(|| self.initializers.get(name))
-                    }
+                .zip(moved)
+                .map(|(name, moved)| match moved {
+                    Some(t) => Some(Cow::Owned(t)),
+                    None if name.is_empty() => None,
+                    None => values
+                        .get(name)
+                        .or_else(|| self.initializers.get(name))
+                        .map(Cow::Borrowed),
                 })
                 .collect();
 
             let outputs = match timings.as_deref_mut() {
-                None => ops::run_op(&node, &in_refs)?,
+                None => ops::run_op(&node, ins)?,
                 Some(timings) => {
                     let start = Instant::now();
-                    let outputs = ops::run_op(&node, &in_refs)?;
+                    let outputs = ops::run_op(&node, ins)?;
                     let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     timings.push(NodeTiming {
                         op_type: node_proto.op_type.clone(),
@@ -577,6 +597,30 @@ fn compute_drop_plan(
     }
 
     drop_at
+}
+
+/// For each position in `order`, the input indices its node may take by
+/// value: a value it is the last reader of (so it is in `drop_at[pos]`,
+/// which never holds an initializer or a graph output) and that it lists
+/// exactly once -- `Add(x, x)` must see `x` twice, so it borrows both.
+fn compute_owned_plan(
+    graph: &GraphProto,
+    order: &[usize],
+    drop_at: &[Vec<String>],
+) -> Vec<Vec<usize>> {
+    order
+        .iter()
+        .zip(drop_at)
+        .map(|(&idx, drops)| {
+            let inputs = &graph.node[idx].input;
+            (0..inputs.len())
+                .filter(|&i| {
+                    drops.contains(&inputs[i])
+                        && inputs.iter().filter(|n| **n == inputs[i]).count() == 1
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
