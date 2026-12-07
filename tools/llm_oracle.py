@@ -87,14 +87,24 @@ def write(repo, name, data):
     print(f"wrote {out}")
 
 
-def tokenize(repo):
-    model_dir, tok = load(repo)
+def stop_ids(model_dir, tok):
+    """The ids HF's generate stops on: generation_config.json's eos_token_id, else config.json's
+    (or its text_config's), as GenerationConfig.from_model_config takes it, else the tokenizer's."""
     eos = None
     if (model_dir / "generation_config.json").is_file():
         eos = GenerationConfig.from_pretrained(model_dir, local_files_only=True).eos_token_id
-    if eos is None:
-        eos = tok.eos_token_id
-    eos = eos if isinstance(eos, list) else [eos]
+    config_path = model_dir / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    for found in (config.get("eos_token_id"), (config.get("text_config") or {}).get("eos_token_id"),
+                  tok.eos_token_id):
+        if eos is None:
+            eos = found
+    return eos if isinstance(eos, list) else [eos]
+
+
+def tokenize(repo):
+    model_dir, tok = load(repo)
+    eos = stop_ids(model_dir, tok)
     rows = []
     for text in samples():
         ids = tok.encode(text, add_special_tokens=False)
@@ -447,8 +457,9 @@ def dump(model_dir, prompt_file, out, generate, low_memory=False):
     --generate N, greedy_ids [T + n], the prompt plus n <= N plain argmax tokens (stops at EOS).
 
     low_memory (bf16 checkpoints only): embed_tokens and lm_head stay bf16 in memory and are
-    widened per use (see keep_embeddings_bf16), so a slice whose embeddings and head dominate
-    needs about half the memory; activations are bit-identical, logits within ~1e-6 relative.
+    widened per use (see keep_embeddings_bf16). That saves about 30% for Seed-OSS's 2-layer slice,
+    up to half when embeddings and head dominate; activations are bit-identical, logits within
+    ~1e-6 relative.
     """
     import safetensors.torch
     import torch
@@ -493,7 +504,7 @@ def dump(model_dir, prompt_file, out, generate, low_memory=False):
 
     tensors = {"ids": ids[0].clone(), **capture(model, ids)}
     gen = model.generation_config
-    eos = gen.eos_token_id if gen.eos_token_id is not None else model.config.eos_token_id
+    eos = stop_ids(Path(model_dir), tok)
     meta = {
         "tool": "tools/llm_oracle.py dump",
         "python": platform.python_version(),
@@ -516,7 +527,7 @@ def dump(model_dir, prompt_file, out, generate, low_memory=False):
         # merge in. Greedy is plain argmax stopping at EOS: none of the checkpoint's
         # generation_config extras (suppress_tokens, begin_suppress_tokens, bad_words_ids,
         # repetition_penalty, no_repeat_ngram_size, min_new_tokens, sampling) are applied.
-        pad = gen.pad_token_id if gen.pad_token_id is not None else eos
+        pad = gen.pad_token_id if gen.pad_token_id is not None else eos[0]
         model.generation_config = GenerationConfig(
             do_sample=False, num_beams=1, max_new_tokens=generate, eos_token_id=eos, pad_token_id=pad)
         with torch.no_grad():

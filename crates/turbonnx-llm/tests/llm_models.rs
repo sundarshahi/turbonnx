@@ -45,12 +45,14 @@ fn unquote(v: &str) -> Result<String, String> {
 // string-array keys); a toml crate is worth it once a second manifest needs more.
 fn parse_manifest(text: &str) -> Result<Vec<Model>, String> {
     let mut models: Vec<Model> = Vec::new();
+    let mut keys: Vec<&str> = Vec::new();
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line == "[[model]]" {
             models.push(Model::default());
+            keys.clear();
             continue;
         }
         let (key, value) = line
@@ -59,6 +61,10 @@ fn parse_manifest(text: &str) -> Result<Vec<Model>, String> {
         let m = models
             .last_mut()
             .ok_or_else(|| format!("{line} before any [[model]]"))?;
+        if keys.contains(&key.trim()) {
+            return Err(format!("{} given twice in one row", key.trim()));
+        }
+        keys.push(key.trim());
         let int = |v: &str| {
             v.trim()
                 .parse()
@@ -328,6 +334,7 @@ fn a_manifest_without_rows_or_prompts_is_refused() {
         &format!("{row}prompts = []\n"),
         "[[model]]\nrepo = \"o/q\"\nprompts = [\"en\"]\n",
         &format!("{row}prompts = [\"en\"]\n{row}prompts = [\"en\"]\n"),
+        &format!("{row}prompts = [\"en\"]\nlayers = 2\n"),
     ] {
         assert!(parse_manifest(text).is_err(), "{text:?}");
     }

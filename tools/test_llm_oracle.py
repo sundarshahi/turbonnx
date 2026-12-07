@@ -238,6 +238,68 @@ def check_low_memory_refused(tmp, prompt):
     assert run.returncode != 0 and "--low-memory needs a plain nn.Embedding" in run.stderr, run.stderr
 
 
+def check_f16_low_memory_refused(tmp, prompt):
+    """f16 holds values bf16 cannot, so an f16 checkpoint is refused too."""
+    torch.manual_seed(11)
+    f16_dir = tmp / "qwen3_f16_low"
+    Qwen3ForCausalLM(Qwen3Config(**DECODER)).to(torch.float16).save_pretrained(f16_dir)
+    save_tokenizer(f16_dir)
+    run = run_dump(f16_dir, prompt, tmp / "f16_low.safetensors", "--low-memory")
+    assert run.returncode != 0 and "is F16" in run.stderr, run.stderr
+
+
+class BiasedHead(torch.nn.Module):
+    """A bf16 model whose lm_head has a bias, more rows than one chunk."""
+
+    def __init__(self):
+        super().__init__()
+        rows = llm_oracle.LM_HEAD_CHUNK + 3
+        self.embed = torch.nn.Embedding(rows, 8)
+        self.mid = torch.nn.Linear(8, 8)
+        self.head = torch.nn.Linear(8, rows, bias=True)
+
+    def get_input_embeddings(self):
+        return self.embed
+
+    def get_output_embeddings(self):
+        return self.head
+
+    def forward(self, ids):
+        return self.head(self.mid(self.embed(ids)))
+
+
+def check_keep_embeddings_bf16():
+    """embed_tokens and lm_head (its bias included) stay bf16 in memory, every other weight is
+    widened to f32, and the chunked head matches one f32 Linear over the widened weights."""
+    torch.manual_seed(5)
+    model = BiasedHead().to(torch.bfloat16)
+    ids = torch.tensor([0, 7, llm_oracle.LM_HEAD_CHUNK + 2])
+    want = torch.nn.functional.linear(model.mid.float()(model.embed.weight[ids].float()),
+                                      model.head.weight.float(), model.head.bias.float())
+    llm_oracle.keep_embeddings_bf16(model)
+    assert model.head.weight.dtype == torch.bfloat16 and model.head.bias.dtype == torch.bfloat16
+    assert model.embed.weight.dtype == torch.bfloat16 and model.mid.weight.dtype == torch.float32
+    got = model(ids)
+    diff = ((got - want).abs().max() / want.abs().max()).item()
+    assert got.dtype == torch.float32 and diff <= LOW_MEMORY_LOGITS_TOL, diff
+
+
+def check_stop_ids(tmp):
+    """Both oracle commands stop where HF's generate does: generation_config.json, then
+    config.json or its text_config, then the tokenizer's eos_token."""
+    from types import SimpleNamespace
+
+    d, tok = tmp / "stop_ids", SimpleNamespace(eos_token_id=9)
+    d.mkdir()
+    assert llm_oracle.stop_ids(d, tok) == [9]
+    (d / "config.json").write_text('{"text_config": {"eos_token_id": 4}}')
+    assert llm_oracle.stop_ids(d, tok) == [4]
+    (d / "config.json").write_text('{"eos_token_id": [3, 5], "text_config": {"eos_token_id": 4}}')
+    assert llm_oracle.stop_ids(d, tok) == [3, 5]
+    GenerationConfig(eos_token_id=6).save_pretrained(d)
+    assert llm_oracle.stop_ids(d, tok) == [6]
+
+
 def check_pickle_refused(tmp, model_dir, prompt):
     pickled = tmp / "qwen3-pickle"
     pickled.mkdir()
@@ -275,6 +337,8 @@ def main():
         assert llm_oracle.read_prompt(crlf) == "w1 w2\r\nw3\r", repr(llm_oracle.read_prompt(crlf))
         prompt = tmp / "prompt.txt"
         prompt.write_text(PROMPT, encoding="utf-8")
+        check_stop_ids(tmp)
+        check_keep_embeddings_bf16()
         shapes = {}
         for family in FAMILIES:
             model_dir, shapes[family] = check_family(family, tmp, prompt)
@@ -284,6 +348,7 @@ def main():
         for name in LOW_MEMORY_FAMILIES:
             check_low_memory(name, tmp, prompt)
         check_low_memory_refused(tmp, prompt)
+        check_f16_low_memory_refused(tmp, prompt)
     for family, s in shapes.items():
         print(f"{family}: {s}")
     print("--low-memory vs plain dump, logits max |diff| / max |logit|: "
