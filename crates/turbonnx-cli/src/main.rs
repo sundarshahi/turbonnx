@@ -78,8 +78,9 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// A `test_data_set_*` dir: feed its `input_<i>.pb` to the i-th
-        /// graph input instead of noise.
-        #[arg(long, value_name = "DIR")]
+        /// graph input instead of noise. `--dims` only sizes noise, so the
+        /// two conflict.
+        #[arg(long, value_name = "DIR", conflicts_with = "dims")]
         inputs: Option<PathBuf>,
         /// Add a per-op-type table: nodes, median total ms, % of the run.
         #[arg(long)]

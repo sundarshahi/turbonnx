@@ -283,6 +283,24 @@ fn bench_inputs_dir_feeds_fixture_tensors() {
     assert_eq!(json["inputs"], "fixture");
 }
 
+#[test]
+fn bench_dims_with_inputs_is_a_usage_error() {
+    // `--dims` only sizes noise inputs; with `--inputs` it would be silently
+    // ignored, so the two flags conflict (exit 2, naming both).
+    let relu = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../turbonnx-onnx/tests/data/node/test_relu"
+    );
+    let model = format!("{relu}/model.onnx");
+    let inputs = format!("{relu}/test_data_set_0");
+    let output = turbonnx(&[
+        "bench", &model, "--iters", "1", "--inputs", &inputs, "--dims", "n=1",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("--inputs") && err.contains("--dims"), "{err}");
+}
+
 // --- Output-name filesystem safety -----------------------------------------
 
 #[test]
