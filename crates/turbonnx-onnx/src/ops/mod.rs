@@ -20,15 +20,40 @@ use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_cpu::BinOp;
+use turbonnx_cpu::{BinOp, PackedB};
 
 /// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
-/// Empty for now: later fast paths add their fields here.
 #[derive(Debug, Default)]
-pub(crate) struct NodeCache {}
+pub(crate) struct NodeCache {
+    /// MatMulInteger's B or ConvInteger's W, packed for the int8 GEMM.
+    pub(crate) packed_b: Option<PackedB>,
+}
 
 /// The cache of a node run outside a `Session` (`Node::new`).
-static EMPTY_CACHE: NodeCache = NodeCache {};
+static EMPTY_CACHE: NodeCache = NodeCache { packed_b: None };
+
+/// What `Session::new` prepares for `proto`. `fixed(name)` is the value an
+/// input always has -- an initializer no feed can replace -- or `None`.
+pub(crate) fn node_cache<'t>(
+    proto: &NodeProto,
+    fixed: impl Fn(&str) -> Option<&'t Tensor>,
+) -> NodeCache {
+    let weight = || proto.input.get(1).and_then(|name| fixed(name));
+    let packed_b = match proto.op_type.as_str() {
+        _ if !is_onnx_domain(&proto.domain) => None,
+        "MatMulInteger" => weight().and_then(quant::pack_matmul_b),
+        "ConvInteger" => {
+            let group = proto
+                .attribute
+                .iter()
+                .find(|a| a.name == "group")
+                .map_or(1, |a| a.i);
+            weight().and_then(|w| conv::pack_conv_w(w, group))
+        }
+        _ => None,
+    };
+    NodeCache { packed_b }
+}
 
 /// A graph node paired with the opset version resolved for its domain (see
 /// `Session::new`'s per-domain lookup), for opset-gated or attribute-driven
@@ -37,8 +62,6 @@ pub struct Node<'a> {
     pub op_type: &'a str,
     pub opset: i64,
     pub proto: &'a NodeProto,
-    // ponytail: no op reads it yet; the fast paths that fill it will.
-    #[allow(dead_code)]
     pub(crate) cache: &'a NodeCache,
 }
 

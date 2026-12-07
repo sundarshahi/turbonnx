@@ -33,8 +33,7 @@
 //! MLAS-style conv port is the next step up, if profiling ever calls
 //! for it.
 
-use crate::error::{Result, TurbonnxError};
-use crate::ops::{checked_product, odometer_step, shape_overflow, try_reserved_vec};
+use crate::ops::odometer_step;
 
 /// The gather/scatter window-walk core used by im2col and col2im: writes
 /// the (dilated, strided, padded) coordinate for
@@ -233,81 +232,6 @@ pub(super) fn im2col_into<T: Copy>(
     }
 }
 
-/// N-d im2col: gathers `x` (`[channels, in_dims...]`) into the column
-/// matrix `sgemm` multiplies against the reshaped weights, filling any
-/// position that falls outside `x` with `pad_value`. See the module doc
-/// for `pad_head`'s convention and why `im2col_into` does the real work.
-/// `Conv` calls `im2col_into` directly to reuse one buffer across groups.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn im2col<T: Copy>(
-    x: &[T],
-    channels: usize,
-    in_dims: &[usize],
-    kernel: &[usize],
-    pad_head: &[i64],
-    strides: &[usize],
-    dilations: &[usize],
-    out_dims: &[usize],
-    pad_value: T,
-) -> Result<Vec<T>> {
-    // `im2col_into` computes `rank - 1` unconditionally and indexes every
-    // other slice by rank; an empty `in_dims` (rank 0) would underflow
-    // that subtraction, and a length mismatch between the dim/kernel
-    // slices would index out of bounds. Reject both up front instead.
-    let rank = in_dims.len();
-    if rank == 0
-        || kernel.len() != rank
-        || pad_head.len() != rank
-        || strides.len() != rank
-        || dilations.len() != rank
-        || out_dims.len() != rank
-    {
-        return Err(TurbonnxError::Shape(format!(
-            "im2col: in_dims/kernel/pad_head/strides/dilations/out_dims must all share one \
-             non-zero rank, got in_dims rank {rank}, kernel rank {}, out_dims rank {}",
-            kernel.len(),
-            out_dims.len()
-        )));
-    }
-    // `inner_dim_range` divides by each stride/dilation and does its
-    // math in `i64`: a zero stride/dilation would divide by zero, and an
-    // output dim past `i64::MAX` would make its clamp panic.
-    let fits = |v: &usize| *v <= i64::MAX as usize;
-    if strides.iter().chain(dilations).any(|&v| v == 0)
-        || !strides
-            .iter()
-            .chain(dilations)
-            .chain(in_dims)
-            .chain(out_dims)
-            .all(fits)
-    {
-        return Err(TurbonnxError::Shape(format!(
-            "im2col: strides and dilations must be in 1..=i64::MAX and in_dims/out_dims at \
-             most i64::MAX, got strides {strides:?}, dilations {dilations:?}, in_dims \
-             {in_dims:?}, out_dims {out_dims:?}"
-        )));
-    }
-    let in_spatial = checked_product("im2col", in_dims)?;
-    let needed = channels
-        .checked_mul(in_spatial)
-        .ok_or_else(|| shape_overflow("im2col"))?;
-    if x.len() < needed {
-        return Err(TurbonnxError::Shape(format!(
-            "im2col: x has {} elements, need at least channels * product(in_dims) = {needed}",
-            x.len()
-        )));
-    }
-    let kernel_size = checked_product("im2col", kernel)?;
-    let out_spatial = checked_product("im2col", out_dims)?;
-    let len = checked_product("im2col", &[channels, kernel_size, out_spatial])?;
-
-    let mut dst = try_reserved_vec("im2col", len)?;
-    im2col_into(
-        &mut dst, x, channels, in_dims, kernel, pad_head, strides, dilations, out_dims, pad_value,
-    );
-    Ok(dst)
-}
-
 /// Scatter-adds `col` (shape `[channels * kernel_size, free_spatial]`,
 /// `sgemm`'s weight-term output) into `dst` (zeroed first, shape
 /// `[channels, out_dims...]`) -- the transpose of `im2col`, used by
@@ -391,8 +315,86 @@ pub(super) fn col2im_into(
 
 #[cfg(test)]
 mod tests {
-    use super::im2col;
-    use crate::error::TurbonnxError;
+    use super::im2col_into;
+    use crate::error::{Result, TurbonnxError};
+    use crate::ops::{checked_product, shape_overflow, try_reserved_vec};
+
+    /// N-d im2col: gathers `x` (`[channels, in_dims...]`) into the column
+    /// matrix `sgemm` multiplies against the reshaped weights, filling any
+    /// position that falls outside `x` with `pad_value`. See the module doc
+    /// for `pad_head`'s convention and why `im2col_into` does the real work.
+    /// `Conv` and `ConvInteger` call `im2col_into` directly to reuse one buffer
+    /// across groups; this checked form serves the tests.
+    #[allow(clippy::too_many_arguments)]
+    fn im2col<T: Copy>(
+        x: &[T],
+        channels: usize,
+        in_dims: &[usize],
+        kernel: &[usize],
+        pad_head: &[i64],
+        strides: &[usize],
+        dilations: &[usize],
+        out_dims: &[usize],
+        pad_value: T,
+    ) -> Result<Vec<T>> {
+        // `im2col_into` computes `rank - 1` unconditionally and indexes every
+        // other slice by rank; an empty `in_dims` (rank 0) would underflow
+        // that subtraction, and a length mismatch between the dim/kernel
+        // slices would index out of bounds. Reject both up front instead.
+        let rank = in_dims.len();
+        if rank == 0
+            || kernel.len() != rank
+            || pad_head.len() != rank
+            || strides.len() != rank
+            || dilations.len() != rank
+            || out_dims.len() != rank
+        {
+            return Err(TurbonnxError::Shape(format!(
+                "im2col: in_dims/kernel/pad_head/strides/dilations/out_dims must all share one \
+                 non-zero rank, got in_dims rank {rank}, kernel rank {}, out_dims rank {}",
+                kernel.len(),
+                out_dims.len()
+            )));
+        }
+        // `inner_dim_range` divides by each stride/dilation and does its
+        // math in `i64`: a zero stride/dilation would divide by zero, and an
+        // output dim past `i64::MAX` would make its clamp panic.
+        let fits = |v: &usize| *v <= i64::MAX as usize;
+        if strides.iter().chain(dilations).any(|&v| v == 0)
+            || !strides
+                .iter()
+                .chain(dilations)
+                .chain(in_dims)
+                .chain(out_dims)
+                .all(fits)
+        {
+            return Err(TurbonnxError::Shape(format!(
+                "im2col: strides and dilations must be in 1..=i64::MAX and in_dims/out_dims at \
+                 most i64::MAX, got strides {strides:?}, dilations {dilations:?}, in_dims \
+                 {in_dims:?}, out_dims {out_dims:?}"
+            )));
+        }
+        let in_spatial = checked_product("im2col", in_dims)?;
+        let needed = channels
+            .checked_mul(in_spatial)
+            .ok_or_else(|| shape_overflow("im2col"))?;
+        if x.len() < needed {
+            return Err(TurbonnxError::Shape(format!(
+                "im2col: x has {} elements, need at least channels * product(in_dims) = {needed}",
+                x.len()
+            )));
+        }
+        let kernel_size = checked_product("im2col", kernel)?;
+        let out_spatial = checked_product("im2col", out_dims)?;
+        let len = checked_product("im2col", &[channels, kernel_size, out_spatial])?;
+
+        let mut dst = try_reserved_vec("im2col", len)?;
+        im2col_into(
+            &mut dst, x, channels, in_dims, kernel, pad_head, strides, dilations, out_dims,
+            pad_value,
+        );
+        Ok(dst)
+    }
 
     /// A 1-channel 3x3 input, kernel 2x2, stride 1, no padding: the column
     /// matrix is `[kernel_size=4, out_spatial=4]`, each row the input

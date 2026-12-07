@@ -1,17 +1,35 @@
 // Ported from onnxruntime v1.32.0 onnxruntime/core/providers/cpu/quantization/conv_integer.cc.
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
-//! ConvInteger: grouped im2col + the integer GEMM MatMulInteger also
+//! ConvInteger: grouped im2col + the packed int8 GEMM MatMulInteger also
 //! uses, N-d, U8/I8 in any pairing, I32 out.
 
 use ndarray::{ArrayD, IxDyn};
+use turbonnx_cpu::{PackedB, QA, best_isa, pack_b_transposed, qgemm_transposed};
 
 use super::geometry::{check_conv_channels, conv_dims, conv_pads_and_output_shape, parse_group};
-use super::im2col::im2col;
+use super::im2col::im2col_into;
 use crate::error::{Result, TurbonnxError};
-use crate::ops::quant::{QuantElem, qgemm, scalar_zero_point, zero_point_array};
-use crate::ops::{Node, checked_product, try_filled_vec};
+use crate::ops::quant::{QuantElem, cpu_err, scalar_zero_point, zero_point_array};
+use crate::ops::{Node, checked_product, try_filled_vec, try_reserved_vec};
 use crate::tensor::Tensor;
+
+/// W packed once at load for a single-group conv: `[M, kernel_dim]` read as
+/// the GEMM's `B`ᵀ. `None` for anything else (W is then packed per call).
+pub(crate) fn pack_conv_w(w: &Tensor, group: i64) -> Option<PackedB> {
+    let (qa, shape) = match w {
+        Tensor::U8(a) => (QA::U8(a.as_slice()?), a.shape()),
+        Tensor::I8(a) => (QA::I8(a.as_slice()?), a.shape()),
+        _ => return None,
+    };
+    if group != 1 || shape.len() < 3 {
+        return None;
+    }
+    let kernel_dim = shape[1..]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+    pack_b_transposed(qa, kernel_dim, shape[0]).ok()
+}
 
 /// `w_zero_point` as one per-tensor value, or `m` values, one per output
 /// channel: 0 when absent. A scalar or a 1-element 1-D tensor is
@@ -34,9 +52,10 @@ fn w_zero_points<W: QuantElem>(op: &str, zp: Option<&Tensor>, m: usize) -> Resul
 }
 
 /// `ConvInteger::Compute`: `Y = (X - x_zero_point) * (W - w_zero_point)`,
-/// where W is the GEMM's left operand and X's im2col columns its right.
-/// `x_zero_point` is per-tensor; `w_zero_point` may be per output
-/// channel. Padded taps take `x_zero_point` (ORT's `Im2col` padding
+/// run transposed as `Yᵀ = (colᵀ - x_zero_point) · (Wᵀ - w_zero_point)`, so
+/// W is the packed `B` (prepacked by the session when it can be) and a
+/// per-channel `w_zero_point` is a per-column one. `x_zero_point` is
+/// per-tensor. Padded taps take `x_zero_point` (ORT's `Im2col` padding
 /// value), so they contribute 0.
 fn conv_integer_typed<X: QuantElem, W: QuantElem>(
     node: &Node,
@@ -53,7 +72,7 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
     let w_zps = w_zero_points::<W>(op, inputs.get(3).copied().flatten(), m)?;
     let group = parse_group(op, node)?;
     check_conv_channels(op, c, w_shape[1], m, group)?;
-    let (pad_head, _, out_dims) = conv_pads_and_output_shape(
+    let (pad_head, pad_tail, out_dims) = conv_pads_and_output_shape(
         op,
         node,
         &d.in_dims,
@@ -77,25 +96,61 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
     let w_data = w_cow.as_slice().expect("standard layout is contiguous");
     let x_zp_i32 = x_zp.into();
 
+    // The session's packed W is this node's own initializer, so it fits
+    // whenever its shape does.
+    let cached = node
+        .cache
+        .packed_b
+        .as_ref()
+        .filter(|p| group == 1 && p.k() == kernel_dim && p.n() == m);
+    let packed: Vec<PackedB> = if cached.is_some() {
+        Vec::new()
+    } else {
+        // Bounded: `group * w_group_size` is W's own length.
+        (0..group)
+            .map(|g| {
+                let w_group = &w_data[g * w_group_size..(g + 1) * w_group_size];
+                pack_b_transposed(W::qa(w_group), kernel_dim, m_per_group).map_err(cpu_err)
+            })
+            .collect::<Result<_>>()?
+    };
+    let isa = best_isa();
+
+    // ORT's `HasStridesOneAndNoPadding` fast path: a 1x1 kernel with unit
+    // strides and no padding needs no im2col; X itself is the column matrix.
+    let no_im2col = d.kernel_shape.iter().all(|&k| k == 1)
+        && d.strides.iter().all(|&s| s == 1)
+        && pad_head.iter().chain(&pad_tail).all(|&p| p == 0);
+    let mut col: Vec<X> = if no_im2col {
+        Vec::new()
+    } else {
+        try_reserved_vec(op, checked_product(op, &[kernel_dim, out_spatial])?)?
+    };
+
     // Bounded: each offset below ends at most at the full length of its
-    // buffer -- `x` (`n * c * in_spatial`, a real tensor), `W` (`group *
-    // w_group_size`, a real tensor) or `y` (`y_len`, checked above).
+    // buffer -- `x` (`n * c * in_spatial`, a real tensor) or `y` (`y_len`,
+    // checked above).
     for ni in 0..n {
         for g in 0..group {
             let x_off = (ni * c + g * c_per_group) * in_spatial;
             let x_group = &x_data[x_off..x_off + c_per_group * in_spatial];
-            let col = im2col(
-                x_group,
-                c_per_group,
-                &d.in_dims,
-                &d.kernel_shape,
-                &pad_head,
-                &d.strides,
-                &d.dilations,
-                &out_dims,
-                x_zp,
-            )?;
-            let w_group = &w_data[g * w_group_size..(g + 1) * w_group_size];
+            let col_slice: &[X] = if no_im2col {
+                x_group
+            } else {
+                im2col_into(
+                    &mut col,
+                    x_group,
+                    c_per_group,
+                    &d.in_dims,
+                    &d.kernel_shape,
+                    &pad_head,
+                    &d.strides,
+                    &d.dilations,
+                    &out_dims,
+                    x_zp,
+                );
+                &col
+            };
             // Bounded: a per-channel `w_zps` holds `m = group * m_per_group`.
             let w_group_zps = if w_zps.len() == 1 {
                 &w_zps[..]
@@ -104,16 +159,17 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
             };
             let y_off = (ni * m + g * m_per_group) * out_spatial;
             let y_group = &mut y[y_off..y_off + m_per_group * out_spatial];
-            qgemm(
-                m_per_group,
+            let w_packed = cached.unwrap_or_else(|| &packed[g]);
+            qgemm_transposed(
+                isa,
                 out_spatial,
-                kernel_dim,
-                w_group,
+                X::qa(col_slice),
+                x_zp_i32,
+                w_packed,
                 w_group_zps,
-                &col,
-                &[x_zp_i32],
                 y_group,
-            )?;
+            )
+            .map_err(cpu_err)?;
         }
     }
 

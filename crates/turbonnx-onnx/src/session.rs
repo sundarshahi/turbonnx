@@ -374,7 +374,17 @@ impl Session {
 
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
         let owned_at = compute_owned_plan(&graph, &order, &drop_at);
-        let caches = graph.node.iter().map(|_| NodeCache::default()).collect();
+        // A value fed by name replaces its initializer, so only an initializer
+        // that is not also a graph input is fixed enough to prepare for.
+        let fixed = |name: &str| {
+            let fed = graph.input.iter().any(|vi| vi.name == name);
+            (!fed).then(|| initializers.get(name)).flatten()
+        };
+        let caches: Vec<NodeCache> = graph
+            .node
+            .iter()
+            .map(|node| ops::node_cache(node, fixed))
+            .collect();
 
         Ok(Session {
             graph,

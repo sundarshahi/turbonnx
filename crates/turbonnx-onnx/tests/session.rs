@@ -1,11 +1,11 @@
 mod common;
 
-use common::{assert_close, run_node, t_f32};
+use common::{assert_close, run_node, t_f32, t_i8, t_i32, t_u8};
 use turbonnx_onnx::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
     TensorProto, ValueInfoProto,
 };
-use turbonnx_onnx::{Session, TurbonnxError};
+use turbonnx_onnx::{Session, Tensor, TurbonnxError};
 
 fn value_info(name: &str) -> ValueInfoProto {
     ValueInfoProto {
@@ -526,6 +526,87 @@ fn initializer_returned_directly_as_graph_output() {
             1e-6,
             1e-6,
         );
+    }
+}
+
+/// A one-node `op` session reading `x` and the weight `w`, which is an
+/// initializer and, when `feedable`, also a graph input a feed can replace.
+fn int8_weight_session(op: &str, w: &Tensor, feedable: bool) -> Session {
+    let node = NodeProto {
+        input: vec!["x".to_string(), "w".to_string()],
+        output: vec!["y".to_string()],
+        op_type: op.to_string(),
+        ..Default::default()
+    };
+    let mut input = vec![value_info("x")];
+    if feedable {
+        input.push(value_info("w"));
+    }
+    let graph = GraphProto {
+        node: vec![node],
+        initializer: vec![w.to_proto("w")],
+        input,
+        output: vec![value_info("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 10,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    Session::new(model).expect("a valid one-node int8 model")
+}
+
+/// `Session::new` packs an int8 weight once; a weight that is also a graph
+/// input must not be prepacked, or a fed replacement would be ignored.
+#[test]
+fn int8_prepacked_weight_matches_and_a_fed_weight_replaces_it() {
+    // MatMulInteger: x [2, 3] u8 times w [3, 2] i8.
+    let x = t_u8(&[2, 3], vec![1, 2, 3, 4, 5, 6]);
+    let w = t_i8(&[3, 2], vec![1, -1, 2, -2, 3, -3]);
+    let fed = t_i8(&[3, 2], vec![0, 1, 0, 1, 0, 1]);
+    // ConvInteger: a 1x1 conv of x [1, 1, 2, 2] u8 into 2 channels.
+    let cx = t_u8(&[1, 1, 2, 2], vec![1, 2, 3, 4]);
+    let cw = t_i8(&[2, 1, 1, 1], vec![2, -1]);
+    let cfed = t_i8(&[2, 1, 1, 1], vec![1, 0]);
+    let cases = [
+        (
+            "MatMulInteger",
+            &x,
+            &w,
+            &fed,
+            t_i32(&[2, 2], vec![14, -14, 32, -32]),
+            t_i32(&[2, 2], vec![0, 6, 0, 15]),
+        ),
+        (
+            "ConvInteger",
+            &cx,
+            &cw,
+            &cfed,
+            t_i32(&[1, 2, 2, 2], vec![2, 4, 6, 8, -1, -2, -3, -4]),
+            t_i32(&[1, 2, 2, 2], vec![1, 2, 3, 4, 0, 0, 0, 0]),
+        ),
+    ];
+    for (op, x, w, fed, want, want_fed) in cases {
+        let run = |s: &Session, feeds: Vec<(&str, &Tensor)>| {
+            let feeds = feeds
+                .into_iter()
+                .map(|(n, t)| (n.to_string(), t.clone()))
+                .collect();
+            s.run(feeds).expect("run").remove(0).1
+        };
+        for feedable in [false, true] {
+            let s = int8_weight_session(op, w, feedable);
+            let got = run(&s, vec![("x", x)]);
+            assert_close(&format!("{op} feedable={feedable}"), &got, &want, 0.0, 0.0);
+        }
+        let s = int8_weight_session(op, w, true);
+        let got = run(&s, vec![("x", x), ("w", fed)]);
+        assert_close(&format!("{op} with w fed"), &got, &want_fed, 0.0, 0.0);
     }
 }
 
