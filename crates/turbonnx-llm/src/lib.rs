@@ -10,7 +10,7 @@ pub mod verify;
 mod weights;
 
 pub use config::{Activation, LayerSpec, ModelSpec, spec_from_config};
-pub use decoder::{Decoder, Generation, Hook, KvCache};
+pub use decoder::{Decoder, Generation, Hook, KvCache, Stop};
 pub use error::{Result, TurbonnxError};
 pub use sampler::{Sampler, SamplerConfig};
 pub use template::{ChatTemplate, Message};

@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use rayon::prelude::*;
 use turbonnx_core::{DType, Tensor};
 use turbonnx_cpu::{
     AttnOpts, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, matmul_f32, rms_norm,
@@ -110,53 +111,108 @@ pub struct Decoder {
     layers: Vec<Layer>,
 }
 
-/// Contiguous `[positions, kv_heads, head_dim]` keys and values per layer. Sliding-window
-/// layers keep every position; the window is applied when attending.
+/// Contiguous `[positions, kv_heads, head_dim]` keys and values per layer, and the ids they
+/// were computed from. Sliding-window layers keep every position; the window is applied when
+/// attending.
+// ponytail: f32 rows, 2 x layers x kv_heads x head_dim x 4 bytes per position (224 KiB for
+// Qwen3-0.6B, about 9 GB at its 40,960 positions), and sliding layers keep positions their
+// window no longer sees; K1's cache drops both.
 pub struct KvCache {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
-    row: Vec<usize>,
-    len: usize,
+    /// `(n_kv_heads, head_dim)` per layer: the shape of the model the cache was built for.
+    shape: Vec<(usize, usize)>,
+    ids: Vec<u32>,
 }
 
 impl KvCache {
     pub fn new(model: &Decoder) -> KvCache {
-        let row: Vec<usize> = model
-            .layers
-            .iter()
-            .map(|l| l.spec.n_kv_heads * l.spec.head_dim)
-            .collect();
+        let shape = model.cache_shape();
         KvCache {
-            k: vec![Vec::new(); row.len()],
-            v: vec![Vec::new(); row.len()],
-            row,
-            len: 0,
+            k: vec![Vec::new(); shape.len()],
+            v: vec![Vec::new(); shape.len()],
+            shape,
+            ids: Vec::new(),
         }
     }
 
     /// Positions held.
     pub fn len(&self) -> usize {
-        self.len
+        self.ids.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.ids.is_empty()
     }
 
-    fn truncate(&mut self, len: usize) {
-        for ((k, v), &row) in self.k.iter_mut().zip(&mut self.v).zip(&self.row) {
-            k.truncate(len * row);
-            v.truncate(len * row);
+    /// Positions the cache holds room for without reallocating.
+    pub fn capacity(&self) -> usize {
+        self.k
+            .iter()
+            .chain(&self.v)
+            .zip(self.shape.iter().chain(&self.shape))
+            .map(|(rows, &(heads, dim))| rows.capacity() / (heads * dim).max(1))
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// The token ids whose keys and values the cache holds, in position order.
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    /// Drops every position from `len` on; a longer `len` changes nothing.
+    pub fn truncate(&mut self, len: usize) {
+        // Also trims keys and values a failed forward appended past the ids.
+        let len = len.min(self.ids.len());
+        for ((k, v), &(heads, dim)) in self.k.iter_mut().zip(&mut self.v).zip(&self.shape) {
+            k.truncate(len * heads * dim);
+            v.truncate(len * heads * dim);
         }
-        self.len = len;
+        self.ids.truncate(len);
+    }
+
+    /// Room for `positions` in total, allocated once instead of by doubling. A failed
+    /// allocation is left to the growth that follows.
+    fn reserve(&mut self, positions: usize) {
+        let more = positions.saturating_sub(self.ids.len());
+        for ((k, v), &(heads, dim)) in self.k.iter_mut().zip(&mut self.v).zip(&self.shape) {
+            if let Some(n) = more.checked_mul(heads * dim) {
+                let _ = k.try_reserve_exact(n);
+                let _ = v.try_reserve_exact(n);
+            }
+        }
     }
 }
 
-/// Generated tokens (without the prompt) and whether an end-of-sequence id ended them.
+/// Why generation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// An end-of-sequence id, kept as the last token.
+    Eos,
+    /// `max_new_tokens` were generated.
+    MaxTokens,
+    /// The next token would sit past `max_position_embeddings`.
+    MaxPosition,
+}
+
+impl Stop {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stop::Eos => "eos",
+            Stop::MaxTokens => "max_tokens",
+            Stop::MaxPosition => "max_position",
+        }
+    }
+}
+
+/// Generated tokens (without the prompt), why they ended, and how many prompt tokens were
+/// served from the cache instead of being run again.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Generation {
     pub ids: Vec<u32>,
-    pub stopped_at_eos: bool,
+    pub stop: Stop,
+    pub reused: usize,
 }
 
 fn is_float(d: DType) -> bool {
@@ -263,7 +319,7 @@ fn widen(t: &Tensor, start: usize, out: &mut [f32]) -> Result<()> {
         }
         other => {
             return Err(TurbonnxError::Unsupported(format!(
-                "unsupported: dtype {other:?} in config"
+                "unsupported: dtype {other:?} in weights"
             )));
         }
     }
@@ -370,6 +426,13 @@ impl Decoder {
         self.chat_template.as_ref()
     }
 
+    fn cache_shape(&self) -> Vec<(usize, usize)> {
+        self.layers
+            .iter()
+            .map(|l| (l.spec.n_kv_heads, l.spec.head_dim))
+            .collect()
+    }
+
     /// Runs `ids` at the positions after what `cache` holds, appends their keys and values,
     /// and returns the logits of the last position. On error the cache is left as it was.
     pub fn forward(
@@ -381,11 +444,11 @@ impl Decoder {
         if ids.is_empty() {
             return Err(shape_err("forward needs at least one token".into()));
         }
-        if cache.k.len() != self.layers.len() {
+        if cache.shape != self.cache_shape() {
             return Err(shape_err(format!(
-                "the KV cache has {} layers, the model {}",
-                cache.k.len(),
-                self.layers.len()
+                "the KV cache was built for another model: (kv heads, head_dim) per layer {:?}, this model {:?}",
+                cache.shape,
+                self.cache_shape()
             )));
         }
         if let Some(bad) = ids.iter().find(|&&id| id as usize >= self.spec.vocab_size) {
@@ -394,20 +457,21 @@ impl Decoder {
                 self.spec.vocab_size
             )));
         }
-        let pos = cache.len;
-        let end = pos
+        let pos = cache.len();
+        if pos
             .checked_add(ids.len())
-            .filter(|&e| e <= self.spec.max_position_embeddings)
-            .ok_or_else(|| {
-                shape_err(format!(
-                    "{} tokens after {pos} exceed max_position_embeddings {}",
-                    ids.len(),
-                    self.spec.max_position_embeddings
-                ))
-            })?;
+            .is_none_or(|e| e > self.spec.max_position_embeddings)
+        {
+            return Err(shape_err(format!(
+                "{} token{} after position {pos} would pass max_position_embeddings {}",
+                ids.len(),
+                if ids.len() == 1 { "" } else { "s" },
+                self.spec.max_position_embeddings
+            )));
+        }
         match self.run(ids, cache, pos, &mut hooks) {
             Ok(logits) => {
-                cache.len = end;
+                cache.ids.extend_from_slice(ids);
                 Ok(logits)
             }
             Err(e) => {
@@ -561,51 +625,92 @@ impl Decoder {
         l.o.apply(&o, t)
     }
 
+    /// Logits for one row, HEAD_CHUNK vocabulary rows per task.
+    // ponytail: each busy thread holds one widened chunk, HEAD_CHUNK x hidden f32 (16 MiB at
+    // hidden 1024, 80 MiB at 5120); K1's bf16 kernels read the stored rows instead.
     fn head(&self, x: &[f32]) -> Result<Vec<f32>> {
         let table = self.lm_head.as_ref().unwrap_or(&self.embed);
         let h = self.spec.hidden_size;
         let mut logits = vec![0f32; self.spec.vocab_size];
-        let mut rows = Vec::new();
-        for (c, out) in logits.chunks_mut(HEAD_CHUNK).enumerate() {
-            rows.resize(out.len() * h, 0.0);
-            widen(table, c * HEAD_CHUNK * h, &mut rows)?;
-            matmul_f32(x, &rows, 1, h, out.len(), out)?;
-        }
+        logits
+            .par_chunks_mut(HEAD_CHUNK)
+            .enumerate()
+            .try_for_each_init(Vec::new, |rows, (c, out)| {
+                rows.resize(out.len() * h, 0.0);
+                widen(table, c * HEAD_CHUNK * h, rows)?;
+                matmul_f32(x, rows, 1, h, out.len(), out)
+            })?;
         Ok(logits)
     }
 
     /// Generates up to `max_new_tokens` after `prompt`, stopping after any end-of-sequence id
-    /// (which is kept). `on_token` sees each token as it is chosen.
+    /// (which is kept) or before a token past `max_position_embeddings`. `on_token` sees each
+    /// token as it is chosen.
     pub fn generate(
         &self,
         prompt: &[u32],
         max_new_tokens: usize,
         sampler: &mut Sampler,
+        on_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<Generation> {
+        let mut cache = KvCache::new(self);
+        self.generate_with_cache(prompt, max_new_tokens, sampler, &mut cache, on_token)
+    }
+
+    /// `generate` that keeps `cache` across calls, as a chat does turn after turn: the positions
+    /// whose ids equal the start of `prompt` are kept, the rest are rolled back, and only the
+    /// new prompt tokens run. Afterwards the cache holds `prompt` and every generated token but
+    /// the last.
+    pub fn generate_with_cache(
+        &self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        cache: &mut KvCache,
         mut on_token: impl FnMut(u32) -> Result<()>,
     ) -> Result<Generation> {
+        // At least one prompt token runs, for the logits of the first new token.
+        let reused = cache
+            .ids
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(prompt.len().saturating_sub(1));
         let mut out = Generation {
             ids: Vec::new(),
-            stopped_at_eos: false,
+            stop: Stop::MaxTokens,
+            reused,
         };
         if max_new_tokens == 0 {
             return Ok(out);
         }
-        let mut cache = KvCache::new(self);
+        cache.truncate(reused);
+        cache.reserve(
+            prompt
+                .len()
+                .saturating_add(max_new_tokens)
+                .min(self.spec.max_position_embeddings),
+        );
         let mut history = prompt.to_vec();
-        let mut logits = self.forward(prompt, &mut cache, None)?;
+        let mut logits = self.forward(&prompt[reused..], cache, None)?;
         loop {
             let token = sampler.sample(&logits, &history);
             history.push(token);
             out.ids.push(token);
             on_token(token)?;
             if self.tokenizer.eos_ids.contains(&token) {
-                out.stopped_at_eos = true;
+                out.stop = Stop::Eos;
                 return Ok(out);
             }
             if out.ids.len() == max_new_tokens {
                 return Ok(out);
             }
-            logits = self.forward(&[token], &mut cache, None)?;
+            if cache.len() >= self.spec.max_position_embeddings {
+                out.stop = Stop::MaxPosition;
+                return Ok(out);
+            }
+            logits = self.forward(&[token], cache, None)?;
         }
     }
 }

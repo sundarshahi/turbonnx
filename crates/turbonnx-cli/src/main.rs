@@ -91,7 +91,8 @@ enum Command {
         out: Option<PathBuf>,
     },
     /// Generate text from a local safetensors model directory. Stops at any
-    /// end-of-sequence token or after `--max-tokens`.
+    /// end-of-sequence token, after `--max-tokens`, or at the model's
+    /// `max_position_embeddings`.
     Generate {
         model: PathBuf,
         /// Raw prompt text, encoded with the tokenizer's special tokens.
@@ -109,7 +110,7 @@ enum Command {
         json: bool,
     },
     /// Chat with a local model through its chat template: one user turn per
-    /// line, an empty line or end of input quits.
+    /// line; blank lines are skipped and end of input (Ctrl-D) quits.
     Chat {
         model: PathBuf,
         #[arg(long, default_value_t = 512)]

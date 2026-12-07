@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::json;
 use turbonnx_llm::verify::compare;
 use turbonnx_llm::{
-    ChatTemplate, Decoder, Message, Sampler, SamplerConfig, Tokenizer, TurbonnxError,
+    ChatTemplate, Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, Tokenizer, TurbonnxError,
 };
 
 use crate::CliError;
@@ -137,19 +137,22 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
             "prompt_ids": prompt_ids,
             "ids": generation.ids,
             "text": tok.decode(&text_ids, true)?,
-            "stop": if generation.stopped_at_eos { "eos" } else { "max_tokens" },
+            "stop": generation.stop.as_str(),
         });
         println!("{out}");
     } else {
         streamer.finish()?;
+        if generation.stop == Stop::MaxPosition {
+            eprintln!("(stopped: the model's max_position_embeddings is reached)");
+        }
     }
     Ok(())
 }
 
-/// A REPL: each line is a user turn; the whole conversation is re-rendered through the chat
-/// template every turn. An empty line or end of input quits.
-// ponytail: each turn re-runs the whole conversation; keeping the KV cache across turns needs a
-// template-aware prefix check.
+/// A REPL: each line is a user turn, and end of input quits; blank lines are skipped. Every
+/// turn renders the whole conversation through the chat template; the KV cache keeps the
+/// positions the new render starts with, so only the rest runs. A turn that fails is reported
+/// and dropped from the conversation.
 pub(crate) fn chat_cmd(
     dir: &Path,
     max_tokens: usize,
@@ -159,21 +162,46 @@ pub(crate) fn chat_cmd(
     let model = Decoder::load(dir)?;
     let template = template(&model)?;
     let mut messages: Vec<Message> = Vec::new();
+    let mut cache = KvCache::new(&model);
     let stdin = std::io::stdin();
     loop {
         print!("> ");
         std::io::stdout().flush().map_err(io)?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line).map_err(io)? == 0 || line.trim().is_empty() {
+        let mut line = Vec::new();
+        if stdin.lock().read_until(b'\n', &mut line).map_err(io)? == 0 {
+            println!();
             return Ok(());
         }
+        let Ok(line) = String::from_utf8(line) else {
+            eprintln!("error: that line is not valid UTF-8; nothing was sent");
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
         messages.push(Message::new("user", line.trim_end_matches(['\n', '\r'])));
-        let text = template.render(&messages, true, None)?;
-        let ids = model.tokenizer().encode(&text, false)?;
-        let mut streamer = Streamer::new(model.tokenizer(), std::io::stdout());
-        model.generate(&ids, max_tokens, &mut sampler, |id| streamer.push(id))?;
-        let reply = streamer.finish()?;
-        messages.push(Message::new("assistant", &reply));
+        let mut turn = || -> Result<String, TurbonnxError> {
+            let text = template.render(&messages, true, None)?;
+            let ids = model.tokenizer().encode(&text, false)?;
+            let mut streamer = Streamer::new(model.tokenizer(), std::io::stdout());
+            let generation =
+                model.generate_with_cache(&ids, max_tokens, &mut sampler, &mut cache, |id| {
+                    streamer.push(id)
+                })?;
+            let reply = streamer.finish()?;
+            if generation.stop == Stop::MaxPosition {
+                eprintln!("(stopped: the model's max_position_embeddings is reached)");
+            }
+            Ok(reply)
+        };
+        match turn() {
+            Ok(reply) => messages.push(Message::new("assistant", &reply)),
+            Err(e) => {
+                println!();
+                eprintln!("error: {e}");
+                messages.pop();
+            }
+        }
     }
 }
 

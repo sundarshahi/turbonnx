@@ -4,7 +4,7 @@ use std::path::Path;
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 use serde_json::json;
-use turbonnx_llm::{Decoder, KvCache, Sampler, SamplerConfig, TurbonnxError};
+use turbonnx_llm::{Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, TurbonnxError};
 
 fn greedy() -> SamplerConfig {
     SamplerConfig {
@@ -300,13 +300,41 @@ fn bad_ids_are_errors_and_leave_the_cache_alone() {
     assert_eq!(cache.len(), 3);
 }
 
-/// An error part-way through the layers rolls back the keys and values already appended.
+/// An error part-way through a forward rolls back the keys and values already appended: a
+/// token whose embedding is infinite runs through every layer, then fails on its logits.
 #[test]
 fn a_failed_forward_rolls_the_cache_back() {
+    let mut t = llama_tensors(false);
+    let embed = &mut t.get_mut("model.embed_tokens.weight").unwrap().2;
+    for b in embed[15 * H * 4..].as_chunks_mut::<4>().0 {
+        *b = f32::INFINITY.to_le_bytes();
+    }
+    let (_dir, a) = model(&t, false);
+    let a = a.unwrap();
+
+    let mut cache = KvCache::new(&a);
+    a.forward(&[2, 3], &mut cache, None).unwrap();
+    assert!(matches!(
+        a.forward(&[15], &mut cache, None),
+        Err(TurbonnxError::Model(_))
+    ));
+    assert_eq!(cache.ids(), [2, 3]);
+    let after = a.forward(&[4], &mut cache, None).unwrap();
+    let clean = a.forward(&[2, 3, 4], &mut KvCache::new(&a), None).unwrap();
+    let worst = after
+        .iter()
+        .zip(&clean)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    assert!(worst < 1e-5, "logits after the rollback differ by {worst}");
+}
+
+/// A cache built for another model is refused, even when its rows would happen to line up:
+/// two kv heads of 4 hold twice as many values per position as this model's one.
+#[test]
+fn a_cache_from_another_model_is_refused() {
     let (_dir, a) = model(&llama_tensors(false), false);
     let a = a.unwrap();
-    // The same layer count with two kv heads: its keys do not fit a's cache rows, so its
-    // attention fails after layer 0 has appended them.
     let mut t = llama_tensors(false);
     let mut rng = Rng(5);
     for l in 0..2 {
@@ -320,21 +348,132 @@ fn a_failed_forward_rolls_the_cache_back() {
     let (_dir2, b) = model_with(&t, json!({"num_key_value_heads": 2}));
     let b = b.unwrap();
 
-    let mut cache = KvCache::new(&a);
-    a.forward(&[2, 3], &mut cache, None).unwrap();
-    assert!(matches!(
-        b.forward(&[4], &mut cache, None),
-        Err(TurbonnxError::Shape(_))
-    ));
-    assert_eq!(cache.len(), 2);
-    let after = a.forward(&[4], &mut cache, None).unwrap();
-    let clean = a.forward(&[2, 3, 4], &mut KvCache::new(&a), None).unwrap();
-    let worst = after
-        .iter()
-        .zip(&clean)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max);
-    assert!(worst < 1e-5, "logits after the rollback differ by {worst}");
+    let mut cache = KvCache::new(&b);
+    b.forward(&[2, 3], &mut cache, None).unwrap();
+    match a.forward(&[4], &mut cache, None) {
+        Err(TurbonnxError::Shape(m)) => assert!(m.contains("another model"), "{m}"),
+        other => panic!("expected Shape error, got {other:?}"),
+    }
+    assert_eq!(cache.ids(), [2, 3]);
+}
+
+/// Generation that reaches max_position_embeddings stops with that reason and keeps its tokens.
+#[test]
+fn generate_stops_at_max_position() {
+    let (dir, _) = model_with(&llama_tensors(false), json!({"max_position_embeddings": 6}));
+    // No end-of-sequence id, so only the position limit can stop it early.
+    std::fs::write(
+        dir.path().join("generation_config.json"),
+        r#"{"eos_token_id": []}"#,
+    )
+    .unwrap();
+    let decoder = Decoder::load(dir.path()).unwrap();
+    let mut sampler = Sampler::new(greedy()).unwrap();
+    let out = decoder
+        .generate(&[3, 4, 5, 6], 5, &mut sampler, |_| Ok(()))
+        .unwrap();
+    assert_eq!(out.ids.len(), 3);
+    assert_eq!(out.stop, Stop::MaxPosition);
+    let out = decoder
+        .generate(&[3, 4, 5, 6], 2, &mut sampler, |_| Ok(()))
+        .unwrap();
+    assert_eq!((out.ids.len(), out.stop), (2, Stop::MaxTokens));
+    // A prompt that is already too long is refused before anything runs.
+    match decoder.generate(&[3; 7], 1, &mut sampler, |_| Ok(())) {
+        Err(TurbonnxError::Shape(m)) => assert_eq!(
+            m,
+            "7 tokens after position 0 would pass max_position_embeddings 6"
+        ),
+        other => panic!("expected Shape error, got {other:?}"),
+    }
+}
+
+/// generate sizes the cache once for the prompt and every new token, instead of letting the
+/// rows double (up to twice the memory) as they grow.
+#[test]
+fn generate_reserves_the_cache_once() {
+    let (dir, _) = model_with(&llama_tensors(false), json!({}));
+    std::fs::write(
+        dir.path().join("generation_config.json"),
+        r#"{"eos_token_id": []}"#,
+    )
+    .unwrap();
+    let decoder = Decoder::load(dir.path()).unwrap();
+    let mut cache = KvCache::new(&decoder);
+    let mut sampler = Sampler::new(greedy()).unwrap();
+    decoder
+        .generate_with_cache(&[3, 4, 5], 6, &mut sampler, &mut cache, |_| Ok(()))
+        .unwrap();
+    assert_eq!(cache.len(), 8);
+    assert_eq!(cache.capacity(), 9);
+}
+
+/// A chat keeps its cache across turns, as `turbonnx chat` does: each turn renders the whole
+/// conversation, keeps the cached positions the render starts with and runs only the rest. The
+/// ids equal a fresh run of the same render, and so do the logits up to prefill-vs-decode
+/// rounding.
+#[test]
+fn chat_turns_reuse_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), &llama_tensors(false), false);
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{% for m in messages %}{{ 'w2' if m.role == 'user' else 'w3' }} {{ m.content }} w4 \
+         {% endfor %}{% if add_generation_prompt %}w3{% endif %}",
+    )
+    .unwrap();
+    let decoder = Decoder::load(dir.path()).unwrap();
+    let (tok, template) = (decoder.tokenizer(), decoder.chat_template().unwrap());
+
+    let mut messages = vec![Message::new("user", "w7 w8")];
+    let mut cache = KvCache::new(&decoder);
+    for (turn, next_user) in ["w9 w10", "w11", "w12 w13 w14"].into_iter().enumerate() {
+        let ids = tok
+            .encode(&template.render(&messages, true, None).unwrap(), false)
+            .unwrap();
+        let held = cache.ids().to_vec();
+        let mut sampler = Sampler::new(greedy()).unwrap();
+        let chat = decoder
+            .generate_with_cache(&ids, 4, &mut sampler, &mut cache, |_| Ok(()))
+            .unwrap();
+        let mut sampler = Sampler::new(greedy()).unwrap();
+        let fresh = decoder.generate(&ids, 4, &mut sampler, |_| Ok(())).unwrap();
+        assert_eq!(chat.ids, fresh.ids, "turn {turn}");
+
+        let common = held.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        assert_eq!(chat.reused, common.min(ids.len() - 1), "turn {turn}");
+        assert!(
+            turn == 0 || chat.reused > 0,
+            "turn {turn} ran everything again"
+        );
+        let all: Vec<u32> = ids.iter().chain(&chat.ids).copied().collect();
+        assert_eq!(cache.ids(), &all[..all.len() - 1], "turn {turn}");
+
+        let last = decoder
+            .forward(&all[all.len() - 1..], &mut cache, None)
+            .unwrap();
+        let clean = decoder
+            .forward(&all, &mut KvCache::new(&decoder), None)
+            .unwrap();
+        let worst = last
+            .iter()
+            .zip(&clean)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-5, "turn {turn}: logits differ by {worst}");
+
+        let reply: Vec<u32> = chat
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| !tok.eos_ids.contains(id))
+            .collect();
+        messages.push(Message::new(
+            "assistant",
+            &tok.decode(&reply, true).unwrap(),
+        ));
+        messages.push(Message::new("user", next_user));
+    }
 }
 
 /// Logits that are not finite are an error, not a value for the sampler; the cache stays as it was.
@@ -497,11 +636,11 @@ fn generate_stops_at_eos_or_max_tokens() {
     match out.ids.iter().position(|t| eos.contains(t)) {
         Some(i) => {
             assert_eq!(i + 1, out.ids.len());
-            assert!(out.stopped_at_eos);
+            assert_eq!(out.stop, Stop::Eos);
         }
         None => {
             assert_eq!(out.ids.len(), 5);
-            assert!(!out.stopped_at_eos);
+            assert_eq!(out.stop, Stop::MaxTokens);
         }
     }
     // Greedy ids equal a manual argmax loop over full forwards.
