@@ -110,8 +110,14 @@ fn parse_manifest(text: &str) -> Result<Vec<Model>, String> {
     Ok(models)
 }
 
-/// What is wrong with a dump's `oracle` metadata for this model, if anything.
-fn metadata_problems(meta: &Value, config_sha256: &str, low_memory: bool) -> Vec<String> {
+/// What is wrong with a dump's `oracle` metadata for this model and prompt file, if anything.
+fn metadata_problems(
+    meta: &Value,
+    config_sha256: &str,
+    low_memory: bool,
+    prompt: (&str, &str),
+) -> Vec<String> {
+    let (prompt_file, prompt_sha256) = prompt;
     let mut problems = Vec::new();
     for (key, want) in [
         ("transformers", Value::from(TRANSFORMERS)),
@@ -119,10 +125,14 @@ fn metadata_problems(meta: &Value, config_sha256: &str, low_memory: bool) -> Vec
         ("attn_implementation", Value::from("eager")),
         ("config_sha256", Value::from(config_sha256)),
         ("low_memory", Value::from(low_memory)),
+        ("prompt_file", Value::from(prompt_file)),
+        ("prompt_sha256", Value::from(prompt_sha256)),
     ] {
-        // Dumps from before the low-memory path have no key; they were all plain.
+        // Dumps from before the low-memory path have no key; they were all plain. Dumps from
+        // before the prompt keys cannot be checked against their prompt file here.
         let got = match (key, meta.get(key)) {
             ("low_memory", None) => &Value::Bool(false),
+            ("prompt_file" | "prompt_sha256", None) => &want,
             (_, Some(v)) => v,
             (_, None) => &Value::Null,
         };
@@ -243,8 +253,16 @@ fn llm_models_match_hf() {
             };
             compared += 1;
             let bytes = std::fs::read(&oracle).unwrap();
-            for problem in metadata_problems(&oracle_metadata(&bytes), &config_sha256, m.low_memory)
-            {
+            let prompt_file = format!("{p}.txt");
+            let prompt_sha256: String = Sha256::digest(
+                std::fs::read(repo_root().join("tools/llm_prompts").join(&prompt_file)).unwrap(),
+            )
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+            let meta = oracle_metadata(&bytes);
+            let prompt = (prompt_file.as_str(), prompt_sha256.as_str());
+            for problem in metadata_problems(&meta, &config_sha256, m.low_memory, prompt) {
                 failures.push(format!("{} {p}: oracle metadata: {problem}", m.name));
             }
             let worst_cos = report
@@ -371,27 +389,38 @@ fn greedy_needs_every_token_or_the_same_eos_stop() {
 #[test]
 fn metadata_must_name_the_reference_setup() {
     let good = serde_json::json!({"transformers": "5.26.0", "dtype": "float32",
-        "attn_implementation": "eager", "config_sha256": "ab", "low_memory": false});
-    assert!(metadata_problems(&good, "ab", false).is_empty());
+        "attn_implementation": "eager", "config_sha256": "ab", "low_memory": false,
+        "prompt_file": "en.txt", "prompt_sha256": "ef"});
+    let p = ("en.txt", "ef");
+    assert!(metadata_problems(&good, "ab", false, p).is_empty());
     let mut old = good.clone();
     old.as_object_mut().unwrap().remove("low_memory");
-    assert!(metadata_problems(&old, "ab", false).is_empty());
-    assert_eq!(metadata_problems(&old, "ab", true).len(), 1);
+    assert!(metadata_problems(&old, "ab", false, p).is_empty());
+    assert_eq!(metadata_problems(&old, "ab", true, p).len(), 1);
     for (key, value) in [
         ("transformers", "5.25.0"),
         ("dtype", "bfloat16"),
         ("attn_implementation", "sdpa"),
         ("config_sha256", "cd"),
+        ("prompt_file", "ne.txt"),
+        ("prompt_sha256", "00"),
     ] {
         let mut bad = good.clone();
         bad[key] = Value::from(value);
-        assert_eq!(metadata_problems(&bad, "ab", false).len(), 1, "{key}");
+        assert_eq!(metadata_problems(&bad, "ab", false, p).len(), 1, "{key}");
+        if key.starts_with("prompt") {
+            continue;
+        }
         let mut missing = good.clone();
         missing.as_object_mut().unwrap().remove(key);
-        assert_eq!(metadata_problems(&missing, "ab", false).len(), 1, "{key}");
+        assert_eq!(
+            metadata_problems(&missing, "ab", false, p).len(),
+            1,
+            "{key}"
+        );
     }
     let mut low = good.clone();
     low["low_memory"] = Value::Bool(true);
-    assert!(metadata_problems(&low, "ab", true).is_empty());
-    assert_eq!(metadata_problems(&low, "ab", false).len(), 1);
+    assert!(metadata_problems(&low, "ab", true, p).is_empty());
+    assert_eq!(metadata_problems(&low, "ab", false, p).len(), 1);
 }

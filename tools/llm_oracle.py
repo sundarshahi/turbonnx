@@ -518,6 +518,8 @@ def dump(model_dir, prompt_file, out, generate, low_memory=False):
         "attn_implementation": "eager",
         "embed": "hidden state entering layer 0, after any embedding scale",
         "add_special_tokens": True,
+        "prompt_file": Path(prompt_file).name,
+        "prompt_sha256": sha256(Path(prompt_file)),
         "prompt_tokens": ids.shape[1],
         "seed": DUMP_SEED,
         "greedy": GREEDY,

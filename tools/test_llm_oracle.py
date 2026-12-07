@@ -133,6 +133,7 @@ def check_family(family, tmp, prompt):
     assert meta["prompt_tokens"] == n and meta["dtype"] == "float32" and meta["generated"] == generated, meta
     assert meta["transformers"] and meta["torch"] and meta["attn_implementation"] == "eager", meta
     assert "plain argmax" in meta["greedy"] and "not applied" in meta["greedy"], meta
+    assert meta["prompt_file"] == prompt.name and meta["prompt_sha256"] == llm_oracle.sha256(prompt), meta
 
     # embed is the hidden state entering layer 0: the embedding rows times any scale.
     weights = load_file(model_dir / "model.safetensors")
