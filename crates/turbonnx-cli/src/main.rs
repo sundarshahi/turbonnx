@@ -31,7 +31,11 @@ use clap::{Parser, Subcommand};
 use turbonnx_onnx::TurbonnxError;
 
 #[derive(Parser)]
-#[command(name = "turbonnx", version, about = "A pure-Rust ONNX runtime CLI")]
+#[command(
+    name = "turbonnx",
+    version,
+    about = "A pure-Rust ONNX runtime and LLM decoder CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -159,9 +163,10 @@ impl Sampling {
 }
 
 /// This crate's own error type: just enough to pick the right exit code.
-/// A `TurbonnxError::Unsupported` becomes `Unsupported` (exit 3, `run`/
-/// `bench` only); everything else -- I/O, a malformed model, a dim the
-/// model needs that `--dims` doesn't give -- becomes `Runtime` (exit 1).
+/// A `TurbonnxError::Unsupported` becomes `Unsupported` (exit 3, in every
+/// command but `fetch`, which reports all errors as `Runtime`); everything
+/// else -- I/O, a malformed model, a dim the model needs that `--dims`
+/// doesn't give -- becomes `Runtime` (exit 1).
 pub(crate) enum CliError {
     Runtime(String),
     Unsupported(String),

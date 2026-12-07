@@ -1847,10 +1847,7 @@ fn token_goes_to_base_origin_only() {
             "{}",
             r.path
         );
-        assert_eq!(
-            r.header("user-agent"),
-            Some(concat!("turbonnx/", env!("CARGO_PKG_VERSION")))
-        );
+        assert_eq!(r.header("user-agent"), Some("turbonnx/0.2.0"));
     }
     let cdn_reqs = cdn.requests();
     assert!(!cdn_reqs.is_empty());

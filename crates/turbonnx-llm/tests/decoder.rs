@@ -660,7 +660,10 @@ fn missing_files_are_named() {
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("gone");
     let err = Decoder::load(&gone).err().unwrap().to_string();
-    assert!(err.contains(&gone.join("config.json").display().to_string()), "{err}");
+    assert!(
+        err.contains(&gone.join("config.json").display().to_string()),
+        "{err}"
+    );
     let oracle = dir.path().join("oracle.safetensors");
     let err = turbonnx_llm::verify::compare_layers(&[], &oracle)
         .unwrap_err()

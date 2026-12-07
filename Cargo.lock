@@ -101,12 +101,6 @@ checksum = "9e1b586273c5702936fe7b7d6896644d8be71e6314cfe09d3167c95f712589e8"
 
 [[package]]
 name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
-
-[[package]]
-name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -1745,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "turbonnx-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "safetensors",
@@ -1757,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "turbonnx-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "memmap2",
@@ -1768,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "turbonnx-cpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gemm",
  "libm",
@@ -1779,10 +1773,10 @@ dependencies = [
 
 [[package]]
 name = "turbonnx-llm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
- "base64 0.22.1",
+ "base64 0.23.1",
  "fancy-regex",
  "half",
  "jiff",
@@ -1805,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "turbonnx-onnx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gemm",
  "ndarray",
