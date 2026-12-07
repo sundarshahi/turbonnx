@@ -10,7 +10,7 @@ use turbonnx_core::{Result, TurbonnxError};
 
 use super::config::slice_config;
 use super::hub::HubClient;
-use super::paths::{check_free_space, prepare_dest};
+use super::paths::{check_free_space, prepare_dest, remove_stale};
 use super::{FetchSummary, RemoteFile, checked_sum, download, weight_files};
 use crate::Weights;
 
@@ -88,8 +88,13 @@ pub(super) fn fetch_slice(
             .chain(non_weights.iter().map(|f| f.size)),
     )?;
 
-    let dest = prepare_dest(dest)?;
+    let (dest, _lock) = prepare_dest(dest)?;
     check_free_space(&dest, planned, client.min_free_bytes)?;
+    let keep: Vec<&str> = [SLICE_FILE]
+        .into_iter()
+        .chain(non_weights.iter().map(|f| f.path.as_str()))
+        .collect();
+    remove_stale(&dest, &keep)?;
     let staging = dest.join(SLICE_STAGING_DIR);
     let written = write_slice(
         repo, revision, &staging, &header, &selected, &shards, client,

@@ -18,8 +18,8 @@ const USER_AGENT: &str = concat!("turbonnx/", env!("CARGO_PKG_VERSION"));
 const MAX_REDIRECTS: usize = 5;
 /// Cap on any JSON document (listing, config, index) read into memory.
 const MAX_JSON_LEN: u64 = 64 * 1024 * 1024;
-/// Free space that must remain after a download.
-const DEFAULT_MIN_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+/// Free space that must remain after a download, in GiB; `TURBONNX_MIN_FREE_GIB` overrides it.
+const DEFAULT_MIN_FREE_GIB: u64 = 20;
 /// A transfer averaging under this many bytes/s after [`DEFAULT_RATE_GRACE`]
 /// is abandoned; its `.part` file resumes on the next run.
 const DEFAULT_MIN_RATE: u64 = 64 * 1024;
@@ -108,8 +108,8 @@ impl HubClient {
             agent: config.build().new_agent(),
             base,
             base_origin,
-            token: std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty()),
-            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            token: clean_token(std::env::var("HF_TOKEN").ok()),
+            min_free_bytes: min_free_bytes(std::env::var("TURBONNX_MIN_FREE_GIB").ok().as_deref())?,
             min_rate: DEFAULT_MIN_RATE,
             rate_grace: DEFAULT_RATE_GRACE,
         })
@@ -121,7 +121,8 @@ impl HubClient {
         self
     }
 
-    /// Free space that must remain after a download (default 20 GiB).
+    /// Free space that must remain after a download (default 20 GiB, or
+    /// `TURBONNX_MIN_FREE_GIB`).
     pub fn with_min_free_bytes(mut self, bytes: u64) -> HubClient {
         self.min_free_bytes = bytes;
         self
@@ -311,10 +312,8 @@ impl HubClient {
             url_encode(revision, false)
         );
         let mut body = Vec::new();
-        self.open(&url, None)?
-            .take(MAX_JSON_LEN + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| TurbonnxError::Network(format!("{}: {e}", without_query(&url))))?;
+        let mut reader = self.open(&url, None)?.take(MAX_JSON_LEN + 1);
+        self.copy(&mut reader, &mut body, MAX_JSON_LEN + 1, false, &url)?;
         if body.len() as u64 > MAX_JSON_LEN {
             return Err(TurbonnxError::Network(format!(
                 "file listing for {repo} is too large"
@@ -367,6 +366,18 @@ impl HubClient {
         len: u64,
         url: &str,
     ) -> Result<()> {
+        self.copy(reader, out, len, true, url)
+    }
+
+    /// Copies at most `len` bytes (exactly `len` when `exact`) under the minimum rate.
+    fn copy(
+        &self,
+        reader: &mut impl Read,
+        out: &mut impl Write,
+        len: u64,
+        exact: bool,
+        url: &str,
+    ) -> Result<()> {
         let what = without_query(url);
         let started = Instant::now();
         let mut buf = vec![0u8; COPY_BUF_LEN];
@@ -397,7 +408,7 @@ impl HubClient {
                 )));
             }
         }
-        if left != 0 {
+        if exact && left != 0 {
             return Err(TurbonnxError::Network(format!(
                 "{what}: body ended after {} of {len} bytes",
                 len - left
@@ -443,6 +454,48 @@ fn tls_config() -> Result<TlsConfig> {
     Err(TurbonnxError::Network(
         "fetch is not supported on this CPU architecture".to_string(),
     ))
+}
+
+/// `HF_TOKEN` without the surrounding whitespace a pasted token often carries.
+fn clean_token(token: Option<String>) -> Option<String> {
+    token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// Bytes that must stay free: `TURBONNX_MIN_FREE_GIB` when set, else 20 GiB.
+fn min_free_bytes(gib: Option<&str>) -> Result<u64> {
+    let Some(gib) = gib else {
+        return Ok(DEFAULT_MIN_FREE_GIB << 30);
+    };
+    gib.trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|g| g.checked_mul(1 << 30))
+        .ok_or_else(|| {
+            TurbonnxError::Model(format!(
+                "TURBONNX_MIN_FREE_GIB must be a whole number of GiB, not {gib:?}"
+            ))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hf_token_is_trimmed() {
+        assert_eq!(clean_token(Some(" hf_x\r\n".into())), Some("hf_x".into()));
+        assert_eq!(clean_token(Some(" \n".into())), None);
+    }
+
+    #[test]
+    fn the_free_space_floor_can_be_set_in_gib() {
+        assert_eq!(min_free_bytes(None).unwrap(), 20 << 30);
+        assert_eq!(min_free_bytes(Some(" 0 ")).unwrap(), 0);
+        assert_eq!(min_free_bytes(Some("3")).unwrap(), 3 << 30);
+        assert!(min_free_bytes(Some("1.5")).is_err());
+    }
 }
 
 fn to_usize(n: u64) -> Result<usize> {

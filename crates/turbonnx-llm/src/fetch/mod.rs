@@ -6,6 +6,10 @@
 //! safetensors shards at the repo root are ever requested. Every name the
 //! server lists must be a plain relative path, or the fetch fails before
 //! anything is written.
+//!
+//! Those are also the only files fetch manages in the destination: a fetch
+//! removes the ones it does not write (another revision's shards, an index a
+//! slice must not have), and holds a lock file there while it runs.
 
 mod config;
 mod hub;
@@ -25,7 +29,7 @@ use turbonnx_core::{Result, TurbonnxError};
 pub use hub::HubClient;
 
 use config::check_layer_range;
-use paths::{check_free_space, check_repo_id, prepare_dest};
+use paths::{check_free_space, check_repo_id, prepare_dest, remove_stale};
 
 pub const DEFAULT_HUB: &str = "https://huggingface.co";
 
@@ -92,14 +96,23 @@ pub fn fetch(
         (FetchSelect::Layers(_), Some(n)) => {
             slice::fetch_slice(repo, revision, dest, n, &listing, &non_weights, client)
         }
-        (FetchSelect::NoWeights, _) => download_all(repo, revision, dest, &non_weights, client),
+        (FetchSelect::NoWeights, _) => {
+            // weights the listing names stay for a later full fetch to verify.
+            let weights = listing
+                .iter()
+                .filter(|f| f.path == INDEX_FILE || is_root_safetensors(&f.path))
+                .map(|f| f.path.as_str());
+            let keep = non_weights.iter().map(|f| f.path.as_str()).chain(weights);
+            download_all(repo, revision, dest, &non_weights, keep.collect(), client)
+        }
         _ => {
             let mut files = non_weights;
             if let Some(index) = listing.iter().find(|f| f.path == INDEX_FILE) {
                 files.push(index.clone());
             }
             files.extend(weight_files(repo, revision, &listing, client)?);
-            download_all(repo, revision, dest, &files, client)
+            let keep = files.iter().map(|f| f.path.as_str()).collect();
+            download_all(repo, revision, dest, &files, keep, client)
         }
     }
 }
@@ -109,16 +122,21 @@ fn download_all(
     revision: &str,
     dest: &Path,
     files: &[RemoteFile],
+    keep: Vec<&str>,
     client: &HubClient,
 ) -> Result<FetchSummary> {
-    let dest = prepare_dest(dest)?;
+    let (dest, _lock) = prepare_dest(dest)?;
     let planned = checked_sum(
         files
             .iter()
-            .filter(|f| fs::metadata(dest.join(&f.path)).map(|m| m.len()).ok() != Some(f.size))
+            .filter(|f| {
+                f.sha256.is_none()
+                    || fs::metadata(dest.join(&f.path)).map(|m| m.len()).ok() != Some(f.size)
+            })
             .map(|f| f.size),
     )?;
     check_free_space(&dest, planned, client.min_free_bytes)?;
+    remove_stale(&dest, &keep)?;
 
     let mut downloaded_bytes = 0u64;
     for file in files {
@@ -134,10 +152,11 @@ fn download_all(
 
 /// Downloads one file into `dest`, resuming a `.part` through Range, and
 /// renames it into place only once its size and sha256 match. A file
-/// already present and verified is skipped; returns the bytes written.
+/// already present whose sha256 matches is skipped; returns the bytes written.
 ///
-/// Only files with a sha256 resume: without one a stale `.part` could not
-/// be told apart from the real file, so it is restarted. A server that
+/// Only files with a sha256 are skipped or resumed: without one an older
+/// file or `.part` of the same size could not be told apart from the real
+/// one, so these small files are always downloaded again. A server that
 /// ignores the resume Range gets one restart from byte 0.
 fn download(
     repo: &str,
@@ -148,7 +167,7 @@ fn download(
 ) -> Result<u64> {
     let target = dest.join(&file.path);
     if target.is_file() {
-        if mismatch(&target, file)?.is_none() {
+        if file.sha256.is_some() && mismatch(&target, file)?.is_none() {
             return Ok(0);
         }
         fs::remove_file(&target)?;
@@ -160,6 +179,7 @@ fn download(
         have = 0;
     }
 
+    check_free_space(dest, file.size - have, client.min_free_bytes)?;
     let mut written = 0;
     if !(part.is_file() && have == file.size) {
         let url = client.file_url(repo, revision, &file.path);
@@ -253,7 +273,7 @@ fn weight_files(
     Ok(shards)
 }
 
-fn is_root_safetensors(path: &str) -> bool {
+pub(crate) fn is_root_safetensors(path: &str) -> bool {
     !path.contains('/') && path.ends_with(".safetensors")
 }
 

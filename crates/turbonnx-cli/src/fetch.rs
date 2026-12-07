@@ -1,8 +1,9 @@
 //! `turbonnx fetch`: download a model from the Hugging Face hub into
-//! `$TURBONNX_HOME/models/<repo>` (or `<repo>-L<N>` for a layer slice).
+//! `$TURBONNX_HOME/models/<repo>` (`<repo>@<revision>` for a revision other
+//! than `main`, then `-L<N>` for a layer slice).
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use turbonnx_llm::fetch::{DEFAULT_HUB, FetchSelect, HubClient, fetch};
 
@@ -35,15 +36,7 @@ pub(crate) fn fetch_cmd(
     };
     let dest = match out {
         Some(dir) => dir,
-        None => {
-            let suffix = match &select {
-                FetchSelect::Layers(range) => format!("-L{}", range.end),
-                _ => String::new(),
-            };
-            turbonnx_home()?
-                .join("models")
-                .join(format!("{repo}{suffix}"))
-        }
+        None => default_dir(&turbonnx_home()?, repo, revision, &select),
     };
     let client = HubClient::new(DEFAULT_HUB).map_err(runtime)?;
     let summary = fetch(repo, revision, &dest, select, &client).map_err(runtime)?;
@@ -56,7 +49,49 @@ pub(crate) fn fetch_cmd(
     Ok(())
 }
 
+/// Where a fetch goes without `--out`. A revision is kept to `[A-Za-z0-9._-]`
+/// so `refs/pr/1` stays one path part.
+fn default_dir(home: &Path, repo: &str, revision: &str, select: &FetchSelect) -> PathBuf {
+    let mut name = repo.to_string();
+    if revision != "main" {
+        name.push('@');
+        name.extend(revision.chars().map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        }));
+    }
+    if let FetchSelect::Layers(range) = select {
+        name.push_str(&format!("-L{}", range.end));
+    }
+    home.join("models").join(name)
+}
+
 fn turbonnx_home() -> Result<PathBuf, CliError> {
     turbonnx_llm::turbonnx_home()
         .ok_or_else(|| CliError::Runtime("set TURBONNX_HOME or HOME".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_dir_names_a_revision_other_than_main() {
+        let home = Path::new("/h");
+        let dir = |rev, select| default_dir(home, "o/m", rev, &select);
+        assert_eq!(dir("main", FetchSelect::All), home.join("models/o/m"));
+        assert_eq!(dir("main", FetchSelect::NoWeights), home.join("models/o/m"));
+        assert_eq!(
+            dir("main", FetchSelect::Layers(0..4)),
+            home.join("models/o/m-L4")
+        );
+        assert_eq!(dir("v2.0", FetchSelect::All), home.join("models/o/m@v2.0"));
+        assert_eq!(
+            dir("refs/pr/1", FetchSelect::Layers(0..2)),
+            home.join("models/o/m@refs_pr_1-L2")
+        );
+    }
 }

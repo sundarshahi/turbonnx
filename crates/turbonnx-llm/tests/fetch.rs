@@ -251,6 +251,8 @@ struct HubOpts {
     listed_only: Vec<String>,
     /// Answer every range with the file's first bytes, labelled as such.
     ranges_from_start: bool,
+    /// Send the file listing slowly.
+    trickle_listing: bool,
 }
 
 fn hub(files: Vec<(&str, Vec<u8>)>, opts: HubOpts) -> impl Fn(&Req) -> Reply + Send + 'static {
@@ -280,7 +282,11 @@ fn hub(files: Vec<(&str, Vec<u8>)>, opts: HubOpts) -> impl Fn(&Req) -> Reply + S
                 siblings.push(serde_json::json!({"rfilename": name, "size": 10}));
             }
             let body = serde_json::json!({"id": REPO, "siblings": siblings});
-            return Reply::new(200, body.to_string().into_bytes());
+            let mut r = Reply::new(200, body.to_string().into_bytes());
+            if opts.trickle_listing {
+                r.trickle = Some((32, Duration::from_millis(20)));
+            }
+            return r;
         }
         let prefix = format!("/{REPO}/resolve/main/");
         let Some(name) = req.path.strip_prefix(&prefix) else {
@@ -497,6 +503,34 @@ fn slice_rewrites_config_layers() {
     );
     assert_eq!(config["mlp_only_layers"], serde_json::json!([0]));
     assert_eq!(config["eos_token_id"], serde_json::json!([1, 2]));
+}
+
+/// Only per-layer keys are cut: eos_token_id is as long as the layer count here and stays.
+#[test]
+fn slice_keeps_lists_that_only_happen_to_be_layer_long() {
+    let server = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(2)),
+            (
+                "model.safetensors",
+                safetensors_bytes(&[("model.layers.0.w", 0.0, 4), ("model.layers.1.w", 1.0, 4)]),
+            ),
+        ],
+        HubOpts::default(),
+    ));
+    let out = TempDir::new("slice-eos");
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::Layers(0..1),
+        &client(&server.url),
+    )
+    .unwrap();
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(config["eos_token_id"], serde_json::json!([1, 2]));
+    assert_eq!(config["layer_types"], serde_json::json!(["full_attention"]));
 }
 
 #[test]
@@ -1106,12 +1140,177 @@ fn refetch_skips_verified_files() {
 
     let new_paths = &server.paths()[before..];
     assert!(
-        new_paths
-            .iter()
-            .all(|p| !p.contains("/resolve/") || p.ends_with("index.json")),
+        new_paths.iter().all(|p| !p.ends_with(".safetensors")),
         "re-downloaded: {new_paths:?}"
     );
-    assert_eq!(summary.downloaded_bytes, 0);
+    let small: usize = sharded_repo()
+        .iter()
+        .filter(|(name, _)| !name.ends_with(".safetensors"))
+        .map(|(_, bytes)| bytes.len())
+        .sum();
+    assert_eq!(summary.downloaded_bytes, small as u64);
+}
+
+/// A file without a sha256 is downloaded again, so an upstream edit that keeps its size is
+/// not missed.
+#[test]
+fn refetch_replaces_a_same_size_file_without_sha() {
+    let gen_a = br#"{"eos_token_id":[1,2],"temperature":0.6}"#.to_vec();
+    let gen_b = br#"{"eos_token_id":[1,3],"temperature":0.7}"#.to_vec();
+    assert_eq!(gen_a.len(), gen_b.len());
+    let out = TempDir::new("same-size");
+    for generation in [gen_a, gen_b.clone()] {
+        let server = Server::start(hub(
+            vec![
+                ("config.json", qwen_like_config(1)),
+                ("generation_config.json", generation),
+            ],
+            HubOpts::default(),
+        ));
+        fetch(
+            REPO,
+            "main",
+            out.path(),
+            FetchSelect::NoWeights,
+            &client(&server.url),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        std::fs::read(out.path().join("generation_config.json")).unwrap(),
+        gen_b
+    );
+}
+
+/// A full fetch into a directory holding another model's shards leaves only the new model.
+#[test]
+fn refetch_of_another_model_removes_the_old_weights() {
+    let out = TempDir::new("other-model");
+    let sharded = Server::start(hub(sharded_repo(), HubOpts::default()));
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::All,
+        &client(&sharded.url),
+    )
+    .unwrap();
+    let single = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(1)),
+            (
+                "model.safetensors",
+                safetensors_bytes(&[("model.layers.0.w", 900.0, 4)]),
+            ),
+        ],
+        HubOpts::default(),
+    ));
+    std::fs::write(out.path().join("notes.txt"), "mine").unwrap();
+
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::All,
+        &client(&single.url),
+    )
+    .unwrap();
+
+    assert_eq!(
+        names_in(out.path()),
+        vec!["config.json", "model.safetensors", "notes.txt"]
+    );
+    let w = turbonnx_llm::Weights::open(out.path()).unwrap();
+    let t = w.get("model.layers.0.w").unwrap().to_f32_vec().unwrap();
+    assert_eq!(t, vec![900.0, 901.0, 902.0, 903.0]);
+}
+
+/// A slice into a full fetch's directory drops the shards and index it must not sit beside;
+/// a no-weights fetch keeps the weights its listing names and drops the rest.
+#[test]
+fn slices_and_no_weight_fetches_remove_files_their_listing_does_not_give() {
+    let out = TempDir::new("slice-over-full");
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::All,
+        &client(&server.url),
+    )
+    .unwrap();
+    std::fs::write(out.path().join("old-00001-of-00009.safetensors"), "x").unwrap();
+    std::fs::write(out.path().join("chat_template.jinja"), "old").unwrap();
+
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::NoWeights,
+        &client(&server.url),
+    )
+    .unwrap();
+    assert_eq!(
+        names_in(out.path()),
+        vec![
+            "config.json",
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+            "model.safetensors.index.json",
+            "tokenizer.json"
+        ]
+    );
+
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::Layers(0..1),
+        &client(&server.url),
+    )
+    .unwrap();
+    assert_eq!(
+        names_in(out.path()),
+        vec!["config.json", "model.safetensors", "tokenizer.json"]
+    );
+}
+
+#[test]
+fn a_second_fetch_into_a_locked_dir_is_refused() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let out = TempDir::new("locked");
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::NoWeights,
+        &client(&server.url),
+    )
+    .unwrap();
+    assert!(!out.path().join(".turbonnx-fetch.lock").exists());
+    std::fs::write(out.path().join(".turbonnx-fetch.lock"), "").unwrap();
+    for select in [FetchSelect::NoWeights, FetchSelect::Layers(0..1)] {
+        let err = fetch(REPO, "main", out.path(), select, &client(&server.url)).unwrap_err();
+        assert!(err.to_string().contains("another turbonnx fetch"), "{err}");
+    }
+}
+
+#[test]
+fn trickling_listing_is_error() {
+    let server = Server::start(hub(
+        sharded_repo(),
+        HubOpts {
+            trickle_listing: true,
+            ..HubOpts::default()
+        },
+    ));
+    let out = TempDir::new("trickle-listing");
+    let impatient = client(&server.url).with_min_rate(10 * 1024 * 1024, Duration::from_millis(100));
+    let err = fetch(REPO, "main", out.path(), FetchSelect::NoWeights, &impatient).unwrap_err();
+    assert!(
+        matches!(&err, TurbonnxError::Network(m) if m.contains("too slow")),
+        "{err:?}"
+    );
 }
 
 #[test]

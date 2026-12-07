@@ -24,9 +24,12 @@ struct Counts {
     reduced: bool,
 }
 
+/// Config keys holding one entry per layer.
+const PER_LAYER_KEYS: [&str; 2] = ["layer_types", "no_rope_layers"];
+
 /// Sets `num_hidden_layers = n` in the config and in every nested object
-/// that has it, truncating that object's per-layer lists (any array as long
-/// as its original layer count) to `n`. `mlp_only_layers` holds layer
+/// that has it, truncating that object's per-layer lists ([`PER_LAYER_KEYS`]
+/// as long as its original layer count) to `n`. `mlp_only_layers` holds layer
 /// indices, so it keeps the ones below `n` instead. Returns whether any
 /// layer count went down, i.e. whether the weights must lose layers.
 pub(super) fn slice_config(config: &mut Value, n: usize) -> Result<bool> {
@@ -60,7 +63,7 @@ fn slice_object(value: &mut Value, n: usize, counts: &mut Counts) -> Result<()> 
                         let Value::Array(list) = item else { continue };
                         if key == "mlp_only_layers" {
                             list.retain(|i| i.as_u64().is_some_and(|i| i < n as u64));
-                        } else if list.len() == layers {
+                        } else if PER_LAYER_KEYS.contains(&key.as_str()) && list.len() == layers {
                             list.truncate(n);
                         }
                     }
