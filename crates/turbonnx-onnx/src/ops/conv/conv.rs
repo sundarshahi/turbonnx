@@ -115,6 +115,7 @@ pub(crate) fn conv_epilogue(
         .flatten()
     {
         depthwise_conv2d_f32(x_data, w_data, b_data, z_data, &g, act, &mut y);
+        crate::ops::count_direct();
         let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
         return Ok((Tensor::F32(y), fused));
     }

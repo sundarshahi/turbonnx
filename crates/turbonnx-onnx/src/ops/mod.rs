@@ -119,6 +119,23 @@ pub(crate) fn count_copy(elements: usize) {
     COPIED.fetch_add(elements as u64, Ordering::Relaxed);
 }
 
+thread_local! {
+    static DIRECT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Conv and pool nodes this thread has run on the direct 2-D kernels
+/// (`turbonnx_cpu::depthwise_conv2d_f32` and the 2-D pools): the probe
+/// tests use to prove the fast path ran. Per thread, as a session runs its
+/// ops on the calling thread, so concurrent tests do not mix counts.
+#[doc(hidden)]
+pub fn direct_window_runs() -> u64 {
+    DIRECT.get()
+}
+
+pub(crate) fn count_direct() {
+    DIRECT.set(DIRECT.get() + 1);
+}
+
 /// The tensor itself when this node owns it, else a counted copy.
 pub(crate) fn into_owned(t: Cow<'_, Tensor>) -> Tensor {
     match t {

@@ -68,7 +68,8 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
     let finish = !MAX || empty(&ky) || empty(&kx);
     let full = (g.kh * g.kw) as f32;
     let fill = if MAX { f32::NEG_INFINITY } else { 0.0 };
-    for_tiles(out, g, g.ow * g.kh * g.kw, |buf, p, oy0, gb, o| {
+    let work = g.ow.saturating_mul(g.kh * g.kw);
+    for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let pw = gb.pad_plane(&x[p * x_plane..(p + 1) * x_plane], fill, buf);
         let ky = &ky[oy0..oy0 + gb.oh];
         if !(MAX && max_separable(buf, pw, gb, o)) {
@@ -94,31 +95,29 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
 /// In-bounds taps `[lo, hi)` along one axis of one output row or column.
 type Taps = (usize, usize);
 
-/// The smallest tap range holding every range in `t`.
-#[inline(always)]
-fn span(t: &[Taps]) -> Taps {
-    t.iter()
-        .fold((usize::MAX, 0), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)))
-}
-
 /// One plane's max over the padded plane in `buf` (rows of `pw`) as row
 /// maxima then column maxima, with the row maxima appended to `buf`; false,
-/// having done nothing, where that is not the faster way or not on NEON.
+/// having done nothing, where that is not the faster way.
+#[cfg(target_arch = "aarch64")]
 fn max_separable(buf: &mut Vec<f32>, pw: usize, g: &Conv2dGeom, out: &mut [f32]) -> bool {
-    if !cfg!(target_arch = "aarch64") || g.sw > 2 || g.kh * g.kw <= g.kh + g.kw {
+    if g.sw > 2 || g.kh * g.kw <= g.kh + g.kw {
         return false;
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let n = buf.len();
-        buf.resize(n + n / pw * g.ow.next_multiple_of(4), 0.0);
-        let (pad, rows) = buf.split_at_mut(n);
-        // SAFETY: `pad` is `g`'s padded plane (rows of `pw`), `rows` holds
-        // one row of maxima per padded row, `out` is one `oh * ow` plane
-        // and `g.sw <= 2`.
-        unsafe { neon::max_separable(pad, pw, g, rows, out) };
-    }
+    // At most the padded plane again (`sw <= 2`), which `planes` allows for.
+    let n = buf.len();
+    buf.resize(n + n / pw * g.ow.next_multiple_of(4), 0.0);
+    let (pad, rows) = buf.split_at_mut(n);
+    // SAFETY: `pad` is `g`'s padded plane (rows of `pw`), `rows` holds one
+    // row of maxima per padded row, `out` is one `oh * ow` plane and
+    // `g.sw <= 2`.
+    unsafe { neon::max_separable(pad, pw, g, rows, out) };
     true
+}
+
+/// Off NEON the separable max is never the faster way.
+#[cfg(not(target_arch = "aarch64"))]
+fn max_separable(_: &mut [f32], _: usize, _: &Conv2dGeom, _: &mut [f32]) -> bool {
+    false
 }
 
 /// One plane's max, or sum, over the padded plane `pad`; `ky` and `kx` are
@@ -160,9 +159,16 @@ fn pool_plane<const MAX: bool>(
 mod neon {
     use core::arch::aarch64::*;
 
-    use super::{Taps, span};
+    use super::Taps;
     use crate::conv2d::Conv2dGeom;
     use crate::conv2d::neon::{load, store_n};
+
+    /// The smallest tap range holding every range in `t`.
+    #[inline(always)]
+    fn span(t: &[Taps]) -> Taps {
+        t.iter()
+            .fold((usize::MAX, 0), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)))
+    }
 
     /// Outputs `(oy + r, ox + 4b + lane)` for `r < R`, `b < B`, stored at
     /// `out + r * os + 4b + lane`, over taps `ky` x `kx` (a superset of

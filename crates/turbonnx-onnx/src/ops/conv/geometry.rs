@@ -740,9 +740,10 @@ pub(super) fn check_pool_input_size(op: &str, n: usize, in_size: usize) -> Resul
 /// kernels cover it: two spatial dims, every pad in `0..` the dilated
 /// kernel extent, the last window inside the padded input (a pool's
 /// truncating output size can give one window over a smaller input, where
-/// AveragePool's include-pad divisor shrinks), and every window coordinate
-/// within `isize` (the kernels' own precondition). `None` sends the op down
-/// its general path.
+/// AveragePool's include-pad divisor shrinks), every window coordinate
+/// within `isize` (the kernels' own precondition), and the kernels' padded
+/// plane no larger than the padded input's, but for a few columns. `None`
+/// sends the op down its general path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn window_2d(
     n: usize,
@@ -758,6 +759,7 @@ pub(super) fn window_2d(
     if in_dims.len() != 2 {
         return None;
     }
+    let mut padded = [0; 2];
     for d in 0..2 {
         if strides[d] == 0 || dilations[d] == 0 {
             return None;
@@ -781,16 +783,16 @@ pub(super) fn window_2d(
             .checked_add(kernel[d].checked_mul(dilations[d])?)?
             .checked_add(in_dims[d])?;
         isize::try_from(reach).ok()?.checked_add(head as isize)?;
-        let padded = in_dims[d].checked_add(head)?.checked_add(tail)?;
+        padded[d] = in_dims[d].checked_add(head)?.checked_add(tail)?;
         let last_end = match out_dims[d].checked_sub(1) {
             Some(o) => o.checked_mul(strides[d])?.checked_add(extent)?,
             None => 0,
         };
-        if last_end > padded {
+        if last_end > padded[d] {
             return None;
         }
     }
-    Some(turbonnx_cpu::Conv2dGeom {
+    let g = turbonnx_cpu::Conv2dGeom {
         n,
         c,
         h: in_dims[0],
@@ -805,7 +807,12 @@ pub(super) fn window_2d(
         pad_left: pad_head[1] as isize,
         oh: out_dims[0],
         ow: out_dims[1],
-    })
+    };
+    // The kernels' padded plane stays within the padded input plus a few
+    // columns for whole vectors of four, whatever the stride.
+    let (rows, cols) = g.padded_plane()?;
+    let bound = padded[0].checked_mul(padded[1].checked_add(8)?)?;
+    (rows * cols <= bound).then_some(g)
 }
 
 // ---------------------------------------------------------------------------

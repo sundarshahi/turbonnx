@@ -50,6 +50,7 @@ impl PoolElement for f32 {
     }
     fn max_pool_2d(x: &[f32], g: &Conv2dGeom, y: &mut [f32]) -> bool {
         max_pool2d_f32(x, g, y);
+        crate::ops::count_direct();
         true
     }
 }
@@ -564,6 +565,7 @@ pub(crate) fn average_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Ve
     // include-pad divisor is the whole kernel, the 2-D kernel's rule.
     if let Some(g) = pool_window_2d(&geom, n, c, &in_dims).filter(|_| !ceil_mode) {
         avg_pool2d_f32(x_data, &g, count_include_pad, &mut y);
+        crate::ops::count_direct();
     } else {
         average_pool_core(
             x_data,

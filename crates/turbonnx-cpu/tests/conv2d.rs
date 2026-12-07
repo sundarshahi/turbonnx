@@ -361,3 +361,64 @@ fn empty_batch_is_a_no_op() {
     avg_pool2d_f32(&[], &g, true, &mut y);
     assert!(y.is_empty());
 }
+
+/// A stride far past the input gives one output column from a padded plane
+/// the size of the input, not of the stride.
+#[test]
+fn huge_stride_runs_in_input_sized_memory() {
+    for (sh, sw, h, w) in [(1, 1usize << 50, 6, 1), (1usize << 50, 2, 1, 7)] {
+        let g = Conv2dGeom {
+            sh,
+            sw,
+            ..geom(1, 3, h, w, 1, 1, 1, 0)
+        };
+        let g = Conv2dGeom {
+            oh: (h - 1) / sh + 1,
+            ow: (w - 1) / sw + 1,
+            ..g
+        };
+        let (rows, cols) = g.padded_plane().expect("small plane");
+        assert!(rows * cols <= h * (w + 8), "{rows}x{cols} for {g:?}");
+        let (x, wt, plane) = (noise(3 * h * w, 1), noise(3, 2), g.oh * g.ow);
+        // Each output's one tap.
+        let picked: Vec<f32> = (0..3 * plane)
+            .map(|i| {
+                let (c, oy, ox) = (i / plane, i % plane / g.ow, i % g.ow);
+                x[c * h * w + oy * sh * w + ox * sw]
+            })
+            .collect();
+        let mut y = vec![0.0; 3 * plane];
+        depthwise_conv2d_f32(&x, &wt, None, None, &g, Epilogue::None, &mut y);
+        let want: Vec<f32> = picked
+            .iter()
+            .zip(0..)
+            .map(|(v, i)| v * wt[i / plane])
+            .collect();
+        assert_eq!(y, want, "depthwise {g:?}");
+        max_pool2d_f32(&x, &g, &mut y);
+        assert_eq!(y, picked, "max {g:?}");
+        avg_pool2d_f32(&x, &g, true, &mut y);
+        assert_eq!(y, picked, "avg {g:?}");
+    }
+}
+
+/// A geometry whose padded plane overflows `usize` is refused with a panic
+/// before any kernel reads, never undefined behaviour.
+#[test]
+fn overflowing_geometry_panics() {
+    let g = Conv2dGeom {
+        kh: 2,
+        kw: 2,
+        dh: (1 << 32) - 1,
+        dw: (1 << 32) - 4,
+        ..geom(1, 1, 1, 1, 1, 1, 1, 0)
+    };
+    assert_eq!(g.padded_plane(), None);
+    let refused = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+    assert!(refused(&|| {
+        let mut y = [0.0];
+        depthwise_conv2d_f32(&[1.0], &[1.0; 4], None, None, &g, Epilogue::None, &mut y);
+    }));
+    assert!(refused(&|| max_pool2d_f32(&[1.0], &g, &mut [0.0])));
+    assert!(refused(&|| avg_pool2d_f32(&[1.0], &g, false, &mut [0.0])));
+}

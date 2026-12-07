@@ -43,8 +43,8 @@ pub struct Conv2dGeom {
 impl Conv2dGeom {
     /// Checks the geometry against `x` and `out` and returns the input and
     /// output plane sizes. Panics on a zero kernel, stride or dilation, on
-    /// lengths that are not `n * c` planes, or on window coordinates that
-    /// do not fit `isize`.
+    /// lengths that are not `n * c` planes, on window coordinates that do
+    /// not fit `isize`, or on a padded plane `padded_plane` refuses.
     pub(crate) fn planes(&self, x_len: usize, out_len: usize) -> (usize, usize) {
         let g = self;
         assert!(
@@ -72,18 +72,41 @@ impl Conv2dGeom {
                 && reach(ow4, g.sw, g.kw, g.dw, g.w, g.pad_left),
             "Conv2dGeom: window coordinates overflow isize in {g:?}"
         );
+        assert!(
+            g.padded_plane().is_some(),
+            "Conv2dGeom: padded plane too large in {g:?}"
+        );
         (x_plane, out_plane)
     }
 
-    /// The rows and row length of the padded plane: every output window of
-    /// a whole number of four-column vectors per row, plus the one column
-    /// past the last a two-lane deinterleaving load reads at stride 2.
-    /// Needs `oh > 0` and `ow > 0`.
-    fn padded(&self) -> (usize, usize) {
-        let rows = (self.oh - 1) * self.sh + (self.kh - 1) * self.dh + 1;
-        let ow = self.ow.next_multiple_of(4);
-        let cols = (ow - 1) * self.sw + (self.kw - 1) * self.dw + 1;
-        (rows, cols + usize::from(self.sw == 2))
+    /// The rows and row length of the padded plane the kernels copy each
+    /// input plane into: every tap of every output window and, where NEON
+    /// runs (`sw <= 2`), of each row's last partial four-column vector, plus
+    /// the column past the last a two-lane deinterleaving load reads at
+    /// stride 2. `(0, 0)` for an empty output. `None` when that plane, twice
+    /// over (the separable max appends up to as much again), would not fit
+    /// the address space, or a size overflows. Needs a nonzero kernel.
+    pub fn padded_plane(&self) -> Option<(usize, usize)> {
+        if self.oh == 0 || self.ow == 0 {
+            return Some((0, 0));
+        }
+        // Columns of the first `o` outputs' windows.
+        let span = |o: usize, s: usize, k: usize, d: usize| {
+            (o - 1)
+                .checked_mul(s)?
+                .checked_add(k.checked_sub(1)?.checked_mul(d)?)?
+                .checked_add(1)
+        };
+        let rows = span(self.oh, self.sh, self.kh, self.dh)?;
+        let cols = if self.sw <= 2 {
+            let ow4 = self.ow.checked_next_multiple_of(4)?;
+            span(ow4, self.sw, self.kw, self.dw)?.checked_add(usize::from(self.sw == 2))?
+        } else {
+            span(self.ow, self.sw, self.kw, self.dw)?
+        };
+        let max = isize::MAX as usize / (2 * size_of::<f32>());
+        rows.checked_mul(cols).filter(|&n| n <= max)?;
+        Some((rows, cols))
     }
 
     /// The geometry of output rows `oy0..oy0 + rows` alone, over the same
@@ -99,7 +122,7 @@ impl Conv2dGeom {
     /// Copies one input plane into `buf` as the padded plane, `fill`
     /// outside the input, and returns its row length.
     pub(crate) fn pad_plane(&self, x_ch: &[f32], fill: f32, buf: &mut Vec<f32>) -> usize {
-        let (rows, cols) = self.padded();
+        let (rows, cols) = self.padded_plane().expect("checked by `planes`");
         // Every element is written below, once.
         buf.resize(rows * cols, fill);
         let (top, left, w) = (self.pad_top, self.pad_left, self.w as isize);
@@ -219,8 +242,12 @@ pub fn depthwise_conv2d_f32(
     out: &mut [f32],
 ) {
     let (x_plane, out_plane) = g.planes(x.len(), out.len());
-    let taps_per_channel = g.kh * g.kw;
-    assert_eq!(w.len(), g.c * taps_per_channel, "depthwise: w length");
+    let taps_per_channel = g.kh.checked_mul(g.kw).expect("depthwise: kernel overflows");
+    assert_eq!(
+        Some(w.len()),
+        g.c.checked_mul(taps_per_channel),
+        "depthwise: w length"
+    );
     assert!(
         bias.is_none_or(|b| b.len() == g.c),
         "depthwise: bias length"
@@ -235,7 +262,8 @@ pub fn depthwise_conv2d_f32(
     let chunk = (2048 / g.ow.max(1)).next_multiple_of(4).max(4);
     // With no residual between them, the kernel applies Relu itself.
     let relu = ep == Epilogue::Relu && z.is_none();
-    for_tiles(out, g, g.ow * taps_per_channel, |buf, p, oy0, gb, o| {
+    let work = g.ow.saturating_mul(taps_per_channel);
+    for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let ch = p % g.c;
         let pw = gb.pad_plane(&x[p * x_plane..(p + 1) * x_plane], 0.0, buf);
         let w_ch = &w[ch * taps_per_channel..(ch + 1) * taps_per_channel];
@@ -288,7 +316,7 @@ fn dw_plane(pad: &[f32], pw: usize, (w_ch, post): (&[f32], Post), g: &Conv2dGeom
     let done = if g.sw <= 2 {
         // SAFETY: `pad` starts at the padded plane row of `g`'s first
         // output row and holds every tap of every output window (whole
-        // vectors of four included, `padded`), and `out` is `oh * ow`.
+        // vectors of four included, `padded_plane`), and `out` is `oh * ow`.
         unsafe { neon::dw_plane(pad, pw, (w_ch, post), g, out) }
     } else {
         0
