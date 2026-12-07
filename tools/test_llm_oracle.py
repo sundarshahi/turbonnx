@@ -88,10 +88,10 @@ def save_tokenizer(model_dir):
                             unk_token="<unk>").save_pretrained(model_dir)
 
 
-def run_dump(model_dir, prompt, out, generate=GENERATE):
+def run_dump(model_dir, prompt, out, *extra, generate=GENERATE):
     return subprocess.run(
         [sys.executable, "-I", str(ORACLE), "dump", "--model", str(model_dir), "--prompt-file", str(prompt),
-         "--out", str(out), "--generate", str(generate)],
+         "--out", str(out), "--generate", str(generate), *extra],
         capture_output=True, text=True)
 
 
@@ -177,6 +177,67 @@ def argmax_decode(model_dir, ids):
     return seq
 
 
+# More rows than llm_oracle.LM_HEAD_CHUNK, not a multiple of it, so lm_head runs in several
+# chunks plus a short last one.
+BIG_VOCAB = {**DECODER, "vocab_size": 2 * llm_oracle.LM_HEAD_CHUNK + 809}
+LOW_MEMORY_FAMILIES = {
+    "seed_oss_bf16": lambda: SeedOssForCausalLM(SeedOssConfig(**BIG_VOCAB, attention_bias=True)),
+    "qwen3_tied_bf16": lambda: Qwen3ForCausalLM(Qwen3Config(**BIG_VOCAB, tie_word_embeddings=True)),
+    "granite_bf16": lambda: GraniteForCausalLM(GraniteConfig(
+        **BIG_VOCAB, embedding_multiplier=12.0, residual_multiplier=0.22, attention_multiplier=0.0625,
+        logits_scaling=8.0)),
+}
+# lm_head through row chunks is a different f32 matmul from one Linear: allowed this far apart,
+# relative to the largest logit.
+LOW_MEMORY_LOGITS_TOL = 1e-6
+LOW_MEMORY_DIFF = []
+
+
+def check_low_memory(name, tmp, prompt):
+    """--low-memory keeps embed_tokens and lm_head in bf16 and widens them per use; every other
+    weight is f32, so the hidden states are bit-identical to the plain dump of the same bf16
+    checkpoint and only the chunked lm_head matmul may differ in the last bits."""
+    torch.manual_seed(11)
+    model = LOW_MEMORY_FAMILIES[name]().eval().to(torch.bfloat16)
+    model_dir = tmp / name
+    model.save_pretrained(model_dir)
+    save_tokenizer(model_dir)
+    plain, low = tmp / f"{name}.plain.safetensors", tmp / f"{name}.low.safetensors"
+    assert run_dump(model_dir, prompt, plain).returncode == 0
+    run = run_dump(model_dir, prompt, low, "--low-memory")
+    assert run.returncode == 0 and run.stderr == "", (name, run.stderr)
+    a, b = load_file(plain), load_file(low)
+    assert sorted(a) == sorted(b), (name, sorted(b))
+    for k in a:
+        if k != "logits":
+            assert torch.equal(a[k], b[k]), (name, k, (a[k] - b[k]).abs().max())
+    diff = ((a["logits"] - b["logits"]).abs().max() / a["logits"].abs().max()).item()
+    assert diff <= LOW_MEMORY_LOGITS_TOL, (name, diff)
+    LOW_MEMORY_DIFF.append(diff)
+    with safe_open(plain, "pt") as f:
+        assert json.loads(f.metadata()["oracle"])["low_memory"] is False
+    with safe_open(low, "pt") as f:
+        meta = json.loads(f.metadata()["oracle"])
+    assert meta["low_memory"] is True and meta["dtype"] == "float32", meta
+    return model_dir
+
+
+def check_low_memory_refused(tmp, prompt):
+    """A checkpoint stored in f32 would lose precision in a bf16 load, and Gemma's scaled
+    embedding multiplies inside the embedding module: both are refused."""
+    torch.manual_seed(11)
+    f32_dir = tmp / "qwen3_f32_low"
+    Qwen3ForCausalLM(Qwen3Config(**DECODER)).save_pretrained(f32_dir)
+    save_tokenizer(f32_dir)
+    run = run_dump(f32_dir, prompt, tmp / "f32_low.safetensors", "--low-memory")
+    assert run.returncode != 0 and "--low-memory needs a checkpoint stored in bfloat16" in run.stderr, run.stderr
+    gemma_dir = tmp / "gemma_bf16_low"
+    tiny_gemma().to(torch.bfloat16).save_pretrained(gemma_dir)
+    save_tokenizer(gemma_dir)
+    run = run_dump(gemma_dir, prompt, tmp / "gemma_low.safetensors", "--low-memory")
+    assert run.returncode != 0 and "--low-memory needs a plain nn.Embedding" in run.stderr, run.stderr
+
+
 def check_pickle_refused(tmp, model_dir, prompt):
     pickled = tmp / "qwen3-pickle"
     pickled.mkdir()
@@ -220,8 +281,13 @@ def main():
             if family == "qwen3":
                 check_missing_weight_refused(tmp, model_dir, prompt)
                 check_pickle_refused(tmp, model_dir, prompt)
+        for name in LOW_MEMORY_FAMILIES:
+            check_low_memory(name, tmp, prompt)
+        check_low_memory_refused(tmp, prompt)
     for family, s in shapes.items():
         print(f"{family}: {s}")
+    print("--low-memory vs plain dump, logits max |diff| / max |logit|: "
+          + ", ".join(f"{n} {d:.3g}" for n, d in zip(LOW_MEMORY_FAMILIES, LOW_MEMORY_DIFF)))
     print(f"gemma4_unified text-only vs full model, both eager: max |diff| {GEMMA_FULL_DIFF[0]:.3g}")
     print("llm oracle dump test: ok")
 

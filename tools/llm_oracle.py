@@ -3,7 +3,7 @@
     tools/.venv/bin/python -I tools/llm_oracle.py tokenize [repo ...]
     tools/.venv/bin/python -I tools/llm_oracle.py template [repo ...]
     tools/.venv/bin/python -I tools/llm_oracle.py kernels
-    tools/.venv/bin/python -I tools/llm_oracle.py dump --model <dir> --prompt-file <txt> --out <file> [--generate 64]
+    tools/.venv/bin/python -I tools/llm_oracle.py dump --model <dir> --prompt-file <txt> --out <file> [--generate 64] [--low-memory]
 
 `dump` runs one local model (Gemma 4 unified: its text decoder only) and writes per-layer
 activations for `turbonnx verify`; see dump(). Reads tokenizer files from $TURBONNX_HOME/models/<repo> (fetch them with
@@ -386,7 +386,58 @@ def capture(model, ids):
     return {**captured, "logits": logits.clone()}
 
 
-def dump(model_dir, prompt_file, out, generate):
+LM_HEAD_CHUNK = 4096
+
+
+def require_bf16_checkpoint(model_dir):
+    """A bf16 load is exact only for weights stored as bf16."""
+    from safetensors import safe_open
+
+    for path in sorted(Path(model_dir).glob("*.safetensors")):
+        with safe_open(path, "pt") as f:
+            for name in f.keys():
+                dtype = f.get_slice(name).get_dtype()
+                if dtype in ("F16", "F32", "F64"):
+                    sys.exit(f"--low-memory needs a checkpoint stored in bfloat16: {name} in {path.name} is {dtype}")
+
+
+def keep_embeddings_bf16(model):
+    """Turns a model loaded in bf16 into the f32 model except for embed_tokens and lm_head, which
+    stay bf16 in memory: the embedding gather is widened to f32 (exact), and lm_head is an f32
+    matmul over widened row chunks. Every other weight is widened to f32 (exact for a bf16
+    checkpoint), so all compute stays f32."""
+    import torch
+
+    embed, head = model.get_input_embeddings(), model.get_output_embeddings()
+    if type(embed) is not torch.nn.Embedding:
+        sys.exit(f"--low-memory needs a plain nn.Embedding, not {type(embed).__name__}")
+    if type(head) is not torch.nn.Linear:
+        sys.exit(f"--low-memory needs a plain nn.Linear lm_head, not {type(head).__name__}")
+    keep = {id(p) for p in (*embed.parameters(), *head.parameters())}
+    with torch.no_grad():
+        for module in model.modules():
+            for name, p in module.named_parameters(recurse=False):
+                if id(p) not in keep:
+                    p.data = p.data.float()
+            for name, b in module.named_buffers(recurse=False):
+                # A float buffer built in bf16 at init would need recomputing, not widening.
+                if b.is_floating_point() and b.dtype != torch.float32:
+                    sys.exit(f"--low-memory: buffer {name} of {type(module).__name__} is {b.dtype}")
+    embed.register_forward_hook(lambda module, args, output: output.float())
+
+    def head_forward(hidden):
+        rows = head.weight.shape[0]
+        out = hidden.new_empty((*hidden.shape[:-1], rows))
+        for start in range(0, rows, LM_HEAD_CHUNK):
+            w = head.weight[start:start + LM_HEAD_CHUNK].float()
+            b = None if head.bias is None else head.bias[start:start + LM_HEAD_CHUNK].float()
+            out[..., start:start + w.shape[0]] = torch.nn.functional.linear(hidden, w, b)
+        return out
+
+    head.forward = head_forward
+
+
+def dump(model_dir, prompt_file, out, generate, low_memory=False):
     """Per-layer reference activations for one prompt: f32, CPU, eager attention.
 
     Tensors (batch dimension dropped): ids [T] int64; embed [T, H], the hidden state entering
@@ -394,6 +445,10 @@ def dump(model_dir, prompt_file, out, generate):
     embedding_multiplier); layer.<i> [T, H], decoder layer i's output; final_norm [T, H];
     logits [V] for the last position, after any final softcapping or logits scaling; and with
     --generate N, greedy_ids [T + n], the prompt plus n <= N plain argmax tokens (stops at EOS).
+
+    low_memory (bf16 checkpoints only): embed_tokens and lm_head stay bf16 in memory and are
+    widened per use (see keep_embeddings_bf16), so a slice whose embeddings and head dominate
+    needs about half the memory; activations are bit-identical, logits within ~1e-6 relative.
     """
     import safetensors.torch
     import torch
@@ -402,6 +457,8 @@ def dump(model_dir, prompt_file, out, generate):
     torch.manual_seed(DUMP_SEED)
     torch.use_deterministic_algorithms(True)
     require_safetensors(model_dir)
+    if low_memory:
+        require_bf16_checkpoint(model_dir)
     config = AutoConfig.from_pretrained(model_dir, local_files_only=True)
     extra = {}
     if config.model_type == "gemma4_unified":
@@ -412,7 +469,8 @@ def dump(model_dir, prompt_file, out, generate):
     transformers.utils.logging.disable_progress_bar()
     try:
         model, info = AutoModelForCausalLM.from_pretrained(
-            model_dir, config=config, dtype=torch.float32, attn_implementation="eager",
+            model_dir, config=config, dtype=torch.bfloat16 if low_memory else torch.float32,
+            attn_implementation="eager",
             local_files_only=True, use_safetensors=True, output_loading_info=True, **extra)
     finally:
         transformers.logging.set_verbosity(verbosity)
@@ -424,6 +482,8 @@ def dump(model_dir, prompt_file, out, generate):
                 "mismatched": sorted(map(str, info["mismatched_keys"])), "errors": info["error_msgs"]}
     if any(problems.values()):
         sys.exit(f"{model_dir}: weights do not match {type(model).__name__}: {problems}")
+    if low_memory:
+        keep_embeddings_bf16(model)
     model.eval()
 
     tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
@@ -443,6 +503,7 @@ def dump(model_dir, prompt_file, out, generate):
         "model_type": model.config.model_type,
         "config_sha256": sha256(Path(model_dir) / "config.json"),
         "dtype": "float32",
+        "low_memory": low_memory,
         "attn_implementation": "eager",
         "embed": "hidden state entering layer 0, after any embedding scale",
         "add_special_tokens": True,
@@ -479,11 +540,13 @@ def main():
     parser.add_argument("--prompt-file", help="dump: UTF-8 prompt text, encoded as is")
     parser.add_argument("--out", help="dump: output .safetensors file")
     parser.add_argument("--generate", type=int, default=0, metavar="N", help="dump: also save N greedy tokens")
+    parser.add_argument("--low-memory", action="store_true",
+                        help="dump: keep embed_tokens and lm_head bf16 in memory (bf16 checkpoints only)")
     args = parser.parse_args()
     if args.what == "dump":
         if not (args.model and args.prompt_file and args.out) or args.repos != MODELS or args.generate < 0:
             parser.error("dump takes --model, --prompt-file, --out and an optional --generate N >= 0")
-        dump(args.model, args.prompt_file, args.out, args.generate)
+        dump(args.model, args.prompt_file, args.out, args.generate, args.low_memory)
         return
     if args.what == "kernels":
         kernels()
