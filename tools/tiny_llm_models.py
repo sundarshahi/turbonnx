@@ -8,8 +8,14 @@ Llama, Mistral, Qwen3, Granite, Seed-OSS, Phi-3 and Gemma 4 unified, plus <out_d
 Every family-specific branch is set away from its neutral value so a decoder that skips it
 misses the per-row bar: multipliers != 1, softcap small enough to bend the logits, sliding windows
 shorter than the prompt, random norm weights and biases, sharp attention. Never downloads.
+
+Three variants take the paths every real checkpoint takes: `qwen3_bf16` (tied, no lm_head.weight
+in the file) and `granite_bf16` (untied) are saved in bf16 with a vocabulary past two 4096-row
+head chunks, and `gemma4_unified_12b_form` writes its config the way google/gemma-4-12B-it's is
+written (global_head_dim and num_global_key_value_heads, no per_layer_config).
 """
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -31,6 +37,7 @@ ORACLE = TOOLS / "llm_oracle.py"
 VOCAB, HIDDEN, EOS, GENERATE = 128, 64, 1, 16
 PROMPT = " ".join(f"w{i}" for i in range(1, 12))  # 11 tokens, longer than every sliding window
 SPECIAL = dict(vocab_size=VOCAB, pad_token_id=0, eos_token_id=EOS, bos_token_id=2)
+BIG_VOCAB = 9001  # two full 4096-row head chunks and a ragged third
 DECODER = dict(hidden_size=HIDDEN, intermediate_size=96, num_hidden_layers=3, num_attention_heads=4,
                num_key_value_heads=2, head_dim=16, max_position_embeddings=512, **SPECIAL)
 
@@ -79,7 +86,25 @@ FAMILIES = {
         **{k: v for k, v in DECODER.items() if k != "head_dim"}, sliding_window=6,
         rope_parameters={"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.5})),
     "gemma4_unified": gemma,
+    "qwen3_bf16": lambda: Qwen3ForCausalLM(Qwen3Config(
+        **{**DECODER, "vocab_size": BIG_VOCAB}, tie_word_embeddings=True)),
+    "granite_bf16": lambda: GraniteForCausalLM(GraniteConfig(
+        **{**DECODER, "vocab_size": BIG_VOCAB}, embedding_multiplier=12.0, residual_multiplier=0.22,
+        attention_multiplier=0.0625, logits_scaling=8.0)),
+    "gemma4_unified_12b_form": gemma,
 }
+BF16 = {"qwen3_bf16", "granite_bf16"}
+
+
+def gemma_12b_form(model_dir):
+    """transformers saves Gemma 4's full-layer shapes as per_layer_config; the 12B checkpoint
+    states them as global_head_dim and num_global_key_value_heads instead."""
+    path = model_dir / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    text = config["text_config"]
+    del text["per_layer_config"]
+    text.update(global_head_dim=32, num_global_key_value_heads=1, attention_k_eq_v=True)
+    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
 
 def sharpen(model):
@@ -97,8 +122,8 @@ def sharpen(model):
                 p.mul_(10.0)
 
 
-def save_tokenizer(model_dir):
-    vocab = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, **{f"w{i}": i + 4 for i in range(VOCAB - 4)}}
+def save_tokenizer(model_dir, size):
+    vocab = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, **{f"w{i}": i + 4 for i in range(size - 4)}}
     tok = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
     PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="<pad>", eos_token="<eos>", bos_token="<bos>",
@@ -118,8 +143,17 @@ def main():
         model = build().eval()
         sharpen(model)
         model_dir = out / family
+        if family in BF16:
+            # Larger embeddings (and head) make every head chunk move the logits.
+            with torch.no_grad():
+                for table in {id(t): t for t in (model.get_input_embeddings().weight,
+                                                 model.get_output_embeddings().weight)}.values():
+                    table.mul_(20.0)
+            model.to(torch.bfloat16)
         model.save_pretrained(model_dir)
-        save_tokenizer(model_dir)
+        if family == "gemma4_unified_12b_form":
+            gemma_12b_form(model_dir)
+        save_tokenizer(model_dir, model.config.get_text_config().vocab_size)
         dump = out / f"{family}.oracle.safetensors"
         run = subprocess.run(
             [sys.executable, "-I", str(ORACLE), "dump", "--model", str(model_dir), "--prompt-file", str(prompt),

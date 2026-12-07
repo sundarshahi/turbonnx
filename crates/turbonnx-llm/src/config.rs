@@ -86,6 +86,9 @@ enum Family {
 
 /// Far above any real dimension (the largest L1 one is a 524,288-position context).
 const MAX_DIM: usize = 1 << 24;
+/// Far above any real decoder depth (the deepest L1 target has 64 layers), so a config alone
+/// cannot make the spec allocate much.
+const MAX_LAYERS: usize = 1 << 12;
 
 fn unsupported(what: impl std::fmt::Display, layer: Option<usize>) -> TurbonnxError {
     TurbonnxError::Unsupported(match layer {
@@ -141,6 +144,16 @@ impl<'a> Cfg<'a> {
 
     fn opt_f64(&self, key: &str) -> Result<Option<f64>> {
         self.get(key).map(|_| self.f64_or(key, 0.0)).transpose()
+    }
+
+    /// A number the decoder computes with in f32: finite there too, and inside `ok`.
+    fn f32_or(&self, key: &str, default: f64, ok: impl Fn(f32) -> bool) -> Result<f32> {
+        let x = self.f64_or(key, default)? as f32;
+        if x.is_finite() && ok(x) {
+            Ok(x)
+        } else {
+            Err(bad(key, format_args!("is out of range: {x}")))
+        }
     }
 
     fn bool_or(&self, key: &str, default: bool) -> Result<bool> {
@@ -212,9 +225,18 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
     let hidden_size = c.positive("hidden_size", None)?;
     let n_heads = c.positive("num_attention_heads", None)?;
     let n_layers = c.positive("num_hidden_layers", None)?;
+    if n_layers > MAX_LAYERS {
+        return Err(bad(
+            "num_hidden_layers",
+            format_args!("{n_layers} is larger than {MAX_LAYERS}"),
+        ));
+    }
     let vocab_size = c.positive("vocab_size", None)?;
     let intermediate_size = c.positive("intermediate_size", None)?;
+    // Absent is the class default; an explicit null is one kv head per head (every L1 config's
+    // __post_init__ except Gemma 4's, whose field is not optional).
     let default_kv = match family {
+        _ if !gemma && c.0.get("num_key_value_heads") == Some(&Value::Null) => n_heads,
         Family::Qwen3 => 32,
         Family::Mistral | Family::SeedOss => 8,
         Family::Gemma4 => 4,
@@ -239,7 +261,7 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
         }),
     )?;
     let eps_default = if family == Family::Phi3 { 1e-5 } else { 1e-6 };
-    let rms_norm_eps = c.f64_or("rms_norm_eps", eps_default)? as f32;
+    let rms_norm_eps = c.f32_or("rms_norm_eps", eps_default, |x| x >= 0.0)?;
     let (act_key, act_default) = if gemma {
         ("hidden_activation", "gelu_pytorch_tanh")
     } else {
@@ -273,7 +295,8 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
     let granite = family == Family::Granite;
     let multiplier = |key: &str| -> Result<Option<f32>> {
         Ok(if granite {
-            Some(c.f64_or(key, 1.0)? as f32)
+            // logits are divided by logits_scaling.
+            Some(c.f32_or(key, 1.0, |x| x != 0.0 || key != "logits_scaling")?)
         } else {
             None
         })
@@ -351,10 +374,9 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
         embed_scale,
         residual_multiplier: multiplier("residual_multiplier")?,
         logits_scaling: multiplier("logits_scaling")?,
-        final_logit_softcap: if gemma {
-            c.opt_f64("final_logit_softcapping")?.map(|x| x as f32)
-        } else {
-            None
+        final_logit_softcap: match c.get("final_logit_softcapping") {
+            Some(_) if gemma => Some(c.f32_or("final_logit_softcapping", 0.0, |x| x > 0.0)?),
+            _ => None,
         },
         tie_word_embeddings,
         fused_qkv_gate_up: family == Family::Phi3,
@@ -530,17 +552,15 @@ fn gemma_per_layer(
         return Ok(out);
     }
     let global_head_dim = c.positive("global_head_dim", Some(512))?;
-    let global_kv = if c.bool_or("attention_k_eq_v", false)? {
-        c.opt_usize("num_global_key_value_heads")?
-    } else {
-        None
+    let global_kv = match c.get("num_global_key_value_heads") {
+        Some(_) if c.bool_or("attention_k_eq_v", false)? => {
+            c.positive("num_global_key_value_heads", None)?
+        }
+        _ => n_kv_heads,
     };
     for (o, (window, _)) in out.iter_mut().zip(windows) {
         if window.is_none() {
-            *o = (global_head_dim, global_kv.unwrap_or(n_kv_heads));
-            if o.1 == 0 {
-                return Err(bad("num_global_key_value_heads", "must be positive"));
-            }
+            *o = (global_head_dim, global_kv);
         }
     }
     Ok(out)
@@ -586,6 +606,13 @@ fn rope(
         Some(_) => params.f64_or("partial_rotary_factor", 1.0)?,
         None => c.f64_or("partial_rotary_factor", 1.0)?,
     };
+    // A fraction of the head; this also keeps the rotary sizes below within head_dim.
+    if !(partial > 0.0 && partial <= 1.0) {
+        return Err(bad(
+            "partial_rotary_factor",
+            format_args!("{partial} is not in (0, 1]"),
+        ));
+    }
     // transformers: `int(head_dim * partial_rotary_factor)`.
     let scaled_dim = (head_dim as f64 * partial) as usize;
     let partial_refused = || unsupported(format_args!("partial_rotary_factor {partial}"), at);

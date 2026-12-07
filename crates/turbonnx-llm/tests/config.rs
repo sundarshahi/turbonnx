@@ -308,6 +308,105 @@ fn sliding_windows_follow_each_family() {
     .unwrap();
     assert_eq!(qwen.layers[0].window, None);
     assert_eq!(qwen.layers[1].window, Some(5));
+    // Explicit sliding layers without use_sliding_window: Qwen3Config drops the window, and
+    // transformers 5.26 then fails building the cache (DynamicSlidingWindowLayer) or the mask
+    // (create_sliding_window_causal_mask), so there is no transformers result to match.
+    let m = unsupported(&with(
+        qwen3(),
+        json!({"sliding_window": 5, "layer_types": ["full_attention", "sliding_attention"]}),
+    ));
+    assert_eq!(
+        m,
+        "unsupported: sliding layer without a sliding_window in layer 1"
+    );
+}
+
+/// A null num_key_value_heads means one kv head per attention head (each config's
+/// `__post_init__`); an absent one is the class default (Qwen3 32, Mistral and Seed-OSS 8).
+#[test]
+fn null_kv_heads_follow_transformers() {
+    for arch in [
+        "Qwen3ForCausalLM",
+        "MistralForCausalLM",
+        "SeedOssForCausalLM",
+        "LlamaForCausalLM",
+        "GraniteForCausalLM",
+        "Phi3ForCausalLM",
+    ] {
+        let spec = spec_from_config(&with(
+            qwen3(),
+            json!({"architectures": [arch], "num_key_value_heads": null}),
+        ))
+        .unwrap();
+        assert!(spec.layers.iter().all(|l| l.n_kv_heads == 4), "{arch}");
+    }
+    let mut config = qwen3();
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("num_key_value_heads");
+    config["num_attention_heads"] = json!(64);
+    config["hidden_size"] = json!(1024);
+    let spec = spec_from_config(&config).unwrap();
+    assert!(spec.layers.iter().all(|l| l.n_kv_heads == 32));
+}
+
+/// Hostile numbers are Model or Unsupported errors: never a panic (the tests run in debug, so
+/// an overflow panics), never an infinite or NaN value reaching the decoder.
+#[test]
+fn hostile_numbers_are_errors() {
+    let mut configs = Vec::new();
+    let mut gemma = gemma_12b();
+    gemma["text_config"]["rope_parameters"]["full_attention"] = json!(
+        {"rope_type": "proportional", "rope_theta": 1e6, "partial_rotary_factor": 1e300}
+    );
+    configs.push(gemma);
+    for factor in [-1.0, 0.0, 3.0] {
+        let mut gemma = gemma_12b();
+        gemma["text_config"]["rope_parameters"]["full_attention"]["partial_rotary_factor"] =
+            json!(factor);
+        configs.push(gemma);
+    }
+    for cap in [0.0, -1.0, 1e300] {
+        let mut gemma = gemma_12b();
+        gemma["text_config"]["final_logit_softcapping"] = json!(cap);
+        configs.push(gemma);
+    }
+    let mut gemma = gemma_12b();
+    gemma["text_config"]["num_global_key_value_heads"] = json!(u64::MAX);
+    configs.push(gemma);
+    let granite = |patch: Value| {
+        with(
+            with(qwen3(), json!({"architectures": ["GraniteForCausalLM"]})),
+            patch,
+        )
+    };
+    for patch in [
+        json!({"embedding_multiplier": 1e300}),
+        json!({"residual_multiplier": -1e300}),
+        json!({"attention_multiplier": 1e39}),
+        json!({"logits_scaling": 0.0}),
+        json!({"logits_scaling": 1e300}),
+    ] {
+        configs.push(granite(patch));
+    }
+    for patch in [
+        json!({"rms_norm_eps": 1e300}),
+        json!({"rms_norm_eps": -1e-6}),
+        json!({"architectures": ["Phi3ForCausalLM"], "partial_rotary_factor": 1e300}),
+        json!({"architectures": ["Phi3ForCausalLM"], "partial_rotary_factor": -0.5}),
+        json!({"architectures": ["Phi3ForCausalLM"], "partial_rotary_factor": 0.0}),
+        json!({"num_hidden_layers": 16_777_216}),
+    ] {
+        configs.push(with(qwen3(), patch));
+    }
+    for config in configs {
+        match spec_from_config(&config) {
+            Err(TurbonnxError::Model(_) | TurbonnxError::Unsupported(_)) => {}
+            Ok(spec) => panic!("{config}: accepted, with {} layers", spec.layers.len()),
+            Err(e) => panic!("{config}: expected Model or Unsupported, got {e:?}"),
+        }
+    }
 }
 
 #[test]

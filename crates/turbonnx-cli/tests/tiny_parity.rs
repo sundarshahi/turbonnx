@@ -12,7 +12,8 @@ use std::process::Command;
 use safetensors::{Dtype, SafeTensors};
 use serde_json::Value;
 
-const FAMILIES: [&str; 7] = [
+/// tools/tiny_llm_models.py's FAMILIES, in build order.
+const FAMILIES: [&str; 10] = [
     "llama",
     "mistral",
     "qwen3",
@@ -20,6 +21,9 @@ const FAMILIES: [&str; 7] = [
     "seed_oss",
     "phi3",
     "gemma4_unified",
+    "qwen3_bf16",
+    "granite_bf16",
+    "gemma4_unified_12b_form",
 ];
 /// tools/tiny_llm_models.py's GENERATE.
 const GENERATE: &str = "16";
@@ -29,7 +33,8 @@ fn repo() -> PathBuf {
 }
 
 fn build_models(dir: &Path) {
-    if dir.join("gemma4_unified.oracle.safetensors").is_file() {
+    let last = FAMILIES[FAMILIES.len() - 1];
+    if dir.join(format!("{last}.oracle.safetensors")).is_file() {
         return;
     }
     let python = repo().join("tools/.venv/bin/python");
@@ -90,7 +95,7 @@ fn tiny_models_match_transformers() {
     let prompt = std::fs::read_to_string(dir.join("prompt.txt")).unwrap();
 
     let mut failures = Vec::new();
-    println!("family          1 - min cosine   max norm_max_abs   greedy");
+    println!("family                   1 - min cosine   max norm_max_abs   greedy");
     for family in FAMILIES {
         let model = dir.join(family);
         let oracle = dir.join(format!("{family}.oracle.safetensors"));
@@ -142,7 +147,7 @@ fn tiny_models_match_transformers() {
             failures.push(format!("{family}: greedy ids differ from the oracle's"));
         }
         println!(
-            "{family:<15} {:<16.3e} {max_norm:<18.3e} {}",
+            "{family:<24} {:<16.3e} {max_norm:<18.3e} {}",
             1.0 - min_cos,
             if greedy { "equal" } else { "DIFFERS" }
         );

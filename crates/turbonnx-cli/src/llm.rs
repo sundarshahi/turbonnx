@@ -5,7 +5,9 @@ use std::path::Path;
 
 use serde_json::json;
 use turbonnx_llm::verify::compare;
-use turbonnx_llm::{ChatTemplate, Decoder, Message, Sampler, SamplerConfig, TurbonnxError};
+use turbonnx_llm::{
+    ChatTemplate, Decoder, Message, Sampler, SamplerConfig, Tokenizer, TurbonnxError,
+};
 
 use crate::CliError;
 
@@ -28,42 +30,59 @@ fn template(model: &Decoder) -> Result<&ChatTemplate, CliError> {
         .ok_or_else(|| CliError::Runtime("the model has no chat template".into()))
 }
 
-/// Prints the decoded text of `ids` as it grows. Token-by-token decoding can split a character
-/// across tokens, so the whole tail is decoded each time and only the new suffix is printed.
+/// Writes the decoded text of `ids` as it grows. Token-by-token decoding can split a character
+/// across tokens, so the whole tail is decoded each time and only the new suffix is written.
 // ponytail: O(n^2) decoding over the reply; fine for chat-length replies.
-struct Streamer<'a> {
-    model: &'a Decoder,
+struct Streamer<'a, W: Write> {
+    tok: &'a Tokenizer,
+    out: W,
     ids: Vec<u32>,
     shown: String,
 }
 
-impl Streamer<'_> {
+impl<'a, W: Write> Streamer<'a, W> {
+    fn new(tok: &'a Tokenizer, out: W) -> Self {
+        Streamer {
+            tok,
+            out,
+            ids: Vec::new(),
+            shown: String::new(),
+        }
+    }
+
     fn push(&mut self, id: u32) -> Result<(), TurbonnxError> {
-        if self.model.tokenizer().eos_ids.contains(&id) {
+        if self.tok.eos_ids.contains(&id) {
             return Ok(());
         }
         self.ids.push(id);
-        let text = self.model.tokenizer().decode(&self.ids, true)?;
-        if let Some(new) = text.strip_prefix(self.shown.as_str())
+        let text = self.tok.decode(&self.ids, true)?;
+        // A later token can still change the end of the text: a character whose bytes are not
+        // all in yet decodes to U+FFFD, and clean-up rules (` .` -> `.`, ` ' ` -> `'`) delete
+        // the whitespace they start at. So text from the last whitespace on waits.
+        let ready = text.trim_end_matches('\u{FFFD}');
+        let ready = ready
+            .rfind(char::is_whitespace)
+            .map_or(ready, |i| &ready[..i]);
+        if let Some(new) = ready.strip_prefix(self.shown.as_str())
             && !new.is_empty()
-            && !new.ends_with('\u{FFFD}')
         {
-            print!("{new}");
-            std::io::stdout().flush()?;
-            self.shown = text;
+            write!(self.out, "{new}")?;
+            self.out.flush()?;
+            self.shown = ready.to_string();
         }
         Ok(())
     }
 
-    /// Prints whatever the last tokens left pending, then ends the line.
-    fn finish(&mut self) -> Result<(), TurbonnxError> {
-        let text = self.model.tokenizer().decode(&self.ids, true)?;
-        if let Some(new) = text.strip_prefix(self.shown.as_str()) {
-            print!("{new}");
+    /// Writes the rest of the reply, then ends the line. Returns the reply. If a decoder rewrote
+    /// text already written (no rule above foresees it), the whole reply follows on a new line.
+    fn finish(mut self) -> Result<String, TurbonnxError> {
+        let text = self.tok.decode(&self.ids, true)?;
+        match text.strip_prefix(self.shown.as_str()) {
+            Some(rest) => write!(self.out, "{rest}")?,
+            None => write!(self.out, "\n{text}")?,
         }
-        println!();
-        self.shown = text;
-        Ok(())
+        writeln!(self.out)?;
+        Ok(text)
     }
 }
 
@@ -93,11 +112,7 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
             ));
         }
     };
-    let mut streamer = Streamer {
-        model: &model,
-        ids: Vec::new(),
-        shown: String::new(),
-    };
+    let mut streamer = Streamer::new(tok, std::io::stdout());
     let generation = model.generate(&prompt_ids, a.max_tokens, &mut sampler, |id| {
         if a.json { Ok(()) } else { streamer.push(id) }
     })?;
@@ -145,14 +160,10 @@ pub(crate) fn chat_cmd(
         messages.push(Message::new("user", line.trim_end_matches(['\n', '\r'])));
         let text = template.render(&messages, true, None)?;
         let ids = model.tokenizer().encode(&text, false)?;
-        let mut streamer = Streamer {
-            model: &model,
-            ids: Vec::new(),
-            shown: String::new(),
-        };
+        let mut streamer = Streamer::new(model.tokenizer(), std::io::stdout());
         model.generate(&ids, max_tokens, &mut sampler, |id| streamer.push(id))?;
-        streamer.finish()?;
-        messages.push(Message::new("assistant", &streamer.shown));
+        let reply = streamer.finish()?;
+        messages.push(Message::new("assistant", &reply));
     }
 }
 
@@ -196,4 +207,68 @@ pub(crate) fn verify_cmd(dir: &Path, oracle: &Path, json: bool) -> Result<(), Cl
         "verify failed: {}",
         failing.join(", ")
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokenizer(decoder: serde_json::Value) -> (tempfile::TempDir, Tokenizer) {
+        let dir = tempfile::tempdir().unwrap();
+        let vocab = json!({
+            "a": 0, " '": 1, " b": 2, " do": 3, " no": 4, "t": 5, " .": 6, "x": 7,
+            "<0xE2>": 8, "<0x82>": 9, "<0xAC>": 10, "b": 11
+        });
+        let tokenizer = json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": null, "post_processor": null,
+            "decoder": decoder, "model": {"type": "WordLevel", "unk_token": "a", "vocab": vocab}
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tokenizer.to_string()).unwrap();
+        let tok = Tokenizer::from_dir(dir.path()).unwrap();
+        (dir, tok)
+    }
+
+    fn stream(tok: &Tokenizer, ids: &[u32]) -> (String, String) {
+        let mut out = Vec::new();
+        let mut s = Streamer::new(tok, &mut out);
+        for &id in ids {
+            s.push(id).unwrap();
+        }
+        let reply = s.finish().unwrap();
+        assert_eq!(reply, tok.decode(ids, true).unwrap());
+        (String::from_utf8(out).unwrap(), reply)
+    }
+
+    /// Clean-up over the fused text rewrites what earlier tokens decoded to (`a '` then
+    /// `a ' b` -> `a'b`), and byte tokens decode to U+FFFD until a character is whole.
+    #[test]
+    fn streamed_text_equals_the_final_decode() {
+        let (_dir, tok) = tokenizer(json!({"type": "Sequence", "decoders": [
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "WordPiece", "prefix": "##", "cleanup": true}
+        ]}));
+        for (ids, want) in [
+            (vec![0, 1, 2], "a'b"),
+            (vec![7, 3, 4, 5, 6], "x don't."),
+            (vec![7, 8, 9, 10, 1, 2], "x\u{20AC}'b"),
+            (vec![0, 2, 6, 1, 2, 1], "a b.'b '"),
+        ] {
+            let (out, reply) = stream(&tok, &ids);
+            assert_eq!(reply, want);
+            assert_eq!(out, format!("{reply}\n"), "{ids:?}");
+        }
+    }
+
+    /// A rewrite no streaming can foresee (here a replace over the fused text) still leaves the
+    /// whole reply on the last line.
+    #[test]
+    fn an_unforeseeable_rewrite_ends_with_the_reply() {
+        let (_dir, tok) = tokenizer(json!({"type": "Sequence", "decoders": [
+            {"type": "Fuse"}, {"type": "Replace", "pattern": {"String": "ab"}, "content": "X"}
+        ]}));
+        let (out, reply) = stream(&tok, &[0, 11]);
+        assert_eq!(reply, "X");
+        assert_eq!(out, "a\nX\n");
+    }
 }

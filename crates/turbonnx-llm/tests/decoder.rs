@@ -215,6 +215,24 @@ fn model(tensors: &Tensors, tied: bool) -> (tempfile::TempDir, turbonnx_llm::Res
     (dir, decoder)
 }
 
+/// `model` with `patch`'s keys set in config.json.
+fn model_with(
+    tensors: &Tensors,
+    patch: serde_json::Value,
+) -> (tempfile::TempDir, turbonnx_llm::Result<Decoder>) {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), tensors, false);
+    let path = dir.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for (k, v) in patch.as_object().unwrap() {
+        config[k] = v.clone();
+    }
+    std::fs::write(&path, config.to_string()).unwrap();
+    let decoder = Decoder::load(dir.path());
+    (dir, decoder)
+}
+
 fn load_error(tensors: &Tensors, tied: bool) -> TurbonnxError {
     match model(tensors, tied).1 {
         Err(e) => e,
@@ -274,12 +292,72 @@ fn bad_ids_are_errors_and_leave_the_cache_alone() {
         other => panic!("expected Model error, got {other:?}"),
     }
     assert_eq!(cache.len(), 2);
-    // Past max_position_embeddings (64) the rope refuses; the cache is rolled back.
+    // Past max_position_embeddings (64) forward refuses before running anything.
     let long = vec![3u32; 63];
     assert!(decoder.forward(&long, &mut cache, None).is_err());
     assert_eq!(cache.len(), 2);
     decoder.forward(&[5], &mut cache, None).unwrap();
     assert_eq!(cache.len(), 3);
+}
+
+/// An error part-way through the layers rolls back the keys and values already appended.
+#[test]
+fn a_failed_forward_rolls_the_cache_back() {
+    let (_dir, a) = model(&llama_tensors(false), false);
+    let a = a.unwrap();
+    // The same layer count with two kv heads: its keys do not fit a's cache rows, so its
+    // attention fails after layer 0 has appended them.
+    let mut t = llama_tensors(false);
+    let mut rng = Rng(5);
+    for l in 0..2 {
+        for proj in ["k_proj", "v_proj"] {
+            t.insert(
+                format!("model.layers.{l}.self_attn.{proj}.weight"),
+                f32_tensor(vec![8, H], &rng.vec(8 * H)),
+            );
+        }
+    }
+    let (_dir2, b) = model_with(&t, json!({"num_key_value_heads": 2}));
+    let b = b.unwrap();
+
+    let mut cache = KvCache::new(&a);
+    a.forward(&[2, 3], &mut cache, None).unwrap();
+    assert!(matches!(
+        b.forward(&[4], &mut cache, None),
+        Err(TurbonnxError::Shape(_))
+    ));
+    assert_eq!(cache.len(), 2);
+    let after = a.forward(&[4], &mut cache, None).unwrap();
+    let clean = a.forward(&[2, 3, 4], &mut KvCache::new(&a), None).unwrap();
+    let worst = after
+        .iter()
+        .zip(&clean)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    assert!(worst < 1e-5, "logits after the rollback differ by {worst}");
+}
+
+/// A config naming more layers than the weights hold is refused before any layer is widened.
+#[test]
+fn layer_count_is_checked_against_the_weights() {
+    let start = std::time::Instant::now();
+    match model_with(
+        &llama_tensors(false),
+        json!({"num_hidden_layers": 16_777_216}),
+    )
+    .1
+    {
+        Err(TurbonnxError::Model(m)) => assert!(m.contains("num_hidden_layers"), "{m}"),
+        other => panic!("expected Model error, got {:?}", other.err()),
+    }
+    match model_with(&llama_tensors(false), json!({"num_hidden_layers": 3})).1 {
+        Err(TurbonnxError::Model(m)) => assert_eq!(
+            m,
+            "config.json: num_hidden_layers is 3, but the weights hold no tensors for layer 2"
+        ),
+        other => panic!("expected Model error, got {:?}", other.err()),
+    }
+    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
 }
 
 #[test]

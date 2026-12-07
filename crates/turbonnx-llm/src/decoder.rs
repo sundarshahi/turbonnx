@@ -163,13 +163,22 @@ fn is_float(d: DType) -> bool {
     matches!(d, DType::F32 | DType::F16 | DType::BF16 | DType::F64)
 }
 
-/// `layer <n>` for a tensor under `<prefix>layers.<n>.`, else `config`.
-fn place(name: &str, prefix: &str) -> String {
+/// `n` for a tensor under `<prefix>layers.<n>.`.
+fn layer_index(name: &str, prefix: &str) -> Option<usize> {
     name.strip_prefix(prefix)
         .and_then(|r| r.strip_prefix("layers."))
         .and_then(|r| r.split('.').next())
         .and_then(|n| n.parse::<usize>().ok())
-        .map_or_else(|| "config".to_string(), |n| format!("layer {n}"))
+}
+
+/// `layer <n>` for a tensor under `<prefix>layers.<n>.`, else `config`.
+fn place(name: &str, prefix: &str) -> String {
+    layer_index(name, prefix).map_or_else(|| "config".to_string(), |n| format!("layer {n}"))
+}
+
+fn mul(a: usize, b: usize) -> Result<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| shape_err(format!("{a} x {b} overflows")))
 }
 
 struct Loader<'a> {
@@ -279,6 +288,22 @@ impl Decoder {
         };
 
         let p = spec.prefix;
+        let mut has_layer = vec![false; spec.layers.len()];
+        for i in weights
+            .names()
+            .into_iter()
+            .filter_map(|n| layer_index(n, p))
+        {
+            if let Some(seen) = has_layer.get_mut(i) {
+                *seen = true;
+            }
+        }
+        if let Some(i) = has_layer.iter().position(|&seen| !seen) {
+            return Err(TurbonnxError::Model(format!(
+                "config.json: num_hidden_layers is {}, but the weights hold no tensors for layer {i}",
+                spec.layers.len()
+            )));
+        }
         let (h, v) = (spec.hidden_size, spec.vocab_size);
         let mut ld = Loader {
             weights: &weights,
@@ -580,16 +605,19 @@ impl Decoder {
 fn load_layer(ld: &mut Loader, spec: &ModelSpec, i: usize, ls: &LayerSpec) -> Result<Layer> {
     let base = format!("{}layers.{i}.", spec.prefix);
     let (h, inter) = (spec.hidden_size, spec.intermediate_size);
-    let q_out = spec.n_heads * ls.head_dim;
-    let kv_out = ls.n_kv_heads * ls.head_dim;
+    let q_out = mul(spec.n_heads, ls.head_dim)?;
+    let kv_out = mul(ls.n_kv_heads, ls.head_dim)?;
     let attn = format!("{base}self_attn.");
     let mlp = format!("{base}mlp.");
 
     let (q, k, v, gate, up) = if spec.fused_qkv_gate_up {
-        let qkv = ld.f32(&format!("{attn}qkv_proj.weight"), &[q_out + 2 * kv_out, h])?;
+        let qkv_out = mul(2, kv_out)?
+            .checked_add(q_out)
+            .ok_or_else(|| shape_err("qkv rows overflow".into()))?;
+        let qkv = ld.f32(&format!("{attn}qkv_proj.weight"), &[qkv_out, h])?;
         let [q, k, v] = <[Linear; 3]>::try_from(Linear::split(qkv, h, &[q_out, kv_out, kv_out]))
             .map_err(|_| shape_err("qkv split".into()))?;
-        let gate_up = ld.f32(&format!("{mlp}gate_up_proj.weight"), &[2 * inter, h])?;
+        let gate_up = ld.f32(&format!("{mlp}gate_up_proj.weight"), &[mul(2, inter)?, h])?;
         let [gate, up] = <[Linear; 2]>::try_from(Linear::split(gate_up, h, &[inter, inter]))
             .map_err(|_| shape_err("gate_up split".into()))?;
         (q, k, Some(v), gate, up)
