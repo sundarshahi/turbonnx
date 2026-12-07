@@ -81,8 +81,9 @@ turbonnx bench model.onnx --dims batch=1,height=640,width=640 --json
 
 0 ok · 1 a runtime or model error (including a model `info` can't read) ·
 2 a usage error, reported by clap: an unknown flag, or an `--input` or
-`--dims` value that isn't `NAME=...` · 3 an unsupported op (`run`/`bench`
-only — `info` lists them instead).
+`--dims` value that isn't `NAME=...` · 3 an unsupported op or model feature
+(`run`, `bench`, `generate`, `chat` and `verify`; `info` lists ops instead, and
+`fetch` reports every error as 1).
 
 ### Memory limit
 
@@ -115,6 +116,10 @@ cargo test
 # Real-model parity against ONNX Runtime 1.32.0. Needs a fixtures
 # directory (see below); point TURBONNX_FIXTURES at it:
 TURBONNX_FIXTURES=/path/to/turbonnx-fixtures cargo test --release --test real_models -- --ignored
+
+# No C at build time: no C build tool anywhere in the graph, build-deps of
+# normal dependencies and every target included (prints nothing when clean):
+cargo tree -e normal,build,dev --target all --prefix none | grep -E '^(cc|cmake|bindgen|openssl-sys|ring|aws-lc-sys) '
 ```
 
 Eight of the ten real models are checked element-wise (every output
@@ -172,7 +177,8 @@ streaming speech-to-text model (CTC).
 
 `turbonnx-llm` runs decoder-only LLMs from Hugging Face safetensors checkpoints on the CPU in
 f32: the Llama, Mistral, Qwen3, Granite, Seed-OSS, Phi-3 and Gemma 4 (text) families, with
-the checkpoint's own tokenizer and chat template. Weights stored as bf16/f16 are widened to
+the checkpoint's own chat template and, where transformers 5.26 is known to build it the same
+way, its own tokenizer (see [Tokenizers](#tokenizers)). Weights stored as bf16/f16 are widened to
 f32 at load, except the embeddings and the output head, which stay in their stored dtype and
 are widened a row at a time. An architecture, layer type, rope scaling, activation or norm it
 does not know is refused (`unsupported: ...`, exit 3), never approximated.
@@ -182,8 +188,10 @@ repository.
 
 ```sh
 # Download into $TURBONNX_HOME/models/Qwen/Qwen3-0.6B (HF_TOKEN is read for gated repos).
-# Refuses to start if fewer than 20 GiB of disk would stay free.
+# Refuses to download a file that would leave under 20 GiB free (TURBONNX_MIN_FREE_GIB=5 sets 5).
 turbonnx fetch Qwen/Qwen3-0.6B
+# Another revision goes into its own directory, here .../Qwen/Qwen3-0.6B@v1.0:
+turbonnx fetch Qwen/Qwen3-0.6B --revision v1.0
 # Only the first N decoder layers (plus embeddings, final norm and head), into <repo>-L<N>:
 turbonnx fetch google/gemma-4-12B-it --layers 0..6
 # Config and tokenizer files only:
@@ -193,12 +201,48 @@ M=$TURBONNX_HOME/models/Qwen/Qwen3-0.6B
 turbonnx generate $M --prompt "The capital of Nepal is" --max-tokens 32   # greedy by default
 turbonnx generate $M --chat "Write a haiku about rivers." --temperature 0.7 --top-p 0.9 --seed 1
 turbonnx generate $M --prompt "..." --json   # {prompt_ids, ids, text, stop}
-turbonnx chat $M                              # one user turn per line; empty line quits
+turbonnx chat $M                              # one user turn per line; Ctrl-D quits
 turbonnx verify $M --oracle dump.safetensors  # per-layer parity against a transformers dump
 ```
 
 `--prompt` is encoded with the tokenizer's special tokens, as `tokenizer(prompt)` does in
 transformers; `--chat` renders one user message through the chat template.
+
+A fetch into a directory that already holds a model downloads the config, tokenizer and index
+files again, keeps a weight file only when its sha256 matches the listing, and removes the
+files it manages (those files and root `*.safetensors`) that the new fetch does not write, so
+a directory never mixes two models. Other files are left alone. Full downloads resume and LFS
+files are sha256-checked; a layer slice is cut from range requests over TLS and has no hash to
+check. A lock file (`.turbonnx-fetch.lock`) refuses a second fetch into the same directory
+while one runs; remove it by hand if a fetch was killed.
+
+The KV cache keeps keys and values in f32 for every position: per token, 224 KiB for
+Qwen3-0.6B, 160 KiB for Granite-4.2-3B, 512 KiB for Seed-OSS-36B and 672 KiB for
+Gemma-4-12B-it. That is 8.8 GiB at Qwen3-0.6B's 40,960 positions, and more than a laptop holds
+at the larger models' limits. `generate` reserves the cache once for the prompt plus
+`--max-tokens` (capped at `max_position_embeddings`) and stops with `"stop": "max_position"`
+when it reaches that limit; `chat` keeps one cache across turns and feeds only the tokens a
+turn adds.
+
+### Tokenizers
+
+transformers 5.26 builds a `PreTrainedTokenizerFast` or `TokenizersBackend` from
+`tokenizer.json` exactly as written, and so does turbonnx. Other classes rebuild the pipeline
+from the vocabulary and merges; turbonnx accepts `Qwen2Tokenizer`, `GPT2Tokenizer` and
+`GemmaTokenizer` only with the pipeline of the model whose ids were compared with transformers
+(Qwen3-0.6B, Granite-4.2-3B, Gemma-4-12B-it), and refuses every other class with
+`unsupported: tokenizer class <X> in config` (exit 3). That includes `LlamaTokenizer`, which
+Llama 2, Mistral and Phi-3 checkpoints often declare: `generate`, `chat` and `verify` refuse
+such a checkpoint until the Llama rebuild is ported. Also refused: added tokens listed only in
+`tokenizer_config.json`, a `Precompiled` normalizer, `sanitize_control_tokens: true`, and text
+whose split regex gives up on backtracking (a run of about a million similar characters),
+which tokenizers would otherwise split differently. The stop ids are `eos_token_id` from
+`generation_config.json`, else from `config.json` (or its `text_config`), else the
+tokenizer's `eos_token`, as transformers' `generate` takes them.
+
+The `tiktoken.model` loader (with `pat_str` from `tokenizer_config.json`) has unit tests only:
+no real checkpoint has been compared with transformers through it, and transformers 5.26's own
+tiktoken conversion ignores `pat_str`.
 
 ### Parity with transformers
 
@@ -226,7 +270,8 @@ layers 0..2. Decode speed is in `docs/bench/l1.md`.
 
 For a bf16 checkpoint whose embeddings and head dominate a slice, `llm_oracle.py dump
 --low-memory` keeps those two bf16 in memory and widens them per use (all compute stays f32;
-activations equal the plain dump bit for bit), roughly halving the reference's memory.
+activations equal the plain dump bit for bit). That saves about 30% for Seed-OSS's 2-layer
+slice, up to half when the embeddings and head dominate.
 
 ## Chat template limits
 
@@ -239,13 +284,15 @@ nested namespaces print to about 1,000 levels, as in Python), lazy iterables tha
 one another past 10,000 levels, macro calls past 195 levels, expression chains past 1,000, a
 namespace that holds itself, a single value or the output past 256 MiB, a list or dict past
 16 MiB as text (printed, or through `string`, `tojson`, `join`, `~` or `format`), more than
-1 GiB held at once, or more work than a fixed ceiling. Python itself fails on most of these,
-and the rest are far beyond any real prompt.
+1 GiB held at once, or more work than a fixed ceiling (each `+` of a `sum` counts the size of
+its result). Python itself fails on most of these, and the rest are far beyond any real prompt.
 
 The 1 GiB is counted, not measured: every string, list, dict, loop and macro a render keeps
 adds its size, the messages passed in included, until its last reference goes (a few kinds of
 object, and values that hold themselves, until the render ends), and the output counts until
-the render ends. So a template cannot use up the memory of the process, and one
+the render ends. A namespace that holds itself through a loop or cycler stored in it is emptied
+when its render ends, so nothing a render makes outlives it. So a template cannot use up the
+memory of the process, in one render or over many, and one
 that rebuilds a growing prompt on every message (`ns.s = ns.s + m.content`) counts what it
 holds, not every copy it has made: 2,000 messages of 4 KB render as under `transformers`. The
 five model templates this crate is tested with hold at most 9 MB for a 10,000 message
@@ -275,8 +322,14 @@ A loop object and a macro answer what Jinja2's do (`loop.index`, `loop.last`, `m
 is refused (`loop ~ ''`, `loop | list`, `1 in loop`, `m ~ ''`, `m | lower`): Jinja2 prints a
 loop as `<LoopContext 1/2>` and iterates it as the items still to come. Adding a list and a
 generator (`[1] + (x | select)`) is refused too, as is sorting (or `min`, `max`, `groupby`,
-`dictsort`) macros, cyclers, joiners, loops or namespaces; Python raises `TypeError` there. A
-namespace equals only itself.
+`dictsort`) macros, cyclers, joiners, loops or namespaces, and `sum` over strings; Python raises
+`TypeError` there. A namespace equals only itself.
+
+`trim` and the string methods `strip`, `lstrip`, `rstrip`, `split`, `rsplit`, `splitlines`,
+`isspace`, `title` and `capitalize` follow Python's rules: its whitespace (U+001C–U+001F
+included), its line breaks, and `title()` starting a word after any character that is not a
+letter (`get_weather` becomes `Get_Weather`). `title` and `capitalize` of non-ASCII text are
+refused, since they need Unicode's title-case tables.
 
 A safe string (`x | safe`) works as Jinja2's `Markup`: `+` HTML-escapes the other side, while
 `~` gives a plain string. Its methods, and filters that would keep it `Markup`, are refused.

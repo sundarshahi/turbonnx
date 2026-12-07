@@ -39,8 +39,19 @@ every layer at cosine ≥ 0.9999 and `max|a-b| / max|b_row|` ≤ 1e-3. Models an
 The Seed-OSS reference was first dumped in plain f32 (~10.7 GB in transformers); the Mac's
 memory governor paused that run under swap pressure from other processes, so it is dumped with
 `llm_oracle.py dump --low-memory`, whose activations equal the plain dump's bit for bit (checked
-on tiny bf16 models in `tools/test_llm_oracle.py`). Gemma's prompts carry no `<bos>` (its
-tokenizer adds none), so its real BOS row is not compared yet.
+on tiny bf16 models in `tools/test_llm_oracle.py`).
+
+Limits of this evidence:
+
+- The real Gemma-4-12B-it slice was compared only on prompts without `<bos>` (its tokenizer
+  adds none to a raw prompt), while its real chat input always starts with `<bos>`. A
+  `<bos>`-led row is to be added at the next Gemma fetch; the tiny Gemma model covers the
+  code path meanwhile.
+- The 64-token greedy check covers Qwen3-0.6B and the tiny models of `tiny_parity` only; the
+  sliced checkpoints are compared layer by layer, not by generated tokens.
+- Tokenizers are compared with transformers on the five models above (2,400 samples each)
+  through `tokenizer.json`. The `tiktoken.model` loader has unit tests only: no real
+  checkpoint has been compared through it.
 
 ## Building blocks needed across all families
 
