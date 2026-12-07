@@ -22,6 +22,37 @@
 | **H** Block-sparse MSA | block top-k + local window | MiniMax-M3 / M3.1 | none → truncated layers | L4 |
 | **I** Short-conv hybrid | — | LFM3 | LFM3-1.7B | L4 |
 
+## Verified against transformers (L1)
+
+Real checkpoints, f32 against transformers 5.26 (f32, CPU, eager attention), every token row of
+every layer at cosine ≥ 0.9999 and `max|a-b| / max|b_row|` ≤ 1e-3. Models and prompts are in
+`tools/llm_models.toml`; the test is `crates/turbonnx-llm/tests/llm_models.rs`. Measured
+2026-12-07; worst values over the model's prompts.
+
+| Model | Family | Checked | Prompts | 1 − min cosine | max `norm_max_abs` | Status |
+|---|---|---|---|---|---|---|
+| Qwen/Qwen3-0.6B | A | whole model + 64 greedy tokens identical | en, ne, code | 2.4e-10 | 1.8e-5 | verified |
+| ibm-granite/granite-4.2-3b | A | layers 0..4 | en, ne, code | 1.0e-11 | 8.4e-6 | verified |
+| google/gemma-4-12B-it | B | layers 0..6 (5 sliding + the first full-attention layer) | en, ne, code, long (1,112 tokens > 1,024 window) | 7.8e-10 | 4.8e-5 | verified |
+| ByteDance-Seed/Seed-OSS-36B-Instruct | A | layers 0..2; reference dumped with `--low-memory` (embeddings and head kept bf16, compute f32) | en, ne, code, seed_bos (led by `<seed:bos>`) | 5.1e-12 | 5.5e-6 | verified |
+
+The Seed-OSS reference was first dumped in plain f32 (~10.7 GB in transformers); the Mac's
+memory governor paused that run under swap pressure from other processes, so it is dumped with
+`llm_oracle.py dump --low-memory`, whose activations equal the plain dump's bit for bit (checked
+on tiny bf16 models in `tools/test_llm_oracle.py`).
+
+Limits of this evidence:
+
+- The real Gemma-4-12B-it slice was compared only on prompts without `<bos>` (its tokenizer
+  adds none to a raw prompt), while its real chat input always starts with `<bos>`. A
+  `<bos>`-led row is to be added at the next Gemma fetch; the tiny Gemma model covers the
+  code path meanwhile.
+- The 64-token greedy check covers Qwen3-0.6B and the tiny models of `tiny_parity` only; the
+  sliced checkpoints are compared layer by layer, not by generated tokens.
+- Tokenizers are compared with transformers on the five models above (2,400 samples each)
+  through `tokenizer.json`. The `tiktoken.model` loader has unit tests only: no real
+  checkpoint has been compared through it.
+
 ## Building blocks needed across all families
 
 - **Attention:**

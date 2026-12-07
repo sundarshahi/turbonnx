@@ -1,7 +1,8 @@
 [package]
 name = "turbonnx-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -10,5 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
-serde_json = "1.0.154"
-turbonnx-onnx = { version = "0.1.0", path = "../turbonnx-onnx" }
+serde_json = { workspace = true }
+turbonnx-llm = { version = "0.2.0", path = "../turbonnx-llm" }
+turbonnx-onnx = { version = "0.2.0", path = "../turbonnx-onnx" }
+
+[dev-dependencies]
+safetensors = { workspace = true }
+tempfile = "3.27.0"

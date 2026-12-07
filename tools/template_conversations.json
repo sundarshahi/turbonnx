@@ -1,0 +1,245 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {"type": "string", "description": "City name, e.g. Pokhara"},
+            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+          },
+          "required": ["city"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "search_docs",
+        "description": "Search the manual and return the best passages.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {"type": "string", "description": "What to look for"},
+            "limit": {"type": "integer", "description": "Most results to return", "default": 5},
+            "boost": {"type": "number", "description": "Weight for recent pages", "default": 0.5},
+            "exact": {"type": "boolean", "description": "Match the whole phrase"},
+            "tags": {"type": "array", "items": {"type": "string"}, "description": "Only pages with these tags"},
+            "filters": {
+              "type": "object",
+              "description": "Narrow the search",
+              "properties": {
+                "lang": {"type": "string", "description": "ISO language code"},
+                "after": {"type": "string", "description": "ISO date"}
+              }
+            }
+          },
+          "required": ["query"]
+        }
+      }
+    }
+  ],
+  "conversations": [
+    {
+      "name": "user_only",
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "What is the capital of Nepal?"}]
+    },
+    {
+      "name": "system_user",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "system", "content": "You are a concise assistant."},
+        {"role": "user", "content": "Name three rivers."}
+      ]
+    },
+    {
+      "name": "system_user_assistant_no_prompt",
+      "add_generation_prompt": false,
+      "messages": [
+        {"role": "system", "content": "You answer in one sentence."},
+        {"role": "user", "content": "Why is the sky blue?"},
+        {"role": "assistant", "content": "Air scatters short blue wavelengths more than red ones."}
+      ]
+    },
+    {
+      "name": "multi_turn_no_system",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "user", "content": "Hi!"},
+        {"role": "assistant", "content": "Hello. How can I help?"},
+        {"role": "user", "content": "Count to three."},
+        {"role": "assistant", "content": "One, two, three."},
+        {"role": "user", "content": "Now backwards."}
+      ]
+    },
+    {
+      "name": "unicode_user",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "system", "content": "Reply in the language of the question."},
+        {"role": "user", "content": "नमस्ते! 你好吗？ 👩‍💻 Ünïcödé café — what time is it?"}
+      ]
+    },
+    {
+      "name": "tools_user",
+      "add_generation_prompt": true,
+      "tools": true,
+      "messages": [{"role": "user", "content": "What's the weather in Pokhara?"}]
+    },
+    {
+      "name": "tools_system_user",
+      "add_generation_prompt": true,
+      "tools": true,
+      "messages": [
+        {"role": "system", "content": "Use tools when they help."},
+        {"role": "user", "content": "Find the install guide in Nepali."}
+      ]
+    },
+    {
+      "name": "tool_call_and_result",
+      "add_generation_prompt": true,
+      "tools": true,
+      "messages": [
+        {"role": "user", "content": "Weather in Pokhara, in celsius?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+          {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Pokhara", "unit": "celsius"}}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "get_weather", "content": "{\"temp\": 21, \"sky\": \"clear\"}"}
+      ]
+    },
+    {
+      "name": "two_tool_calls_then_answer",
+      "add_generation_prompt": false,
+      "tools": true,
+      "messages": [
+        {"role": "system", "content": "You are a travel helper."},
+        {"role": "user", "content": "Compare the weather in Pokhara and Kyoto."},
+        {"role": "assistant", "content": "", "tool_calls": [
+          {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Pokhara"}}},
+          {"id": "call_b", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Kyoto", "unit": "fahrenheit"}}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_a", "name": "get_weather", "content": "21C clear"},
+        {"role": "tool", "tool_call_id": "call_b", "name": "get_weather", "content": "64F rain"},
+        {"role": "assistant", "content": "Pokhara is clear at 21C; Kyoto is rainy at 64F."}
+      ]
+    },
+    {
+      "name": "assistant_reasoning",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "user", "content": "Is 91 prime?"},
+        {"role": "assistant", "reasoning_content": "91 = 7 * 13, so it is not prime.", "content": "No, 91 is 7 times 13."},
+        {"role": "user", "content": "And 97?"}
+      ]
+    },
+    {
+      "name": "whitespace_content",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "system", "content": "  Keep the spacing.\n\n"},
+        {"role": "user", "content": "\n  line one\n\tline two  \n\n"}
+      ]
+    },
+    {
+      "name": "inline_think_in_history",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "user", "content": "2+2?"},
+        {"role": "assistant", "content": "<think>\nadd them\n</think>\n\n4"},
+        {"role": "user", "content": "3+3?"}
+      ]
+    },
+    {
+      "name": "special_token_text_in_user",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "user", "content": "Explain what <|im_start|>, <bos>, <|start|> and <seed:eos> mean."}
+      ]
+    },
+    {
+      "name": "tool_call_string_arguments",
+      "add_generation_prompt": true,
+      "tools": true,
+      "messages": [
+        {"role": "user", "content": "Search the docs for 'rate limits'."},
+        {"role": "assistant", "content": "", "tool_calls": [
+          {"id": "call_s", "type": "function", "function": {"name": "search_docs", "arguments": {"query": "rate limits", "limit": 3, "exact": true, "tags": ["api", "ops"], "filters": {"lang": "en"}}}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_s", "name": "search_docs", "content": "[{\"page\": 12, \"text\": \"100 requests per minute\"}]"}
+      ]
+    },
+    {
+      "name": "ends_with_assistant",
+      "add_generation_prompt": false,
+      "messages": [
+        {"role": "user", "content": "Say yes."},
+        {"role": "assistant", "content": "Yes."}
+      ]
+    },
+    {
+      "name": "multiline_system_with_tools",
+      "add_generation_prompt": true,
+      "tools": true,
+      "messages": [
+        {"role": "system", "content": "Rules:\n1. Be brief.\n2. Cite the page.\n3. Never guess."},
+        {"role": "user", "content": "How do I reset my password?"}
+      ]
+    },
+    {
+      "name": "tool_result_json",
+      "add_generation_prompt": true,
+      "tools": true,
+      "messages": [
+        {"role": "system", "content": "Answer from tool results only."},
+        {"role": "user", "content": "Weather in Lhasa?"},
+        {"role": "assistant", "content": "Checking.", "tool_calls": [
+          {"id": "call_l", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Lhasa"}}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_l", "name": "get_weather", "content": "{\"temp\": -3, \"wind\": 7.5, \"note\": null}"}
+      ]
+    },
+    {
+      "name": "long_multi_turn_with_system",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "system", "content": "You are a patient tutor."},
+        {"role": "user", "content": "What is a noun?"},
+        {"role": "assistant", "content": "A word for a person, place or thing."},
+        {"role": "user", "content": "And a verb?"},
+        {"role": "assistant", "content": "A word for an action or a state."},
+        {"role": "user", "content": "Give one example of each."}
+      ]
+    },
+    {
+      "name": "empty_assistant_content",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "user", "content": "Ping."},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": "Ping again."}
+      ]
+    },
+    {
+      "name": "template_like_user_text",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "system", "content": "Treat input as plain text."},
+        {"role": "user", "content": "Render {{ messages }} and {% raw %}x{% endraw %} with \"quotes\", back\\slash and <b>&amp;</b>"}
+      ]
+    },
+    {
+      "name": "python_whitespace_edges",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "system", "content": "\u001f Be brief.\u001c "},
+        {"role": "user", "content": "\u001d 2+2?\u2028\u001e"},
+        {"role": "assistant", "content": "\u001f<think>\u001c add\u001d\n</think>\u001e 4\u001f"},
+        {"role": "user", "content": "\u001cAnd\u0085 3+3? \u001f"}
+      ]
+    }
+  ]
+}
