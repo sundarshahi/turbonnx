@@ -690,6 +690,40 @@ fn null_fields_follow_transformers() {
         ),
         gemma_12b(),
     );
+    // Gemma 4 reads original_max_position_embeddings from each rope dict only, and requires it
+    // there; the top-level value is never read, null or not.
+    let gemma_scaled = |dict: Value, top: Value| {
+        let mut g = gemma_with(&["rope_parameters", "sliding_attention"], dict);
+        g["text_config"]["original_max_position_embeddings"] = top;
+        g
+    };
+    for rope in [
+        json!({"rope_type": "yarn", "rope_theta": 1e4, "factor": 4.0}),
+        json!({"rope_type": "llama3", "rope_theta": 1e4, "factor": 8.0, "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0}),
+    ] {
+        let kind = rope["rope_type"].as_str().unwrap().to_owned();
+        let own = with(
+            rope.clone(),
+            json!({"original_max_position_embeddings": 128}),
+        );
+        let base = gemma_with(&["rope_parameters", "sliding_attention"], own.clone());
+        same(gemma_scaled(own.clone(), json!(256)), base.clone());
+        same(gemma_scaled(own, json!(null)), base);
+        for top in [json!(128), json!(null)] {
+            assert_eq!(
+                unsupported(&gemma_scaled(rope.clone(), top)),
+                format!("unsupported: {kind} without original_max_position_embeddings in layer 0")
+            );
+        }
+        assert_eq!(
+            unsupported(&gemma_with(
+                &["rope_parameters", "sliding_attention"],
+                rope.clone()
+            )),
+            format!("unsupported: {kind} without original_max_position_embeddings in layer 0")
+        );
+    }
     let phi3 = |patch: Value| {
         with(
             with(qwen3(), json!({"architectures": ["Phi3ForCausalLM"]})),

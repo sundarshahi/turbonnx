@@ -766,15 +766,19 @@ fn rope(
     let partial_refused = || unsupported(format_args!("partial_rotary_factor {partial}"), at);
     // A top-level original_max_position_embeddings wins over the dict's (Phi-3's exception in
     // standardize_rope_params), then the dict's, then max_position_embeddings. A top-level null
-    // is copied over the dict's value too, where transformers then fails on it; Gemma 4's
-    // nested dicts keep their own value.
+    // is copied over the dict's value too, where transformers then fails on it. Gemma 4's nested
+    // dicts are standardized on their own: the top level is never read, and validation requires
+    // the key in the dict.
     let original = || -> Result<usize> {
         const KEY: &str = "original_max_position_embeddings";
+        if family == Family::Gemma4 {
+            return params
+                .opt_usize(KEY)?
+                .ok_or_else(|| unsupported(format_args!("{rope_type} without {KEY}"), at));
+        }
         match c.opt_usize(KEY)? {
             Some(n) => Ok(n),
-            None if c.is_null(KEY) && (family != Family::Gemma4 || params.get(KEY)?.is_none()) => {
-                Err(unsupported(format_args!("{KEY} null"), at))
-            }
+            None if c.is_null(KEY) => Err(unsupported(format_args!("{KEY} null"), at)),
             None => params.usize_or(KEY, Some(max_pos)),
         }
     };
