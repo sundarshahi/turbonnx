@@ -263,3 +263,26 @@ fn names_are_sorted() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// An FP8 checkpoint is refused by tensor, not blamed on the config.
+#[test]
+fn unsupported_dtype_names_the_tensor() {
+    let dir = unique_dir("fp8");
+    write_safetensors(
+        &dir.join("model.safetensors"),
+        vec![(
+            "model.layers.0.mlp.up_proj.weight".to_string(),
+            Fixture {
+                dtype: Dtype::F8_E4M3,
+                shape: vec![4],
+                data: vec![0; 4],
+            },
+        )],
+    );
+    let err = Weights::open(&dir).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unsupported: dtype F8_E4M3 in tensor model.layers.0.mlp.up_proj.weight"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

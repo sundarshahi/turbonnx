@@ -126,13 +126,10 @@ impl Tensor {
         Ok(out)
     }
 
-    pub fn from_f32(shape: Vec<usize>, data: Vec<f32>) -> Tensor {
+    /// An owned f32 tensor; `data` must hold exactly the elements `shape` names.
+    pub fn from_f32(shape: Vec<usize>, data: Vec<f32>) -> Result<Tensor> {
         let bytes = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        Tensor {
-            dtype: DType::F32,
-            shape,
-            storage: Storage::Owned(bytes),
-        }
+        Tensor::new(DType::F32, shape, Storage::Owned(bytes))
     }
 }
 
@@ -201,6 +198,14 @@ mod tests {
 
         assert_eq!(tensor.to_f32_vec().unwrap(), vec![2.0f32, 3.0f32]);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn from_f32_checks_the_shape() {
+        let t = Tensor::from_f32(vec![2, 1], vec![1.0, 2.0]).unwrap();
+        assert_eq!(t.to_f32_vec().unwrap(), [1.0, 2.0]);
+        let err = Tensor::from_f32(vec![3], vec![1.0, 2.0]).unwrap_err();
+        assert!(matches!(err, TurbonnxError::Shape(_)));
     }
 
     #[test]

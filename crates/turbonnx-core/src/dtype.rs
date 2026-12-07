@@ -28,7 +28,8 @@ impl DType {
         }
     }
 
-    pub fn from_safetensors(dtype: safetensors::Dtype) -> Result<DType> {
+    /// The dtype of the safetensors tensor `name`.
+    pub fn from_safetensors(dtype: safetensors::Dtype, name: &str) -> Result<DType> {
         match dtype {
             safetensors::Dtype::F32 => Ok(DType::F32),
             safetensors::Dtype::F16 => Ok(DType::F16),
@@ -40,7 +41,7 @@ impl DType {
             safetensors::Dtype::U8 => Ok(DType::U8),
             safetensors::Dtype::BOOL => Ok(DType::Bool),
             other => Err(TurbonnxError::Unsupported(format!(
-                "unsupported: dtype {other:?} in config"
+                "unsupported: dtype {other:?} in tensor {name}"
             ))),
         }
     }
@@ -64,13 +65,16 @@ mod tests {
             (safetensors::Dtype::BOOL, DType::Bool),
         ];
         for (st_dtype, expected) in cases {
-            assert_eq!(DType::from_safetensors(st_dtype).unwrap(), expected);
+            assert_eq!(DType::from_safetensors(st_dtype, "w").unwrap(), expected);
         }
     }
 
     #[test]
     fn from_safetensors_rejects_unmapped_dtype() {
-        let err = DType::from_safetensors(safetensors::Dtype::U16).unwrap_err();
-        assert_eq!(err.to_string(), "unsupported: dtype U16 in config");
+        let err = DType::from_safetensors(safetensors::Dtype::F8_E4M3, "model.w").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "unsupported: dtype F8_E4M3 in tensor model.w"
+        );
     }
 }

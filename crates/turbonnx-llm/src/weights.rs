@@ -135,7 +135,7 @@ fn tensor_from_shard(
     let info = metadata.info(name).ok_or_else(|| {
         TurbonnxError::Model(format!("tensor {name} not found in shard {shard_label}"))
     })?;
-    let dtype = DType::from_safetensors(info.dtype)?;
+    let dtype = DType::from_safetensors(info.dtype, name)?;
     let (start_rel, end_rel) = info.data_offsets;
     let len = end_rel.checked_sub(start_rel).ok_or_else(|| {
         TurbonnxError::Model(format!(
