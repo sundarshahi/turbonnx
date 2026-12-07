@@ -1303,7 +1303,8 @@ fn a_fetch_never_removes_files_it_did_not_write() {
     );
 }
 
-/// Files a user adds beside a fetched model are never the fetch's to remove.
+/// Files with model-file names that a user adds beside a fetched model are never the fetch's to
+/// remove: the next fetch is refused and they stay as they are.
 #[test]
 fn files_added_beside_a_fetch_survive_the_next_one() {
     let server = Server::start(hub(sharded_repo(), HubOpts::default()));
@@ -1312,24 +1313,230 @@ fn files_added_beside_a_fetch_survive_the_next_one() {
     get(FetchSelect::All).unwrap();
     std::fs::write(out.path().join("adapter_model.safetensors"), "lora").unwrap();
     std::fs::write(out.path().join("special_tokens_map.json"), "{}").unwrap();
+    let before = names_in(out.path());
 
-    get(FetchSelect::NoWeights).unwrap();
-    get(FetchSelect::Layers(0..1)).unwrap();
-
-    assert_eq!(
-        names_in(out.path()),
-        vec![
-            "adapter_model.safetensors",
-            "config.json",
-            "model.safetensors",
-            "special_tokens_map.json",
-            "tokenizer.json"
-        ]
-    );
+    for select in [FetchSelect::NoWeights, FetchSelect::Layers(0..1)] {
+        let err = get(select).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("adapter_model.safetensors, special_tokens_map.json"),
+            "{err}"
+        );
+    }
+    assert_eq!(names_in(out.path()), before);
     assert_eq!(
         std::fs::read(out.path().join("adapter_model.safetensors")).unwrap(),
         b"lora"
     );
+}
+
+/// The reviewer's repros: a user's config and tokenizer (`--out .` in a project), a user's
+/// `model.safetensors` under a slice, and `Config.json`, which a case-insensitive disk treats
+/// as `config.json`. Each fetch is refused, naming dest and the file, and the file is unchanged.
+#[test]
+fn a_fetch_never_overwrites_files_it_did_not_write() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let cases: [(&[&str], FetchSelect); 3] = [
+        (&["config.json", "tokenizer.json"], FetchSelect::NoWeights),
+        (&["model.safetensors"], FetchSelect::Layers(0..1)),
+        (&["Config.json"], FetchSelect::NoWeights),
+    ];
+    for (names, select) in cases {
+        let out = TempDir::new("overwrite");
+        for name in names {
+            std::fs::write(out.path().join(name), "MINE").unwrap();
+        }
+        let err = fetch(REPO, "main", out.path(), select, &client(&server.url)).unwrap_err();
+        let msg = err.to_string();
+        let dest = out.path().canonicalize().unwrap().display().to_string();
+        assert!(
+            msg.contains(&dest) && msg.contains(names[0]) && msg.contains("did not write"),
+            "{msg}"
+        );
+        for name in names {
+            assert_eq!(
+                std::fs::read(out.path().join(name)).unwrap(),
+                b"MINE",
+                "{name}"
+            );
+        }
+        assert_eq!(names_in(out.path()).len(), names.len(), "{names:?}");
+    }
+}
+
+/// With a record present, a file the record does not name is still not the fetch's, even when
+/// the new listing gives that name.
+#[test]
+fn an_unrecorded_file_beside_a_fetch_is_not_overwritten() {
+    let out = TempDir::new("unrecorded");
+    let first = Server::start(hub(sharded_repo(), HubOpts::default()));
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::NoWeights,
+        &client(&first.url),
+    )
+    .unwrap();
+    std::fs::write(out.path().join("special_tokens_map.json"), "MINE").unwrap();
+    let mut files = sharded_repo();
+    files.push(("special_tokens_map.json", b"{}".to_vec()));
+    let second = Server::start(hub(files, HubOpts::default()));
+
+    let err = fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::NoWeights,
+        &client(&second.url),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("special_tokens_map.json"), "{err}");
+    assert_eq!(
+        std::fs::read(out.path().join("special_tokens_map.json")).unwrap(),
+        b"MINE"
+    );
+}
+
+/// The record holds each file's size and sha256: a recorded file the user changed (a shard
+/// saved over, an edited config) or a record naming a file the fetch never wrote is refused,
+/// and the file is left as it is.
+#[test]
+fn a_recorded_file_that_changed_is_refused_not_touched() {
+    let out = TempDir::new("changed");
+    let sharded = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let get = |select, url: &str| fetch(REPO, "main", out.path(), select, &client(url));
+    get(FetchSelect::All, &sharded.url).unwrap();
+
+    let shard = out.path().join("model-00001-of-00002.safetensors");
+    let mine = safetensors_bytes(&[("model.layers.0.w", 7.0, 4)]);
+    std::fs::write(&shard, &mine).unwrap();
+    let single = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(1)),
+            (
+                "model.safetensors",
+                safetensors_bytes(&[("model.layers.0.w", 900.0, 4)]),
+            ),
+        ],
+        HubOpts::default(),
+    ));
+    let err = get(FetchSelect::All, &single.url).unwrap_err();
+    assert!(
+        err.to_string().contains("model-00001-of-00002.safetensors"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&shard).unwrap(), mine);
+    assert!(!out.path().join("model.safetensors").exists());
+
+    std::fs::write(&shard, sharded_repo()[2].1.clone()).unwrap();
+    std::fs::write(out.path().join("config.json"), "EDITED").unwrap();
+    let err = get(FetchSelect::NoWeights, &sharded.url).unwrap_err();
+    assert!(err.to_string().contains("config.json"), "{err}");
+    assert_eq!(
+        std::fs::read(out.path().join("config.json")).unwrap(),
+        b"EDITED"
+    );
+
+    let adapter = TempDir::new("copied-record");
+    std::fs::write(adapter.path().join("adapter_model.safetensors"), "lora").unwrap();
+    std::fs::write(
+        adapter.path().join(".turbonnx-fetch.json"),
+        serde_json::json!({"files": {"adapter_model.safetensors":
+            {"size": 4, "sha256": "0".repeat(64)}}})
+        .to_string(),
+    )
+    .unwrap();
+    let err = fetch(
+        REPO,
+        "main",
+        adapter.path(),
+        FetchSelect::NoWeights,
+        &client(&sharded.url),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("adapter_model.safetensors"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(adapter.path().join("adapter_model.safetensors")).unwrap(),
+        b"lora"
+    );
+}
+
+/// A record naming anything but a plain file name fetch writes is refused before any file is
+/// touched, and the error says what to do.
+#[test]
+fn a_bad_record_is_refused() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let entry = serde_json::json!({"size": 1, "sha256": "0".repeat(64)});
+    let records = [
+        serde_json::json!(["config.json"]),
+        serde_json::json!({"files": {"..\\victim.safetensors": entry}}),
+        serde_json::json!({"files": {"C:\\x\\victim.safetensors": entry}}),
+        serde_json::json!({"files": {"/tmp/victim.safetensors": entry}}),
+        serde_json::json!({"files": {"../victim.safetensors": entry}}),
+        serde_json::json!({"files": {"sub/victim.safetensors": entry}}),
+        serde_json::json!({"files": {"notes.txt": entry}}),
+        serde_json::json!({"files": {"config.json": {"size": 1}}}),
+    ];
+    for record in records {
+        let out = TempDir::new("bad-record");
+        std::fs::write(out.path().join(".turbonnx-fetch.json"), record.to_string()).unwrap();
+        let err = fetch(
+            REPO,
+            "main",
+            out.path(),
+            FetchSelect::NoWeights,
+            &client(&server.url),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("remove it, or fetch into another directory"),
+            "{record}: {err}"
+        );
+        assert!(names_in(out.path()).is_empty(), "{record}");
+    }
+}
+
+/// Planted symlinks at the record's `.part` and at the lock file are never followed.
+#[cfg(unix)]
+#[test]
+fn planted_symlinks_are_not_followed() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let root = TempDir::new("symlinks");
+    let precious = root.path().join("precious.txt");
+    std::fs::write(&precious, "keep me").unwrap();
+    let out = root.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::os::unix::fs::symlink(&precious, out.join(".turbonnx-fetch.json.part")).unwrap();
+    fetch(
+        REPO,
+        "main",
+        &out,
+        FetchSelect::NoWeights,
+        &client(&server.url),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
+
+    let out = root.path().join("out2");
+    std::fs::create_dir(&out).unwrap();
+    let target = root.path().join("created-by-lock");
+    std::os::unix::fs::symlink(&target, out.join(".turbonnx-fetch.lock")).unwrap();
+    assert!(
+        fetch(
+            REPO,
+            "main",
+            &out,
+            FetchSelect::NoWeights,
+            &client(&server.url)
+        )
+        .is_err()
+    );
+    assert!(!target.exists());
 }
 
 /// Run by `a_live_lock_blocks_and_a_dead_one_does_not` in a child process; does nothing
@@ -1671,7 +1878,8 @@ fn sha_mismatch_is_error() {
 #[test]
 fn low_disk_is_refused_before_downloading_weights() {
     let server = Server::start(hub(sharded_repo(), HubOpts::default()));
-    let out = TempDir::new("disk");
+    let parent = TempDir::new("disk");
+    let out = TempDir(parent.path().join("new"));
     let tight = HubClient::new(&server.url)
         .unwrap()
         .with_token(None)
@@ -1705,11 +1913,9 @@ fn low_disk_is_refused_before_downloading_weights() {
             );
         }
     }
-    assert!(!out.path().join("model.safetensors").exists());
     assert!(
-        !out.path()
-            .join("model-00001-of-00002.safetensors.part")
-            .exists()
+        !out.path().exists(),
+        "a refused fetch created its destination"
     );
 }
 

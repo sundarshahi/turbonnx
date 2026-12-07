@@ -88,13 +88,15 @@ pub(super) fn fetch_slice(
             .chain(non_weights.iter().map(|f| f.size)),
     )?;
 
+    check_free_space(dest, planned, client.min_free_bytes)?;
     let (dest, _lock) = prepare_dest(dest)?;
-    check_free_space(&dest, planned, client.min_free_bytes)?;
     let keep: Vec<&str> = [SLICE_FILE]
         .into_iter()
         .chain(non_weights.iter().map(|f| f.path.as_str()))
         .collect();
-    claim(&dest, &keep, &keep)?;
+    // ponytail: no listing sha for the slice or its rewritten config; every file is written again.
+    let writes: Vec<(&str, Option<&str>)> = keep.iter().map(|n| (*n, None)).collect();
+    let (mut record, _) = claim(&dest, &keep, &writes)?;
     let staging = dest.join(SLICE_STAGING_DIR);
     let written = write_slice(
         repo, revision, &staging, &header, &selected, &shards, client,
@@ -105,18 +107,21 @@ pub(super) fn fetch_slice(
     });
     let _ = fs::remove_dir_all(&staging);
     let mut downloaded_bytes = written?;
+    record.add(SLICE_FILE, None)?;
 
     let pretty = serde_json::to_vec_pretty(&config)
         .map_err(|e| TurbonnxError::Model(format!("cannot write sliced config.json: {e}")))?;
     let config_part = dest.join("config.json.part");
     fs::write(&config_part, &pretty)?;
     fs::rename(&config_part, dest.join("config.json"))?;
+    record.add("config.json", None)?;
     downloaded_bytes = downloaded_bytes.saturating_add(pretty.len() as u64);
 
     let mut files = vec![SLICE_FILE.to_string(), "config.json".to_string()];
     for file in non_weights.iter().filter(|f| f.path != "config.json") {
-        downloaded_bytes =
-            downloaded_bytes.saturating_add(download(repo, revision, &dest, file, client)?);
+        let written = download(repo, revision, &dest, file, client, false)?;
+        record.add(&file.path, file.sha256.as_deref())?;
+        downloaded_bytes = downloaded_bytes.saturating_add(written);
         files.push(file.path.clone());
     }
     Ok(FetchSummary {

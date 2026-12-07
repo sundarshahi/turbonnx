@@ -7,10 +7,12 @@
 //! server lists must be a plain relative path, or the fetch fails before
 //! anything is written.
 //!
-//! A fetch records the files it writes in the destination and, on the next
-//! fetch there, removes the recorded ones it does not write again (another
-//! model's shards, an index a slice must not have). It never removes a file
-//! it did not write, and holds an OS lock on a lock file there while it runs.
+//! A fetch records each file it writes in the destination, with its size and
+//! sha256. It only writes into a directory it created or recorded, never
+//! replaces or removes a file it did not write or that changed since, and
+//! refuses otherwise. On the next fetch it removes the recorded files it does
+//! not write again (another model's shards, an index a slice must not have).
+//! It holds an OS lock on a lock file there while it runs.
 
 mod config;
 mod hub;
@@ -126,7 +128,6 @@ fn download_all(
     keep: Vec<&str>,
     client: &HubClient,
 ) -> Result<FetchSummary> {
-    let (dest, _lock) = prepare_dest(dest)?;
     let planned = checked_sum(
         files
             .iter()
@@ -136,14 +137,26 @@ fn download_all(
             })
             .map(|f| f.size),
     )?;
-    check_free_space(&dest, planned, client.min_free_bytes)?;
-    let writes: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    claim(&dest, &keep, &writes)?;
+    check_free_space(dest, planned, client.min_free_bytes)?;
+    let (dest, _lock) = prepare_dest(dest)?;
+    let writes: Vec<(&str, Option<&str>)> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.sha256.as_deref()))
+        .collect();
+    let (mut record, known_good) = claim(&dest, &keep, &writes)?;
 
     let mut downloaded_bytes = 0u64;
     for file in files {
-        downloaded_bytes =
-            downloaded_bytes.saturating_add(download(repo, revision, &dest, file, client)?);
+        let written = download(
+            repo,
+            revision,
+            &dest,
+            file,
+            client,
+            known_good.contains(&file.path),
+        )?;
+        record.add(&file.path, file.sha256.as_deref())?;
+        downloaded_bytes = downloaded_bytes.saturating_add(written);
     }
     Ok(FetchSummary {
         dir: dest,
@@ -154,7 +167,8 @@ fn download_all(
 
 /// Downloads one file into `dest`, resuming a `.part` through Range, and
 /// renames it into place only once its size and sha256 match. A file
-/// already present whose sha256 matches is skipped; returns the bytes written.
+/// already present whose sha256 matches is skipped, without hashing it again
+/// when `known_good` says it was just checked; returns the bytes written.
 ///
 /// Only files with a sha256 are skipped or resumed: without one an older
 /// file or `.part` of the same size could not be told apart from the real
@@ -166,10 +180,11 @@ fn download(
     dest: &Path,
     file: &RemoteFile,
     client: &HubClient,
+    known_good: bool,
 ) -> Result<u64> {
     let target = dest.join(&file.path);
     if target.is_file() {
-        if file.sha256.is_some() && mismatch(&target, file)?.is_none() {
+        if known_good || (file.sha256.is_some() && mismatch(&target, file)?.is_none()) {
             return Ok(0);
         }
         fs::remove_file(&target)?;
@@ -294,7 +309,7 @@ fn mismatch(path: &Path, file: &RemoteFile) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(super) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; COPY_BUF_LEN];
