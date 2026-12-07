@@ -1,10 +1,11 @@
 //! Repo id and server path checks, the destination lock, the record of the
 //! files fetch wrote, and the free-disk guard.
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 use turbonnx_core::{Result, TurbonnxError};
@@ -34,10 +35,11 @@ pub(super) fn check_repo_id(repo: &str) -> Result<()> {
 }
 
 /// A server-listed path must be relative and made only of plain names, so
-/// joined onto the destination it stays inside it.
+/// joined onto the destination it stays inside it; no `:` either, which on
+/// NTFS names a stream of another file.
 pub(super) fn check_remote_path(path: &str) -> Result<()> {
     let plain = !path.is_empty()
-        && !path.contains('\\')
+        && !path.contains(['\\', ':'])
         && Path::new(path)
             .components()
             .all(|c| matches!(c, Component::Normal(_)));
@@ -60,12 +62,9 @@ pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, File)> {
     let path = dest.join(LOCK_FILE);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(
-        &mut options,
-        rustix::fs::OFlags::NOFOLLOW.bits() as i32,
-    );
-    let lock = options.open(&path).map_err(|e| path_error(&path, e))?;
+    let lock = no_follow(&mut options)
+        .open(&path)
+        .map_err(|e| path_error(&path, e))?;
     match lock.try_lock() {
         Ok(()) => Ok((dest, lock)),
         Err(TryLockError::WouldBlock) => Err(TurbonnxError::Io(io::Error::other(format!(
@@ -83,24 +82,113 @@ fn is_managed(name: &str) -> bool {
     NON_WEIGHT_FILES.contains(&name.as_str()) || name == INDEX_FILE || is_root_safetensors(&name)
 }
 
-/// The files fetch wrote in a destination, each with the size and sha256 it had when written.
+/// `options` refusing to open a symlink at the last path component (unix; elsewhere unchanged).
+pub(super) fn no_follow(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        options,
+        rustix::fs::OFlags::NOFOLLOW.bits() as i32,
+    );
+    options
+}
+
+/// A regular file with no other hard link, so writing it changes no other name.
+pub(super) fn is_own_file(meta: &Metadata) -> bool {
+    #[cfg(unix)]
+    let single = std::os::unix::fs::MetadataExt::nlink(meta) == 1;
+    #[cfg(not(unix))]
+    let single = true;
+    meta.is_file() && single
+}
+
+/// Creates `path` empty and new: whatever is at the name (a symlink, a hard link, an older
+/// file) is removed first, and `create_new` (`O_EXCL`) never follows a link.
+pub(super) fn create_new(path: &Path) -> Result<File> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(path_error(path, e)),
+        _ => {}
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| path_error(path, e))
+}
+
+/// What a name held when fetch checked it: device, inode, size and modification time.
+type Identity = (u64, u64, u64, Option<SystemTime>);
+
+fn identity(meta: &Metadata) -> Identity {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
+    (dev, ino, meta.len(), meta.modified().ok())
+}
+
+/// The files fetch wrote in a destination, each with the size and sha256 it had when written,
+/// and what this fetch found at the names it may replace or remove.
 pub(super) struct Record {
     dest: PathBuf,
     files: BTreeMap<String, (u64, String)>,
+    /// The recorded files `claim` verified, as they were then; any other name must be empty.
+    seen: HashMap<String, Identity>,
+    /// Recorded files whose sha256 is the listing's, so they need no download.
+    known_good: HashSet<String>,
 }
 
 impl Record {
-    /// Records `name`, just written to the destination; `sha256` is the listing's when the
-    /// download checked it, else the file is hashed.
-    pub(super) fn add(&mut self, name: &str, sha256: Option<&str>) -> Result<()> {
+    pub(super) fn is_known_good(&self, name: &str) -> bool {
+        self.known_good.contains(name)
+    }
+
+    /// Refuses unless `name` is empty or still holds the recorded file `claim` verified. The
+    /// lookup goes through the disk's own name rules, so a name it folds onto `name` (any
+    /// case, a Kelvin sign for `K`) is found, and so is a file that appeared during the fetch.
+    pub(super) fn check(&self, name: &str) -> Result<()> {
         let path = self.dest.join(name);
-        let size = fs::metadata(&path).map_err(|e| path_error(&path, e))?.len();
-        let sha256 = match sha256 {
-            Some(sha) => sha.to_string(),
-            None => sha256_file(&path)?,
-        };
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(path_error(&path, e)),
+            Ok(meta) if self.seen.get(name) == Some(&identity(&meta)) => Ok(()),
+            Ok(_) => refuse_if_any(
+                &self.dest,
+                vec![name.to_string()],
+                "a file that turbonnx fetch did not write, or that changed during the fetch",
+            ),
+        }
+    }
+
+    /// Removes the verified recorded file at `name`, if any, after [`Record::check`].
+    pub(super) fn remove(&mut self, name: &str) -> Result<()> {
+        self.check(name)?;
+        let path = self.dest.join(name);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(path_error(&path, e)),
+            _ => {}
+        }
+        self.seen.remove(name);
+        Ok(())
+    }
+
+    /// Moves the finished `from` to `name` and records it with `sha256`. The record is saved
+    /// before the rename, so a fetch killed at any point leaves every file at a managed name
+    /// recorded: `name` is empty or holds the recorded file.
+    pub(super) fn place(&mut self, from: &Path, name: &str, sha256: String) -> Result<()> {
+        self.remove(name)?;
+        let size = fs::metadata(from).map_err(|e| path_error(from, e))?.len();
         self.files.insert(name.to_string(), (size, sha256));
-        self.save()
+        self.save()?;
+        if let Err(e) = self.check(name) {
+            self.files.remove(name);
+            self.save()?;
+            return Err(e);
+        }
+        let target = self.dest.join(name);
+        fs::rename(from, &target).map_err(|e| path_error(&target, e))
     }
 
     fn save(&self) -> Result<()> {
@@ -113,16 +201,8 @@ impl Record {
             .map_err(|e| TurbonnxError::Model(format!("cannot write {MANIFEST_FILE}: {e}")))?;
         let manifest = self.dest.join(MANIFEST_FILE);
         let part = self.dest.join(format!("{MANIFEST_FILE}.part"));
-        match fs::remove_file(&part) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(path_error(&part, e)),
-            _ => {}
-        }
-        // create_new (O_EXCL) never follows a symlink planted at the name.
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)
-            .and_then(|mut f| f.write_all(&json))
+        create_new(&part)?
+            .write_all(&json)
             .map_err(|e| path_error(&part, e))?;
         fs::rename(&part, &manifest).map_err(|e| path_error(&manifest, e))
     }
@@ -165,23 +245,18 @@ fn read_record(dest: &Path) -> Result<BTreeMap<String, (u64, String)>> {
     Ok(out)
 }
 
-/// Settles which files in `dest` are fetch's before anything is written: fetch only writes into
-/// a directory it created or recorded, and never touches a file it did not write.
+/// Settles which files in `dest` are fetch's before anything is written.
 ///
-/// - A file with a name fetch writes that the record does not hold is refused when this fetch
-///   would write it or `keep` does not name it. (A no-weights fetch keeps the weights its
-///   listing names without writing them.)
+/// - A file with a name fetch writes (in any ASCII case) that the record does not hold is
+///   refused when this fetch would write it or `keep` does not name it. (A no-weights fetch
+///   keeps the weights its listing names without writing them.)
 /// - A recorded file this fetch would replace or remove must still have its recorded size and
 ///   sha256, or it is refused.
 /// - Then recorded files `keep` does not name are removed.
 ///
-/// `writes` pairs each name this fetch writes with the listing's sha256, if any. Returns the
-/// record to add the written files to, and the writes already on disk as the listing gives them.
-pub(super) fn claim(
-    dest: &Path,
-    keep: &[&str],
-    writes: &[(&str, Option<&str>)],
-) -> Result<(Record, HashSet<String>)> {
+/// `writes` pairs each name this fetch writes with the listing's sha256, if any. The returned
+/// record re-checks each name right before the fetch replaces it ([`Record::check`]).
+pub(super) fn claim(dest: &Path, keep: &[&str], writes: &[(&str, Option<&str>)]) -> Result<Record> {
     let previous = read_record(dest)?;
     let lower = |names: &mut dyn Iterator<Item = &str>| -> HashSet<String> {
         names.map(str::to_ascii_lowercase).collect()
@@ -202,14 +277,10 @@ pub(super) fn claim(
             foreign.push(name.to_string());
         }
     }
-    refuse_if_any(
-        dest,
-        foreign,
-        "that turbonnx fetch did not write; it only writes into a directory it created or \
-         recorded",
-    )?;
+    refuse_if_any(dest, foreign, "that turbonnx fetch did not write")?;
 
     let mut changed = Vec::new();
+    let mut seen = HashMap::new();
     let mut known_good = HashSet::new();
     for (name, (size, sha)) in &previous {
         let write = writes.iter().find(|(n, _)| n == name);
@@ -220,45 +291,53 @@ pub(super) fn claim(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() != *size || sha256_file(&path)? != *sha {
+        if !is_own_file(&meta) || meta.len() != *size || sha256_file(&path)? != *sha {
             changed.push(name.clone());
-        } else if write.is_some_and(|(_, listed)| *listed == Some(sha.as_str())) {
+            continue;
+        }
+        seen.insert(name.clone(), identity(&meta));
+        if write.is_some_and(|(_, listed)| *listed == Some(sha.as_str())) {
             known_good.insert(name.clone());
         }
     }
     refuse_if_any(
         dest,
         changed,
-        "that changed since turbonnx fetch wrote them, so it will not replace or remove them",
+        "that changed since turbonnx fetch wrote {it}, so it will not replace or remove {it}",
     )?;
 
-    for name in previous.keys().filter(|n| !keep.contains(&n.as_str())) {
-        let path = dest.join(name);
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(path_error(&path, e)),
-            _ => {}
-        }
-    }
-    let record = Record {
+    let mut record = Record {
         dest: dest.to_path_buf(),
-        files: previous
-            .into_iter()
-            .filter(|(n, _)| keep.contains(&n.as_str()))
-            .collect(),
+        files: previous,
+        seen,
+        known_good,
     };
+    let stale: Vec<String> = record
+        .files
+        .keys()
+        .filter(|n| !keep.contains(&n.as_str()))
+        .cloned()
+        .collect();
+    for name in &stale {
+        record.remove(name)?;
+    }
+    record.files.retain(|n, _| keep.contains(&n.as_str()));
     record.save()?;
-    Ok((record, known_good))
+    Ok(record)
 }
 
+/// Refuses naming `names` in `dest`; `{it}` in `why` reads "it" or "them".
 fn refuse_if_any(dest: &Path, mut names: Vec<String>, why: &str) -> Result<()> {
     if names.is_empty() {
         return Ok(());
     }
     names.sort();
+    let it = if names.len() == 1 { "it" } else { "them" };
     Err(TurbonnxError::Model(format!(
-        "{} holds {} {why}; move them out, or fetch into another directory",
+        "{} holds {} {}; move {it} out, or fetch into another directory",
         dest.display(),
-        names.join(", ")
+        names.join(", "),
+        why.replace("{it}", it)
     )))
 }
 

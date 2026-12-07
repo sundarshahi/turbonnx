@@ -10,8 +10,10 @@ use turbonnx_core::{Result, TurbonnxError};
 
 use super::config::slice_config;
 use super::hub::HubClient;
-use super::paths::{check_free_space, claim, prepare_dest};
-use super::{FetchSummary, RemoteFile, checked_sum, download, weight_files};
+use super::paths::{check_free_space, claim, create_new, prepare_dest};
+use super::{
+    FetchSummary, RemoteFile, checked_sum, download, sha256_bytes, sha256_file, weight_files,
+};
 use crate::Weights;
 
 const SLICE_FILE: &str = "model.safetensors";
@@ -96,31 +98,30 @@ pub(super) fn fetch_slice(
         .collect();
     // ponytail: no listing sha for the slice or its rewritten config; every file is written again.
     let writes: Vec<(&str, Option<&str>)> = keep.iter().map(|n| (*n, None)).collect();
-    let (mut record, _) = claim(&dest, &keep, &writes)?;
+    let mut record = claim(&dest, &keep, &writes)?;
     let staging = dest.join(SLICE_STAGING_DIR);
+    // The slice is hashed in staging, so it is recorded before it is in place.
     let written = write_slice(
         repo, revision, &staging, &header, &selected, &shards, client,
     )
     .and_then(|written| {
-        fs::rename(staging.join(SLICE_FILE), dest.join(SLICE_FILE))?;
+        let sliced = staging.join(SLICE_FILE);
+        record.place(&sliced, SLICE_FILE, sha256_file(&sliced)?)?;
         Ok(written)
     });
     let _ = fs::remove_dir_all(&staging);
     let mut downloaded_bytes = written?;
-    record.add(SLICE_FILE, None)?;
 
     let pretty = serde_json::to_vec_pretty(&config)
         .map_err(|e| TurbonnxError::Model(format!("cannot write sliced config.json: {e}")))?;
     let config_part = dest.join("config.json.part");
-    fs::write(&config_part, &pretty)?;
-    fs::rename(&config_part, dest.join("config.json"))?;
-    record.add("config.json", None)?;
+    create_new(&config_part)?.write_all(&pretty)?;
+    record.place(&config_part, "config.json", sha256_bytes(&pretty))?;
     downloaded_bytes = downloaded_bytes.saturating_add(pretty.len() as u64);
 
     let mut files = vec![SLICE_FILE.to_string(), "config.json".to_string()];
     for file in non_weights.iter().filter(|f| f.path != "config.json") {
-        let written = download(repo, revision, &dest, file, client, false)?;
-        record.add(&file.path, file.sha256.as_deref())?;
+        let written = download(repo, revision, &dest, file, client, &mut record)?;
         downloaded_bytes = downloaded_bytes.saturating_add(written);
         files.push(file.path.clone());
     }

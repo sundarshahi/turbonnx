@@ -1539,6 +1539,205 @@ fn planted_symlinks_are_not_followed() {
     assert!(!target.exists());
 }
 
+/// Names a case-folding disk (APFS, NTFS) treats as a managed name, with a Kelvin sign or a
+/// long s, are found through the disk's own lookup: the fetch is refused there, and the user's
+/// file is unchanged everywhere.
+#[test]
+fn names_the_disk_folds_onto_a_fetched_name_are_not_overwritten() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let cases = [
+        (
+            "to\u{212A}enizer.json",
+            "tokenizer.json",
+            FetchSelect::NoWeights,
+        ),
+        (
+            "model-00001-of-00002.\u{17F}afetensors",
+            "model-00001-of-00002.safetensors",
+            FetchSelect::All,
+        ),
+        (
+            "model.\u{17F}afetensors",
+            "model.safetensors",
+            FetchSelect::Layers(0..1),
+        ),
+    ];
+    for (mine, fetched, select) in cases {
+        let out = TempDir::new("folded");
+        std::fs::write(out.path().join(mine), "MINE").unwrap();
+        let folds = out.path().join(fetched).exists();
+        let result = fetch(REPO, "main", out.path(), select, &client(&server.url));
+        if folds {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains(fetched), "{mine}: {err}");
+        }
+        assert_eq!(
+            std::fs::read(out.path().join(mine)).unwrap(),
+            b"MINE",
+            "{mine}"
+        );
+    }
+}
+
+/// A file that appears at a managed name while the fetch runs (here while shard 1 trickles in)
+/// is found right before the fetch would replace it, and the fetch is refused.
+#[test]
+fn a_file_written_during_the_fetch_is_not_overwritten() {
+    let files = vec![
+        ("config.json", qwen_like_config(2)),
+        (
+            "model-00001-of-00002.safetensors",
+            safetensors_bytes(&[("model.layers.0.w", 0.0, 16 * 1024)]),
+        ),
+        (
+            "model-00002-of-00002.safetensors",
+            safetensors_bytes(&[("model.layers.1.w", 10.0, 4)]),
+        ),
+    ];
+    let server = Server::start(hub(
+        files,
+        HubOpts {
+            trickle_first: Some("model-00001-of-00002.safetensors".into()),
+            ..HubOpts::default()
+        },
+    ));
+    let out = TempDir::new("mid-fetch");
+    let late = out.path().join("model-00002-of-00002.safetensors");
+    let writer = {
+        let late = late.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            std::fs::write(late, "MINE").unwrap();
+        })
+    };
+    let err = fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::All,
+        &client(&server.url),
+    )
+    .unwrap_err();
+    writer.join().unwrap();
+    assert!(
+        err.to_string().contains("model-00002-of-00002.safetensors"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&late).unwrap(), b"MINE");
+}
+
+/// A `.part` that is a symlink or a hard link to another file is never written through: the
+/// download starts it again instead. The slice's `config.json.part` is the same.
+#[cfg(unix)]
+#[test]
+fn partial_files_are_never_written_through_links() {
+    let model = safetensors_bytes(&[("model.layers.0.w", 900.0, 4)]);
+    let server = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(1)),
+            ("model.safetensors", model.clone()),
+        ],
+        HubOpts::default(),
+    ));
+    let root = TempDir::new("part-links");
+    let precious = root.path().join("precious.txt");
+    for i in 0..2 {
+        std::fs::write(&precious, "keep me").unwrap();
+        let out = root.path().join(format!("out{i}"));
+        std::fs::create_dir(&out).unwrap();
+        let part = out.join("model.safetensors.part");
+        if i == 0 {
+            std::os::unix::fs::symlink(&precious, &part).unwrap();
+        } else {
+            std::fs::hard_link(&precious, &part).unwrap();
+        }
+        fetch(REPO, "main", &out, FetchSelect::All, &client(&server.url)).unwrap();
+        assert_eq!(std::fs::read(&precious).unwrap(), b"keep me", "link {i}");
+        assert_eq!(std::fs::read(out.join("model.safetensors")).unwrap(), model);
+    }
+
+    let sharded = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let out = root.path().join("slice");
+    std::fs::create_dir(&out).unwrap();
+    std::os::unix::fs::symlink(&precious, out.join("config.json.part")).unwrap();
+    fetch(
+        REPO,
+        "main",
+        &out,
+        FetchSelect::Layers(0..1),
+        &client(&sharded.url),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
+}
+
+/// A slice big enough that hashing it takes a while; its layer 0 is 64 MiB.
+fn big_slice_repo() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("config.json", qwen_like_config(2)),
+        (
+            "model.safetensors",
+            safetensors_bytes(&[
+                ("model.embed_tokens.weight", 100.0, 8),
+                ("model.layers.0.w", 0.0, 16 << 20),
+                ("model.layers.1.w", 10.0, 4),
+                ("model.norm.weight", 30.0, 4),
+            ]),
+        ),
+    ]
+}
+
+/// Run by `a_slice_killed_as_it_lands_leaves_a_dir_fetch_still_owns` in a child process; does
+/// nothing in a normal run.
+#[test]
+fn helper_slices_into_a_dir_when_asked() {
+    let Some(dir) = std::env::var_os("TURBONNX_TEST_SLICE_INTO") else {
+        return;
+    };
+    let server = Server::start(hub(big_slice_repo(), HubOpts::default()));
+    let _ = fetch(
+        REPO,
+        "main",
+        Path::new(&dir),
+        FetchSelect::Layers(0..1),
+        &client(&server.url),
+    );
+}
+
+/// A slice fetch killed the moment its `model.safetensors` appears leaves a directory the next
+/// fetch still owns: the slice is hashed and recorded before it is renamed into place.
+#[test]
+fn a_slice_killed_as_it_lands_leaves_a_dir_fetch_still_owns() {
+    let out = TempDir::new("killed-slice");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "helper_slices_into_a_dir_when_asked"])
+        .env("TURBONNX_TEST_SLICE_INTO", out.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let landed = out.path().join("model.safetensors");
+    let start = std::time::Instant::now();
+    while !landed.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the slice never landed"
+        );
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+
+    let server = Server::start(hub(big_slice_repo(), HubOpts::default()));
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::Layers(0..1),
+        &client(&server.url),
+    )
+    .unwrap();
+}
+
 /// Run by `a_live_lock_blocks_and_a_dead_one_does_not` in a child process; does nothing
 /// in a normal run.
 #[test]
@@ -1956,6 +2155,8 @@ fn unsafe_server_paths_are_refused() {
         "./config.json",
         "a/../../x.json",
         "",
+        "a:b.safetensors",
+        "config.json:stream",
     ] {
         let server = Server::start(hub(
             vec![("config.json", qwen_like_config(1))],

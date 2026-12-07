@@ -208,20 +208,27 @@ turbonnx verify $M --oracle dump.safetensors  # per-layer parity against a trans
 `--prompt` is encoded with the tokenizer's special tokens, as `tokenizer(prompt)` does in
 transformers; `--chat` renders one user message through the chat template.
 
-Fetch only writes into a directory it created or recorded, and never replaces or removes a
-file it did not write; otherwise it refuses and names the files. It records each file it
-writes, with its size and sha256, in `.turbonnx-fetch.json` in the directory. A fetch is
-refused when the directory holds a config, tokenizer, index or root `*.safetensors` file (in
-any letter case) that the record does not hold, unless it is a weight file a `--no-weights`
-fetch's listing names, which that fetch leaves alone. It is also refused when a recorded file
-it would replace or remove no longer has its recorded size and sha256, and when the record
-itself names anything other than such a file. Otherwise a re-fetch downloads the config,
-tokenizer and index files again, keeps a weight file only when its sha256 matches the listing,
-and removes the recorded files the new fetch does not write, so a directory never mixes two
-models. Full downloads resume and LFS files are sha256-checked; a layer slice is cut from range
-requests over TLS and has no hash to check. An OS lock on `.turbonnx-fetch.lock` refuses a
-second fetch into the same directory while one runs; the system releases it when a fetch ends
-or is killed, and the empty file stays.
+Fetch records each file it writes, with its size and sha256, in `.turbonnx-fetch.json` in the
+directory, saving the record before it moves the file into place. The model-file names are the
+config, generation, tokenizer and chat-template files, the index and root `*.safetensors` files.
+Fetch writes into a directory only when no file there has a model-file name (in any ASCII
+letter case) that the record does not hold; the one exception is a weight or index file a
+`--no-weights` fetch's listing names, which that fetch leaves alone. Otherwise it refuses and
+names the files. It replaces or removes a recorded file only while the file still has its
+recorded size and sha256, and, checked again right before each replace or remove through the
+disk's own name lookup, the same inode (on unix), size and modification time. That later check also
+catches a name the disk folds onto a model-file name (a Kelvin sign for `K` on APFS) and a file
+another program writes there during the fetch; only a write in the moment between that check
+and the rename or unlink can still be lost. A record naming anything other than a model-file
+name is refused. A `.part` is created fresh (`O_EXCL`), or appended to for a resume only when it
+is a plain file with no other hard link (on unix), and then renamed into place, so a symlink or
+hard link at a `.part` name is never written through. Otherwise a re-fetch downloads the
+config, tokenizer and index files again, keeps a weight file only when its sha256 matches the
+listing, and removes the recorded files the new fetch does not write, so a directory never
+mixes two models. Full downloads resume and LFS files are sha256-checked; a layer slice is cut
+from range requests over TLS and has no hash to check. An OS lock on `.turbonnx-fetch.lock`
+refuses a second fetch into the same directory while one runs; the system releases it when a
+fetch ends or is killed, and the empty file stays.
 
 The KV cache keeps keys and values in f32 for every position: per token, 224 KiB for
 Qwen3-0.6B, 160 KiB for Granite-4.2-3B, 512 KiB for Seed-OSS-36B and 672 KiB for

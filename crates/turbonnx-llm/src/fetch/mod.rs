@@ -8,11 +8,14 @@
 //! anything is written.
 //!
 //! A fetch records each file it writes in the destination, with its size and
-//! sha256. It only writes into a directory it created or recorded, never
-//! replaces or removes a file it did not write or that changed since, and
-//! refuses otherwise. On the next fetch it removes the recorded files it does
-//! not write again (another model's shards, an index a slice must not have).
-//! It holds an OS lock on a lock file there while it runs.
+//! sha256, before moving it into place. It refuses a destination holding a
+//! managed name it did not record (see `paths::claim`), and replaces or
+//! removes a recorded file only while it still matches the record, checked
+//! again right before each replace or remove (`paths::Record::check`); only a
+//! write between that check and the rename or unlink can be lost. On the next
+//! fetch it removes the recorded files it does not write again (another
+//! model's shards, an index a slice must not have). It holds an OS lock on a
+//! lock file there while it runs.
 
 mod config;
 mod hub;
@@ -32,7 +35,10 @@ use turbonnx_core::{Result, TurbonnxError};
 pub use hub::HubClient;
 
 use config::check_layer_range;
-use paths::{check_free_space, check_repo_id, claim, prepare_dest};
+use paths::{
+    Record, check_free_space, check_repo_id, claim, create_new, is_own_file, no_follow,
+    prepare_dest,
+};
 
 pub const DEFAULT_HUB: &str = "https://huggingface.co";
 
@@ -143,19 +149,11 @@ fn download_all(
         .iter()
         .map(|f| (f.path.as_str(), f.sha256.as_deref()))
         .collect();
-    let (mut record, known_good) = claim(&dest, &keep, &writes)?;
+    let mut record = claim(&dest, &keep, &writes)?;
 
     let mut downloaded_bytes = 0u64;
     for file in files {
-        let written = download(
-            repo,
-            revision,
-            &dest,
-            file,
-            client,
-            known_good.contains(&file.path),
-        )?;
-        record.add(&file.path, file.sha256.as_deref())?;
+        let written = download(repo, revision, &dest, file, client, &mut record)?;
         downloaded_bytes = downloaded_bytes.saturating_add(written);
     }
     Ok(FetchSummary {
@@ -166,39 +164,45 @@ fn download_all(
 }
 
 /// Downloads one file into `dest`, resuming a `.part` through Range, and
-/// renames it into place only once its size and sha256 match. A file
-/// already present whose sha256 matches is skipped, without hashing it again
-/// when `known_good` says it was just checked; returns the bytes written.
+/// moves it into place through `record` only once its size and sha256 match.
+/// A recorded file the listing's sha256 already matches is skipped; returns
+/// the bytes written.
 ///
-/// Only files with a sha256 are skipped or resumed: without one an older
-/// file or `.part` of the same size could not be told apart from the real
-/// one, so these small files are always downloaded again. A server that
-/// ignores the resume Range gets one restart from byte 0.
+/// Only files with a sha256 are resumed: without one an older `.part` of the
+/// same size could not be told apart from the real one, so these small files
+/// are always downloaded again. A `.part` that is a symlink, has another hard
+/// link or is not a regular file is removed and started again, never written
+/// through. A server that ignores the resume Range gets one restart from byte 0.
 fn download(
     repo: &str,
     revision: &str,
     dest: &Path,
     file: &RemoteFile,
     client: &HubClient,
-    known_good: bool,
+    record: &mut Record,
 ) -> Result<u64> {
-    let target = dest.join(&file.path);
-    if target.is_file() {
-        if known_good || (file.sha256.is_some() && mismatch(&target, file)?.is_none()) {
+    if fs::symlink_metadata(dest.join(&file.path)).is_ok() {
+        record.check(&file.path)?;
+        if record.is_known_good(&file.path) {
             return Ok(0);
         }
-        fs::remove_file(&target)?;
+        record.remove(&file.path)?;
     }
     let part = dest.join(format!("{}.part", file.path));
-    let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    if part.exists() && (have > file.size || file.sha256.is_none()) {
-        fs::remove_file(&part)?;
-        have = 0;
-    }
+    let mut have = match fs::symlink_metadata(&part) {
+        Ok(meta) if is_own_file(&meta) && meta.len() <= file.size && file.sha256.is_some() => {
+            meta.len()
+        }
+        Ok(_) => {
+            fs::remove_file(&part)?;
+            0
+        }
+        Err(_) => 0,
+    };
 
     check_free_space(dest, file.size - have, client.min_free_bytes)?;
     let mut written = 0;
-    if !(part.is_file() && have == file.size) {
+    if have < file.size || have == 0 {
         let url = client.file_url(repo, revision, &file.path);
         let resumed = match have {
             0 => None,
@@ -207,14 +211,22 @@ fn download(
         let mut reader = match resumed {
             Some(reader) => reader,
             None => {
-                if have > 0 {
-                    fs::remove_file(&part)?;
-                    have = 0;
-                }
+                have = 0;
                 client.open(&url, None)?
             }
         };
-        let mut out = OpenOptions::new().create(true).append(true).open(&part)?;
+        let mut out = if have == 0 {
+            create_new(&part)?
+        } else {
+            let out = no_follow(OpenOptions::new().append(true)).open(&part)?;
+            if !is_own_file(&out.metadata()?) || out.metadata()?.len() != have {
+                return Err(TurbonnxError::Model(format!(
+                    "{} changed during the fetch",
+                    part.display()
+                )));
+            }
+            out
+        };
         written = file.size - have;
         client.copy_exact(&mut reader, &mut out, written, &url)?;
         out.sync_all()?;
@@ -224,7 +236,11 @@ fn download(
         fs::remove_file(&part)?;
         return Err(TurbonnxError::Model(format!("{}: {problem}", file.path)));
     }
-    fs::rename(&part, &target)?;
+    let sha256 = match &file.sha256 {
+        Some(sha) => sha.clone(),
+        None => sha256_file(&part)?,
+    };
+    record.place(&part, &file.path, sha256)?;
     Ok(written)
 }
 
@@ -320,11 +336,19 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
+    Ok(hex(&hasher.finalize()))
+}
+
+pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn hex(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
-    for b in hasher.finalize() {
+    for b in digest {
         let _ = write!(hex, "{b:02x}");
     }
-    Ok(hex)
+    hex
 }
 
 fn checked_sum(sizes: impl IntoIterator<Item = u64>) -> Result<u64> {
