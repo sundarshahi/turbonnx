@@ -27,10 +27,16 @@ use turbonnx_cpu::{BinOp, PackedB};
 pub(crate) struct NodeCache {
     /// MatMulInteger's B or ConvInteger's W, packed for the int8 GEMM.
     pub(crate) packed_b: Option<PackedB>,
+    /// The shape of the weight `packed_b` holds, so the node can run once
+    /// the session has dropped the weight itself.
+    pub(crate) weight_shape: Vec<usize>,
 }
 
 /// The cache of a node run outside a `Session` (`Node::new`).
-static EMPTY_CACHE: NodeCache = NodeCache { packed_b: None };
+static EMPTY_CACHE: NodeCache = NodeCache {
+    packed_b: None,
+    weight_shape: Vec::new(),
+};
 
 /// What `Session::new` prepares for `proto`. `fixed(name)` is the value an
 /// input always has -- an initializer no feed can replace -- or `None`.
@@ -38,21 +44,30 @@ pub(crate) fn node_cache<'t>(
     proto: &NodeProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
 ) -> NodeCache {
-    let weight = || proto.input.get(1).and_then(|name| fixed(name));
+    let Some(weight) = proto.input.get(1).and_then(|name| fixed(name)) else {
+        return NodeCache::default();
+    };
     let packed_b = match proto.op_type.as_str() {
         _ if !is_onnx_domain(&proto.domain) => None,
-        "MatMulInteger" => weight().and_then(quant::pack_matmul_b),
+        "MatMulInteger" => quant::pack_matmul_b(weight),
         "ConvInteger" => {
             let group = proto
                 .attribute
                 .iter()
                 .find(|a| a.name == "group")
                 .map_or(1, |a| a.i);
-            weight().and_then(|w| conv::pack_conv_w(w, group))
+            conv::pack_conv_w(weight, group)
         }
         _ => None,
     };
-    NodeCache { packed_b }
+    let weight_shape = match packed_b {
+        Some(_) => weight.shape().to_vec(),
+        None => Vec::new(),
+    };
+    NodeCache {
+        packed_b,
+        weight_shape,
+    }
 }
 
 /// A graph node paired with the opset version resolved for its domain (see

@@ -532,6 +532,18 @@ fn initializer_returned_directly_as_graph_output() {
 /// A one-node `op` session reading `x` and the weight `w`, which is an
 /// initializer and, when `feedable`, also a graph input a feed can replace.
 fn int8_weight_session(op: &str, w: &Tensor, feedable: bool) -> Session {
+    int8_model(op, w, feedable, vec![], &["y"]).expect("a valid one-node int8 model")
+}
+
+/// `int8_weight_session`'s model plus the `extra` nodes, with `outputs` as
+/// the graph outputs.
+fn int8_model(
+    op: &str,
+    w: &Tensor,
+    feedable: bool,
+    extra: Vec<NodeProto>,
+    outputs: &[&str],
+) -> turbonnx_onnx::Result<Session> {
     let node = NodeProto {
         input: vec!["x".to_string(), "w".to_string()],
         output: vec!["y".to_string()],
@@ -542,11 +554,13 @@ fn int8_weight_session(op: &str, w: &Tensor, feedable: bool) -> Session {
     if feedable {
         input.push(value_info("w"));
     }
+    let mut nodes = vec![node];
+    nodes.extend(extra);
     let graph = GraphProto {
-        node: vec![node],
+        node: nodes,
         initializer: vec![w.to_proto("w")],
         input,
-        output: vec![value_info("y")],
+        output: outputs.iter().map(|o| value_info(o)).collect(),
         ..Default::default()
     };
     let model = ModelProto {
@@ -558,7 +572,67 @@ fn int8_weight_session(op: &str, w: &Tensor, feedable: bool) -> Session {
         graph: Some(graph),
         ..Default::default()
     };
-    Session::new(model).expect("a valid one-node int8 model")
+    Session::new(model)
+}
+
+/// A prepacked weight is held once: the session drops the decoded
+/// initializer, unless a graph output or a reader that is not prepacked
+/// still needs it.
+#[test]
+fn prepacked_int8_weight_is_held_once() {
+    let x = t_u8(&[2, 3], vec![1, 2, 3, 4, 5, 6]);
+    let w = t_i8(&[3, 2], vec![1, -1, 2, -2, 3, -3]);
+    let want = t_i32(&[2, 2], vec![14, -14, 32, -32]);
+    let cast = NodeProto {
+        input: vec!["w".to_string()],
+        output: vec!["wf".to_string()],
+        op_type: "Cast".to_string(),
+        attribute: vec![AttributeProto {
+            name: "to".to_string(),
+            i: 1, // FLOAT
+            r#type: 2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // (extra nodes, graph outputs, expected `prepacked_weights()`)
+    type Case<'a> = (Vec<NodeProto>, &'a [&'a str], (usize, usize));
+    let cases: [Case; 4] = [
+        (vec![], &["y"], (1, 0)),
+        (vec![], &["y", "w"], (1, 1)),
+        (vec![cast], &["y", "wf"], (1, 1)),
+        (vec![], &["y"], (0, 0)),
+    ];
+    for (i, (extra, outputs, want_counts)) in cases.into_iter().enumerate() {
+        let feedable = i == 3;
+        let s = int8_model("MatMulInteger", &w, feedable, extra, outputs).expect("valid model");
+        assert_eq!(s.prepacked_weights(), want_counts, "case {i}");
+        let got = s
+            .run(vec![("x".to_string(), x.clone())])
+            .expect("run")
+            .remove(0)
+            .1;
+        assert_close(&format!("case {i}"), &got, &want, 0.0, 0.0);
+    }
+}
+
+/// A zero-size weight with a huge other dim (`k = 0`): loading and running
+/// either succeed or return `Err`, never panic.
+#[test]
+fn degenerate_int8_weight_does_not_panic() {
+    let huge = 1usize << 61;
+    let w = t_u8(&[0, huge], vec![]);
+    if let Ok(s) = int8_model("MatMulInteger", &w, false, vec![], &["y"])
+        && let Ok(mut out) = s.run(vec![("x".to_string(), t_u8(&[0, 0], vec![]))])
+    {
+        assert_eq!(out.remove(0).1.shape(), &[0, huge]);
+    }
+    let cw = t_u8(&[huge, 0, 1, 1], vec![]);
+    if let Ok(s) = int8_model("ConvInteger", &cw, false, vec![], &["y"])
+        && let Ok(mut out) = s.run(vec![("x".to_string(), t_u8(&[0, 0, 1, 1], vec![]))])
+    {
+        assert_eq!(out.remove(0).1.shape(), &[0, huge, 1, 1]);
+    }
 }
 
 /// `Session::new` packs an int8 weight once; a weight that is also a graph

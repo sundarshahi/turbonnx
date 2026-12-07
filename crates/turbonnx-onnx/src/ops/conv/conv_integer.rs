@@ -57,17 +57,21 @@ fn w_zero_points<W: QuantElem>(op: &str, zp: Option<&Tensor>, m: usize) -> Resul
 /// per-channel `w_zero_point` is a per-column one. `x_zero_point` is
 /// per-tensor. Padded taps take `x_zero_point` (ORT's `Im2col` padding
 /// value), so they contribute 0.
+///
+/// `w` is W's data, or `None` when the session prepacked W and dropped it:
+/// then `w_shape` is the shape W had.
 fn conv_integer_typed<X: QuantElem, W: QuantElem>(
     node: &Node,
     xa: &ArrayD<X>,
-    wa: &ArrayD<W>,
+    w_shape: &[usize],
+    w: Option<&ArrayD<W>>,
     inputs: &[Option<&Tensor>],
 ) -> Result<Vec<Tensor>> {
     let op = "ConvInteger";
     let x_zp: X = scalar_zero_point(op, "x_zero_point", inputs.get(2).copied().flatten())?;
 
-    let d = conv_dims(op, node, xa.shape(), wa.shape())?;
-    let (x_shape, w_shape) = (xa.shape(), wa.shape());
+    let d = conv_dims(op, node, xa.shape(), w_shape)?;
+    let x_shape = xa.shape();
     let (n, c, m) = (x_shape[0], x_shape[1], w_shape[0]);
     let w_zps = w_zero_points::<W>(op, inputs.get(3).copied().flatten(), m)?;
     let group = parse_group(op, node)?;
@@ -89,11 +93,20 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
     let w_group_size = checked_product(op, &[m_per_group, kernel_dim])?;
     let y_len = checked_product(op, &[n, m, out_spatial])?;
     let mut y = try_filled_vec(op, y_len, 0i32)?;
+    let mut shape = vec![n, m];
+    shape.extend_from_slice(&out_dims);
+    let y_tensor = |y| {
+        Ok(vec![Tensor::I32(
+            ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape"),
+        )])
+    };
+    if y_len == 0 || kernel_dim == 0 {
+        // An empty sum is 0: nothing to pack or multiply.
+        return y_tensor(y);
+    }
 
     let x_cow = xa.as_standard_layout();
     let x_data = x_cow.as_slice().expect("standard layout is contiguous");
-    let w_cow = wa.as_standard_layout();
-    let w_data = w_cow.as_slice().expect("standard layout is contiguous");
     let x_zp_i32 = x_zp.into();
 
     // The session's packed W is this node's own initializer, so it fits
@@ -106,6 +119,13 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
     let packed: Vec<PackedB> = if cached.is_some() {
         Vec::new()
     } else {
+        let Some(wa) = w else {
+            return Err(TurbonnxError::Model(format!(
+                "{op}: W was prepacked for shape {w_shape:?} and no longer fits"
+            )));
+        };
+        let w_cow = wa.as_standard_layout();
+        let w_data = w_cow.as_slice().expect("standard layout is contiguous");
         // Bounded: `group * w_group_size` is W's own length.
         (0..group)
             .map(|g| {
@@ -173,21 +193,39 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
         }
     }
 
-    let mut shape = vec![n, m];
-    shape.extend_from_slice(&out_dims);
-    Ok(vec![Tensor::I32(
-        ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape"),
-    )])
+    y_tensor(y)
 }
 
+/// ConvInteger. A W the session prepacked runs from that packing alone.
 pub(crate) fn conv_integer(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
+    if let Some(packed) = &node.cache.packed_b {
+        let ws = &node.cache.weight_shape[..];
+        return match (x, packed.is_signed()) {
+            (Tensor::U8(xa), false) => conv_integer_typed::<_, u8>(node, xa, ws, None, inputs),
+            (Tensor::U8(xa), true) => conv_integer_typed::<_, i8>(node, xa, ws, None, inputs),
+            (Tensor::I8(xa), false) => conv_integer_typed::<_, u8>(node, xa, ws, None, inputs),
+            (Tensor::I8(xa), true) => conv_integer_typed::<_, i8>(node, xa, ws, None, inputs),
+            _ => Err(TurbonnxError::Type(format!(
+                "ConvInteger only supports U8 or I8 inputs, got {:?} for X",
+                x.dtype()
+            ))),
+        };
+    }
     let w = Node::input(inputs, 1)?;
     match (x, w) {
-        (Tensor::U8(xa), Tensor::U8(wa)) => conv_integer_typed(node, xa, wa, inputs),
-        (Tensor::U8(xa), Tensor::I8(wa)) => conv_integer_typed(node, xa, wa, inputs),
-        (Tensor::I8(xa), Tensor::U8(wa)) => conv_integer_typed(node, xa, wa, inputs),
-        (Tensor::I8(xa), Tensor::I8(wa)) => conv_integer_typed(node, xa, wa, inputs),
+        (Tensor::U8(xa), Tensor::U8(wa)) => {
+            conv_integer_typed(node, xa, wa.shape(), Some(wa), inputs)
+        }
+        (Tensor::U8(xa), Tensor::I8(wa)) => {
+            conv_integer_typed(node, xa, wa.shape(), Some(wa), inputs)
+        }
+        (Tensor::I8(xa), Tensor::U8(wa)) => {
+            conv_integer_typed(node, xa, wa.shape(), Some(wa), inputs)
+        }
+        (Tensor::I8(xa), Tensor::I8(wa)) => {
+            conv_integer_typed(node, xa, wa.shape(), Some(wa), inputs)
+        }
         _ => Err(TurbonnxError::Type(format!(
             "ConvInteger only supports U8 or I8 inputs, got {:?} and {:?}",
             x.dtype(),

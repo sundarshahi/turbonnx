@@ -374,17 +374,7 @@ impl Session {
 
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
         let owned_at = compute_owned_plan(&graph, &order, &drop_at);
-        // A value fed by name replaces its initializer, so only an initializer
-        // that is not also a graph input is fixed enough to prepare for.
-        let fixed = |name: &str| {
-            let fed = graph.input.iter().any(|vi| vi.name == name);
-            (!fed).then(|| initializers.get(name)).flatten()
-        };
-        let caches: Vec<NodeCache> = graph
-            .node
-            .iter()
-            .map(|node| ops::node_cache(node, fixed))
-            .collect();
+        let caches = prepare_nodes(&graph, &mut initializers);
 
         Ok(Session {
             graph,
@@ -411,6 +401,26 @@ impl Session {
     /// The graph's declared inputs, initializer-backed ones included.
     pub fn graph_inputs(&self) -> &[ValueInfoProto] {
         &self.graph.input
+    }
+
+    /// How many nodes hold a prepacked weight, and for how many of them the
+    /// session still holds the decoded initializer too: the probe tests use
+    /// to prove each weight is held once.
+    #[doc(hidden)]
+    pub fn prepacked_weights(&self) -> (usize, usize) {
+        let packed = self
+            .graph
+            .node
+            .iter()
+            .zip(&self.caches)
+            .filter(|(_, c)| c.packed_b.is_some());
+        packed.fold((0, 0), |(n, held), (node, _)| {
+            let kept = node
+                .input
+                .get(1)
+                .is_some_and(|w| self.initializers.contains_key(w));
+            (n + 1, held + usize::from(kept))
+        })
     }
 
     /// Graph inputs that are not initializers.
@@ -583,6 +593,49 @@ fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
         ));
     }
     Ok(order)
+}
+
+/// Builds each node's cache, and drops each initializer every reader of
+/// which now holds it prepacked, so the weight is held once. One that is
+/// also a graph input or output, or that some reader takes as is, stays.
+/// Drops go one weight at a time, so the decoded and packed copies of all
+/// the weights never coexist.
+fn prepare_nodes(graph: &GraphProto, initializers: &mut HashMap<String, Tensor>) -> Vec<NodeCache> {
+    let in_graph_io = |name: &str| {
+        graph.input.iter().any(|vi| vi.name == name)
+            || graph.output.iter().any(|vi| vi.name == name)
+    };
+    // Per initializer: readers not yet prepared, and whether every
+    // prepared one holds it packed.
+    let mut readers: HashMap<&str, (usize, bool)> = HashMap::new();
+    for name in graph.node.iter().flat_map(|node| &node.input) {
+        if initializers.contains_key(name) {
+            readers.entry(name).or_insert((0, true)).0 += 1;
+        }
+    }
+    let mut caches = Vec::with_capacity(graph.node.len());
+    for node in &graph.node {
+        // A value fed by name replaces its initializer, so only an
+        // initializer that is not also a graph input is fixed enough to
+        // prepare for.
+        let fixed = |name: &str| {
+            let fed = graph.input.iter().any(|vi| vi.name == name);
+            (!fed).then(|| initializers.get(name)).flatten()
+        };
+        let cache = ops::node_cache(node, fixed);
+        for (i, name) in node.input.iter().enumerate() {
+            let Some((left, packed)) = readers.get_mut(name.as_str()) else {
+                continue;
+            };
+            *left -= 1;
+            *packed &= i == 1 && cache.packed_b.is_some();
+            if *left == 0 && *packed && !in_graph_io(name) {
+                initializers.remove(name);
+            }
+        }
+        caches.push(cache);
+    }
+    caches
 }
 
 /// Precomputes, for each position in `order`, the non-output,

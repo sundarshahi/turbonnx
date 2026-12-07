@@ -298,3 +298,17 @@ fn qgemm_rejects_mismatched_lengths() {
     assert!(qgemm(best_isa(), 2, a.qa(), 0, &packed, &[0, 0], &mut out).is_err());
     assert!(qgemm(best_isa(), 2, a.qa(), 0, &packed, &[0], &mut out[..7]).is_err());
 }
+
+/// k = 0 bounds nothing about n: a huge n must be an Err or a cheap Ok, never a panic or an
+/// allocation sized by n. With k = 0 every output is 0.
+#[test]
+fn pack_b_with_zero_k_and_huge_n_does_not_panic() {
+    let _ = pack_b(QA::U8(&[]), 0, 1 << 61);
+    let _ = pack_b_transposed(QA::I8(&[]), 0, 1 << 61);
+    let packed = pack_b(QA::U8(&[]), 0, 5).unwrap();
+    for isa in host_isas() {
+        let mut out = vec![i32::MIN; 2 * 5];
+        qgemm(isa, 2, QA::I8(&[]), 7, &packed, &[3], &mut out).unwrap();
+        assert_eq!(out, vec![0; 10], "{isa:?}");
+    }
+}

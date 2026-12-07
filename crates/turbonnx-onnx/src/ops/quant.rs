@@ -14,7 +14,7 @@ use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{PackedB, QA, best_isa, pack_b, qgemm};
 
 use super::matmul::matmul_core;
-use super::{Node, try_reserved_vec};
+use super::{Node, checked_product, count_copy, try_filled_vec, try_reserved_vec};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::{DType, Tensor};
 
@@ -93,71 +93,6 @@ pub(crate) fn scalar_zero_point<T: QuantElem>(
             za.shape()
         ))),
     }
-}
-
-/// `acc + (a - a_zp) * (b - b_zp)`, every step wrapping in `i32` like
-/// MLAS's own i32 accumulator, so a sum past `i32` comes out exactly as
-/// ORT's does.
-fn mac(acc: i32, a: i32, b: i32, b_zp: i32) -> i32 {
-    acc.wrapping_add(a.wrapping_mul(b.wrapping_sub(b_zp)))
-}
-
-/// `c = (a - a_zp) . (b - b_zp)` for row-major `a` `[m, k]`, `b` `[k, n]`
-/// and `c` `[m, n]`. `a_zp` is one per-tensor zero point or `m` of them,
-/// one per row of `a`; `b_zp` is one per-tensor zero point or `n` of them,
-/// one per column of `b`.
-///
-/// ponytail: naive O(mnk) loop, kept only for a per-row `a_zero_point`
-/// (which ORT 1.32.0 rejects); every other case runs `turbonnx_cpu::qgemm`.
-#[allow(clippy::too_many_arguments)]
-fn naive_qgemm<A: QuantElem, B: QuantElem>(
-    m: usize,
-    n: usize,
-    k: usize,
-    a: &[A],
-    a_zp: &[i32],
-    b: &[B],
-    b_zp: &[i32],
-    c: &mut [i32],
-) -> Result<()> {
-    let holds = |len: usize, rows: usize, cols: usize| {
-        rows.checked_mul(cols).is_some_and(|need| len >= need)
-    };
-    if !(holds(a.len(), m, k)
-        && holds(b.len(), k, n)
-        && holds(c.len(), m, n)
-        && (a_zp.len() == 1 || a_zp.len() == m)
-        && (b_zp.len() == 1 || b_zp.len() == n))
-    {
-        return Err(TurbonnxError::Shape(format!(
-            "qgemm: operands too small for m={m}, n={n}, k={k}, or {} A and {} B zero points",
-            a_zp.len(),
-            b_zp.len()
-        )));
-    }
-    // Bounded: the check above puts every index below inside its slice.
-    for row in 0..m {
-        let az = if a_zp.len() == 1 { a_zp[0] } else { a_zp[row] };
-        let c_row = &mut c[row * n..(row + 1) * n];
-        c_row.fill(0);
-        for d in 0..k {
-            let av = a[row * k + d].into().wrapping_sub(az);
-            let b_row = &b[d * n..(d + 1) * n];
-            match b_zp {
-                &[bz] => {
-                    for (cv, &bv) in c_row.iter_mut().zip(b_row) {
-                        *cv = mac(*cv, av, bv.into(), bz);
-                    }
-                }
-                _ => {
-                    for ((cv, &bv), &bz) in c_row.iter_mut().zip(b_row).zip(b_zp) {
-                        *cv = mac(*cv, av, bv.into(), bz);
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// A `turbonnx_cpu` error as this crate's own: the int8 GEMM fails only on
@@ -346,8 +281,80 @@ pub(crate) fn pack_matmul_b(b: &Tensor) -> Option<PackedB> {
     }
 }
 
+/// `out = (a - a_zero) . (b - b_zero)` for `a` row-major `[rows, k]` and
+/// `out` `[rows, n]`, with one per-tensor zero point in `a_zeros` or one per
+/// row. Per row, each row is its own one-row GEMM: ORT 1.32.0 rejects a
+/// per-row `a_zero_point`, so that case only has to be exact.
+fn qgemm_rows<A: QuantElem>(
+    rows: usize,
+    a: &[A],
+    a_zeros: &[i32],
+    packed: &PackedB,
+    b_zeros: &[i32],
+    out: &mut [i32],
+) -> Result<()> {
+    let (k, n) = (packed.k(), packed.n());
+    if rows == 0 || k == 0 || n == 0 {
+        out.fill(0);
+        return Ok(());
+    }
+    let isa = best_isa();
+    if let &[z] = a_zeros {
+        return qgemm(isa, rows, A::qa(a), z, packed, b_zeros, out).map_err(cpu_err);
+    }
+    let fits = |len: usize, cols: usize| rows.checked_mul(cols) == Some(len);
+    if a_zeros.len() != rows || !fits(a.len(), k) || !fits(out.len(), n) {
+        return Err(TurbonnxError::Shape(format!(
+            "MatMulInteger: {} A zero points for {rows} rows",
+            a_zeros.len()
+        )));
+    }
+    for ((a_row, out_row), &z) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)).zip(a_zeros) {
+        qgemm(isa, 1, A::qa(a_row), z, packed, b_zeros, out_row).map_err(cpu_err)?;
+    }
+    Ok(())
+}
+
+/// MatMulInteger against the B the session packed at load (which it may
+/// have dropped since): B is 2-D, so every row of A, whatever its batch, is
+/// one row of a single GEMM.
+fn matmul_integer_packed<A: QuantElem, B: QuantElem>(
+    a: &ArrayD<A>,
+    packed: &PackedB,
+    a_zp: Option<&Tensor>,
+    b_zp: Option<&Tensor>,
+) -> Result<Vec<Tensor>> {
+    let op = "MatMulInteger";
+    let (k, n) = (packed.k(), packed.n());
+    let (a_zps, _) = matmul_zero_points::<A>("a_zero_point", a_zp, a.shape(), 1)?;
+    let (b_zps, _) = matmul_zero_points::<B>("b_zero_point", b_zp, &[k, n], 2)?;
+    let Some((&a_k, batch)) = a.shape().split_last() else {
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: 'A' and 'B' must have rank >= 1"
+        )));
+    };
+    if a_k != k {
+        return Err(TurbonnxError::Shape(format!(
+            "{op}: inner dimensions do not match ({a_k} vs {k})"
+        )));
+    }
+    let rows = checked_product(op, batch)?;
+    let mut out = try_filled_vec(op, checked_product(op, &[rows, n])?, 0i32)?;
+    if !a.is_standard_layout() {
+        count_copy(a.len());
+    }
+    let a_std = a.as_standard_layout();
+    let a_data = a_std.as_slice().expect("standard layout is contiguous");
+    qgemm_rows(rows, a_data, &a_zps, packed, &b_zps, &mut out)?;
+    // A 1-D A has no batch: the result is `[n]`, as MatMul drops the prepended 1.
+    let mut shape = batch.to_vec();
+    shape.push(n);
+    Ok(vec![Tensor::I32(
+        ArrayD::from_shape_vec(IxDyn(&shape), out).expect("length matches shape"),
+    )])
+}
+
 fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
-    node: &Node,
     a: &ArrayD<A>,
     b: &ArrayD<B>,
     a_zp: Option<&Tensor>,
@@ -355,7 +362,6 @@ fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
 ) -> Result<Vec<Tensor>> {
     let (a_zps, per_row) = matmul_zero_points::<A>("a_zero_point", a_zp, a.shape(), 1)?;
     let (b_zps, per_column) = matmul_zero_points::<B>("b_zero_point", b_zp, b.shape(), 2)?;
-    let isa = best_isa();
     let (out, out_shape) = matmul_core(
         "MatMulInteger",
         a,
@@ -363,19 +369,12 @@ fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
         |m, n, k, a_mat, b_mat, (a_idx, b_idx), out_mat| {
             let a_row = zero_point_run("a_zero_point", &a_zps, per_row, a_idx, m)?;
             let b_row = zero_point_run("b_zero_point", &b_zps, per_column, b_idx, n)?;
-            let &[a_zero] = a_row else {
-                return naive_qgemm(m, n, k, a_mat, a_row, b_mat, b_row, out_mat);
-            };
-            // The cache holds the session's own 2-D B, so it fits whenever k and n do.
-            let packed;
-            let b_packed = match &node.cache.packed_b {
-                Some(p) if p.k() == k && p.n() == n => p,
-                _ => {
-                    packed = pack_b(B::qa(b_mat), k, n).map_err(cpu_err)?;
-                    &packed
-                }
-            };
-            qgemm(isa, m, A::qa(a_mat), a_zero, b_packed, b_row, out_mat).map_err(cpu_err)
+            if m == 0 || n == 0 || k == 0 {
+                // `out_mat` starts zeroed: an empty sum is 0.
+                return Ok(());
+            }
+            let packed = pack_b(B::qa(b_mat), k, n).map_err(cpu_err)?;
+            qgemm_rows(m, a_mat, a_row, &packed, b_row, out_mat)
         },
     )?;
     Ok(vec![Tensor::I32(
@@ -386,17 +385,29 @@ fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
 /// MatMulInteger (`matmul_integer.cc`): MatMul's shapes and broadcasting
 /// over `(A - a_zero_point) . (B - b_zero_point)`, U8/I8 in any pairing,
 /// I32 out. `a_zero_point` may be per row and `b_zero_point` per
-/// column.
+/// column. A B the session prepacked runs from that packing alone.
 pub(crate) fn matmul_integer(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let a = Node::input(inputs, 0)?;
-    let b = Node::input(inputs, 1)?;
     let a_zp = inputs.get(2).copied().flatten();
     let b_zp = inputs.get(3).copied().flatten();
+    if let Some(packed) = &node.cache.packed_b {
+        return match (a, packed.is_signed()) {
+            (Tensor::U8(aa), false) => matmul_integer_packed::<u8, u8>(aa, packed, a_zp, b_zp),
+            (Tensor::U8(aa), true) => matmul_integer_packed::<u8, i8>(aa, packed, a_zp, b_zp),
+            (Tensor::I8(aa), false) => matmul_integer_packed::<i8, u8>(aa, packed, a_zp, b_zp),
+            (Tensor::I8(aa), true) => matmul_integer_packed::<i8, i8>(aa, packed, a_zp, b_zp),
+            _ => Err(TurbonnxError::Type(format!(
+                "MatMulInteger only supports U8 or I8 inputs, got {:?} for A",
+                a.dtype()
+            ))),
+        };
+    }
+    let b = Node::input(inputs, 1)?;
     match (a, b) {
-        (Tensor::U8(aa), Tensor::U8(bb)) => matmul_integer_typed(node, aa, bb, a_zp, b_zp),
-        (Tensor::U8(aa), Tensor::I8(bb)) => matmul_integer_typed(node, aa, bb, a_zp, b_zp),
-        (Tensor::I8(aa), Tensor::U8(bb)) => matmul_integer_typed(node, aa, bb, a_zp, b_zp),
-        (Tensor::I8(aa), Tensor::I8(bb)) => matmul_integer_typed(node, aa, bb, a_zp, b_zp),
+        (Tensor::U8(aa), Tensor::U8(bb)) => matmul_integer_typed(aa, bb, a_zp, b_zp),
+        (Tensor::U8(aa), Tensor::I8(bb)) => matmul_integer_typed(aa, bb, a_zp, b_zp),
+        (Tensor::I8(aa), Tensor::U8(bb)) => matmul_integer_typed(aa, bb, a_zp, b_zp),
+        (Tensor::I8(aa), Tensor::I8(bb)) => matmul_integer_typed(aa, bb, a_zp, b_zp),
         _ => Err(TurbonnxError::Type(format!(
             "MatMulInteger only supports U8 or I8 inputs, got {:?} and {:?}",
             a.dtype(),

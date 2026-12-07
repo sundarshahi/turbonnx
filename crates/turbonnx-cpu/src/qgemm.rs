@@ -126,6 +126,15 @@ fn product(a: usize, b: usize) -> Result<usize> {
         .ok_or_else(|| shape_err(&format!("{a} x {b} overflows")))
 }
 
+/// `len` zeros, or `Err` when they can't be allocated: never an abort.
+fn zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| shape_err(&format!("cannot allocate {len} values")))?;
+    v.resize(len, T::default());
+    Ok(v)
+}
+
 /// Packs B given row-major as `[k, n]`.
 pub fn pack_b(b: QA, k: usize, n: usize) -> Result<PackedB> {
     pack_b_from(b, k, n, true)
@@ -157,6 +166,9 @@ fn pack_b_from(b: QA, k: usize, n: usize, k_major: bool) -> Result<PackedB> {
 /// Packs `rows` rows of `k` values from `src`, which holds them row-major (`[rows, k]`) or,
 /// with `k_major`, as `[k, rows]`. Panels of `MR` rows; per k block, 8 bytes per row (16 with
 /// `dup`: the 8 bytes twice). Padding is 0. Also returns each row's wrapping sum.
+///
+/// With `k == 0` it returns two empty buffers: `rows` then bounds no data, and `gemm` never
+/// reads a k = 0 packing.
 fn pack_panels(
     src: QA,
     rows: usize,
@@ -174,14 +186,17 @@ fn pack_panels(
             0,
         ),
     };
+    if k == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let width = if dup { 2 * KB } else { KB };
     let kblocks = k.div_ceil(KB);
     let block_len = MR * width;
     let panel_len = product(kblocks, block_len)?;
     let panels = rows.div_ceil(MR);
-    let mut data = vec![0i8; product(panels, panel_len)?];
-    let mut sums = vec![0i32; panels * MR];
-    if panel_len > 0 {
+    let mut data: Vec<i8> = zeroed(product(panels, panel_len)?)?;
+    let mut sums: Vec<i32> = zeroed(product(panels, MR)?)?;
+    {
         let pack_panel = |(p, (dst, sum)): (usize, (&mut [i8], &mut [i32]))| {
             let live = MR.min(rows - p * MR);
             // Writes row `r`'s k block `kb`; padding bytes arrive as `mask`, so they map to 0.
@@ -329,7 +344,11 @@ fn gemm(
     if m == 0 || n == 0 {
         return Ok(());
     }
-    let isa = if isa.is_supported() { isa } else { Isa::Scalar };
+    if k == 0 {
+        out.fill(0);
+        return Ok(());
+    }
+    let isa = runnable(isa, Isa::is_supported);
     let (pa, rowsum) = pack_panels(a, m, k, a_t, isa == Isa::Dotprod)?;
 
     // Wrapping i32 is arithmetic mod 2^32, so `k` truncated to 32 bits is exact here.
@@ -402,6 +421,11 @@ fn gemm(
     Ok(())
 }
 
+/// `isa` when `supported` says the host runs it, else `Isa::Scalar`.
+fn runnable(isa: Isa, supported: impl Fn(Isa) -> bool) -> Isa {
+    if supported(isa) { isa } else { Isa::Scalar }
+}
+
 /// `acc[r * NR + c] = Σ a'[r]·b'[c]` over `kblocks` packed blocks of one A and one B panel.
 fn kernel(isa: Isa, kblocks: usize, a: &[i8], b: &[i8], acc: &mut [i32; TILE]) {
     match isa {
@@ -411,5 +435,19 @@ fn kernel(isa: Isa, kblocks: usize, a: &[i8], b: &[i8], acc: &mut [i32; TILE]) {
         #[cfg(target_arch = "aarch64")]
         Isa::I8mm => unsafe { i8mm::tile(kblocks, a, b, acc) },
         _ => scalar::tile(kblocks, a, b, acc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Isa, runnable};
+
+    /// A host missing an ISA runs the scalar kernel instead of it.
+    #[test]
+    fn a_host_missing_isa_is_downgraded_to_scalar() {
+        for isa in [Isa::Scalar, Isa::Dotprod, Isa::I8mm] {
+            assert_eq!(runnable(isa, |_| true), isa);
+            assert_eq!(runnable(isa, |i| i == Isa::Scalar), Isa::Scalar);
+        }
     }
 }

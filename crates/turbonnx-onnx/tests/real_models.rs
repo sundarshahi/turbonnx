@@ -781,3 +781,22 @@ fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
         failures[0]
     );
 }
+
+/// The int8 models' weights are held once: every prepacked weight's decoded
+/// initializer is gone after load.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+fn int8_weights_are_held_once() {
+    let root =
+        PathBuf::from(std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES is unset"));
+    for name in ["stt_int8", "rfdetr_nano_int8"] {
+        let session = Session::from_path(&root.join(name).join("model.onnx")).expect("load");
+        let (packed, held) = session.prepacked_weights();
+        assert!(packed > 0, "{name}: no weight was prepacked");
+        assert_eq!(
+            held, 0,
+            "{name}: {held} of {packed} prepacked weights are held twice"
+        );
+        println!("{name}: {packed} prepacked weights, none held twice");
+    }
+}
