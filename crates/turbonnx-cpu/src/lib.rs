@@ -1,10 +1,16 @@
 //! f32 CPU kernels for the LLM decoder: matmul, norms, activations, RoPE and attention.
 //! Each mirrors the transformers op it replaces, so the decoder matches it numerically.
+//! `elementwise` holds the ONNX runtime's broadcast and unary kernels.
 
 mod attention;
+mod elementwise;
 mod rope;
 
 pub use attention::{AttnOpts, attention};
+pub use elementwise::{
+    BinOp, Broadcast, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast, erf_f32,
+    unary_f32_in_place,
+};
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
 use turbonnx_core::{Result, TurbonnxError};

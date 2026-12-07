@@ -36,6 +36,12 @@ pub(crate) fn cast(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
     Ok(vec![cast_tensor(x, to)])
 }
 
+/// `v != 0`, typed: with turbonnx-cpu linked, a bare `v != Default::default()`
+/// no longer infers.
+fn nonzero<T: Default + PartialEq>(v: T) -> bool {
+    v != T::default()
+}
+
 fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
     macro_rules! numeric_to_all {
         ($arr:expr) => {
@@ -46,7 +52,7 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
                 DType::I32 => Tensor::I32($arr.mapv(|v| v as i32)),
                 DType::I8 => Tensor::I8($arr.mapv(|v| v as i8)),
                 DType::U8 => Tensor::U8($arr.mapv(|v| v as u8)),
-                DType::Bool => Tensor::Bool($arr.mapv(|v| v != Default::default())),
+                DType::Bool => Tensor::Bool($arr.mapv(nonzero)),
             }
         };
     }

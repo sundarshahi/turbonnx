@@ -343,9 +343,10 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
     };
     // Materialized in standard layout here, once, so no consumer has to
     // copy it again to get a contiguous buffer. A stride-only relabel was
-    // measured and is slower overall: the elementwise ops reading these
-    // outputs (Mul, Div) take ~1.8x longer on strided input (1T: STT 548 vs
-    // 424 ms, RF-DETR 152 vs 130 ms over Transpose plus its consumers).
+    // measured and is no faster overall (1T, Transpose plus its consumers):
+    // with ndarray elementwise ops, STT 548 vs 424 ms and RF-DETR 152 vs
+    // 130 ms; with the turbonnx-cpu kernels, which copy strided operands
+    // first, STT 131-138 vs 129-134 ms and RF-DETR 51 vs 52 ms.
     let out = dispatch!(x, |a| a
         .view()
         .permuted_axes(IxDyn(&perm))

@@ -4,7 +4,6 @@
 mod cast;
 mod conv;
 mod elementwise;
-mod erf;
 mod layer_norm;
 mod matmul;
 mod quant;
@@ -21,6 +20,7 @@ use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
+use turbonnx_cpu::BinOp;
 
 /// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
 /// Empty for now: later fast paths add their fields here.
@@ -407,29 +407,29 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         "Flatten" => return shape::flatten(node, inputs),
         "Squeeze" => return shape::squeeze(node, inputs),
         "Unsqueeze" => return shape::unsqueeze(node, inputs),
+        "Add" => return elementwise::binary(node, inputs, BinOp::Add, elementwise::add),
+        "Sub" => return elementwise::binary(node, inputs, BinOp::Sub, elementwise::sub),
+        "Mul" => return elementwise::binary(node, inputs, BinOp::Mul, elementwise::mul),
+        "Div" => return elementwise::binary(node, inputs, BinOp::Div, elementwise::div),
+        "Pow" => return elementwise::binary(node, inputs, BinOp::Pow, elementwise::pow),
+        "PRelu" => return elementwise::binary(node, inputs, BinOp::PRelu, elementwise::prelu),
+        "Clip" => return elementwise::unary(node, inputs, elementwise::clip),
+        "Sqrt" => return elementwise::unary(node, inputs, elementwise::sqrt),
+        "Exp" => return elementwise::unary(node, inputs, elementwise::exp),
+        "Erf" => return elementwise::unary(node, inputs, elementwise::erf),
+        "Relu" => return elementwise::unary(node, inputs, elementwise::relu),
+        "Sigmoid" => return elementwise::unary(node, inputs, elementwise::sigmoid),
+        "HardSigmoid" => return elementwise::unary(node, inputs, elementwise::hard_sigmoid),
+        "HardSwish" => return elementwise::unary(node, inputs, elementwise::hard_swish),
         _ => {}
     }
     let refs: Vec<Option<&Tensor>> = inputs.iter().map(|t| t.as_deref()).collect();
     let inputs = refs.as_slice();
     match node.op_type {
         "Constant" => constant(node, inputs),
-        "Clip" => elementwise::clip(node, inputs),
-        "Add" => elementwise::add(node, inputs),
-        "Sub" => elementwise::sub(node, inputs),
-        "Mul" => elementwise::mul(node, inputs),
-        "Div" => elementwise::div(node, inputs),
-        "Pow" => elementwise::pow(node, inputs),
         "Mod" => elementwise::modulo(node, inputs),
-        "Sqrt" => elementwise::sqrt(node, inputs),
-        "Exp" => elementwise::exp(node, inputs),
-        "Erf" => erf::erf(node, inputs),
         "Sin" => elementwise::sin(node, inputs),
         "Cos" => elementwise::cos(node, inputs),
-        "Relu" => elementwise::relu(node, inputs),
-        "Sigmoid" => elementwise::sigmoid(node, inputs),
-        "HardSigmoid" => elementwise::hard_sigmoid(node, inputs),
-        "HardSwish" => elementwise::hard_swish(node, inputs),
-        "PRelu" => elementwise::prelu(node, inputs),
         "Not" => elementwise::not(node, inputs),
         "And" => elementwise::and(node, inputs),
         "Equal" => elementwise::equal(node, inputs),
