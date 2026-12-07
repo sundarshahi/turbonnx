@@ -22,6 +22,20 @@
 | **H** Block-sparse MSA | block top-k + local window | MiniMax-M3 / M3.1 | none → truncated layers | L4 |
 | **I** Short-conv hybrid | — | LFM3 | LFM3-1.7B | L4 |
 
+## Verified against transformers (L1)
+
+Real checkpoints, f32 against transformers 5.26 (f32, CPU, eager attention), every token row of
+every layer at cosine ≥ 0.9999 and `max|a-b| / max|b_row|` ≤ 1e-3. Models and prompts are in
+`tools/llm_models.toml`; the test is `crates/turbonnx-llm/tests/llm_models.rs`. Measured
+2026-12-07; worst values over the model's prompts.
+
+| Model | Family | Checked | Prompts | 1 − min cosine | max `norm_max_abs` | Status |
+|---|---|---|---|---|---|---|
+| Qwen/Qwen3-0.6B | A | whole model + 64 greedy tokens identical | en, ne, code | 2.4e-10 | 1.8e-5 | verified |
+| ibm-granite/granite-4.2-3b | A | layers 0..4 | en, ne, code | 1.0e-11 | 8.4e-6 | verified |
+| google/gemma-4-12B-it | B | layers 0..6 (5 sliding + the first full-attention layer) | en, ne, code, long (1,112 tokens > 1,024 window) | 7.8e-10 | 4.8e-5 | verified |
+| ByteDance-Seed/Seed-OSS-36B-Instruct | A | layers 0..2 | en, ne, code | — | — | not run: the transformers f32 reference for the slice (~10.7 GB) did not fit beside the rest of the 16 GB Mac's load |
+
 ## Building blocks needed across all families
 
 - **Attention:**

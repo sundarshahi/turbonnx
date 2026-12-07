@@ -168,6 +168,63 @@ variant (object detection), PP-OCRv6 medium det and PP-OCRv5 mobile det
 (text detection), PP-OCRv5 Devanagari rec (text recognition), and an int8
 streaming speech-to-text model (CTC).
 
+## Running LLMs
+
+`turbonnx-llm` runs decoder-only LLMs from Hugging Face safetensors checkpoints on the CPU in
+f32: the Llama, Mistral, Qwen3, Granite, Seed-OSS, Phi-3 and Gemma 4 (text) families, with
+the checkpoint's own tokenizer and chat template. Weights stored as bf16/f16 are widened to
+f32 at load, except the embeddings and the output head, which stay in their stored dtype and
+are widened a row at a time. An architecture, layer type, rope scaling, activation or norm it
+does not know is refused (`unsupported: ...`, exit 3), never approximated.
+
+Models live under `$TURBONNX_HOME` (default `~/.turbonnx/home`), never in the
+repository.
+
+```sh
+# Download into $TURBONNX_HOME/models/Qwen/Qwen3-0.6B (HF_TOKEN is read for gated repos).
+# Refuses to start if fewer than 20 GiB of disk would stay free.
+turbonnx fetch Qwen/Qwen3-0.6B
+# Only the first N decoder layers (plus embeddings, final norm and head), into <repo>-L<N>:
+turbonnx fetch google/gemma-4-12B-it --layers 0..6
+# Config and tokenizer files only:
+turbonnx fetch ByteDance-Seed/Seed-OSS-36B-Instruct --no-weights
+
+M=$TURBONNX_HOME/models/Qwen/Qwen3-0.6B
+turbonnx generate $M --prompt "The capital of Nepal is" --max-tokens 32   # greedy by default
+turbonnx generate $M --chat "Write a haiku about rivers." --temperature 0.7 --top-p 0.9 --seed 1
+turbonnx generate $M --prompt "..." --json   # {prompt_ids, ids, text, stop}
+turbonnx chat $M                              # one user turn per line; empty line quits
+turbonnx verify $M --oracle dump.safetensors  # per-layer parity against a transformers dump
+```
+
+`--prompt` is encoded with the tokenizer's special tokens, as `tokenizer(prompt)` does in
+transformers; `--chat` renders one user message through the chat template.
+
+### Parity with transformers
+
+`tools/llm_oracle.py dump` runs the same checkpoint in transformers 5.26 (f32, CPU, eager
+attention; versions pinned in `tools/requirements-llm.txt`) and saves the hidden state entering
+layer 0, every layer's output, the final norm and the last position's logits, plus optionally
+`--generate N` plain-argmax tokens. `turbonnx verify` holds every token row of every layer to
+cosine ≥ 0.9999 and `max|a-b| / max|b_row|` ≤ 1e-3.
+
+```sh
+python3.13 -m venv tools/.venv && tools/.venv/bin/pip install -r tools/requirements-llm.txt
+tools/.venv/bin/python -I tools/llm_oracle.py dump --model $M \
+    --prompt-file tools/llm_prompts/en.txt --out /tmp/en.safetensors --generate 64
+
+# Every L1 family on tiny random models transformers builds itself (no downloads):
+cargo test --release -p turbonnx-cli --test tiny_parity -- --ignored --nocapture
+# Real checkpoints listed in tools/llm_models.toml, whose dumps are under $TURBONNX_HOME/oracle:
+TURBONNX_LLM_MODELS=qwen3-0.6b cargo test --release -p turbonnx-llm --test llm_models -- --ignored --nocapture
+```
+
+Verified on real checkpoints (see `docs/llm-model-coverage.md`): Qwen3-0.6B whole (and 64
+greedy tokens identical on three prompts), Granite-4.2-3B layers 0..4 and Gemma-4-12B-it layers
+0..6 (including a prompt longer than its 1,024-token sliding window). Seed-OSS-36B-Instruct
+layers 0..2 is listed but not yet checked: its f32 reference needs about 11 GB for transformers
+alone. Decode speed is in `docs/bench/l1.md`.
+
 ## Chat template limits
 
 `turbonnx_llm::ChatTemplate` renders Hugging Face chat templates byte for byte or fails with

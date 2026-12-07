@@ -4,6 +4,34 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.2.0 — unreleased
+
+L1: decoder-only LLMs from Hugging Face safetensors checkpoints, on the CPU in f32, matching
+transformers 5.26 layer by layer.
+
+### Added
+
+- `turbonnx-core`: dtypes and mmap-backed tensors.
+- `turbonnx-cpu`: f32 kernels for RMS/layer norm, RoPE (default, linear, Llama 3, YaRN,
+  partial, proportional; NeoX and interleaved layouts), activations and attention (GQA,
+  sliding window, softcap, sinks), checked against transformers' own functions.
+- `turbonnx-llm`:
+  - safetensors weights, sharded or not; pickle checkpoints are refused;
+  - hub fetch (`huggingface.co` over rustls only) with resumable, hash-checked downloads,
+    layer slices and a 20 GiB free-disk guard;
+  - tokenizers and chat templates that reproduce transformers byte for byte or refuse with
+    `Unsupported` (templates run under fuel, size and live-memory budgets);
+  - a config-driven decoder for the Llama, Mistral, Qwen3, Granite, Seed-OSS, Phi-3 and
+    Gemma 4 (text) families, with a KV cache and transformers' sampling processors;
+  - `verify`: per-token-row comparison with a `tools/llm_oracle.py dump` (cosine ≥ 0.9999,
+    `max|a-b| / max|b_row|` ≤ 1e-3).
+- CLI: `turbonnx fetch`, `generate`, `chat` and `verify`.
+- Real-model parity (`crates/turbonnx-llm/tests/llm_models.rs`, models in
+  `tools/llm_models.toml`): Qwen3-0.6B whole, with 64 greedy tokens identical to
+  transformers; Granite-4.2-3B layers 0..4; Gemma-4-12B-it layers 0..6. Seed-OSS-36B-Instruct
+  layers 0..2 is listed but not yet checked (its f32 reference did not fit in 16 GB of RAM).
+- `docs/bench/l1.md`: measured Qwen3-0.6B decode speed on an M2 Pro.
+
 ## 0.1.0 — 2026-12-05
 
 M1: a CPU-only pure-Rust ONNX runtime over a fixed 61-op set, plus the

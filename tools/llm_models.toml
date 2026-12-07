@@ -1,0 +1,42 @@
+# Real-model parity: crates/turbonnx-llm/tests/llm_models.rs checks turbonnx against the
+# transformers dumps that tools/llm_oracle.py writes for these checkpoints (f32, CPU, eager).
+#
+# Per model:
+#   name      what TURBONNX_LLM_MODELS selects.
+#   repo      Hugging Face repo id.
+#   layers    0 for the whole model, else N for the `turbonnx fetch --layers 0..N` slice.
+#   prompts   tools/llm_prompts/<p>.txt, encoded with the tokenizer's special tokens.
+#   generate  N to also check N plain-argmax tokens against the oracle's greedy_ids.
+#
+# Model dir: $TURBONNX_HOME/models/<repo>, or <repo>-L<N> for a slice.
+# Oracle:    $TURBONNX_HOME/oracle/<same>/parity.<p>.safetensors, from
+#   tools/.venv/bin/python -I tools/llm_oracle.py dump --model <model dir> \
+#       --prompt-file tools/llm_prompts/<p>.txt --out <oracle> [--generate N]
+#
+# tools/llm_prompts/long.txt is 1,112 gemma tokens: past gemma's 1,024-token sliding window.
+
+[[model]]
+name = "qwen3-0.6b"
+repo = "Qwen/Qwen3-0.6B"
+layers = 0
+prompts = ["en", "ne", "code"]
+generate = 64
+
+[[model]]
+name = "granite-4.2-3b"
+repo = "ibm-granite/granite-4.2-3b"
+layers = 4
+prompts = ["en", "ne", "code"]
+
+# 0..6 holds the first full-attention (global) layer, layer 5.
+[[model]]
+name = "gemma-4-12b"
+repo = "google/gemma-4-12B-it"
+layers = 6
+prompts = ["en", "ne", "code", "long"]
+
+[[model]]
+name = "seed-oss-36b"
+repo = "ByteDance-Seed/Seed-OSS-36B-Instruct"
+layers = 2
+prompts = ["en", "ne", "code"]
