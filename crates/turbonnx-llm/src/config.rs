@@ -263,20 +263,15 @@ fn nulls(family: Family) -> &'static [&'static str] {
             "rope_scaling",
             "rope_parameters",
             "partial_rotary_factor",
-            "original_max_position_embeddings",
         ],
-        Family::Granite | Family::SeedOss => &[
-            "rope_scaling",
-            "rope_parameters",
-            "partial_rotary_factor",
-            "original_max_position_embeddings",
-        ],
+        Family::Granite | Family::SeedOss => {
+            &["rope_scaling", "rope_parameters", "partial_rotary_factor"]
+        }
         Family::Qwen3 => &[
             "layer_types",
             "rope_scaling",
             "rope_parameters",
             "partial_rotary_factor",
-            "original_max_position_embeddings",
         ],
         Family::Phi3 => &["sliding_window", "rope_scaling", "rope_parameters"],
         Family::Gemma4 => &[
@@ -289,7 +284,6 @@ fn nulls(family: Family) -> &'static [&'static str] {
             "enable_moe_block",
             "rope_theta",
             "partial_rotary_factor",
-            "original_max_position_embeddings",
         ],
     }
 }
@@ -591,6 +585,10 @@ fn refuse_gemma_extras(c: &Cfg) -> Result<()> {
     if c.bool_or("enable_moe_block", false)? {
         return Err(unsupported("enable_moe_block", None));
     }
+    // Any rope_scaling, even `{}`, replaces rope_parameters and its per-layer-type dicts.
+    if c.get("rope_scaling")?.is_some() {
+        return Err(unsupported("rope_scaling", None));
+    }
     let bidirectional = c.str_or("use_bidirectional_attention", "vision")?;
     if bidirectional != "vision" {
         // "vision" only changes the mask between image tokens; text-only is causal.
@@ -766,9 +764,9 @@ fn rope(
     let partial_refused = || unsupported(format_args!("partial_rotary_factor {partial}"), at);
     // A top-level original_max_position_embeddings wins over the dict's (Phi-3's exception in
     // standardize_rope_params), then the dict's, then max_position_embeddings. A top-level null
-    // is copied over the dict's value too, where transformers then fails on it. Gemma 4's nested
-    // dicts are standardized on their own: the top level is never read, and validation requires
-    // the key in the dict.
+    // is copied over the dict's value too, where transformers then fails on it, so `Cfg::get`
+    // refuses it. Gemma 4's nested dicts are standardized on their own: the top level is never
+    // read, and validation requires the key in the dict.
     let original = || -> Result<usize> {
         const KEY: &str = "original_max_position_embeddings";
         if family == Family::Gemma4 {
@@ -778,7 +776,6 @@ fn rope(
         }
         match c.opt_usize(KEY)? {
             Some(n) => Ok(n),
-            None if c.is_null(KEY) => Err(unsupported(format_args!("{KEY} null"), at)),
             None => params.usize_or(KEY, Some(max_pos)),
         }
     };

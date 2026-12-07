@@ -263,12 +263,35 @@ fn gemma_features_outside_l1_are_refused() {
             json!("all"),
             "unsupported: use_bidirectional_attention all in config",
         ),
+        // Any rope_scaling replaces rope_parameters in transformers, even an empty one.
+        (
+            "rope_scaling",
+            json!({}),
+            "unsupported: rope_scaling in config",
+        ),
+        (
+            "rope_scaling",
+            json!({"rope_type": "linear", "factor": 2.0, "rope_theta": 1e4}),
+            "unsupported: rope_scaling in config",
+        ),
+        (
+            "rope_scaling",
+            gemma_12b()["text_config"]["rope_parameters"].clone(),
+            "unsupported: rope_scaling in config",
+        ),
     ] {
         let mut config = gemma_12b();
         config["text_config"][key] = value;
         let m = unsupported(&config);
         assert!(m.contains(want), "{key}: {m}");
     }
+    // The multimodal config's own rope_scaling never reaches the text decoder.
+    let mut outer = gemma_12b();
+    outer["rope_scaling"] = json!({});
+    assert_eq!(
+        spec_from_config(&outer).unwrap(),
+        spec_from_config(&gemma_12b()).unwrap()
+    );
 }
 
 #[test]
