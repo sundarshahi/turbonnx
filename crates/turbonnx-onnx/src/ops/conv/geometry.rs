@@ -736,6 +736,78 @@ pub(super) fn check_pool_input_size(op: &str, n: usize, in_size: usize) -> Resul
     Ok(())
 }
 
+/// The resolved window as `turbonnx_cpu::Conv2dGeom`, when the direct 2-D
+/// kernels cover it: two spatial dims, every pad in `0..` the dilated
+/// kernel extent, the last window inside the padded input (a pool's
+/// truncating output size can give one window over a smaller input, where
+/// AveragePool's include-pad divisor shrinks), and every window coordinate
+/// within `isize` (the kernels' own precondition). `None` sends the op down
+/// its general path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn window_2d(
+    n: usize,
+    c: usize,
+    in_dims: &[usize],
+    kernel: &[usize],
+    strides: &[usize],
+    dilations: &[usize],
+    pad_head: &[i64],
+    pad_tail: &[i64],
+    out_dims: &[usize],
+) -> Option<turbonnx_cpu::Conv2dGeom> {
+    if in_dims.len() != 2 {
+        return None;
+    }
+    for d in 0..2 {
+        if strides[d] == 0 || dilations[d] == 0 {
+            return None;
+        }
+        let extent = kernel[d]
+            .checked_sub(1)?
+            .checked_mul(dilations[d])?
+            .checked_add(1)?;
+        // Pads within the window and the input keep the kernels' padded
+        // plane under three times the input.
+        let pad = |p: i64| {
+            usize::try_from(p)
+                .ok()
+                .filter(|&p| p < extent && p <= in_dims[d])
+        };
+        let (head, tail) = (pad(pad_head[d])?, pad(pad_tail[d])?);
+        // `Conv2dGeom`'s own bound, over whole vectors of four outputs.
+        let reach = out_dims[d]
+            .checked_next_multiple_of(4)?
+            .checked_mul(strides[d])?
+            .checked_add(kernel[d].checked_mul(dilations[d])?)?
+            .checked_add(in_dims[d])?;
+        isize::try_from(reach).ok()?.checked_add(head as isize)?;
+        let padded = in_dims[d].checked_add(head)?.checked_add(tail)?;
+        let last_end = match out_dims[d].checked_sub(1) {
+            Some(o) => o.checked_mul(strides[d])?.checked_add(extent)?,
+            None => 0,
+        };
+        if last_end > padded {
+            return None;
+        }
+    }
+    Some(turbonnx_cpu::Conv2dGeom {
+        n,
+        c,
+        h: in_dims[0],
+        w: in_dims[1],
+        kh: kernel[0],
+        kw: kernel[1],
+        sh: strides[0],
+        sw: strides[1],
+        dh: dilations[0],
+        dw: dilations[1],
+        pad_top: pad_head[0] as isize,
+        pad_left: pad_head[1] as isize,
+        oh: out_dims[0],
+        ow: out_dims[1],
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Shared Conv/ConvTranspose prelude and bias-add.
 

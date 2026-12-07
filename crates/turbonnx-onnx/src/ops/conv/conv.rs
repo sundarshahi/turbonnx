@@ -1,14 +1,15 @@
 // Ported from onnxruntime v1.32.0 onnxruntime/core/providers/cpu/nn/conv.cc.
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
-//! Conv: grouped im2col + `sgemm`, N-d, F32 only.
+//! Conv: grouped im2col + `sgemm`, N-d, F32 only; 2-D depthwise runs a
+//! direct kernel.
 
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_cpu::Epilogue;
+use turbonnx_cpu::{Epilogue, depthwise_conv2d_f32};
 
 use super::geometry::{
     check_bias_shape, check_conv_channels, check_sgemm_dims, conv_pads_and_output_shape,
-    conv_prelude, parse_group,
+    conv_prelude, parse_group, window_2d,
 };
 use super::im2col::im2col_into;
 use crate::error::Result;
@@ -36,6 +37,11 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
 /// exactly the output's shape and the output is 4-D (ORT's FusedConv
 /// condition); otherwise neither `z` nor `act` is applied and the flag
 /// returned is false, so the caller can run them unfused.
+///
+/// A 2-D depthwise conv (`group == C == M`) that `window_2d` covers skips
+/// all of that for `turbonnx_cpu::depthwise_conv2d_f32`: a direct sliding
+/// window, threaded over `(n, c)` planes or bands of output rows, applying
+/// the same bias, `z` and activation to each few rows as they finish.
 pub(crate) fn conv_epilogue(
     node: &Node,
     inputs: &[Option<&Tensor>],
@@ -88,6 +94,30 @@ pub(crate) fn conv_epilogue(
     let b_data = b_cow
         .as_ref()
         .map(|b| b.as_slice().expect("standard layout is contiguous"));
+
+    // Depthwise (one filter per channel) 2-D: the direct kernel, with the
+    // epilogue fused per few output rows.
+    let depthwise = group == c && m == c;
+    if let Some(g) = depthwise
+        .then(|| {
+            window_2d(
+                n,
+                c,
+                &p.in_dims,
+                &p.kernel_shape,
+                &p.strides,
+                &p.dilations,
+                &pad_head,
+                &pad_tail,
+                &out_dims,
+            )
+        })
+        .flatten()
+    {
+        depthwise_conv2d_f32(x_data, w_data, b_data, z_data, &g, act, &mut y);
+        let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
+        return Ok((Tensor::F32(y), fused));
+    }
 
     let fast_path = kernel_size == 1
         && p.strides.iter().all(|&s| s == 1)

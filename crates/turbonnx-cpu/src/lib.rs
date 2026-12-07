@@ -7,17 +7,21 @@
 //! `elementwise` holds the ONNX runtime's broadcast and unary kernels, `qgemm` its int8 GEMM.
 
 mod attention;
+mod conv2d;
 mod elementwise;
 mod epilogue;
+mod pool2d;
 mod qgemm;
 mod rope;
 
 pub use attention::{AttnOpts, attention};
+pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32};
 pub use elementwise::{
     BinOp, Broadcast, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast, erf_f32,
     unary_f32_in_place,
 };
 pub use epilogue::Epilogue;
+pub use pool2d::{avg_pool2d_f32, max_pool2d_f32};
 pub use qgemm::{Isa, PackedB, QA, best_isa, pack_b, pack_b_transposed, qgemm, qgemm_transposed};
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};

@@ -7,10 +7,11 @@
 //! and ORT's own kernel enables int8 too from opset 12).
 
 use ndarray::{ArrayD, IxDyn};
+use turbonnx_cpu::{Conv2dGeom, avg_pool2d_f32, max_pool2d_f32};
 
 use super::geometry::{
     PoolGeometry, check_pool_input_size, column_major_flat_signed, resolve_pool_geometry,
-    row_major_flat_signed,
+    row_major_flat_signed, window_2d,
 };
 use super::im2col::{axis_coord, inner_dim_range};
 use crate::error::{Result, TurbonnxError};
@@ -27,6 +28,11 @@ trait PoolElement: Copy + PartialOrd {
     fn is_nan(self) -> bool;
     fn nan() -> Self;
     fn is_neg_zero(self) -> bool;
+    /// Runs the direct 2-D kernel of the single-output (`maximum`) rule,
+    /// for the element types that have one; false leaves `y` untouched.
+    fn max_pool_2d(_x: &[Self], _g: &Conv2dGeom, _y: &mut [Self]) -> bool {
+        false
+    }
 }
 
 impl PoolElement for f32 {
@@ -41,6 +47,10 @@ impl PoolElement for f32 {
     }
     fn is_neg_zero(self) -> bool {
         self == 0.0 && self.is_sign_negative()
+    }
+    fn max_pool_2d(x: &[f32], g: &Conv2dGeom, y: &mut [f32]) -> bool {
+        max_pool2d_f32(x, g, y);
+        true
     }
 }
 
@@ -167,6 +177,26 @@ impl PoolWindow {
             }
         }
     }
+}
+
+/// The direct 2-D kernels' geometry for this pool, when they cover it.
+fn pool_window_2d(
+    geom: &PoolGeometry,
+    n: usize,
+    c: usize,
+    in_dims: &[usize],
+) -> Option<Conv2dGeom> {
+    window_2d(
+        n,
+        c,
+        in_dims,
+        &geom.kernel,
+        &geom.strides,
+        &geom.dilations,
+        &geom.pad_head,
+        &geom.pad_tail,
+        &geom.out_dims,
+    )
 }
 
 /// `MaxPool{1,2,3}DTask` (`pool_functors.h`), generalized to N-d: for each
@@ -357,21 +387,30 @@ pub(crate) fn max_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Te
             } else {
                 Vec::new()
             };
-            max_pool_core(
-                x_data,
-                &mut y,
-                if want_indices {
-                    Some(&mut indices)
-                } else {
-                    None
-                },
-                total_channels,
-                in_spatial,
-                &in_dims,
-                &geom,
-                storage_order,
-                declares_one_output,
-            )?;
+            let fast = !want_indices
+                && !ceil_mode
+                && storage_order == 0
+                && declares_one_output
+                && pool_window_2d(&geom, n, c, &in_dims)
+                    .filter(|g| g.dh == 1 && g.dw == 1)
+                    .is_some_and(|g| <$T>::max_pool_2d(x_data, &g, &mut y));
+            if !fast {
+                max_pool_core(
+                    x_data,
+                    &mut y,
+                    if want_indices {
+                        Some(&mut indices)
+                    } else {
+                        None
+                    },
+                    total_channels,
+                    in_spatial,
+                    &in_dims,
+                    &geom,
+                    storage_order,
+                    declares_one_output,
+                )?;
+            }
 
             let mut out_shape = vec![n, c];
             out_shape.extend_from_slice(&geom.out_dims);
@@ -521,15 +560,21 @@ pub(crate) fn average_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Ve
     let x_data = x_cow.as_slice().expect("standard layout is contiguous");
     let y_len = checked_product("AveragePool", &[total_channels, out_spatial])?;
     let mut y = try_filled_vec("AveragePool", y_len, 0.0f32)?;
-    average_pool_core(
-        x_data,
-        &mut y,
-        total_channels,
-        in_spatial,
-        &in_dims,
-        &geom,
-        count_include_pad,
-    )?;
+    // Without `ceil_mode` (and with no negative pad) every window's
+    // include-pad divisor is the whole kernel, the 2-D kernel's rule.
+    if let Some(g) = pool_window_2d(&geom, n, c, &in_dims).filter(|_| !ceil_mode) {
+        avg_pool2d_f32(x_data, &g, count_include_pad, &mut y);
+    } else {
+        average_pool_core(
+            x_data,
+            &mut y,
+            total_channels,
+            in_spatial,
+            &in_dims,
+            &geom,
+            count_include_pad,
+        )?;
+    }
 
     let mut out_shape = vec![n, c];
     out_shape.extend_from_slice(&geom.out_dims);
