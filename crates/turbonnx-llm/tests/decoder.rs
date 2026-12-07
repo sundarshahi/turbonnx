@@ -731,3 +731,75 @@ fn verify_runs_on_ids_when_the_tokenizer_is_refused() {
         Ok(_) => panic!("expected the tokenizer refusal"),
     }
 }
+
+/// A template that rewrites an earlier turn: the generation prompt opens with "thinking"
+/// (`w6 w5`), kept on the latest assistant turn and dropped from older ones, as Qwen3's template
+/// drops past reasoning. On the third turn the render leaves the cache part-way through, so the
+/// cache rolls back to the common prefix, and the ids and logits still match a fresh run.
+#[test]
+fn chat_rolls_back_when_the_template_rewrites_an_earlier_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), &llama_tensors(false), false);
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{% for m in messages %}{% if m.role == 'user' %}w2 {{ m.content }} w4 \
+         {% elif loop.index0 == messages | length - 2 %}w3 w6 w5 {{ m.content }} w4 \
+         {% else %}w3 {{ m.content }} w4 {% endif %}{% endfor %}\
+         {% if add_generation_prompt %}w3 w6 w5{% endif %}",
+    )
+    .unwrap();
+    let decoder = Decoder::load(dir.path()).unwrap();
+    let (tok, template) = (
+        decoder.tokenizer().unwrap(),
+        decoder.chat_template().unwrap(),
+    );
+
+    let mut messages = vec![Message::new("user", "w7 w8")];
+    let mut cache = KvCache::new(&decoder);
+    let mut rolled_back = false;
+    for (turn, next_user) in ["w9 w10", "w11", "w12 w13"].into_iter().enumerate() {
+        let ids = tok
+            .encode(&template.render(&messages, true, None).unwrap(), false)
+            .unwrap();
+        let held = cache.ids().to_vec();
+        let common = held.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        rolled_back |= common < held.len();
+
+        let mut sampler = Sampler::new(greedy()).unwrap();
+        let chat = decoder
+            .generate_with_cache(&ids, 4, &mut sampler, &mut cache, |_| Ok(()))
+            .unwrap();
+        let mut sampler = Sampler::new(greedy()).unwrap();
+        let fresh = decoder.generate(&ids, 4, &mut sampler, |_| Ok(())).unwrap();
+        assert_eq!(chat.ids, fresh.ids, "turn {turn}");
+        assert_eq!(chat.reused, common.min(ids.len() - 1), "turn {turn}");
+
+        let all: Vec<u32> = ids.iter().chain(&chat.ids).copied().collect();
+        let last = decoder
+            .forward(&all[all.len() - 1..], &mut cache, None)
+            .unwrap();
+        let clean = decoder
+            .forward(&all, &mut KvCache::new(&decoder), None)
+            .unwrap();
+        let worst = last
+            .iter()
+            .zip(&clean)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-5, "turn {turn}: logits differ by {worst}");
+        cache.truncate(all.len() - 1);
+
+        let reply: Vec<u32> = chat
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| !tok.eos_ids.contains(id))
+            .collect();
+        messages.push(Message::new(
+            "assistant",
+            &tok.decode(&reply, true).unwrap(),
+        ));
+        messages.push(Message::new("user", next_user));
+    }
+    assert!(rolled_back, "no turn left the cache part-way through");
+}
