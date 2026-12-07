@@ -7,9 +7,10 @@
 //! server lists must be a plain relative path, or the fetch fails before
 //! anything is written.
 //!
-//! Those are also the only files fetch manages in the destination: a fetch
-//! removes the ones it does not write (another revision's shards, an index a
-//! slice must not have), and holds a lock file there while it runs.
+//! A fetch records the files it writes in the destination and, on the next
+//! fetch there, removes the recorded ones it does not write again (another
+//! model's shards, an index a slice must not have). It never removes a file
+//! it did not write, and holds an OS lock on a lock file there while it runs.
 
 mod config;
 mod hub;
@@ -29,7 +30,7 @@ use turbonnx_core::{Result, TurbonnxError};
 pub use hub::HubClient;
 
 use config::check_layer_range;
-use paths::{check_free_space, check_repo_id, prepare_dest, remove_stale};
+use paths::{check_free_space, check_repo_id, claim, prepare_dest};
 
 pub const DEFAULT_HUB: &str = "https://huggingface.co";
 
@@ -136,7 +137,8 @@ fn download_all(
             .map(|f| f.size),
     )?;
     check_free_space(&dest, planned, client.min_free_bytes)?;
-    remove_stale(&dest, &keep)?;
+    let writes: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    claim(&dest, &keep, &writes)?;
 
     let mut downloaded_bytes = 0u64;
     for file in files {

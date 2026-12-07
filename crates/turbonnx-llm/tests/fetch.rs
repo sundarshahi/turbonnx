@@ -100,6 +100,7 @@ fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with(".turbonnx-fetch."))
         .collect();
     names.sort();
     names
@@ -1239,8 +1240,6 @@ fn slices_and_no_weight_fetches_remove_files_their_listing_does_not_give() {
         &client(&server.url),
     )
     .unwrap();
-    std::fs::write(out.path().join("old-00001-of-00009.safetensors"), "x").unwrap();
-    std::fs::write(out.path().join("chat_template.jinja"), "old").unwrap();
 
     fetch(
         REPO,
@@ -1275,10 +1274,111 @@ fn slices_and_no_weight_fetches_remove_files_their_listing_does_not_give() {
     );
 }
 
+/// The reviewer's repro: a user's adapter and special-tokens file in a directory no fetch
+/// wrote. The fetch refuses rather than removing them.
 #[test]
-fn a_second_fetch_into_a_locked_dir_is_refused() {
+fn a_fetch_never_removes_files_it_did_not_write() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let out = TempDir::new("foreign");
+    std::fs::write(out.path().join("adapter_model.safetensors"), "lora").unwrap();
+    std::fs::write(out.path().join("special_tokens_map.json"), "{}").unwrap();
+
+    for select in [
+        FetchSelect::NoWeights,
+        FetchSelect::All,
+        FetchSelect::Layers(0..1),
+    ] {
+        let err = fetch(REPO, "main", out.path(), select, &client(&server.url)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&out.path().canonicalize().unwrap().display().to_string())
+                && msg.contains("adapter_model.safetensors, special_tokens_map.json")
+                && msg.contains("did not write"),
+            "{msg}"
+        );
+    }
+    assert_eq!(
+        names_in(out.path()),
+        vec!["adapter_model.safetensors", "special_tokens_map.json"]
+    );
+}
+
+/// Files a user adds beside a fetched model are never the fetch's to remove.
+#[test]
+fn files_added_beside_a_fetch_survive_the_next_one() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let out = TempDir::new("beside");
+    let get = |select| fetch(REPO, "main", out.path(), select, &client(&server.url));
+    get(FetchSelect::All).unwrap();
+    std::fs::write(out.path().join("adapter_model.safetensors"), "lora").unwrap();
+    std::fs::write(out.path().join("special_tokens_map.json"), "{}").unwrap();
+
+    get(FetchSelect::NoWeights).unwrap();
+    get(FetchSelect::Layers(0..1)).unwrap();
+
+    assert_eq!(
+        names_in(out.path()),
+        vec![
+            "adapter_model.safetensors",
+            "config.json",
+            "model.safetensors",
+            "special_tokens_map.json",
+            "tokenizer.json"
+        ]
+    );
+    assert_eq!(
+        std::fs::read(out.path().join("adapter_model.safetensors")).unwrap(),
+        b"lora"
+    );
+}
+
+/// Run by `a_live_lock_blocks_and_a_dead_one_does_not` in a child process; does nothing
+/// in a normal run.
+#[test]
+fn helper_holds_a_fetch_lock_when_asked() {
+    let Some(path) = std::env::var_os("TURBONNX_TEST_HOLD_FETCH_LOCK") else {
+        return;
+    };
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    file.lock().unwrap();
+    println!("locked");
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn a_live_lock_blocks_and_a_dead_one_does_not() {
     let server = Server::start(hub(sharded_repo(), HubOpts::default()));
     let out = TempDir::new("locked");
+    let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "helper_holds_a_fetch_lock_when_asked",
+            "--nocapture",
+        ])
+        .env(
+            "TURBONNX_TEST_HOLD_FETCH_LOCK",
+            out.path().join(".turbonnx-fetch.lock"),
+        )
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(holder.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap() == "locked"));
+
+    for select in [FetchSelect::NoWeights, FetchSelect::Layers(0..1)] {
+        let err = fetch(REPO, "main", out.path(), select, &client(&server.url)).unwrap_err();
+        assert!(err.to_string().contains("another turbonnx fetch"), "{err}");
+    }
+
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(out.path().join(".turbonnx-fetch.lock").exists());
     fetch(
         REPO,
         "main",
@@ -1287,12 +1387,7 @@ fn a_second_fetch_into_a_locked_dir_is_refused() {
         &client(&server.url),
     )
     .unwrap();
-    assert!(!out.path().join(".turbonnx-fetch.lock").exists());
-    std::fs::write(out.path().join(".turbonnx-fetch.lock"), "").unwrap();
-    for select in [FetchSelect::NoWeights, FetchSelect::Layers(0..1)] {
-        let err = fetch(REPO, "main", out.path(), select, &client(&server.url)).unwrap_err();
-        assert!(err.to_string().contains("another turbonnx fetch"), "{err}");
-    }
+    assert_eq!(names_in(out.path()), vec!["config.json", "tokenizer.json"]);
 }
 
 #[test]

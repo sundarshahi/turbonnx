@@ -1,15 +1,17 @@
-//! Repo id and server path checks, the destination lock and clean-up, and
-//! the free-disk guard.
+//! Repo id and server path checks, the destination lock, the record of the
+//! files fetch wrote, and the free-disk guard.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use turbonnx_core::{Result, TurbonnxError};
 
 use super::{INDEX_FILE, NON_WEIGHT_FILES, is_root_safetensors};
+use crate::path_error;
 
 const LOCK_FILE: &str = ".turbonnx-fetch.lock";
+const MANIFEST_FILE: &str = ".turbonnx-fetch.json";
 
 /// `owner/name`, each part `[A-Za-z0-9._-]+`, not starting with `.` or `-`,
 /// and no `..` anywhere.
@@ -46,46 +48,95 @@ pub(super) fn check_remote_path(path: &str) -> Result<()> {
     }
 }
 
-/// Removes the lock file when the fetch ends, successful or not.
-pub(super) struct DestLock(PathBuf);
-
-impl Drop for DestLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-/// Creates `dest` and takes its lock; a second fetch into it fails until the first ends.
-pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, DestLock)> {
+/// Creates `dest` and takes an OS lock on its lock file; a second fetch into it fails while
+/// the returned file is open. The kernel drops the lock when the process ends, however it ends.
+pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, File)> {
     fs::create_dir_all(dest)?;
     let dest = dest.canonicalize()?;
-    let lock = dest.join(LOCK_FILE);
-    match OpenOptions::new().write(true).create_new(true).open(&lock) {
-        Ok(_) => Ok((dest, DestLock(lock))),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            Err(TurbonnxError::Io(io::Error::other(format!(
-                "another turbonnx fetch is writing to {}; if none is running, remove {}",
-                dest.display(),
-                lock.display()
-            ))))
-        }
-        Err(e) => Err(e.into()),
+    let path = dest.join(LOCK_FILE);
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| path_error(&path, e))?;
+    match lock.try_lock() {
+        Ok(()) => Ok((dest, lock)),
+        Err(TryLockError::WouldBlock) => Err(TurbonnxError::Io(io::Error::other(format!(
+            "another turbonnx fetch is writing to {}",
+            dest.display()
+        )))),
+        Err(TryLockError::Error(e)) => Err(path_error(&path, e)),
     }
 }
 
-/// Removes the files fetch manages in `dest` (the non-weight files, the
-/// safetensors index and root safetensors files) that `keep` does not name.
-pub(super) fn remove_stale(dest: &Path, keep: &[&str]) -> Result<()> {
-    for entry in fs::read_dir(dest)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let managed =
-            NON_WEIGHT_FILES.contains(&name) || name == INDEX_FILE || is_root_safetensors(name);
-        if managed && !keep.contains(&name) && entry.file_type()?.is_file() {
-            fs::remove_file(entry.path())?;
+fn is_managed(name: &str) -> bool {
+    NON_WEIGHT_FILES.contains(&name) || name == INDEX_FILE || is_root_safetensors(name)
+}
+
+/// Settles which files in `dest` are fetch's before anything is written, and records them.
+///
+/// `dest`'s manifest names the files earlier fetches wrote; those `keep` does not name are
+/// removed, and nothing else ever is. Without a manifest, a file with a name fetch writes (a
+/// non-weight file, the index or a root safetensors file) that `keep` does not name was put
+/// there by something else, so the fetch is refused instead. The new manifest names `writes`
+/// and the earlier files `keep` still names.
+pub(super) fn claim(dest: &Path, keep: &[&str], writes: &[&str]) -> Result<()> {
+    let manifest = dest.join(MANIFEST_FILE);
+    let previous: Vec<String> = match fs::read(&manifest) {
+        Ok(raw) => serde_json::from_slice::<Vec<String>>(&raw)
+            .ok()
+            .filter(|names| names.iter().all(|n| is_managed(n)))
+            .ok_or_else(|| {
+                TurbonnxError::Model(format!(
+                    "{} is not a list of files turbonnx fetch writes",
+                    manifest.display()
+                ))
+            })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut foreign = Vec::new();
+            for entry in fs::read_dir(dest)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if is_managed(name) && !keep.contains(&name) && entry.file_type()?.is_file() {
+                    foreign.push(name.to_string());
+                }
+            }
+            if !foreign.is_empty() {
+                foreign.sort();
+                return Err(TurbonnxError::Model(format!(
+                    "{} holds {} that turbonnx fetch did not write and this fetch would not \
+                     replace; fetch into another directory, or move them out first",
+                    dest.display(),
+                    foreign.join(", ")
+                )));
+            }
+            Vec::new()
+        }
+        Err(e) => return Err(path_error(&manifest, e)),
+    };
+
+    for name in previous.iter().filter(|n| !keep.contains(&n.as_str())) {
+        let path = dest.join(name);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(path_error(&path, e)),
+            _ => {}
         }
     }
+    let mut owned: Vec<&str> = writes.to_vec();
+    owned.extend(
+        previous
+            .iter()
+            .map(String::as_str)
+            .filter(|n| keep.contains(n) && !writes.contains(n)),
+    );
+    owned.sort_unstable();
+    let part = dest.join(format!("{MANIFEST_FILE}.part"));
+    let json = serde_json::to_vec_pretty(&owned)
+        .map_err(|e| TurbonnxError::Model(format!("cannot write {MANIFEST_FILE}: {e}")))?;
+    fs::write(&part, json).map_err(|e| path_error(&part, e))?;
+    fs::rename(&part, &manifest).map_err(|e| path_error(&manifest, e))?;
     Ok(())
 }
 

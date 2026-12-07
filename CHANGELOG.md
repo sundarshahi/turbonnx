@@ -20,7 +20,8 @@ transformers 5.26 layer by layer.
   - hub fetch (`huggingface.co` over rustls only): resumable full downloads with LFS files
     sha256-checked and the small config and tokenizer files downloaded again on every fetch;
     layer slices cut from range requests over TLS only (not resumable, no hash to check); a
-    re-fetch removes the managed files it does not write; a lock file per destination; a
+    re-fetch removes only files an earlier fetch recorded writing (`.turbonnx-fetch.json`)
+    and refuses a directory holding model files no fetch wrote; an OS lock per destination; a
     free-disk guard checked before every file (20 GiB, or `TURBONNX_MIN_FREE_GIB`);
   - tokenizers that reproduce transformers byte for byte for the classes transformers 5.26
     builds from `tokenizer.json` as written (`PreTrainedTokenizerFast`, `TokenizersBackend`)
