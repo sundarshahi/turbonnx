@@ -60,12 +60,13 @@ impl<'a, W: Write> Streamer<'a, W> {
         // the run already completed), so a trailing run waits for a token that ends it; a
         // character whose bytes are not all in yet decodes to U+FFFD; and clean-up rules
         // (` .` -> `.`, ` ' ` -> `'`) delete the whitespace they start at, so text from the last
-        // whitespace on waits too.
+        // whitespace on waits too. A skipped special token decodes to nothing, so the byte
+        // tokens on either side of it are one run.
         let run = self
             .ids
             .iter()
             .rev()
-            .take_while(|&&id| self.tok.is_byte_token(id))
+            .take_while(|&&id| self.tok.is_byte_token(id) || self.tok.is_skipped_special(id))
             .count();
         let text = self.tok.decode(&self.ids[..self.ids.len() - run], true)?;
         let ready = text.trim_end_matches('\u{FFFD}');
@@ -227,10 +228,13 @@ mod tests {
         let vocab = json!({
             "a": 0, " '": 1, " b": 2, " do": 3, " no": 4, "t": 5, " .": 6, "x": 7,
             "<0xE2>": 8, "<0x82>": 9, "<0xAC>": 10, "b": 11, "中文": 12, "好": 13,
-            "<0xF0>": 14, "<0x9F>": 15, "<0x98>": 16, "<0x80>": 17
+            "<0xF0>": 14, "<0x9F>": 15, "<0x98>": 16, "<0x80>": 17, "<|turn>": 18
         });
         let tokenizer = json!({
-            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [
+                {"id": 18, "content": "<|turn>", "single_word": false, "lstrip": false,
+                 "rstrip": false, "normalized": false, "special": true}
+            ],
             "normalizer": null, "pre_tokenizer": null, "post_processor": null,
             "decoder": decoder, "model": {"type": "WordLevel", "unk_token": "a", "vocab": vocab}
         });
@@ -272,7 +276,8 @@ mod tests {
 
     /// Gemma's decoder turns a whole run of byte tokens into U+FFFDs once one byte in it is
     /// invalid, including a character the run had already completed: 中文, then 😀 as four
-    /// byte tokens, then a stray continuation byte, then 好.
+    /// byte tokens, then a stray continuation byte, then 好. A special token that decoding skips
+    /// leaves the bytes on either side of it in one run.
     #[test]
     fn a_byte_run_is_held_until_it_ends() {
         let (_dir, tok) = tokenizer(json!({"type": "Sequence", "decoders": [
@@ -287,6 +292,11 @@ mod tests {
             ),
             (vec![12, 14, 15, 16, 17, 13], "中文\u{1F600}好"),
             (vec![12, 14, 15, 16, 17], "中文\u{1F600}"),
+            (
+                vec![12, 14, 15, 16, 17, 18, 17, 13],
+                "中文\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}好",
+            ),
+            (vec![12, 14, 15, 16, 17, 18, 13], "中文\u{1F600}好"),
         ] {
             let (out, reply) = stream(&tok, &ids);
             assert_eq!(reply, want);

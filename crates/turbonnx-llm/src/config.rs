@@ -2,7 +2,7 @@
 //! transformers class of the architecture (its defaults, its rope handling, its multipliers);
 //! anything the decoder does not implement is refused, never approximated.
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use turbonnx_cpu::RopeKind;
 
 use crate::{Result, TurbonnxError};
@@ -101,16 +101,40 @@ fn bad(key: &str, why: impl std::fmt::Display) -> TurbonnxError {
     TurbonnxError::Model(format!("config.json: {key} {why}"))
 }
 
-/// A config object; JSON `null` reads as absent, as transformers treats `None`.
-struct Cfg<'a>(&'a Map<String, Value>);
+/// A config object. An explicit JSON `null` is refused unless `nulls` lists the key: the
+/// fields whose transformers class reads `None` as the field's absence. A null that the class
+/// maps to a value of its own is read by the caller (`is_null`) before the field.
+#[derive(Clone, Copy)]
+struct Cfg<'a> {
+    map: &'a Map<String, Value>,
+    nulls: &'a [&'a str],
+    /// The layer an error names (Gemma 4's per-layer dicts).
+    at: Option<usize>,
+}
 
 impl<'a> Cfg<'a> {
-    fn get(&self, key: &str) -> Option<&'a Value> {
-        self.0.get(key).filter(|v| !v.is_null())
+    fn new(map: &'a Map<String, Value>) -> Self {
+        Cfg {
+            map,
+            nulls: &[],
+            at: None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<&'a Value>> {
+        match self.map.get(key) {
+            Some(Value::Null) if self.nulls.contains(&key) => Ok(None),
+            Some(Value::Null) => Err(unsupported(format_args!("{key} null"), self.at)),
+            v => Ok(v),
+        }
+    }
+
+    fn is_null(&self, key: &str) -> bool {
+        self.map.get(key) == Some(&Value::Null)
     }
 
     fn usize_or(&self, key: &str, default: Option<usize>) -> Result<usize> {
-        match self.get(key) {
+        match self.get(key)? {
             Some(v) => v
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -129,11 +153,11 @@ impl<'a> Cfg<'a> {
     }
 
     fn opt_usize(&self, key: &str) -> Result<Option<usize>> {
-        self.get(key).map(|_| self.usize_or(key, None)).transpose()
+        self.get(key)?.map(|_| self.usize_or(key, None)).transpose()
     }
 
     fn f64_or(&self, key: &str, default: f64) -> Result<f64> {
-        match self.get(key) {
+        match self.get(key)? {
             Some(v) => v
                 .as_f64()
                 .filter(|x| x.is_finite())
@@ -143,7 +167,7 @@ impl<'a> Cfg<'a> {
     }
 
     fn opt_f64(&self, key: &str) -> Result<Option<f64>> {
-        self.get(key).map(|_| self.f64_or(key, 0.0)).transpose()
+        self.get(key)?.map(|_| self.f64_or(key, 0.0)).transpose()
     }
 
     /// A number the decoder computes with in f32: finite there too, and inside `ok`.
@@ -158,7 +182,7 @@ impl<'a> Cfg<'a> {
     }
 
     fn bool_or(&self, key: &str, default: bool) -> Result<bool> {
-        match self.get(key) {
+        match self.get(key)? {
             Some(v) => v
                 .as_bool()
                 .ok_or_else(|| bad(key, format_args!("is not a boolean: {v}"))),
@@ -167,7 +191,7 @@ impl<'a> Cfg<'a> {
     }
 
     fn str_or(&self, key: &str, default: &'a str) -> Result<&'a str> {
-        match self.get(key) {
+        match self.get(key)? {
             Some(v) => v
                 .as_str()
                 .ok_or_else(|| bad(key, format_args!("is not a string: {v}"))),
@@ -175,11 +199,18 @@ impl<'a> Cfg<'a> {
         }
     }
 
-    fn object(&self, key: &str) -> Result<Option<Cfg<'a>>> {
-        match self.get(key) {
+    /// The object at `key`, whose own nulls are read by `nulls`.
+    fn object(&self, key: &str, nulls: &'a [&'a str]) -> Result<Option<Cfg<'a>>> {
+        match self.get(key)? {
             Some(v) => v
                 .as_object()
-                .map(|m| Some(Cfg(m)))
+                .map(|map| {
+                    Some(Cfg {
+                        map,
+                        nulls,
+                        at: self.at,
+                    })
+                })
                 .ok_or_else(|| bad(key, format_args!("is not an object: {v}"))),
             None => Ok(None),
         }
@@ -188,7 +219,7 @@ impl<'a> Cfg<'a> {
 
 fn as_object<'a>(v: &'a Value, what: &str) -> Result<Cfg<'a>> {
     v.as_object()
-        .map(Cfg)
+        .map(Cfg::new)
         .ok_or_else(|| bad(what, "is not a JSON object"))
 }
 
@@ -196,7 +227,7 @@ fn as_object<'a>(v: &'a Value, what: &str) -> Result<Cfg<'a>> {
 pub fn spec_from_config(config: &Value) -> Result<ModelSpec> {
     let top = as_object(config, "config")?;
     let arch = top
-        .get("architectures")
+        .get("architectures")?
         .and_then(Value::as_array)
         .and_then(|a| a.first())
         .and_then(Value::as_str)
@@ -213,12 +244,59 @@ pub fn spec_from_config(config: &Value) -> Result<ModelSpec> {
     };
     let c = if family == Family::Gemma4 {
         // The text decoder of the multimodal checkpoint, run text-only.
-        top.object("text_config")?
+        top.object("text_config", nulls(family))?
             .ok_or_else(|| bad("text_config", "is missing"))?
     } else {
-        top
+        Cfg {
+            nulls: nulls(family),
+            ..top
+        }
     };
     build(arch, family, &c)
+}
+
+/// The top-level fields whose null transformers reads as absent, per config class.
+fn nulls(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Llama | Family::Mistral | Family::Granite => &[
+            "head_dim",
+            "rope_scaling",
+            "rope_parameters",
+            "partial_rotary_factor",
+            "original_max_position_embeddings",
+        ],
+        Family::Qwen3 => &[
+            "layer_types",
+            "rope_scaling",
+            "rope_parameters",
+            "partial_rotary_factor",
+            "original_max_position_embeddings",
+        ],
+        Family::SeedOss => &[
+            "rope_scaling",
+            "rope_parameters",
+            "partial_rotary_factor",
+            "original_max_position_embeddings",
+        ],
+        Family::Phi3 => &[
+            "head_dim",
+            "sliding_window",
+            "rope_scaling",
+            "rope_parameters",
+        ],
+        Family::Gemma4 => &[
+            "layer_types",
+            "rope_parameters",
+            "num_global_key_value_heads",
+            "final_logit_softcapping",
+            "use_bidirectional_attention",
+            "hidden_size_per_layer_input",
+            "enable_moe_block",
+            "rope_theta",
+            "partial_rotary_factor",
+            "original_max_position_embeddings",
+        ],
+    }
 }
 
 fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
@@ -235,26 +313,30 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
     let vocab_size = c.positive("vocab_size", None)?;
     let intermediate_size = c.positive("intermediate_size", None)?;
     // Absent is the class default; an explicit null is one kv head per head (the config's
-    // __post_init__), except where the class types the field `int` and transformers refuses
-    // the null.
-    let null_kv = c.0.get("num_key_value_heads") == Some(&Value::Null);
-    if null_kv && matches!(family, Family::Mistral | Family::Gemma4) {
-        return Err(unsupported("num_key_value_heads null", None));
-    }
-    let default_kv = match family {
-        _ if null_kv => n_heads,
-        Family::Qwen3 => 32,
-        Family::Mistral | Family::SeedOss => 8,
-        Family::Gemma4 => 4,
-        _ => n_heads,
+    // __post_init__), except where the class types the field `int` and refuses the null.
+    let mapped_kv = !matches!(family, Family::Mistral | Family::Gemma4);
+    let n_kv_heads = if mapped_kv && c.is_null("num_key_value_heads") {
+        n_heads
+    } else {
+        let default_kv = match family {
+            Family::Qwen3 => 32,
+            Family::Mistral | Family::SeedOss => 8,
+            Family::Gemma4 => 4,
+            _ => n_heads,
+        };
+        c.positive("num_key_value_heads", Some(default_kv))?
     };
-    let n_kv_heads = c.positive("num_key_value_heads", Some(default_kv))?;
-    let default_head_dim = match family {
-        Family::Qwen3 | Family::SeedOss => 128,
-        Family::Gemma4 => 256,
-        _ => hidden_size / n_heads,
+    // SeedOssConfig: a null head_dim is hidden_size / num_attention_heads.
+    let head_dim = if family == Family::SeedOss && c.is_null("head_dim") {
+        hidden_size / n_heads
+    } else {
+        let default_head_dim = match family {
+            Family::Qwen3 | Family::SeedOss => 128,
+            Family::Gemma4 => 256,
+            _ => hidden_size / n_heads,
+        };
+        c.positive("head_dim", Some(default_head_dim))?
     };
-    let head_dim = c.positive("head_dim", Some(default_head_dim))?;
     let max_pos = c.positive(
         "max_position_embeddings",
         Some(match family {
@@ -380,11 +462,9 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
         embed_scale,
         residual_multiplier: multiplier("residual_multiplier")?,
         logits_scaling: multiplier("logits_scaling")?,
-        final_logit_softcap: match c.get("final_logit_softcapping") {
-            Some(_) if gemma => {
-                Some(c.f32_or("final_logit_softcapping", 0.0, |x| x.is_normal() && x > 0.0)?)
-            }
-            _ => None,
+        final_logit_softcap: match gemma && c.get("final_logit_softcapping")?.is_some() {
+            true => Some(c.f32_or("final_logit_softcapping", 0.0, |x| x.is_normal() && x > 0.0)?),
+            false => None,
         },
         tie_word_embeddings,
         fused_qkv_gate_up: family == Family::Phi3,
@@ -402,7 +482,7 @@ const SLIDING: &str = "sliding_attention";
 /// Each layer's window and transformers layer type, from the family's rule.
 fn windows(family: Family, c: &Cfg, n_layers: usize) -> Result<Vec<(Option<usize>, &'static str)>> {
     let explicit = |c: &Cfg| -> Result<Option<Vec<String>>> {
-        let Some(v) = c.get("layer_types") else {
+        let Some(v) = c.get("layer_types")? else {
             return Ok(None);
         };
         let list = v
@@ -443,9 +523,10 @@ fn windows(family: Family, c: &Cfg, n_layers: usize) -> Result<Vec<(Option<usize
     match family {
         Family::Llama | Family::Granite | Family::SeedOss => Ok(vec![(None, FULL); n_layers]),
         Family::Mistral | Family::Phi3 => {
-            let window = match c.0.get("sliding_window") {
-                // MistralConfig's class default; Phi3Config's is None.
+            let window = match c.map.get("sliding_window") {
+                // MistralConfig's class default; Phi3Config's is None, and both read null as None.
                 None if family == Family::Mistral => Some(4096),
+                Some(Value::Null) => None,
                 _ => c.opt_usize("sliding_window")?,
             };
             let window = positive_window(window)?;
@@ -455,7 +536,9 @@ fn windows(family: Family, c: &Cfg, n_layers: usize) -> Result<Vec<(Option<usize
             ])
         }
         Family::Qwen3 => {
-            let window = if c.bool_or("use_sliding_window", false)? {
+            // Qwen3Config reads a null sliding_window as no window.
+            let window = if c.bool_or("use_sliding_window", false)? && !c.is_null("sliding_window")
+            {
                 positive_window(Some(c.usize_or("sliding_window", Some(4096))?))?
             } else {
                 None
@@ -534,8 +617,12 @@ fn gemma_per_layer(
     n_kv_heads: usize,
 ) -> Result<Vec<(usize, usize)>> {
     let mut out = vec![(head_dim, n_kv_heads); windows.len()];
-    if let Some(per_layer) = c.object("per_layer_config")? {
-        for (key, overrides) in per_layer.0 {
+    // transformers stores a null per_layer_config as no overrides at all.
+    if c.is_null("per_layer_config") {
+        return Ok(out);
+    }
+    if let Some(per_layer) = c.object("per_layer_config", &[])? {
+        for (key, overrides) in per_layer.map {
             let i: usize = key
                 .parse()
                 .ok()
@@ -546,8 +633,17 @@ fn gemma_per_layer(
                         format_args!("has a bad layer index {key}"),
                     )
                 })?;
-            let o = as_object(overrides, "per_layer_config entry")?;
-            for k in o.0.keys() {
+            if overrides.is_null() {
+                return Err(unsupported(
+                    format_args!("per_layer_config {key} null"),
+                    Some(i),
+                ));
+            }
+            let o = Cfg {
+                at: Some(i),
+                ..as_object(overrides, "per_layer_config entry")?
+            };
+            for k in o.map.keys() {
                 if k != "head_dim" && k != "num_key_value_heads" {
                     return Err(unsupported(format_args!("per_layer_config {k}"), Some(i)));
                 }
@@ -560,7 +656,7 @@ fn gemma_per_layer(
         return Ok(out);
     }
     let global_head_dim = c.positive("global_head_dim", Some(512))?;
-    let global_kv = match c.get("num_global_key_value_heads") {
+    let global_kv = match c.get("num_global_key_value_heads")? {
         Some(_) if c.bool_or("attention_k_eq_v", false)? => {
             c.positive("num_global_key_value_heads", None)?
         }
@@ -586,21 +682,66 @@ fn rope(
     max_pos: usize,
 ) -> Result<(RopeKind, f64, usize)> {
     let empty = Map::new();
-    let scaling = c.object("rope_scaling")?.filter(|s| !s.0.is_empty());
+    let gemma_defaults;
+    let scaling = c.object("rope_scaling", &[])?.filter(|s| !s.map.is_empty());
     let params = match scaling {
         Some(s) => Some(s),
-        None => c.object("rope_parameters")?,
+        None => c.object("rope_parameters", &[])?,
     };
     // Gemma 4 errors name the layer; the loop meets the first layer of each type first.
-    let (params, at) = if family == Family::Gemma4 {
-        let nested = params
-            .map(|p| p.object(layer_type))
-            .transpose()?
-            .flatten()
-            .ok_or_else(|| bad("rope_parameters", format_args!("has no {layer_type} entry")))?;
-        (nested, Some(layer))
+    let params = if family == Family::Gemma4 {
+        let outer = match params {
+            Some(p) => p,
+            None => {
+                // Gemma4UnifiedTextConfig's default for an absent or null rope_parameters.
+                gemma_defaults = json!({
+                    "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
+                    "full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.25,
+                        "rope_theta": 1_000_000.0},
+                });
+                as_object(&gemma_defaults, "rope_parameters")?
+            }
+        };
+        Cfg {
+            at: Some(layer),
+            ..outer
+        }
+        .object(layer_type, &[])?
+        .ok_or_else(|| bad("rope_parameters", format_args!("has no {layer_type} entry")))?
     } else {
-        (params.unwrap_or(Cfg(&empty)), None)
+        params.unwrap_or(Cfg::new(&empty))
+    };
+    let at = params.at;
+    let rope_type = match params.get("rope_type")? {
+        Some(_) => params.str_or("rope_type", "default")?,
+        None => params.str_or("type", "default")?,
+    };
+    // The dict's nulls transformers reads as absent: yarn's optional numbers, and
+    // partial_rotary_factor where only Phi-3 and Gemma 4 read it from the dict.
+    let partial_ignored = !matches!(family, Family::Phi3 | Family::Gemma4);
+    let params = Cfg {
+        nulls: match (rope_type == "yarn", partial_ignored) {
+            (true, true) => &[
+                "factor",
+                "attention_factor",
+                "mscale",
+                "mscale_all_dim",
+                "beta_fast",
+                "beta_slow",
+                "partial_rotary_factor",
+            ],
+            (true, false) => &[
+                "factor",
+                "attention_factor",
+                "mscale",
+                "mscale_all_dim",
+                "beta_fast",
+                "beta_slow",
+            ],
+            (false, true) => &["partial_rotary_factor"],
+            (false, false) => &[],
+        },
+        ..params
     };
     // The rope table is built and applied in f32: each number must stay finite there, and be a
     // normal number > 0 where it divides or is a logarithm's argument.
@@ -618,16 +759,12 @@ fn rope(
             .map(|v| in_f32(key, v, positive))
             .transpose()
     };
-    let theta = match params.get("rope_theta") {
+    let theta = match params.get("rope_theta")? {
         Some(_) => params.f64_or("rope_theta", 0.0)?,
         None => c.f64_or("rope_theta", 10_000.0)?,
     };
     let theta = in_f32("rope_theta", theta, true)?;
-    let rope_type = match params.get("rope_type") {
-        Some(_) => params.str_or("rope_type", "default")?,
-        None => params.str_or("type", "default")?,
-    };
-    let partial = match params.get("partial_rotary_factor") {
+    let partial = match params.get("partial_rotary_factor")? {
         Some(_) => params.f64_or("partial_rotary_factor", 1.0)?,
         None => c.f64_or("partial_rotary_factor", 1.0)?,
     };
@@ -642,11 +779,16 @@ fn rope(
     let scaled_dim = (head_dim as f64 * partial) as usize;
     let partial_refused = || unsupported(format_args!("partial_rotary_factor {partial}"), at);
     // A top-level original_max_position_embeddings wins over the dict's (Phi-3's exception in
-    // standardize_rope_params), then the dict's, then max_position_embeddings.
+    // standardize_rope_params), then the dict's, then max_position_embeddings. A top-level null
+    // is put in the dict when the dict has none, where transformers then fails on it.
     let original = || -> Result<usize> {
-        match c.opt_usize("original_max_position_embeddings")? {
+        const KEY: &str = "original_max_position_embeddings";
+        match c.opt_usize(KEY)? {
             Some(n) => Ok(n),
-            None => params.usize_or("original_max_position_embeddings", Some(max_pos)),
+            None if c.is_null(KEY) && params.get(KEY)?.is_none() => {
+                Err(unsupported(format_args!("{KEY} null"), at))
+            }
+            None => params.usize_or(KEY, Some(max_pos)),
         }
     };
     let required =
@@ -715,7 +857,8 @@ fn rope(
                 attention_factor: opt_in_f32("attention_factor", false)?,
                 mscale: opt_in_f32("mscale", false)?,
                 mscale_all_dim: opt_in_f32("mscale_all_dim", false)?,
-                truncate: params.bool_or("truncate", true)?,
+                // A null truncate is falsy in transformers: no truncation.
+                truncate: !params.is_null("truncate") && params.bool_or("truncate", true)?,
             },
             head_dim,
         ),

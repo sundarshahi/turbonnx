@@ -110,6 +110,16 @@ impl Tokenizer {
             Inner::Tiktoken(_) => false,
         }
     }
+
+    /// Whether `decode(.., true)` drops `id`.
+    pub fn is_skipped_special(&self, id: u32) -> bool {
+        match &self.inner {
+            Inner::Hf(t) => t
+                .id_to_token(id)
+                .is_some_and(|token| t.get_added_vocabulary().is_special_token(&token)),
+            Inner::Tiktoken(t) => t.special.contains(&id),
+        }
+    }
 }
 
 impl Inner {

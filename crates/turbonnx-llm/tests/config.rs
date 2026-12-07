@@ -499,3 +499,220 @@ fn bad_config_values_are_errors() {
     }
     assert!(spec_from_config(&json!(null)).is_err());
 }
+
+/// An explicit null in a field the decoder reads is refused, except where the transformers
+/// config class maps that null: to the field's absence, or to a value of its own.
+#[test]
+fn null_fields_follow_transformers() {
+    let gemma_with = |path: &[&str], v: Value| {
+        let mut g = gemma_12b();
+        let mut at = &mut g["text_config"];
+        for k in path {
+            at = &mut at[*k];
+        }
+        *at = v;
+        g
+    };
+    let llama = |patch: Value| {
+        with(
+            with(qwen3(), json!({"architectures": ["LlamaForCausalLM"]})),
+            patch,
+        )
+    };
+    let refused = [
+        (
+            with(qwen3(), json!({"rms_norm_eps": null})),
+            "rms_norm_eps null in config",
+        ),
+        (
+            with(qwen3(), json!({"hidden_size": null})),
+            "hidden_size null in config",
+        ),
+        (
+            with(qwen3(), json!({"head_dim": null})),
+            "head_dim null in config",
+        ),
+        (
+            with(qwen3(), json!({"use_sliding_window": null})),
+            "use_sliding_window null in config",
+        ),
+        (
+            with(qwen3(), json!({"tie_word_embeddings": null})),
+            "tie_word_embeddings null in config",
+        ),
+        (
+            with(qwen3(), json!({"rope_theta": null})),
+            "rope_theta null in config",
+        ),
+        (llama(json!({"mlp_bias": null})), "mlp_bias null in config"),
+        (
+            llama(
+                json!({"rope_parameters": {"rope_type": "linear", "rope_theta": 1e4, "factor": null}}),
+            ),
+            "factor null in config",
+        ),
+        (
+            llama(
+                json!({"rope_parameters": {"rope_type": "llama3", "rope_theta": 1e4, "factor": 8.0,
+                "low_freq_factor": null, "high_freq_factor": 4.0}}),
+            ),
+            "low_freq_factor null in config",
+        ),
+        (
+            llama(json!({"rope_parameters": {"rope_type": null, "rope_theta": 1e4}})),
+            "rope_type null in config",
+        ),
+        (
+            llama(json!({"original_max_position_embeddings": null,
+                "rope_parameters": {"rope_type": "yarn", "rope_theta": 1e4, "factor": 4.0}})),
+            "original_max_position_embeddings null in config",
+        ),
+        (
+            with(
+                qwen3(),
+                json!({"architectures": ["GraniteForCausalLM"], "logits_scaling": null}),
+            ),
+            "logits_scaling null in config",
+        ),
+        (
+            with(
+                qwen3(),
+                json!({"architectures": ["Phi3ForCausalLM"], "partial_rotary_factor": null}),
+            ),
+            "partial_rotary_factor null in config",
+        ),
+        (
+            gemma_with(&["rope_scaling"], json!(null)),
+            "rope_scaling null in config",
+        ),
+        (
+            gemma_with(&["sliding_window"], json!(null)),
+            "sliding_window null in config",
+        ),
+        (
+            gemma_with(&["global_head_dim"], json!(null)),
+            "global_head_dim null in config",
+        ),
+        (
+            gemma_with(
+                &["rope_parameters", "full_attention", "partial_rotary_factor"],
+                json!(null),
+            ),
+            "partial_rotary_factor null in layer 5",
+        ),
+        (
+            gemma_with(&["per_layer_config"], json!({"5": {"head_dim": null}})),
+            "head_dim null in layer 5",
+        ),
+    ];
+    for (config, want) in &refused {
+        assert_eq!(unsupported(config), format!("unsupported: {want}"));
+    }
+
+    let same = |a: Value, b: Value| {
+        assert_eq!(spec_from_config(&a).unwrap(), spec_from_config(&b).unwrap())
+    };
+    let absent = |mut v: Value, key: &str| {
+        let obj = match v.get("text_config") {
+            Some(_) => v["text_config"].as_object_mut(),
+            None => v.as_object_mut(),
+        };
+        obj.unwrap().remove(key);
+        v
+    };
+    // Null reads as the field's absence.
+    same(
+        llama(json!({"head_dim": null})),
+        absent(llama(json!({})), "head_dim"),
+    );
+    same(llama(json!({"rope_parameters": null})), llama(json!({})));
+    same(
+        llama(
+            json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": null}}),
+        ),
+        llama(json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1e4}})),
+    );
+    let llama3 = |top: Value| {
+        llama(with(
+            top,
+            json!({"rope_parameters": {"rope_type": "llama3", "rope_theta": 5e5, "factor": 8.0,
+            "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 64}}),
+        ))
+    };
+    same(
+        llama3(json!({"original_max_position_embeddings": null})),
+        llama3(json!({})),
+    );
+    let phi3 = |patch: Value| {
+        with(
+            with(qwen3(), json!({"architectures": ["Phi3ForCausalLM"]})),
+            patch,
+        )
+    };
+    same(phi3(json!({"sliding_window": null})), phi3(json!({})));
+    for key in [
+        "layer_types",
+        "final_logit_softcapping",
+        "use_bidirectional_attention",
+        "rope_parameters",
+    ] {
+        same(gemma_with(&[key], json!(null)), absent(gemma_12b(), key));
+    }
+    // Gemma's default rope dicts are the ones the 12B checkpoint saves.
+    same(gemma_with(&["rope_parameters"], json!(null)), gemma_12b());
+    let yarn = |extra: Value| {
+        let mut rope = json!({"rope_type": "yarn", "rope_theta": 1e4,
+            "original_max_position_embeddings": 128});
+        for (k, v) in extra.as_object().unwrap() {
+            rope[k] = v.clone();
+        }
+        spec_from_config(&llama(json!({"rope_parameters": rope})))
+            .unwrap()
+            .layers[0]
+            .rope
+    };
+    for key in [
+        "factor",
+        "attention_factor",
+        "mscale",
+        "mscale_all_dim",
+        "beta_fast",
+        "beta_slow",
+    ] {
+        let mut null = json!({});
+        null[key] = json!(null);
+        assert_eq!(yarn(null), yarn(json!({})), "{key}");
+    }
+
+    // Null maps to a value of its own.
+    let RopeKind::Yarn { truncate, .. } = yarn(json!({"truncate": null})) else {
+        panic!("not yarn")
+    };
+    assert!(!truncate);
+    let seed = spec_from_config(&with(
+        qwen3(),
+        json!({"architectures": ["SeedOssForCausalLM"], "hidden_size": 128, "head_dim": null}),
+    ))
+    .unwrap();
+    assert!(seed.layers.iter().all(|l| l.head_dim == 32));
+    let qwen_window = |w: Value| {
+        let c = with(
+            qwen3(),
+            json!({"use_sliding_window": true, "max_window_layers": 1, "sliding_window": w}),
+        );
+        spec_from_config(&c)
+            .unwrap()
+            .layers
+            .iter()
+            .map(|l| l.window)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(qwen_window(json!(null)), [None, None]);
+    assert_eq!(qwen_window(json!(8)), [None, Some(8)]);
+    let g = spec_from_config(&gemma_with(&["per_layer_config"], json!(null))).unwrap();
+    assert!(
+        g.layers
+            .iter()
+            .all(|l| (l.head_dim, l.n_kv_heads) == (256, 8))
+    );
+}
