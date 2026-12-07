@@ -311,3 +311,46 @@ fn classify_finds_runs() {
         None
     );
 }
+
+/// Each fused activation is the standalone op's own expression, bit for bit; LeakyRelu,
+/// which has no `UnaryOp`, is ONNX's `x < 0 ? alpha * x : x`.
+#[test]
+fn epilogue_matches_the_standalone_ops() {
+    use turbonnx_cpu::Epilogue;
+    let x = values(4096);
+    let cases = [
+        (Epilogue::Relu, Some(UnaryOp::Relu)),
+        (Epilogue::Sigmoid, Some(UnaryOp::Sigmoid)),
+        (Epilogue::HardSwish, Some(UnaryOp::HardSwish)),
+        (
+            Epilogue::HardSigmoid(0.3, 0.4),
+            Some(UnaryOp::HardSigmoid {
+                alpha: 0.3,
+                beta: 0.4,
+            }),
+        ),
+        (
+            Epilogue::Clip(-1.5, 2.0),
+            Some(UnaryOp::Clip {
+                min: -1.5,
+                max: 2.0,
+            }),
+        ),
+        (Epilogue::None, None),
+        (Epilogue::LeakyRelu(0.1), None),
+    ];
+    for (epi, op) in cases {
+        let mut got = x.clone();
+        epi.apply(&mut got);
+        let mut want = x.clone();
+        match (epi, op) {
+            (_, Some(op)) => unary_f32_in_place(op, &mut want),
+            (Epilogue::LeakyRelu(a), None) => want
+                .iter_mut()
+                .for_each(|v| *v = if *v < 0.0 { a * *v } else { *v }),
+            _ => {}
+        }
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "{epi:?}");
+    }
+}

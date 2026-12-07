@@ -1,0 +1,463 @@
+//! The load-time optimiser: each rewrite gives the unfused graph's outputs,
+//! fires exactly where onnxruntime's would, and never on a near miss.
+
+mod common;
+
+use std::sync::Mutex;
+
+use common::{assert_close, t_f32, t_i64};
+use turbonnx_onnx::onnx::{
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
+    ValueInfoProto,
+};
+use turbonnx_onnx::{DISABLE_OPT_ENV, Session, Tensor, TurbonnxError};
+
+const PASSES: [&str; 6] = [
+    "const_fold",
+    "identity",
+    "bn_into_conv",
+    "conv_bias_add",
+    "conv_activation",
+    "conv_residual_add",
+];
+
+/// Every test here sets `DISABLE_OPT_ENV` and builds a session under this
+/// lock, so no two touch the environment at once.
+static ENV: Mutex<()> = Mutex::new(());
+
+fn session(model: &ModelProto, disabled: Option<&str>) -> turbonnx_onnx::Result<Session> {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the environment is only read or written under `ENV` in this
+    // test binary, and `Session::new` reads it on this thread.
+    unsafe {
+        match disabled {
+            Some(v) => std::env::set_var(DISABLE_OPT_ENV, v),
+            None => std::env::remove_var(DISABLE_OPT_ENV),
+        }
+    }
+    let s = Session::new(model.clone());
+    unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
+    s
+}
+
+fn vi(name: &str) -> ValueInfoProto {
+    ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    }
+}
+
+fn node(op: &str, inputs: &[&str], outputs: &[&str], attribute: Vec<AttributeProto>) -> NodeProto {
+    NodeProto {
+        op_type: op.to_string(),
+        input: inputs.iter().map(|s| s.to_string()).collect(),
+        output: outputs.iter().map(|s| s.to_string()).collect(),
+        attribute,
+        ..Default::default()
+    }
+}
+
+fn ints(name: &str, v: &[i64]) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        ints: v.to_vec(),
+        r#type: 7, // INTS
+        ..Default::default()
+    }
+}
+
+fn int(name: &str, v: i64) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        i: v,
+        r#type: 2, // INT
+        ..Default::default()
+    }
+}
+
+fn tensor_attr(name: &str, t: &Tensor) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        t: Some(t.to_proto("")),
+        r#type: 4, // TENSOR
+        ..Default::default()
+    }
+}
+
+/// Deterministic values in [-1, 1).
+fn noise(n: usize, seed: u32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        })
+        .collect()
+}
+
+fn f32_init(name: &str, shape: &[usize], data: Vec<f32>) -> TensorProto {
+    t_f32(shape, data).to_proto(name)
+}
+
+fn model(
+    nodes: Vec<NodeProto>,
+    init: Vec<TensorProto>,
+    inputs: &[&str],
+    outputs: &[&str],
+) -> ModelProto {
+    ModelProto {
+        ir_version: 8,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(GraphProto {
+            node: nodes,
+            initializer: init,
+            input: inputs.iter().map(|n| vi(n)).collect(),
+            output: outputs.iter().map(|n| vi(n)).collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+const C: usize = 4;
+
+fn conv(x: &str, w: &str, b: Option<&str>, out: &str) -> NodeProto {
+    let mut ins = vec![x, w];
+    ins.extend(b);
+    node("Conv", &ins, &[out], vec![ints("pads", &[1, 1, 1, 1])])
+}
+
+/// The conv weights, BN parameters and per-channel constants every model
+/// below reads.
+fn weights() -> Vec<TensorProto> {
+    let k = C * C * 9;
+    vec![
+        f32_init("w1", &[C, C, 3, 3], noise(k, 1)),
+        f32_init("w2", &[C, C, 3, 3], noise(k, 2)),
+        f32_init("b2", &[C], noise(C, 3)),
+        f32_init(
+            "bn_s",
+            &[C],
+            noise(C, 4).iter().map(|v| 1.0 + v / 2.0).collect(),
+        ),
+        f32_init("bn_b", &[C], noise(C, 5)),
+        f32_init("bn_m", &[C], noise(C, 6)),
+        f32_init("bn_v", &[C], noise(C, 7).iter().map(|v| 1.5 + v).collect()),
+    ]
+}
+
+fn bn(x: &str, out: &str, attribute: Vec<AttributeProto>) -> NodeProto {
+    node(
+        "BatchNormalization",
+        &[x, "bn_s", "bn_b", "bn_m", "bn_v"],
+        &[out],
+        attribute,
+    )
+}
+
+/// One of every rewrite: a Constant (const_fold), Conv -> BN
+/// (bn_into_conv) -> per-channel Add (conv_bias_add) -> Relu
+/// (conv_activation) -> Identity (identity) -> Conv -> Add(residual x)
+/// -> Relu (conv_residual_add).
+fn every_pass() -> ModelProto {
+    let cb = t_f32(&[1, C, 1, 1], noise(C, 8));
+    model(
+        vec![
+            node("Constant", &[], &["cb"], vec![tensor_attr("value", &cb)]),
+            conv("x", "w1", None, "c1"),
+            bn("c1", "n1", vec![]),
+            node("Add", &["n1", "cb"], &["a1"], vec![]),
+            node("Relu", &["a1"], &["r1"], vec![]),
+            node("Identity", &["r1"], &["i1"], vec![]),
+            conv("i1", "w2", Some("b2"), "c2"),
+            node("Add", &["c2", "x"], &["s2"], vec![]),
+            node("Relu", &["s2"], &["y"], vec![]),
+        ],
+        weights(),
+        &["x"],
+        &["y"],
+    )
+}
+
+fn x_feed(shape: &[usize]) -> Vec<(String, Tensor)> {
+    let n = shape.iter().product();
+    vec![("x".to_string(), t_f32(shape, noise(n, 9)))]
+}
+
+fn run(s: &Session, feed: Vec<(String, Tensor)>) -> Vec<(String, Tensor)> {
+    s.run(feed).expect("run")
+}
+
+fn assert_same(label: &str, got: &[(String, Tensor)], want: &[(String, Tensor)]) {
+    assert_eq!(got.len(), want.len(), "{label}: output count");
+    for ((gn, g), (wn, w)) in got.iter().zip(want) {
+        assert_eq!(gn, wn, "{label}: output order");
+        assert_close(&format!("{label} {gn}"), g, w, 1e-5, 1e-6);
+    }
+}
+
+fn counts(s: &Session) -> Vec<(&'static str, usize)> {
+    PASSES
+        .iter()
+        .map(|&p| (p, s.opt_stats().0.get(p).copied().unwrap_or(0)))
+        .collect()
+}
+
+#[test]
+fn fused_graph_matches_unfused() {
+    let m = every_pass();
+    let feed = || x_feed(&[1, C, 6, 6]);
+    let unfused = session(&m, Some("all")).expect("unfused session");
+    assert!(
+        counts(&unfused).iter().all(|&(_, n)| n == 0),
+        "{:?}",
+        counts(&unfused)
+    );
+    let want = run(&unfused, feed());
+
+    let fused = session(&m, None).expect("fused session");
+    assert_eq!(counts(&fused), PASSES.map(|p| (p, 1)).to_vec());
+    assert_same("all passes", &run(&fused, feed()), &want);
+
+    // Each pass switched off alone still gives the same answer.
+    for p in PASSES {
+        let s = session(&m, Some(p)).expect("session");
+        assert_eq!(
+            s.opt_stats().0.get(p).copied().unwrap_or(0),
+            0,
+            "{p} is off"
+        );
+        assert_same(&format!("without {p}"), &run(&s, feed()), &want);
+    }
+}
+
+/// `(label, model, input shape)` for each near miss.
+fn near_misses() -> Vec<(&'static str, ModelProto, Vec<usize>)> {
+    let mut cases = Vec::new();
+
+    // The conv output feeds a Relu and a residual Add.
+    cases.push((
+        "conv output has a second consumer",
+        model(
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Relu", &["c"], &["r"], vec![]),
+                node("Add", &["c", "x"], &["s"], vec![]),
+            ],
+            weights(),
+            &["x"],
+            &["r", "s"],
+        ),
+        vec![1, C, 6, 6],
+    ));
+
+    // [C, 1] lines up with H, not with the channels.
+    let mut w = weights();
+    w.push(f32_init("k", &[C, 1], noise(C, 10)));
+    cases.push((
+        "Add operand [C,1] is not per-channel",
+        model(
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Add", &["c", "k"], &["y"], vec![]),
+            ],
+            w,
+            &["x"],
+            &["y"],
+        ),
+        vec![1, C, C, C],
+    ));
+
+    cases.push((
+        "BN in training mode",
+        model(
+            vec![
+                conv("x", "w1", None, "c"),
+                bn("c", "y", vec![int("training_mode", 1)]),
+            ],
+            weights(),
+            &["x"],
+            &["y"],
+        ),
+        vec![2, C, 6, 6],
+    ));
+
+    // The value between Conv and Relu is itself a graph output.
+    cases.push((
+        "conv output is a graph output",
+        model(
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Relu", &["c"], &["y"], vec![]),
+            ],
+            weights(),
+            &["x"],
+            &["c", "y"],
+        ),
+        vec![1, C, 6, 6],
+    ));
+
+    // An Identity writing a graph output, whose input another node also
+    // reads: the producer can't write the graph output in its place.
+    cases.push((
+        "Identity to a graph output from a shared value",
+        model(
+            vec![
+                node("Relu", &["x"], &["r"], vec![]),
+                node("Identity", &["r"], &["y"], vec![]),
+                node("Sigmoid", &["r"], &["g"], vec![]),
+            ],
+            vec![],
+            &["x"],
+            &["y", "g"],
+        ),
+        vec![1, C, 6, 6],
+    ));
+
+    // ORT fuses a residual Add only into a conv that has a bias.
+    cases.push((
+        "residual Add into an unbiased conv",
+        model(
+            vec![
+                conv("x", "w1", None, "c"),
+                node("Add", &["c", "x"], &["s"], vec![]),
+                node("Relu", &["s"], &["y"], vec![]),
+            ],
+            weights(),
+            &["x"],
+            &["y"],
+        ),
+        vec![1, C, 6, 6],
+    ));
+
+    cases
+}
+
+/// The value between the residual Add and the Relu is a graph output: the
+/// conv takes the Add, but the Relu stays its own node.
+#[test]
+fn relu_after_a_graph_output_stays_unfused() {
+    let m = model(
+        vec![
+            conv("x", "w2", Some("b2"), "c"),
+            node("Add", &["c", "x"], &["s"], vec![]),
+            node("Relu", &["s"], &["y"], vec![]),
+        ],
+        weights(),
+        &["x"],
+        &["s", "y"],
+    );
+    let fused = session(&m, None).expect("fused");
+    assert_eq!(fused.opt_stats().0["conv_residual_add"], 1);
+    let want = run(&session(&m, Some("all")).unwrap(), x_feed(&[1, C, 6, 6]));
+    let got = run(&fused, x_feed(&[1, C, 6, 6]));
+    assert_same("s and y", &got, &want);
+    // A Relu folded into the conv would leave `s` clamped at zero.
+    let Tensor::F32(s) = &got[0].1 else { panic!() };
+    assert!(s.iter().any(|&v| v < 0.0), "s lost its negative values");
+}
+
+#[test]
+fn near_miss_patterns_do_not_fuse() {
+    for (label, m, shape) in near_misses() {
+        let unfused = session(&m, Some("all")).expect(label);
+        let fused = session(&m, None).expect(label);
+        let total: usize = fused.opt_stats().0.values().sum();
+        assert_eq!(total, 0, "{label}: {:?}", counts(&fused));
+        let want = run(&unfused, x_feed(&shape));
+        assert_same(label, &run(&fused, x_feed(&shape)), &want);
+    }
+}
+
+/// A residual operand whose shape only broadcasts to the conv output is
+/// fused at load (its shape is unknown there) but takes the unfused Add at
+/// run time: the same bits as the separate nodes.
+#[test]
+fn residual_that_only_broadcasts_falls_back_exactly() {
+    let m = model(
+        vec![
+            conv("x", "w2", Some("b2"), "c"),
+            node("Add", &["c", "z"], &["s"], vec![]),
+            node("Relu", &["s"], &["y"], vec![]),
+        ],
+        weights(),
+        &["x", "z"],
+        &["y"],
+    );
+    let mut feed = x_feed(&[1, C, 6, 6]);
+    feed.push(("z".to_string(), t_f32(&[1, C, 1, 6], noise(C * 6, 11))));
+    let unfused = session(&m, Some("all")).expect("unfused");
+    let fused = session(&m, None).expect("fused");
+    assert_eq!(fused.opt_stats().0["conv_residual_add"], 1);
+    let want = run(&unfused, feed.clone());
+    let got = run(&fused, feed);
+    assert_close("y", &got[0].1, &want[0].1, 0.0, 0.0);
+}
+
+#[test]
+fn internal_domain_in_file_is_refused() {
+    let mut m = model(
+        vec![NodeProto {
+            domain: "turbonnx.internal".to_string(),
+            ..conv("x", "w2", Some("b2"), "y")
+        }],
+        weights(),
+        &["x"],
+        &["y"],
+    );
+    m.graph.as_mut().unwrap().node[0].op_type = "FusedConv".to_string();
+    m.opset_import.push(OperatorSetIdProto {
+        domain: "turbonnx.internal".to_string(),
+        version: 1,
+    });
+    for disabled in [None, Some("all")] {
+        match session(&m, disabled) {
+            Err(TurbonnxError::Unsupported { op, domain, .. }) => {
+                assert_eq!(op, "turbonnx.internal::FusedConv is internal");
+                assert_eq!(domain, "turbonnx.internal");
+            }
+            other => panic!("a file naming an internal op must be refused, got {other:?}"),
+        }
+    }
+    let listed = turbonnx_onnx::session::unsupported_nodes(&m);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+}
+
+/// ConstantOfShape -> Add(x): folded when its output is at most 64 MiB,
+/// left to run when it would be larger.
+#[test]
+fn const_fold_respects_size_cap() {
+    let fill = |len: usize| {
+        model(
+            vec![
+                node("ConstantOfShape", &["shape"], &["k"], vec![]),
+                node("Add", &["x", "k"], &["y"], vec![]),
+            ],
+            vec![t_i64(&[1], vec![len as i64]).to_proto("shape")],
+            &["x"],
+            &["y"],
+        )
+    };
+    let cap = 64 << 20;
+    let small = session(&fill(cap / 4), None).expect("small");
+    assert_eq!(small.opt_stats().0["const_fold"], 1);
+    let big = session(&fill(cap / 4 + 1), None).expect("big");
+    assert_eq!(big.opt_stats().0["const_fold"], 0);
+
+    let m = fill(8);
+    let feed = vec![("x".to_string(), t_f32(&[8], noise(8, 12)))];
+    let want = run(&session(&m, Some("all")).unwrap(), feed.clone());
+    assert_same("folded", &run(&session(&m, None).unwrap(), feed), &want);
+}
+
+#[test]
+fn unknown_pass_name_is_an_error() {
+    let m = every_pass();
+    match session(&m, Some("const_fold,bogus")) {
+        Err(TurbonnxError::Model(msg)) => assert!(msg.contains("bogus"), "{msg}"),
+        other => panic!("expected Model error, got {other:?}"),
+    }
+}

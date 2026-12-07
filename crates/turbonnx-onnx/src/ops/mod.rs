@@ -4,6 +4,7 @@
 mod cast;
 mod conv;
 mod elementwise;
+mod fused_conv;
 mod layer_norm;
 mod matmul;
 mod quant;
@@ -389,6 +390,10 @@ pub fn is_onnx_domain(domain: &str) -> bool {
     domain.is_empty() || domain == "ai.onnx"
 }
 
+/// The domain of the fused ops only the load-time optimiser creates. A
+/// model file may never name it: `check_node` refuses such a node.
+pub const INTERNAL_DOMAIN: &str = "turbonnx.internal";
+
 pub fn is_supported(domain: &str, op_type: &str) -> bool {
     is_onnx_domain(domain) && SUPPORTED.contains(&op_type)
 }
@@ -415,6 +420,12 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
         domain: proto.domain.clone(),
         opset,
     };
+    if proto.domain == INTERNAL_DOMAIN {
+        return Err(unsupported(&format!(
+            "{INTERNAL_DOMAIN}::{} is internal",
+            proto.op_type
+        )));
+    }
     if !is_supported(&proto.domain, &proto.op_type) {
         return Err(unsupported(&proto.op_type));
     }
@@ -439,6 +450,16 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
 /// moves a value into its last reader, never an initializer or a graph
 /// output), so an op may reuse that buffer; every other op just borrows.
 pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
+    if node.proto.domain == INTERNAL_DOMAIN {
+        return match node.op_type {
+            "FusedConv" => fused_conv::fused_conv(node, inputs),
+            other => Err(TurbonnxError::Unsupported {
+                op: other.to_string(),
+                domain: INTERNAL_DOMAIN.to_string(),
+                opset: node.opset,
+            }),
+        };
+    }
     match node.op_type {
         "Identity" => return Ok(vec![into_owned(take_input(&mut inputs, 0)?)]),
         "Reshape" => return shape::reshape(node, inputs),

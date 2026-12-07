@@ -1,9 +1,11 @@
 pub mod error;
 pub mod onnx;
 pub mod ops;
+mod optimize;
 pub mod session;
 pub mod tensor;
 
 pub use error::{Result, TurbonnxError};
+pub use optimize::{DISABLE_OPT_ENV, OptStats};
 pub use session::{NodeTiming, Session};
 pub use tensor::{DType, Tensor};

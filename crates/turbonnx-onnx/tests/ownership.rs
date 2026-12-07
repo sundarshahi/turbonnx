@@ -139,7 +139,8 @@ fn initializer_and_graph_output_never_owned() {
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
     // `w` is an initializer and `t` a graph output that is also read later:
     // both must be lent (each Identity on them copies); `x` is neither, so
-    // its one consumer takes it.
+    // its one consumer takes it. `w` is also a graph input, so the load-time
+    // optimiser can't fold its Identity away.
     let w = ramp(&[2, 2]);
     let s = session(
         vec![
@@ -147,7 +148,7 @@ fn initializer_and_graph_output_never_owned() {
             node("Identity", &["x"], &["t"]),
             node("Identity", &["t"], &["u"]),
         ],
-        &["x"],
+        &["x", "w"],
         &["p", "t", "u"],
         vec![w.to_proto("w")],
     );

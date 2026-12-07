@@ -17,6 +17,7 @@ use crate::onnx::{
     self, GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto, ValueInfoProto,
 };
 use crate::ops::{self, Node, NodeCache};
+use crate::optimize::{OptStats, optimize};
 use crate::tensor::Tensor;
 
 /// One executed node's kernel time, from `Session::run_profiled`.
@@ -51,6 +52,7 @@ pub struct Session {
     /// `owned_at[pos]`: the input indices the node at `order[pos]` takes by
     /// value (see `compute_owned_plan`).
     owned_at: Vec<Vec<usize>>,
+    opt_stats: OptStats,
 }
 
 /// The `opset_import` version for `domain`, treating an empty domain and
@@ -292,7 +294,11 @@ impl Session {
     /// initializer, or any node produces, when a node output reuses the
     /// name of another node's output, an initializer or a graph input (the
     /// graph must be SSA, as ORT requires), when the graph has a cycle, or
-    /// when an initializer's `TensorProto` itself fails to decode.
+    /// when an initializer's `TensorProto` itself fails to decode. A node in
+    /// the `turbonnx.internal` domain is refused as `Unsupported`: only the
+    /// load-time optimiser, which runs after these checks, may create one.
+    /// `TURBONNX_DISABLE_OPT` switches its passes off (see `OptStats`); a
+    /// value naming no pass is `Err(Model)`.
     pub fn new(mut model: ModelProto) -> Result<Session> {
         let mut graph = model
             .graph
@@ -350,7 +356,8 @@ impl Session {
             }
         }
 
-        let order = topological_order(&graph)?;
+        // A cycle in the file is an error before anything is decoded.
+        topological_order(&graph)?;
 
         // Decode initializers once, here, instead of on every `run`, one at
         // a time: each raw TensorProto is dropped, and its pages of a
@@ -372,6 +379,34 @@ impl Session {
         }
         onnx::detach_from_file(&mut graph);
 
+        // The optimiser gives every ONNX node one opset; a model that
+        // imports "" and "ai.onnx" at different versions is left as it is.
+        // ponytail: such a file is hypothetical; give the optimiser
+        // per-node opsets if one turns up.
+        let onnx_opsets: HashSet<i64> = graph
+            .node
+            .iter()
+            .zip(&node_opset)
+            .filter(|(n, _)| ops::is_onnx_domain(&n.domain))
+            .map(|(_, &v)| v)
+            .collect();
+        let opt_stats = match onnx_opsets.iter().collect::<Vec<_>>()[..] {
+            [&opset] => optimize(&mut graph, &mut initializers, opset)?,
+            _ => OptStats::default(),
+        };
+        // Internal nodes run at the model's ONNX opset, so any ONNX op
+        // they fall back on (FusedConv's Add) behaves as in the file.
+        let onnx_opset = onnx_opsets.iter().next().copied().unwrap_or(1);
+        let node_opset: Vec<i64> = graph
+            .node
+            .iter()
+            .map(|n| match n.domain.as_str() {
+                ops::INTERNAL_DOMAIN => Ok(onnx_opset),
+                d => resolve_opset(&model.opset_import, d),
+            })
+            .collect::<Result<_>>()?;
+        let order = topological_order(&graph)?;
+
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
         let owned_at = compute_owned_plan(&graph, &order, &drop_at);
         let caches = prepare_nodes(&graph, &mut initializers);
@@ -384,7 +419,13 @@ impl Session {
             order,
             drop_at,
             owned_at,
+            opt_stats,
         })
+    }
+
+    /// What the load-time optimiser rewrote, per pass.
+    pub fn opt_stats(&self) -> &OptStats {
+        &self.opt_stats
     }
 
     /// Loads the model at `path` and builds its session, decoding the
@@ -554,7 +595,7 @@ impl Session {
 /// Every input has already been checked against `known` and outputs are
 /// SSA, so failing to place every node here means a cycle, not a dangling
 /// reference.
-fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
+pub(crate) fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
     let n = graph.node.len();
     let mut producer: HashMap<&str, usize> = HashMap::new();
     for (i, node) in graph.node.iter().enumerate() {
@@ -802,9 +843,16 @@ mod tests {
             float_data: vec![2.5],
             ..Default::default()
         };
+        // Add(w, x), not Identity(w): a node reading only constants folds
+        // away at load, taking the initializer with it.
         let graph = GraphProto {
-            node: vec![identity("w", "y")],
+            node: vec![NodeProto {
+                op_type: "Add".to_string(),
+                input: vec!["w".to_string(), "x".to_string()],
+                ..identity("w", "y")
+            }],
             initializer: vec![tensor_proto],
+            input: vec![value_info("x")],
             output: vec![value_info("y")],
             ..Default::default()
         };

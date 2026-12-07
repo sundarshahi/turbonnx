@@ -22,8 +22,8 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
   default. The total is the median wall time of `InferenceSession.run`; each
   `*_kernel_time` event is assigned to its `model_run` window, and the op
   figure is the median over timed runs.
-- ORT's fused ops are counted under the original op they stand in for
-  (ORT_OP_MAP below). A turbonnx op that ORT fused away has an ORT time of 0.
+- ORT's fused ops, and turbonnx's (FusedConv), are counted under the
+  original op they stand in for (ORT_OP_MAP below). A turbonnx op that ORT fused away has an ORT time of 0.
   gap = turbonnx ms - ORT ms.
 - RSS: turbonnx's peak RSS after load and after all runs comes from the bench
   JSON (default threads). ORT's is `/usr/bin/time -l` max RSS of a cold Python
@@ -177,10 +177,17 @@ def run_turbonnx(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
     if out.returncode != 0:
         raise SystemExit(f"{' '.join(cmd)} failed ({out.returncode}): {out.stderr}")
     j = json.loads(out.stdout)
+    # turbonnx's own fused ops (FusedConv) go in ORT's buckets too; a bucket
+    # holding several op types sums their medians.
+    ops, nodes = {}, {}
+    for r in j["profile"]:
+        op = ort_bucket(r["op_type"])
+        ops[op] = ops.get(op, 0.0) + r["median_ms"]
+        nodes[op] = nodes.get(op, 0) + r["nodes"]
     return {
         "total": j["median_ms"],
-        "ops": {r["op_type"]: r["median_ms"] for r in j["profile"]},
-        "nodes": {r["op_type"]: r["nodes"] for r in j["profile"]},
+        "ops": ops,
+        "nodes": nodes,
         "rss_load": j["load_max_rss_bytes"],
         "rss_run": j["max_rss_bytes"],
     }

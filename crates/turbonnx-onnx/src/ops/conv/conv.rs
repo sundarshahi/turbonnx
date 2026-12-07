@@ -4,9 +4,10 @@
 //! Conv: grouped im2col + `sgemm`, N-d, F32 only.
 
 use ndarray::{ArrayD, IxDyn};
+use turbonnx_cpu::Epilogue;
 
 use super::geometry::{
-    add_bias, check_bias_shape, check_conv_channels, check_sgemm_dims, conv_pads_and_output_shape,
+    check_bias_shape, check_conv_channels, check_sgemm_dims, conv_pads_and_output_shape,
     conv_prelude, parse_group,
 };
 use super::im2col::im2col_into;
@@ -15,13 +16,31 @@ use crate::ops::matmul::sgemm;
 use crate::ops::{Node, checked_product, try_filled_vec};
 use crate::tensor::Tensor;
 
+pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let (y, _) = conv_epilogue(node, inputs, None, Epilogue::None)?;
+    Ok(vec![y])
+}
+
 /// `Conv<float>::Compute` (`conv.cc`): grouped im2col + `sgemm`, N-d
 /// through the shared `im2col_into`. One scratch column buffer is
 /// allocated once and reused across every `(batch, group)` pair; when the
 /// kernel is all-1s with unit stride/dilation and no padding, `im2col` is
 /// skipped entirely and the input slice is handed to `sgemm` directly --
 /// ORT's own fast path (`conv.cc`'s `HasStridesOneAndNoPadding` check).
-pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+///
+/// Each group's output rows get `act(y + bias + z)` right after its
+/// `sgemm`, while they are still in cache: the bias, then `z`'s element,
+/// then the activation, the same f32 operations in the same order as
+/// separate Conv, Add and activation nodes. `z` applies only when it has
+/// exactly the output's shape and the output is 4-D (ORT's FusedConv
+/// condition); otherwise neither `z` nor `act` is applied and the flag
+/// returned is false, so the caller can run them unfused.
+pub(crate) fn conv_epilogue(
+    node: &Node,
+    inputs: &[Option<&Tensor>],
+    z: Option<&ArrayD<f32>>,
+    act: Epilogue,
+) -> Result<(Tensor, bool)> {
     let p = conv_prelude("Conv", node, inputs)?;
 
     let x_shape = p.xa.shape().to_vec();
@@ -39,6 +58,19 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
         &p.strides,
         &p.dilations,
     )?;
+
+    let mut shape = vec![n, m];
+    shape.extend_from_slice(&out_dims);
+    let z = z.map(|z| z.as_standard_layout());
+    let fused = match &z {
+        Some(z) => shape.len() == 4 && z.shape() == shape.as_slice(),
+        None => true,
+    };
+    let z_data = z
+        .as_ref()
+        .filter(|_| fused)
+        .map(|z| z.as_slice().expect("standard layout is contiguous"));
+    let act = if fused { act } else { Epilogue::None };
 
     let c_per_group = c / group;
     let m_per_group = m / group;
@@ -70,7 +102,8 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
 
     // Bounded: each offset below ends at most at the full length of its
     // buffer -- `x` (`n * c * in_spatial`, a real tensor), `W` (`group *
-    // w_group_size`, a real tensor) or `y` (`y_len`, checked above).
+    // w_group_size`, a real tensor), `y` (`y_len`, checked above) or `z`
+    // (`y`'s shape, checked above).
     for ni in 0..n {
         for g in 0..group {
             let x_off = (ni * c + g * c_per_group) * in_spatial;
@@ -116,13 +149,25 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
                 1.0,
                 0.0,
             );
+            if out_spatial == 0 {
+                continue;
+            }
+            for (r, row) in y_group.chunks_mut(out_spatial).enumerate() {
+                if let Some(bias) = p.bias {
+                    let bv = bias[g * m_per_group + r];
+                    row.iter_mut().for_each(|v| *v += bv);
+                }
+                if let Some(z) = z_data {
+                    let off = y_off + r * out_spatial;
+                    for (v, &zv) in row.iter_mut().zip(&z[off..off + out_spatial]) {
+                        *v += zv;
+                    }
+                }
+                act.apply(row);
+            }
         }
     }
-    add_bias(&mut y, p.bias, n, m, out_spatial);
 
-    let mut shape = vec![n, m];
-    shape.extend_from_slice(&out_dims);
-    Ok(vec![Tensor::F32(
-        ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape"),
-    )])
+    let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
+    Ok((Tensor::F32(y), fused))
 }

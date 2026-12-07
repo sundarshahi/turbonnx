@@ -4,6 +4,7 @@
 
 mod attention;
 mod elementwise;
+mod epilogue;
 mod qgemm;
 mod rope;
 
@@ -12,6 +13,7 @@ pub use elementwise::{
     BinOp, Broadcast, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast, erf_f32,
     unary_f32_in_place,
 };
+pub use epilogue::Epilogue;
 pub use qgemm::{Isa, PackedB, QA, best_isa, pack_b, pack_b_transposed, qgemm, qgemm_transposed};
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};

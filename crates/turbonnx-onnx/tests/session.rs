@@ -583,24 +583,24 @@ fn prepacked_int8_weight_is_held_once() {
     let x = t_u8(&[2, 3], vec![1, 2, 3, 4, 5, 6]);
     let w = t_i8(&[3, 2], vec![1, -1, 2, -2, 3, -3]);
     let want = t_i32(&[2, 2], vec![14, -14, 32, -32]);
-    let cast = NodeProto {
-        input: vec!["w".to_string()],
-        output: vec!["wf".to_string()],
-        op_type: "Cast".to_string(),
-        attribute: vec![AttributeProto {
-            name: "to".to_string(),
-            i: 1, // FLOAT
-            r#type: 2,
-            ..Default::default()
-        }],
+    // A reader that takes `w` as is: Reshape(w, Shape(x)). It reads a value
+    // computed from the feed, so it doesn't fold away at load.
+    let node = |op: &str, input: &[&str], output: &str| NodeProto {
+        input: input.iter().map(|s| s.to_string()).collect(),
+        output: vec![output.to_string()],
+        op_type: op.to_string(),
         ..Default::default()
     };
+    let reader = vec![
+        node("Shape", &["x"], "xs"),
+        node("Reshape", &["w", "xs"], "wf"),
+    ];
     // (extra nodes, graph outputs, expected `prepacked_weights()`)
     type Case<'a> = (Vec<NodeProto>, &'a [&'a str], (usize, usize));
     let cases: [Case; 4] = [
         (vec![], &["y"], (1, 0)),
         (vec![], &["y", "w"], (1, 1)),
-        (vec![cast], &["y", "wf"], (1, 1)),
+        (reader, &["y", "wf"], (1, 1)),
         (vec![], &["y"], (0, 0)),
     ];
     for (i, (extra, outputs, want_counts)) in cases.into_iter().enumerate() {

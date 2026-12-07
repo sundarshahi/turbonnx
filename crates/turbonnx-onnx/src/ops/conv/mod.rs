@@ -18,7 +18,7 @@ mod geometry;
 mod im2col;
 mod pool;
 
-pub(crate) use conv::conv;
+pub(crate) use conv::{conv, conv_epilogue};
 pub(crate) use conv_integer::{conv_integer, pack_conv_w};
 pub(crate) use conv_transpose::conv_transpose;
 pub(crate) use pool::{average_pool, max_pool};
