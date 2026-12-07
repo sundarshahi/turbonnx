@@ -7,13 +7,18 @@
 #   layers    0 for the whole model, else N for the `turbonnx fetch --layers 0..N` slice.
 #   prompts   tools/llm_prompts/<p>.txt, encoded with the tokenizer's special tokens.
 #   generate  N to also check N plain-argmax tokens against the oracle's greedy_ids.
+#   low_memory  true when the dumps were made with `llm_oracle.py dump --low-memory`; the test
+#             checks each dump's metadata says so (and transformers 5.26.0, float32, eager, and
+#             the sha256 of the model dir's config.json).
 #
 # Model dir: $TURBONNX_HOME/models/<repo>, or <repo>-L<N> for a slice.
 # Oracle:    $TURBONNX_HOME/oracle/<same>/parity.<p>.safetensors, from
 #   tools/.venv/bin/python -I tools/llm_oracle.py dump --model <model dir> \
-#       --prompt-file tools/llm_prompts/<p>.txt --out <oracle> [--generate N]
+#       --prompt-file tools/llm_prompts/<p>.txt --out <oracle> [--generate N] [--low-memory]
 #
 # tools/llm_prompts/long.txt is 1,112 gemma tokens: past gemma's 1,024-token sliding window.
+# None of the prompts give gemma a <bos> (its tokenizer adds none; its chat template does), so
+# gemma's real BOS row is not compared yet.
 
 [[model]]
 name = "qwen3-0.6b"
@@ -35,8 +40,13 @@ repo = "google/gemma-4-12B-it"
 layers = 6
 prompts = ["en", "ne", "code", "long"]
 
+# The f32 reference of this slice needs ~10.7 GB in transformers; low_memory dumps it with
+# `--low-memory` (embeddings and head kept bf16, ~7.5 GB). seed_bos is en after the <seed:bos>
+# token, which Seed's tokenizer does not add itself, so the real BOS row (the attention sink)
+# is compared too.
 [[model]]
 name = "seed-oss-36b"
 repo = "ByteDance-Seed/Seed-OSS-36B-Instruct"
 layers = 2
-prompts = ["en", "ne", "code"]
+prompts = ["en", "ne", "code", "seed_bos"]
+low_memory = true

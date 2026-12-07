@@ -11,34 +11,39 @@
 use std::path::{Path, PathBuf};
 
 use safetensors::{Dtype, SafeTensors};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use turbonnx_llm::verify::compare;
 use turbonnx_llm::{Decoder, Sampler, SamplerConfig};
 
-#[derive(Default)]
+/// What every dump must have been made with.
+const TRANSFORMERS: &str = "5.26.0";
+
+#[derive(Default, Debug)]
 struct Model {
     name: String,
     repo: String,
     layers: usize,
     prompts: Vec<String>,
     generate: usize,
+    low_memory: bool,
 }
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn unquote(v: &str) -> String {
+fn unquote(v: &str) -> Result<String, String> {
     v.trim()
         .strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
-        .unwrap_or_else(|| panic!("expected a string, got {v}"))
-        .to_string()
+        .map(str::to_string)
+        .ok_or_else(|| format!("expected a string, got {v}"))
 }
 
-// ponytail: reads only the manifest's own shape ([[model]] tables of string, integer and
+// ponytail: reads only the manifest's own shape ([[model]] tables of string, integer, bool and
 // string-array keys); a toml crate is worth it once a second manifest needs more.
-fn manifest() -> Vec<Model> {
-    let text = std::fs::read_to_string(repo_root().join("tools/llm_models.toml")).unwrap();
+fn parse_manifest(text: &str) -> Result<Vec<Model>, String> {
     let mut models: Vec<Model> = Vec::new();
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -48,42 +53,126 @@ fn manifest() -> Vec<Model> {
             models.push(Model::default());
             continue;
         }
-        let (key, value) = line.split_once('=').expect("key = value");
-        let m = models.last_mut().expect("a key before [[model]]");
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("not key = value: {line}"))?;
+        let m = models
+            .last_mut()
+            .ok_or_else(|| format!("{line} before any [[model]]"))?;
+        let int = |v: &str| {
+            v.trim()
+                .parse()
+                .map_err(|_| format!("not a number: {line}"))
+        };
         match key.trim() {
-            "name" => m.name = unquote(value),
-            "repo" => m.repo = unquote(value),
-            "layers" => m.layers = value.trim().parse().unwrap(),
-            "generate" => m.generate = value.trim().parse().unwrap(),
+            "name" => m.name = unquote(value)?,
+            "repo" => m.repo = unquote(value)?,
+            "layers" => m.layers = int(value)?,
+            "generate" => m.generate = int(value)?,
+            "low_memory" => {
+                m.low_memory = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("not a bool: {line}"))?
+            }
             "prompts" => {
                 let list = value
                     .trim()
                     .strip_prefix('[')
-                    .unwrap()
-                    .strip_suffix(']')
-                    .unwrap();
-                m.prompts = list.split(',').map(unquote).collect();
+                    .and_then(|v| v.strip_suffix(']'))
+                    .ok_or_else(|| format!("not a list: {line}"))?;
+                m.prompts = list
+                    .split(',')
+                    .filter(|p| !p.trim().is_empty())
+                    .map(unquote)
+                    .collect::<Result<_, _>>()?;
             }
-            other => panic!("unknown key {other}"),
+            other => return Err(format!("unknown key {other}")),
         }
     }
-    models
+    if models.is_empty() {
+        return Err("no [[model]] rows".to_string());
+    }
+    for (i, m) in models.iter().enumerate() {
+        if m.name.is_empty() || m.repo.is_empty() || m.prompts.is_empty() {
+            return Err(format!("row {i} needs a name, a repo and prompts: {m:?}"));
+        }
+        if models[..i].iter().any(|o| o.name == m.name) {
+            return Err(format!("{} is listed twice", m.name));
+        }
+    }
+    Ok(models)
 }
 
-fn greedy_ids(oracle: &Path) -> (Vec<u32>, Vec<u32>) {
-    let bytes = std::fs::read(oracle).unwrap();
-    let file = SafeTensors::deserialize(&bytes).unwrap();
-    let read = |name: &str| -> Vec<u32> {
-        let view = file.tensor(name).unwrap();
-        assert_eq!(view.dtype(), Dtype::I64);
-        view.data()
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|b| u32::try_from(i64::from_le_bytes(*b)).unwrap())
-            .collect()
-    };
-    (read("ids"), read("greedy_ids"))
+/// What is wrong with a dump's `oracle` metadata for this model, if anything.
+fn metadata_problems(meta: &Value, config_sha256: &str, low_memory: bool) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (key, want) in [
+        ("transformers", Value::from(TRANSFORMERS)),
+        ("dtype", Value::from("float32")),
+        ("attn_implementation", Value::from("eager")),
+        ("config_sha256", Value::from(config_sha256)),
+        ("low_memory", Value::from(low_memory)),
+    ] {
+        // Dumps from before the low-memory path have no key; they were all plain.
+        let got = match (key, meta.get(key)) {
+            ("low_memory", None) => &Value::Bool(false),
+            (_, Some(v)) => v,
+            (_, None) => &Value::Null,
+        };
+        if *got != want {
+            problems.push(format!("{key} is {got}, expected {want}"));
+        }
+    }
+    problems
+}
+
+/// Why the greedy ids fail the check, if they do: they must equal the oracle's and hold all
+/// `generate` new tokens, unless both sides stopped at the same end-of-sequence id.
+fn greedy_problem(
+    prompt_len: usize,
+    got: &[u32],
+    want: &[u32],
+    generate: usize,
+    eos_ids: &[u32],
+) -> Option<String> {
+    if got != want {
+        let at = got.iter().zip(want).take_while(|(a, b)| a == b).count();
+        return Some(format!(
+            "greedy ids differ from the oracle's at position {at} (got {} ids, want {})",
+            got.len(),
+            want.len()
+        ));
+    }
+    let new = want.len().saturating_sub(prompt_len);
+    let eos_stop = new > 0 && want.last().is_some_and(|id| eos_ids.contains(id));
+    if new == generate || (new < generate && eos_stop) {
+        return None;
+    }
+    Some(format!(
+        "the oracle holds {new} new tokens, expected {generate} or an end-of-sequence stop"
+    ))
+}
+
+fn oracle_metadata(bytes: &[u8]) -> Value {
+    let (_, meta) = SafeTensors::read_metadata(bytes).unwrap();
+    let text = meta
+        .metadata()
+        .as_ref()
+        .and_then(|m| m.get("oracle"))
+        .expect("oracle metadata");
+    serde_json::from_str(text).unwrap()
+}
+
+fn token_ids(file: &SafeTensors, name: &str) -> Vec<u32> {
+    let view = file.tensor(name).unwrap();
+    assert_eq!(view.dtype(), Dtype::I64);
+    view.data()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| u32::try_from(i64::from_le_bytes(*b)).unwrap())
+        .collect()
 }
 
 #[test]
@@ -93,7 +182,8 @@ fn llm_models_match_hf() {
     let only: Option<Vec<String>> = std::env::var("TURBONNX_LLM_MODELS")
         .ok()
         .map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
-    let models = manifest();
+    let text = std::fs::read_to_string(repo_root().join("tools/llm_models.toml")).unwrap();
+    let models = parse_manifest(&text).unwrap_or_else(|e| panic!("tools/llm_models.toml: {e}"));
     if let Some(only) = &only {
         for name in only {
             assert!(
@@ -103,6 +193,7 @@ fn llm_models_match_hf() {
         }
     }
     let mut failures = Vec::new();
+    let mut compared = 0;
     println!(
         "model            layers prompt 1 - min cosine  max norm_max_abs  worst cosine at          worst norm at            greedy"
     );
@@ -123,6 +214,10 @@ fn llm_models_match_hf() {
                 continue;
             }
         };
+        let config_sha256: String = Sha256::digest(std::fs::read(dir.join("config.json")).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let layers = if m.layers == 0 {
             "all".to_string()
         } else {
@@ -140,6 +235,12 @@ fn llm_models_match_hf() {
                     continue;
                 }
             };
+            compared += 1;
+            let bytes = std::fs::read(&oracle).unwrap();
+            for problem in metadata_problems(&oracle_metadata(&bytes), &config_sha256, m.low_memory)
+            {
+                failures.push(format!("{} {p}: oracle metadata: {problem}", m.name));
+            }
             let worst_cos = report
                 .layers
                 .iter()
@@ -160,7 +261,8 @@ fn llm_models_match_hf() {
             let greedy = if m.generate == 0 {
                 "-"
             } else {
-                let (prompt, want) = greedy_ids(&oracle);
+                let file = SafeTensors::deserialize(&bytes).unwrap();
+                let (prompt, want) = (token_ids(&file, "ids"), token_ids(&file, "greedy_ids"));
                 let text =
                     std::fs::read_to_string(repo_root().join(format!("tools/llm_prompts/{p}.txt")))
                         .unwrap();
@@ -182,19 +284,15 @@ fn llm_models_match_hf() {
                 let generation = decoder
                     .generate(&prompt, m.generate, &mut sampler, |_| Ok(()))
                     .unwrap();
-                let mut got = prompt;
+                let mut got = prompt.clone();
                 got.extend(&generation.ids);
-                if got == want {
-                    "equal"
-                } else {
-                    let at = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
-                    failures.push(format!(
-                        "{} {p}: greedy ids differ from the oracle's at position {at} (got {} ids, want {})",
-                        m.name,
-                        got.len(),
-                        want.len()
-                    ));
-                    "DIFFERS"
+                let eos = &decoder.tokenizer().eos_ids;
+                match greedy_problem(prompt.len(), &got, &want, m.generate, eos) {
+                    None => "equal",
+                    Some(problem) => {
+                        failures.push(format!("{} {p}: {problem}", m.name));
+                        "FAILS"
+                    }
                 }
             };
             let at =
@@ -210,4 +308,83 @@ fn llm_models_match_hf() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+    assert!(compared > 0, "no oracle dump was compared");
+}
+
+#[test]
+fn the_manifest_parses_and_every_row_has_prompts() {
+    let text = std::fs::read_to_string(repo_root().join("tools/llm_models.toml")).unwrap();
+    let models = parse_manifest(&text).unwrap();
+    assert!(models.iter().all(|m| !m.prompts.is_empty()));
+}
+
+#[test]
+fn a_manifest_without_rows_or_prompts_is_refused() {
+    let row = "[[model]]\nname = \"q\"\nrepo = \"o/q\"\nlayers = 0\n";
+    for text in [
+        "",
+        "# only a comment\n",
+        row,
+        &format!("{row}prompts = []\n"),
+        "[[model]]\nrepo = \"o/q\"\nprompts = [\"en\"]\n",
+        &format!("{row}prompts = [\"en\"]\n{row}prompts = [\"en\"]\n"),
+    ] {
+        assert!(parse_manifest(text).is_err(), "{text:?}");
+    }
+    let ok = parse_manifest(&format!(
+        "{row}prompts = [\"en\", \"ne\"]\nlow_memory = true\n"
+    ));
+    let ok = ok.unwrap();
+    assert_eq!(ok[0].prompts, ["en", "ne"]);
+    assert!(ok[0].low_memory);
+}
+
+#[test]
+fn greedy_needs_every_token_or_the_same_eos_stop() {
+    let eos = [9];
+    let prompt = [1, 2];
+    // All 3 new tokens, equal.
+    assert_eq!(
+        greedy_problem(2, &[1, 2, 5, 6, 7], &[1, 2, 5, 6, 7], 3, &eos),
+        None
+    );
+    // Both stopped at the same EOS after 2 of 3.
+    assert_eq!(
+        greedy_problem(2, &[1, 2, 5, 9], &[1, 2, 5, 9], 3, &eos),
+        None
+    );
+    // A dump made with fewer tokens, no EOS: equal ids are not enough.
+    assert!(greedy_problem(prompt.len(), &[1, 2, 5], &[1, 2, 5], 3, &eos).is_some());
+    // No new tokens at all.
+    assert!(greedy_problem(prompt.len(), &[1, 2], &[1, 2], 3, &eos).is_some());
+    // Different ids.
+    assert!(greedy_problem(2, &[1, 2, 5, 6, 8], &[1, 2, 5, 6, 7], 3, &eos).is_some());
+}
+
+#[test]
+fn metadata_must_name_the_reference_setup() {
+    let good = serde_json::json!({"transformers": "5.26.0", "dtype": "float32",
+        "attn_implementation": "eager", "config_sha256": "ab", "low_memory": false});
+    assert!(metadata_problems(&good, "ab", false).is_empty());
+    let mut old = good.clone();
+    old.as_object_mut().unwrap().remove("low_memory");
+    assert!(metadata_problems(&old, "ab", false).is_empty());
+    assert_eq!(metadata_problems(&old, "ab", true).len(), 1);
+    for (key, value) in [
+        ("transformers", "5.25.0"),
+        ("dtype", "bfloat16"),
+        ("attn_implementation", "sdpa"),
+        ("config_sha256", "cd"),
+    ] {
+        let mut bad = good.clone();
+        bad[key] = Value::from(value);
+        assert_eq!(metadata_problems(&bad, "ab", false).len(), 1, "{key}");
+        let mut missing = good.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert_eq!(metadata_problems(&missing, "ab", false).len(), 1, "{key}");
+    }
+    let mut low = good.clone();
+    low["low_memory"] = Value::Bool(true);
+    assert!(metadata_problems(&low, "ab", true).is_empty());
+    assert_eq!(metadata_problems(&low, "ab", false).len(), 1);
 }
