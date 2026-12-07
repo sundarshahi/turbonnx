@@ -5,6 +5,7 @@ mod attention;
 mod rope;
 
 pub use attention::{AttnOpts, attention};
+use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
 use turbonnx_core::{Result, TurbonnxError};
 
@@ -23,7 +24,16 @@ fn expect_len(what: &str, got: usize, want: usize) -> Result<()> {
     }
 }
 
+/// Fewest output columns per thread for a single row. gemm sends a product of at most 256
+/// outputs to a small-matrix kernel that sums in another order, so every block stays well
+/// above that and takes the same matrix-vector path as the whole row would.
+const MIN_COLUMNS_PER_THREAD: usize = 512;
+
 /// `out[m, n] = a[m, k] . b_t[n, k]^T`: weights stay in HF Linear's `[out, in]` layout.
+///
+/// gemm threads products of several rows itself, but runs a single row (every decode step)
+/// on one core; that row is split here into column blocks, one gemm call per thread. Each
+/// output keeps the reduction order of the unsplit call, so the result is bit-identical.
 pub fn matmul_f32(
     a: &[f32],
     b_t: &[f32],
@@ -42,11 +52,47 @@ pub fn matmul_f32(
     if out.is_empty() {
         return Ok(());
     }
+    let blocks = if m == 1 {
+        rayon::current_num_threads().min(n / MIN_COLUMNS_PER_THREAD)
+    } else {
+        1
+    };
+    if blocks <= 1 {
+        gemm_checked(a, b_t, m, k, out, gemm::Parallelism::Rayon(0));
+        return Ok(());
+    }
+    let mut parts = Vec::with_capacity(blocks);
+    let (mut out_rest, mut b_rest) = (out, b_t);
+    for i in 0..blocks {
+        let cols = n / blocks + usize::from(i < n % blocks);
+        let (o, o_next) = out_rest.split_at_mut(cols);
+        let (b, b_next) = b_rest.split_at(cols * k);
+        parts.push((o, b));
+        (out_rest, b_rest) = (o_next, b_next);
+    }
+    parts.into_par_iter().for_each(|(o, b)| {
+        gemm_checked(a, b, 1, k, o, gemm::Parallelism::None);
+    });
+    Ok(())
+}
+
+/// gemm over buffers already checked to be `a: [m, k]`, `b_t: [out.len() / m, k]` and
+/// `out: [m, out.len() / m]`, with `m > 0`, `k > 0` and `out` non-empty.
+fn gemm_checked(
+    a: &[f32],
+    b_t: &[f32],
+    m: usize,
+    k: usize,
+    out: &mut [f32],
+    parallelism: gemm::Parallelism,
+) {
+    let n = out.len() / m;
+    debug_assert!(a.len() == m * k && b_t.len() == n * k && out.len() == m * n);
     // gemm takes isize strides; every length above fits in a slice, so these fit in isize.
     let (k_s, n_s) = (k as isize, n as isize);
-    // SAFETY: the three buffers were checked to hold exactly m*k, n*k and m*n f32s, and the
-    // strides below address only those elements: a as row-major [m, k]; b_t read as the
-    // [k, n] matrix b (row stride 1, column stride k); out as row-major [m, n].
+    // SAFETY: the callers checked the three buffers to hold exactly m*k, n*k and m*n f32s,
+    // and the strides below address only those elements: a as row-major [m, k]; b_t read as
+    // the [k, n] matrix b (row stride 1, column stride k); out as row-major [m, n].
     // gemm's convention is dst = alpha * dst + beta * (lhs . rhs); read_dst = false ignores
     // alpha and the old contents of out.
     unsafe {
@@ -69,10 +115,9 @@ pub fn matmul_f32(
             false,
             false,
             false,
-            gemm::Parallelism::Rayon(0),
+            parallelism,
         );
     }
-    Ok(())
 }
 
 fn rows_of(what: &str, x: usize, out: usize, dim: usize) -> Result<()> {

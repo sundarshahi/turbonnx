@@ -1772,6 +1772,7 @@ version = "0.1.0"
 dependencies = [
  "gemm",
  "libm",
+ "rayon",
  "safetensors",
  "turbonnx-core",
 ]
@@ -1789,6 +1790,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "rand_chacha",
+ "rayon",
  "rustix",
  "rustls-graviola",
  "safetensors",

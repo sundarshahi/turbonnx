@@ -2,6 +2,7 @@
 //! computes it (GQA via `repeat_kv`, Gemma's logit softcap, gpt-oss's per-head sinks, and the
 //! `masking_utils` sliding window: key `j` is visible from query `p` when `p - window < j <= p`).
 
+use rayon::prelude::*;
 use turbonnx_core::{Result, TurbonnxError};
 
 #[derive(Debug, Clone, Copy)]
@@ -84,11 +85,13 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], pos: usize, opts: &AttnOpts) -
 
     let group = n_heads / n_kv_heads;
     let mut out = vec![0f32; q.len()];
-    let mut scores = Vec::with_capacity(end);
-    for t in 0..n_q {
-        let p = pos + t;
-        let first = window.map_or(0, |w| (p + 1).saturating_sub(w));
-        for h in 0..n_heads {
+    // One task per (query, head): each writes only its own output row, in the serial order.
+    out.par_chunks_mut(head_dim).enumerate().for_each_init(
+        || Vec::with_capacity(end),
+        |scores, (row, oh)| {
+            let (t, h) = (row / n_heads, row % n_heads);
+            let p = pos + t;
+            let first = window.map_or(0, |w| (p + 1).saturating_sub(w));
             let g = h / group;
             let qh = &q[t * q_row + h * head_dim..][..head_dim];
             scores.clear();
@@ -112,15 +115,14 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], pos: usize, opts: &AttnOpts) -
                 *s = (*s - max).exp();
                 denom += *s;
             }
-            let oh = &mut out[t * q_row + h * head_dim..][..head_dim];
-            for (j, &e) in (first..=p).zip(&scores) {
+            for (j, &e) in (first..=p).zip(scores.iter()) {
                 let w = e / denom;
                 let vj = &v[j * kv_row + g * head_dim..][..head_dim];
                 for (o, &x) in oh.iter_mut().zip(vj) {
                     *o += w * x;
                 }
             }
-        }
-    }
+        },
+    );
     Ok(out)
 }

@@ -632,3 +632,69 @@ fn matmul_matches_naive() {
     )));
     assert!(shape(matmul_f32(&[], &[], usize::MAX, 2, 1, &mut [])));
 }
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// Threads split matmul and attention only over independent outputs, each keeping its serial
+/// reduction order, so an 8-thread pool gives the bits a 1-thread pool gives. The m = 1 cases
+/// span several column blocks, with ragged ends and a block count that does not divide n.
+#[test]
+fn threads_do_not_change_bits() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let many = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    };
+    for (m, k, n) in [
+        (1, 1024, 1025),
+        (1, 1024, 3072),
+        (1, 1000, 4099),
+        (1, 3, 5000),
+        (2, 256, 2000),
+        (7, 1024, 3072),
+    ] {
+        let a: Vec<f32> = (0..m * k).map(|_| rand()).collect();
+        let b_t: Vec<f32> = (0..n * k).map(|_| rand()).collect();
+        let run = |pool: &rayon::ThreadPool| {
+            let mut out = vec![f32::NAN; m * n];
+            pool.install(|| matmul_f32(&a, &b_t, m, k, n, &mut out))
+                .unwrap();
+            out
+        };
+        assert_eq!(bits(&run(&one)), bits(&run(&many)), "matmul {m}x{k}x{n}");
+    }
+    // qwen3-0.6B's attention shape: 16 query heads over 8 kv heads of 128.
+    for (n_q, pos, window) in [(1, 39, None), (9, 31, None), (9, 31, Some(7))] {
+        let kv_len = pos + n_q;
+        let q: Vec<f32> = (0..n_q * 16 * 128).map(|_| rand()).collect();
+        let k: Vec<f32> = (0..kv_len * 8 * 128).map(|_| rand()).collect();
+        let v: Vec<f32> = (0..kv_len * 8 * 128).map(|_| rand()).collect();
+        let opts = AttnOpts {
+            n_heads: 16,
+            n_kv_heads: 8,
+            head_dim: 128,
+            scale: 128f32.sqrt().recip(),
+            window,
+            softcap: Some(30.0),
+            sinks: None,
+        };
+        let run = |pool: &rayon::ThreadPool| pool.install(|| attention(&q, &k, &v, pos, &opts));
+        assert_eq!(
+            bits(&run(&one).unwrap()),
+            bits(&run(&many).unwrap()),
+            "attention n_q {n_q} window {window:?}"
+        );
+    }
+}
