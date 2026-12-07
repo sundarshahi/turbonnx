@@ -1,0 +1,700 @@
+// Ported from onnxruntime v1.32.0 onnxruntime/core/framework/tensorprotoutils.cc.
+// Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+
+//! `Session`: validates a loaded `ModelProto`, computes an execution order,
+//! and runs it by dispatching each node to `crate::ops::run_op`.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use ndarray::{ArrayD, IxDyn};
+
+use crate::error::{Result, TurbonnxError};
+use crate::onnx::{GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto};
+use crate::ops::{self, Node};
+use crate::tensor::Tensor;
+
+/// A validated, ready-to-run graph: node domains/ops are all supported,
+/// every input resolves to an initializer/graph input/earlier node output,
+/// and the execution order and per-position eviction plan are both fixed.
+#[derive(Debug)]
+pub struct Session {
+    graph: GraphProto,
+    /// Initializers, decoded once here rather than on every `run` -- some
+    /// M1 models carry hundreds of MB of weights, and `run` is benchmarked
+    /// against ONNX Runtime.
+    initializers: HashMap<String, Tensor>,
+    /// Resolved opset version per node, parallel to `graph.node`.
+    node_opset: Vec<i64>,
+    /// Node indices (into `graph.node`) in execution order.
+    order: Vec<usize>,
+    /// `drop_at[pos]`: the non-output, non-initializer value names to evict
+    /// from the live value map right after the node at `order[pos]` runs.
+    /// Precomputed once here (see `compute_drop_plan`), not rebuilt by
+    /// every `run` call.
+    drop_at: Vec<Vec<String>>,
+}
+
+/// The `opset_import` version for `domain`, treating an empty domain and
+/// `"ai.onnx"` as the same domain. An exact string match on `domain` wins
+/// over an ONNX-domain-equivalence match (so an import list carrying both
+/// `""` and `"ai.onnx"` at different versions resolves by the node's own
+/// spelling, not file order). A domain with no matching `opset_import`
+/// entry at all is only tolerated for a non-ONNX domain (M1 never executes
+/// those; the reported version is purely diagnostic for the `Unsupported`
+/// error). The ONNX domain itself always needs a real entry: with none,
+/// the model never declared what opset its built-in ops run against, which
+/// is an invalid model, not something to silently default.
+fn resolve_opset(imports: &[OperatorSetIdProto], domain: &str) -> Result<i64> {
+    for imp in imports {
+        if imp.domain == domain {
+            return Ok(imp.version);
+        }
+    }
+    if ops::is_onnx_domain(domain) {
+        for imp in imports {
+            if ops::is_onnx_domain(&imp.domain) {
+                return Ok(imp.version);
+            }
+        }
+        let named = if domain.is_empty() {
+            "ai.onnx (default domain)"
+        } else {
+            domain
+        };
+        return Err(TurbonnxError::Model(format!(
+            "no opset_import entry for domain '{named}'"
+        )));
+    }
+    Ok(1)
+}
+
+/// Densifies one `sparse_initializer` entry into a (name, dense `Tensor`)
+/// pair, the way ORT does: `indices` is either `[NNZ]` (linear indices into
+/// the dense tensor) or `[NNZ, rank]` (per-dimension coordinates), and
+/// `dims` gives the dense shape. An index outside the dense tensor's bounds
+/// is `Err(Model)` -- a malformed model, not a panic.
+fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Tensor)> {
+    let values_proto = sparse
+        .values
+        .as_ref()
+        .ok_or_else(|| TurbonnxError::Model("sparse_initializer has no 'values'".to_string()))?;
+    let indices_proto = sparse
+        .indices
+        .as_ref()
+        .ok_or_else(|| TurbonnxError::Model("sparse_initializer has no 'indices'".to_string()))?;
+    let name = values_proto.name.clone();
+    if name.is_empty() {
+        return Err(TurbonnxError::Model(
+            "sparse_initializer 'values' tensor has no name".to_string(),
+        ));
+    }
+
+    let values = Tensor::from_proto(values_proto)?;
+    if values.shape().len() != 1 {
+        return Err(TurbonnxError::Model(format!(
+            "sparse_initializer '{name}': values must be rank 1, got shape {:?}",
+            values.shape()
+        )));
+    }
+    let nnz = values.len();
+
+    let indices_tensor = Tensor::from_proto(indices_proto)?;
+    // ORT also allows I8 sparse indices, unlike the I64/I32-only contract of
+    // `Tensor::as_i64_vec` (shared with every ONNX shape/index input, which
+    // the spec restricts to I64/I32).
+    let indices: Vec<i64> = match &indices_tensor {
+        Tensor::I8(a) => a.iter().map(|&v| i64::from(v)).collect(),
+        other => other.as_i64_vec().map_err(|_| {
+            TurbonnxError::Model(format!(
+                "sparse_initializer '{name}': indices must be I64, I32, or I8"
+            ))
+        })?,
+    };
+    let indices_shape = indices_tensor.shape();
+
+    let dense_dims: Vec<usize> = sparse
+        .dims
+        .iter()
+        .map(|&d| {
+            usize::try_from(d).map_err(|_| {
+                TurbonnxError::Model(format!(
+                    "sparse_initializer '{name}': negative dense dim {d}"
+                ))
+            })
+        })
+        .collect::<Result<_>>()?;
+    // `dims` comes straight from the model: a value like [i64::MAX, 3]
+    // overflows usize on multiply. Caught here, before any allocation
+    // sized by the product, as Err(Model) -- not a wraparound that would
+    // either panic downstream (debug) or silently build the wrong-size
+    // dense tensor (release).
+    let dense_len: usize = dense_dims.iter().try_fold(1usize, |acc, &d| {
+        acc.checked_mul(d).ok_or_else(|| {
+            TurbonnxError::Model(format!(
+                "sparse_initializer '{name}': dense shape {dense_dims:?} overflows usize"
+            ))
+        })
+    })?;
+
+    let linear_indices: Vec<usize> = match indices_shape {
+        [n] => {
+            if *n != nnz {
+                return Err(TurbonnxError::Model(format!(
+                    "sparse_initializer '{name}': indices length {n} does not match {nnz} values"
+                )));
+            }
+            indices
+                .iter()
+                .map(|&idx| {
+                    if idx < 0 || idx as usize >= dense_len {
+                        return Err(TurbonnxError::Model(format!(
+                            "sparse_initializer '{name}': index {idx} out of range for {dense_len} dense elements"
+                        )));
+                    }
+                    Ok(idx as usize)
+                })
+                .collect::<Result<_>>()?
+        }
+        [n, rank] => {
+            if *n != nnz {
+                return Err(TurbonnxError::Model(format!(
+                    "sparse_initializer '{name}': indices outer dim {n} does not match {nnz} values"
+                )));
+            }
+            if *rank != dense_dims.len() {
+                return Err(TurbonnxError::Model(format!(
+                    "sparse_initializer '{name}': indices rank {rank} does not match dense rank {}",
+                    dense_dims.len()
+                )));
+            }
+            // Row-major strides, e.g. shape [2,3,4] -> strides [12,4,1].
+            let mut strides = vec![1usize; *rank];
+            for r in (0..rank.saturating_sub(1)).rev() {
+                strides[r] = strides[r + 1].checked_mul(dense_dims[r + 1]).ok_or_else(|| {
+                    TurbonnxError::Model(format!(
+                        "sparse_initializer '{name}': dense shape {dense_dims:?} overflows usize"
+                    ))
+                })?;
+            }
+            (0..nnz)
+                .map(|i| {
+                    let mut linear = 0usize;
+                    for (j, &stride) in strides.iter().enumerate() {
+                        let coord = indices[i * rank + j];
+                        if coord < 0 || coord as usize >= dense_dims[j] {
+                            return Err(TurbonnxError::Model(format!(
+                                "sparse_initializer '{name}': coordinate {coord} out of range for dim {j} (size {})",
+                                dense_dims[j]
+                            )));
+                        }
+                        linear += coord as usize * stride;
+                    }
+                    Ok(linear)
+                })
+                .collect::<Result<_>>()?
+        }
+        other => {
+            return Err(TurbonnxError::Model(format!(
+                "sparse_initializer '{name}': indices must be rank 1 or 2, got shape {other:?}"
+            )));
+        }
+    };
+
+    // onnx.proto3 requires sparse indices "in ascending order without
+    // duplication". A duplicate is ambiguous (which value wins?), so it's
+    // Err(Model); unsorted-but-unique indices are unambiguous and accepted
+    // (some exporters don't sort).
+    let mut seen_linear = HashSet::with_capacity(linear_indices.len());
+    for &lin in &linear_indices {
+        if !seen_linear.insert(lin) {
+            return Err(TurbonnxError::Model(format!(
+                "sparse_initializer '{name}': duplicate index {lin}"
+            )));
+        }
+    }
+
+    macro_rules! densify {
+        ($variant:ident, $zero:expr) => {{
+            let Tensor::$variant(arr) = &values else {
+                unreachable!("values dtype already matched")
+            };
+            let mut dense = ops::try_filled_vec("sparse_initializer", dense_len, $zero)?;
+            for (flat, &lin) in arr.iter().zip(linear_indices.iter()) {
+                dense[lin] = *flat;
+            }
+            Tensor::$variant(
+                ArrayD::from_shape_vec(IxDyn(&dense_dims), dense).map_err(|e| {
+                    TurbonnxError::Model(format!(
+                        "sparse_initializer '{name}': failed to build dense tensor: {e}"
+                    ))
+                })?,
+            )
+        }};
+    }
+
+    let dense = match &values {
+        Tensor::F32(_) => densify!(F32, 0.0f32),
+        Tensor::F64(_) => densify!(F64, 0.0f64),
+        Tensor::I64(_) => densify!(I64, 0i64),
+        Tensor::I32(_) => densify!(I32, 0i32),
+        Tensor::I8(_) => densify!(I8, 0i8),
+        Tensor::U8(_) => densify!(U8, 0u8),
+        Tensor::Bool(_) => densify!(Bool, false),
+    };
+
+    Ok((name, dense))
+}
+
+/// Every node of `model` that `Session::new` would refuse as unsupported
+/// (`ops::check_node`), in file order, so a tool can list them all instead
+/// of stopping at the first. A node whose domain has no opset import is
+/// skipped: that's a model error, not an unsupported op.
+pub fn unsupported_nodes(model: &ModelProto) -> Vec<TurbonnxError> {
+    let Some(graph) = model.graph.as_ref() else {
+        return Vec::new();
+    };
+    graph
+        .node
+        .iter()
+        .filter_map(|node| {
+            let opset = resolve_opset(&model.opset_import, &node.domain).ok()?;
+            ops::check_node(node, opset).err()
+        })
+        .collect()
+}
+
+impl Session {
+    /// Validates `model` and builds a ready-to-run `Session`.
+    ///
+    /// Fails with `Err(Unsupported{..})` naming the first node (in file
+    /// order) whose domain isn't `ai.onnx`, whose op isn't implemented, or
+    /// whose attributes ask for something turbonnx doesn't implement,
+    /// and with `Err(Model)` when a node reads a value that no input,
+    /// initializer, or any node produces, when a node output reuses the
+    /// name of another node's output, an initializer or a graph input (the
+    /// graph must be SSA, as ORT requires), when the graph has a cycle, or
+    /// when an initializer's `TensorProto` itself fails to decode.
+    pub fn new(mut model: ModelProto) -> Result<Session> {
+        let mut graph = model
+            .graph
+            .take()
+            .ok_or_else(|| TurbonnxError::Model("model has no graph".to_string()))?;
+
+        // Resolved here, once per node, rather than deferred to the
+        // `node_opset` pass below: a missing opset_import entry for the
+        // ONNX domain must fail every node in that domain, not just the
+        // ones that happen to use an unsupported op.
+        let mut node_opset = Vec::with_capacity(graph.node.len());
+        for node in &graph.node {
+            let opset = resolve_opset(&model.opset_import, &node.domain)?;
+            ops::check_node(node, opset)?;
+            node_opset.push(opset);
+        }
+
+        let mut known: HashSet<&str> = HashSet::new();
+        known.extend(graph.initializer.iter().map(|t| t.name.as_str()));
+        known.extend(
+            graph
+                .sparse_initializer
+                .iter()
+                .filter_map(|s| s.values.as_ref().map(|v| v.name.as_str())),
+        );
+        known.extend(graph.input.iter().map(|vi| vi.name.as_str()));
+        let mut seen_outputs: HashSet<&str> = HashSet::new();
+        for node in &graph.node {
+            for out in &node.output {
+                if out.is_empty() {
+                    continue;
+                }
+                if known.contains(out.as_str()) {
+                    return Err(TurbonnxError::Model(format!(
+                        "node '{}' output '{out}' redefines a graph input or initializer",
+                        node.name
+                    )));
+                }
+                if !seen_outputs.insert(out.as_str()) {
+                    return Err(TurbonnxError::Model(format!(
+                        "duplicate output name '{out}'"
+                    )));
+                }
+            }
+        }
+        known.extend(seen_outputs.iter().copied());
+        for node in &graph.node {
+            for name in &node.input {
+                if !name.is_empty() && !known.contains(name.as_str()) {
+                    return Err(TurbonnxError::Model(format!(
+                        "node '{}' reads undefined value '{name}'",
+                        node.name
+                    )));
+                }
+            }
+        }
+
+        let order = topological_order(&graph)?;
+
+        // Decode initializers once, here, instead of on every `run`.
+        let mut initializers = HashMap::with_capacity(graph.initializer.len());
+        for t in &graph.initializer {
+            initializers.insert(t.name.clone(), Tensor::from_proto(t)?);
+        }
+        for sparse in &graph.sparse_initializer {
+            let (name, tensor) = densify_sparse_initializer(sparse)?;
+            initializers.insert(name, tensor);
+        }
+
+        let drop_at = compute_drop_plan(&graph, &order, &initializers);
+
+        // The raw TensorProtos are no longer needed: `initializers` above
+        // holds the decoded values, and `input_names` below reads
+        // `initializers`' keys instead of `graph.initializer`/
+        // `graph.sparse_initializer`. Dropping them here avoids holding
+        // both the encoded and decoded copies of a model's weights at once.
+        graph.initializer.clear();
+        graph.sparse_initializer.clear();
+
+        Ok(Session {
+            graph,
+            initializers,
+            node_opset,
+            order,
+            drop_at,
+        })
+    }
+
+    /// Graph inputs that are not initializers.
+    pub fn input_names(&self) -> Vec<String> {
+        self.graph
+            .input
+            .iter()
+            .filter(|vi| !self.initializers.contains_key(&vi.name))
+            .map(|vi| vi.name.clone())
+            .collect()
+    }
+
+    /// Runs the graph against `inputs`, returning outputs in graph-output
+    /// order. Each intermediate value is dropped after its last consumer
+    /// (per the precomputed `drop_at` plan); initializers are never
+    /// dropped and are never re-decoded.
+    ///
+    /// Every feed must name a graph input, at most once (an initializer
+    /// that is also listed as a graph input may be fed, overriding it, as
+    /// in ORT); every graph input without an initializer must be fed.
+    pub fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<(String, Tensor)>> {
+        let mut values: HashMap<String, Tensor> = HashMap::new();
+        for (name, tensor) in inputs {
+            if !self.graph.input.iter().any(|vi| vi.name == name) {
+                return Err(TurbonnxError::Model(format!("invalid input name: {name}")));
+            }
+            if values.contains_key(&name) {
+                return Err(TurbonnxError::Model(format!(
+                    "input '{name}' is fed more than once"
+                )));
+            }
+            values.insert(name, tensor);
+        }
+        for name in self.input_names() {
+            if !values.contains_key(&name) {
+                return Err(TurbonnxError::Model(format!("missing input: {name}")));
+            }
+        }
+
+        for (pos, &idx) in self.order.iter().enumerate() {
+            let node_proto = &self.graph.node[idx];
+            let node = Node {
+                op_type: node_proto.op_type.as_str(),
+                opset: self.node_opset[idx],
+                proto: node_proto,
+            };
+            let in_refs: Vec<Option<&Tensor>> = node_proto
+                .input
+                .iter()
+                .map(|name| {
+                    if name.is_empty() {
+                        None
+                    } else {
+                        values.get(name).or_else(|| self.initializers.get(name))
+                    }
+                })
+                .collect();
+
+            let outputs = ops::run_op(&node, &in_refs)?;
+
+            for (name, tensor) in node_proto.output.iter().zip(outputs) {
+                if !name.is_empty() {
+                    values.insert(name.clone(), tensor);
+                }
+            }
+
+            for name in &self.drop_at[pos] {
+                values.remove(name);
+            }
+        }
+
+        let mut result = Vec::with_capacity(self.graph.output.len());
+        for out in &self.graph.output {
+            let tensor = match values.remove(&out.name) {
+                Some(t) => t,
+                None => self.initializers.get(&out.name).cloned().ok_or_else(|| {
+                    TurbonnxError::Model(format!("graph output '{}' was never produced", out.name))
+                })?,
+            };
+            result.push((out.name.clone(), tensor));
+        }
+        Ok(result)
+    }
+}
+
+/// Kahn's algorithm with a min-heap on file position: of the nodes ready
+/// at each step, the earliest in the file runs first, so an already-sorted
+/// ONNX file (the common case) keeps its own order. O((n + edges) log n).
+/// Every input has already been checked against `known` and outputs are
+/// SSA, so failing to place every node here means a cycle, not a dangling
+/// reference.
+fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
+    let n = graph.node.len();
+    let mut producer: HashMap<&str, usize> = HashMap::new();
+    for (i, node) in graph.node.iter().enumerate() {
+        for out in node.output.iter().filter(|o| !o.is_empty()) {
+            producer.insert(out.as_str(), i);
+        }
+    }
+
+    let mut in_degree = vec![0usize; n];
+    let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, node) in graph.node.iter().enumerate() {
+        for name in &node.input {
+            if let Some(&p) = producer.get(name.as_str()) {
+                in_degree[i] += 1;
+                consumers[p].push(i);
+            }
+        }
+    }
+
+    let mut ready: BinaryHeap<Reverse<usize>> =
+        (0..n).filter(|&i| in_degree[i] == 0).map(Reverse).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(i)) = ready.pop() {
+        order.push(i);
+        for &c in &consumers[i] {
+            in_degree[c] -= 1;
+            if in_degree[c] == 0 {
+                ready.push(Reverse(c));
+            }
+        }
+    }
+
+    if order.len() != n {
+        return Err(TurbonnxError::Model(
+            "graph has a cycle: topological sort could not complete".to_string(),
+        ));
+    }
+    Ok(order)
+}
+
+/// Precomputes, for each position in `order`, the non-output,
+/// non-initializer value names to evict right after that node runs:
+/// each such value's *last* consumer position, or (if it has no consumer
+/// at all) the position that produced it. Graph outputs are never
+/// scheduled here -- `run` gathers them from the live map once the loop
+/// ends, then returns.
+fn compute_drop_plan(
+    graph: &GraphProto,
+    order: &[usize],
+    initializers: &HashMap<String, Tensor>,
+) -> Vec<Vec<String>> {
+    let output_names: HashSet<&str> = graph.output.iter().map(|o| o.name.as_str()).collect();
+    let is_droppable = |name: &str| {
+        !name.is_empty() && !output_names.contains(name) && !initializers.contains_key(name)
+    };
+
+    let mut last_use: HashMap<&str, usize> = HashMap::new();
+    for (pos, &idx) in order.iter().enumerate() {
+        for name in &graph.node[idx].input {
+            if is_droppable(name) {
+                last_use.insert(name.as_str(), pos);
+            }
+        }
+    }
+
+    let mut drop_at: Vec<Vec<String>> = vec![Vec::new(); order.len()];
+    for (&name, &pos) in &last_use {
+        drop_at[pos].push(name.to_string());
+    }
+
+    // A value with no consumer at all (dead, but still produced) is never
+    // in `last_use`; drop it right after its own production instead.
+    for (pos, &idx) in order.iter().enumerate() {
+        for name in &graph.node[idx].output {
+            if is_droppable(name) && !last_use.contains_key(name.as_str()) {
+                drop_at[pos].push(name.clone());
+            }
+        }
+    }
+
+    drop_at
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onnx::{NodeProto, TensorProto, ValueInfoProto};
+    use ndarray::{ArrayD, IxDyn};
+
+    fn value_info(name: &str) -> ValueInfoProto {
+        ValueInfoProto {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn identity(input: &str, output: &str) -> NodeProto {
+        NodeProto {
+            input: vec![input.to_string()],
+            output: vec![output.to_string()],
+            op_type: "Identity".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    /// `x` is consumed twice (by the `t` and `dead` branches), `t` is
+    /// consumed once (by `y`), `dead` is produced but never consumed, and
+    /// `y` is the sole graph output.
+    fn chain_with_a_dead_branch() -> GraphProto {
+        GraphProto {
+            node: vec![
+                identity("x", "t"),
+                identity("x", "dead"),
+                identity("t", "y"),
+            ],
+            input: vec![value_info("x")],
+            output: vec![value_info("y")],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn drop_plan_evicts_each_value_right_after_its_last_use() {
+        let graph = chain_with_a_dead_branch();
+        let order = topological_order(&graph).expect("no cycle");
+        let drop_at = compute_drop_plan(&graph, &order, &HashMap::new());
+
+        assert_eq!(drop_at.len(), 3);
+        // pos 0: Identity(x) -> t. `x` is read again at pos 1, so it must
+        // not be dropped yet.
+        assert_eq!(sorted(drop_at[0].clone()), Vec::<String>::new());
+        // pos 1: Identity(x) -> dead. This is `x`'s last use, and `dead`
+        // has no consumer at all -- both drop here.
+        assert_eq!(
+            sorted(drop_at[1].clone()),
+            sorted(vec!["dead".to_string(), "x".to_string()])
+        );
+        // pos 2: Identity(t) -> y. `t`'s last (only) use; `y` is the graph
+        // output and must never be scheduled for eviction.
+        assert_eq!(drop_at[2], vec!["t".to_string()]);
+    }
+
+    #[test]
+    fn drop_plan_never_evicts_an_initializer() {
+        // `w` only needs to be structurally available for
+        // `topological_order` (a graph input serves that here); the
+        // `initializers` map passed to `compute_drop_plan` below is what
+        // actually drives the "never evict" behavior under test.
+        let graph = GraphProto {
+            node: vec![identity("w", "y")],
+            input: vec![value_info("w")],
+            output: vec![value_info("y")],
+            ..Default::default()
+        };
+        let order = topological_order(&graph).expect("no cycle");
+        let mut initializers = HashMap::new();
+        initializers.insert(
+            "w".to_string(),
+            Tensor::F32(ArrayD::from_elem(IxDyn(&[]), 1.0)),
+        );
+
+        let drop_at = compute_drop_plan(&graph, &order, &initializers);
+
+        assert_eq!(drop_at, vec![Vec::<String>::new()]);
+    }
+
+    #[test]
+    fn initializers_are_decoded_once_and_the_raw_bytes_are_freed() {
+        let tensor_proto = TensorProto {
+            name: "w".to_string(),
+            dims: vec![],
+            data_type: 1, // FLOAT
+            float_data: vec![2.5],
+            ..Default::default()
+        };
+        let graph = GraphProto {
+            node: vec![identity("w", "y")],
+            initializer: vec![tensor_proto],
+            output: vec![value_info("y")],
+            ..Default::default()
+        };
+        let model = ModelProto {
+            ir_version: 10,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 14,
+            }],
+            graph: Some(graph),
+            ..Default::default()
+        };
+
+        let session = Session::new(model).expect("Identity with an initializer is supported");
+
+        match session.initializers.get("w") {
+            Some(Tensor::F32(arr)) => {
+                assert_eq!(arr.iter().next().copied(), Some(2.5));
+            }
+            other => panic!("expected a decoded F32 initializer, got {other:?}"),
+        }
+        assert!(
+            session.graph.initializer.is_empty(),
+            "the raw TensorProto should be freed once decoded"
+        );
+    }
+
+    #[test]
+    fn resolve_opset_prefers_exact_domain_spelling_over_equivalence() {
+        // Both spellings of the ONNX domain are present, at different
+        // versions. A node spelled "" must resolve to the "" entry (9),
+        // and a node spelled "ai.onnx" must resolve to the "ai.onnx" entry
+        // (13) -- not whichever of the two comes first in the list.
+        let imports = vec![
+            OperatorSetIdProto {
+                domain: String::new(),
+                version: 9,
+            },
+            OperatorSetIdProto {
+                domain: "ai.onnx".to_string(),
+                version: 13,
+            },
+        ];
+        assert_eq!(resolve_opset(&imports, "").unwrap(), 9);
+        assert_eq!(resolve_opset(&imports, "ai.onnx").unwrap(), 13);
+    }
+
+    #[test]
+    fn resolve_opset_missing_empty_domain_names_ai_onnx_default() {
+        // No opset_import entry at all; the node's domain is the empty
+        // string (ONNX's "default domain" spelling). The error must name
+        // it as such, not just echo the unhelpful empty string back.
+        let err = resolve_opset(&[], "").expect_err("a missing ONNX opset_import must error");
+        match err {
+            TurbonnxError::Model(msg) => assert!(
+                msg.contains("ai.onnx (default domain)"),
+                "expected the error to name the default domain, got: {msg}"
+            ),
+            other => panic!("expected Model, got {other:?}"),
+        }
+    }
+}

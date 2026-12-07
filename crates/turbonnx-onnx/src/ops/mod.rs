@@ -1,0 +1,518 @@
+//! Op dispatch: `Node` pairs a `NodeProto` with its resolved opset, and
+//! `run_op` matches on `op_type` to call the implementation.
+
+mod cast;
+mod conv;
+mod elementwise;
+mod erf;
+mod layer_norm;
+mod matmul;
+mod quant;
+mod reduce;
+mod resize;
+mod shape;
+mod softmax;
+mod topk;
+
+use crate::error::{Result, TurbonnxError};
+use crate::onnx::{AttributeProto, NodeProto};
+use crate::tensor::Tensor;
+use ndarray::{ArrayD, IxDyn};
+
+/// A graph node paired with the opset version resolved for its domain (see
+/// `Session::new`'s per-domain lookup), for opset-gated or attribute-driven
+/// op implementations.
+pub struct Node<'a> {
+    pub op_type: &'a str,
+    pub opset: i64,
+    pub proto: &'a NodeProto,
+}
+
+impl<'a> Node<'a> {
+    fn attr(&self, name: &str) -> Option<&AttributeProto> {
+        self.proto.attribute.iter().find(|a| a.name == name)
+    }
+
+    pub fn attr_i(&self, name: &str) -> Option<i64> {
+        self.attr(name).map(|a| a.i)
+    }
+
+    pub fn attr_f(&self, name: &str) -> Option<f32> {
+        self.attr(name).map(|a| a.f)
+    }
+
+    pub fn attr_s(&self, name: &str) -> Option<String> {
+        self.attr(name)
+            .map(|a| String::from_utf8_lossy(&a.s).into_owned())
+    }
+
+    pub fn attr_ints(&self, name: &str) -> Option<Vec<i64>> {
+        self.attr(name).map(|a| a.ints.clone())
+    }
+
+    pub fn attr_floats(&self, name: &str) -> Option<Vec<f32>> {
+        self.attr(name).map(|a| a.floats.clone())
+    }
+
+    pub fn attr_t(&self, name: &str) -> Option<Result<Tensor>> {
+        self.attr(name).map(|a| match &a.t {
+            Some(t) => Tensor::from_proto(t),
+            None => Err(TurbonnxError::Model(format!(
+                "attribute '{name}' has no tensor value"
+            ))),
+        })
+    }
+
+    /// Fetches input `i`, erroring when it is required but missing: absent
+    /// entirely (beyond the node's own input list, or an empty name), or a
+    /// named input that was never fed/produced.
+    pub fn input<'b>(inputs: &[Option<&'b Tensor>], i: usize) -> Result<&'b Tensor> {
+        match inputs.get(i) {
+            Some(Some(t)) => Ok(*t),
+            _ => Err(TurbonnxError::Model(format!(
+                "required input #{i} is missing"
+            ))),
+        }
+    }
+}
+
+/// Ops with a working implementation; equal to `tools/m1_ops.txt`.
+pub const SUPPORTED: &[&str] = &[
+    "Identity",
+    "Constant",
+    "Clip",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Pow",
+    "Mod",
+    "Sqrt",
+    "Exp",
+    "Erf",
+    "Sin",
+    "Cos",
+    "Relu",
+    "Sigmoid",
+    "HardSigmoid",
+    "HardSwish",
+    "PRelu",
+    "Not",
+    "And",
+    "Equal",
+    "Greater",
+    "Less",
+    "Where",
+    "Cast",
+    "Shape",
+    "Reshape",
+    "Flatten",
+    "Transpose",
+    "Squeeze",
+    "Unsqueeze",
+    "Concat",
+    "Split",
+    "Slice",
+    "Gather",
+    "GatherElements",
+    "Expand",
+    "Tile",
+    "Range",
+    "ConstantOfShape",
+    "ScatterND",
+    "ReduceSum",
+    "ReduceMean",
+    "ReduceMax",
+    "Softmax",
+    "LayerNormalization",
+    "BatchNormalization",
+    "GlobalAveragePool",
+    "TopK",
+    "MatMul",
+    "Gemm",
+    "Conv",
+    "ConvTranspose",
+    "MaxPool",
+    "AveragePool",
+    "Resize",
+    "GridSample",
+    "DynamicQuantizeLinear",
+    "MatMulInteger",
+    "ConvInteger",
+];
+
+/// Normalizes a (possibly negative) ONNX axis against `rank`, the number of
+/// valid positions: `axis` in `[-rank, rank)` maps to `[0, rank)`; anything
+/// else is `Err(Model)`. Reduce, softmax, conv and resize reuse
+/// this -- callers whose op allows an axis equal to the input rank
+/// (Unsqueeze, which works on the *output* rank) must pass that rank
+/// instead, rather than a second normalizer.
+pub(crate) fn norm_axis(axis: i64, rank: usize) -> Result<usize> {
+    let r = rank as i64;
+    let a = if axis < 0 { axis + r } else { axis };
+    if a < 0 || a >= r {
+        return Err(TurbonnxError::Model(format!(
+            "axis {axis} out of range for rank {rank}"
+        )));
+    }
+    Ok(a as usize)
+}
+
+pub(crate) fn shape_overflow(op: &str) -> TurbonnxError {
+    TurbonnxError::Shape(format!("{op}: a size calculation overflows"))
+}
+
+/// Checked total element count of `dims`: guards the `usize` multiply
+/// itself against overflow (`Err(Shape)` instead of silently wrapping),
+/// nothing more. An element count that fits `usize` can still be far too
+/// large to allocate, so a buffer sized from a model goes through
+/// `checked_alloc` (or `try_filled_vec`/`try_reserved_vec`) instead.
+pub(crate) fn checked_product(op: &str, dims: &[usize]) -> Result<usize> {
+    dims.iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| shape_overflow(op))
+}
+
+/// The environment variable that overrides the per-tensor byte cap.
+pub const MAX_TENSOR_BYTES_ENV: &str = "TURBONNX_MAX_TENSOR_BYTES";
+
+/// Default per-tensor byte cap: 4 GiB, the same limit ORT's Tile kernel
+/// enforces on its output.
+const DEFAULT_MAX_TENSOR_BYTES: usize = 4 << 30;
+
+/// Parses a `TURBONNX_MAX_TENSOR_BYTES` value: unset means the default, and
+/// anything set must be a plain positive byte count.
+fn parse_max_tensor_bytes(raw: Option<&str>) -> std::result::Result<usize, String> {
+    match raw {
+        None => Ok(DEFAULT_MAX_TENSOR_BYTES),
+        Some(s) => match s.trim().parse::<usize>() {
+            Ok(v) if v > 0 => Ok(v),
+            _ => Err(format!(
+                "{MAX_TENSOR_BYTES_ENV} must be a positive byte count, got {s:?}"
+            )),
+        },
+    }
+}
+
+/// The per-tensor byte cap, read from the environment once per process.
+fn max_tensor_bytes() -> Result<usize> {
+    static CAP: std::sync::OnceLock<std::result::Result<usize, String>> =
+        std::sync::OnceLock::new();
+    CAP.get_or_init(|| parse_max_tensor_bytes(std::env::var(MAX_TENSOR_BYTES_ENV).ok().as_deref()))
+        .clone()
+        .map_err(TurbonnxError::Shape)
+}
+
+/// The one gate every tensor-sized allocation passes: `len` elements of
+/// `elem_size` bytes each must fit both `isize::MAX` bytes and the
+/// per-tensor cap (default 4 GiB, `TURBONNX_MAX_TENSOR_BYTES` overrides
+/// it). Checked before allocating, because the allocator on macOS grants
+/// reservations of many terabytes and the failure only shows up as swap
+/// once the buffer is written.
+pub fn check_tensor_bytes(op: &str, len: usize, elem_size: usize) -> Result<()> {
+    let cap = max_tensor_bytes()?;
+    let bytes = len.checked_mul(elem_size);
+    match bytes {
+        Some(b) if b <= cap && b <= isize::MAX as usize => Ok(()),
+        _ => {
+            let size = match bytes {
+                Some(b) => format!("{b} bytes"),
+                None => format!("{len} elements of {elem_size} bytes"),
+            };
+            Err(TurbonnxError::Shape(format!(
+                "{op}: a tensor of {size} exceeds the per-tensor limit of {cap} bytes \
+                 (set {MAX_TENSOR_BYTES_ENV} to raise it)"
+            )))
+        }
+    }
+}
+
+/// `check_tensor_bytes` for `len` elements of `T`.
+pub(crate) fn check_alloc<T>(op: &str, len: usize) -> Result<()> {
+    check_tensor_bytes(op, len, std::mem::size_of::<T>())
+}
+
+/// `checked_product` of `dims`, then `check_alloc::<T>` on it: for an
+/// output built through ndarray (`from_elem`, `from_shape_fn`, a broadcast
+/// `to_owned`, a `collect`) rather than through `try_filled_vec`.
+pub(crate) fn checked_alloc<T>(op: &str, dims: &[usize]) -> Result<usize> {
+    let len = checked_product(op, dims)?;
+    check_alloc::<T>(op, len)?;
+    Ok(len)
+}
+
+/// `checked_alloc` for an output of `dims` with `like`'s element type, for
+/// a generic body where `T` is only known through an array.
+pub(crate) fn check_out<T>(_like: &ArrayD<T>, op: &str, dims: &[usize]) -> Result<()> {
+    checked_alloc::<T>(op, dims).map(|_| ())
+}
+
+/// Allocates a `Vec<T>` of `len` elements set to `val`, after the
+/// `check_alloc` byte cap. `Vec::try_reserve_exact` then turns genuine
+/// allocator failure into `Err` rather than a panic or abort.
+pub(crate) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<Vec<T>> {
+    let mut v = try_reserved_vec(op, len)?;
+    v.resize(len, val);
+    Ok(v)
+}
+
+/// Like `try_filled_vec`, but reserves capacity without writing any
+/// element: for a buffer the caller is about to fill itself (e.g. by
+/// `push`ing), where pre-filling would mean every element is written
+/// twice.
+pub(crate) fn try_reserved_vec<T>(op: &str, len: usize) -> Result<Vec<T>> {
+    check_alloc::<T>(op, len)?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| shape_overflow(op))?;
+    Ok(v)
+}
+
+/// Advances `pos` to the next row-major position in `dims` (last axis
+/// fastest), carrying into earlier axes like an odometer; past the last
+/// position it wraps to all zeros. `pos` must be a position in `dims`
+/// (`pos[d] < dims[d]` on every axis), so every dim is at least 1.
+pub(crate) fn odometer_step(pos: &mut [usize], dims: &[usize]) {
+    for d in (0..dims.len()).rev() {
+        // Bounded: `pos[d] < dims[d] <= usize::MAX` before the step.
+        pos[d] += 1;
+        if pos[d] < dims[d] {
+            return;
+        }
+        pos[d] = 0;
+    }
+}
+
+/// An empty domain and `"ai.onnx"` are the same domain (the ONNX built-in
+/// op set); every other domain is unsupported in M1. `Session` reuses this
+/// to resolve a node's opset and to decide whether a node is supported.
+pub fn is_onnx_domain(domain: &str) -> bool {
+    domain.is_empty() || domain == "ai.onnx"
+}
+
+pub fn is_supported(domain: &str, op_type: &str) -> bool {
+    is_onnx_domain(domain) && SUPPORTED.contains(&op_type)
+}
+
+/// The attributes `Constant` can take its value from that turbonnx
+/// implements.
+const CONSTANT_VALUE_ATTRS: &[&str] = &[
+    "value",
+    "value_float",
+    "value_floats",
+    "value_int",
+    "value_ints",
+];
+
+/// `Err(Unsupported)` when this build can't run `proto` at `opset`, decided
+/// from the node alone: an op it doesn't implement, or an implemented op
+/// with an attribute (or opset) it doesn't. `Session::new` stops at the
+/// first such node; `turbonnx info` lists them all. Limits that depend on
+/// input shapes (GridSample 5-D, cubic Resize on a channels-last layout)
+/// only show up at run time.
+pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
+    let unsupported = |op: &str| TurbonnxError::Unsupported {
+        op: op.to_string(),
+        domain: proto.domain.clone(),
+        opset,
+    };
+    if !is_supported(&proto.domain, &proto.op_type) {
+        return Err(unsupported(&proto.op_type));
+    }
+    let node = Node {
+        op_type: &proto.op_type,
+        opset,
+        proto,
+    };
+    let err = match node.op_type {
+        "Resize" => resize::static_unsupported(&node),
+        "GridSample" => resize::grid_sample_static_unsupported(&node),
+        "Slice" if opset < 10 => Some(unsupported("Slice")),
+        "Constant" if !CONSTANT_VALUE_ATTRS.iter().any(|a| node.attr(a).is_some()) => {
+            Some(unsupported("Constant"))
+        }
+        _ => None,
+    };
+    err.map_or(Ok(()), Err)
+}
+
+/// Dispatches a single node to its implementation. `inputs[i]` is `None`
+/// when input `i` is absent (an empty name, or past the end of the node's
+/// own input list).
+pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    match node.op_type {
+        "Identity" => identity(node, inputs),
+        "Constant" => constant(node, inputs),
+        "Clip" => elementwise::clip(node, inputs),
+        "Add" => elementwise::add(node, inputs),
+        "Sub" => elementwise::sub(node, inputs),
+        "Mul" => elementwise::mul(node, inputs),
+        "Div" => elementwise::div(node, inputs),
+        "Pow" => elementwise::pow(node, inputs),
+        "Mod" => elementwise::modulo(node, inputs),
+        "Sqrt" => elementwise::sqrt(node, inputs),
+        "Exp" => elementwise::exp(node, inputs),
+        "Erf" => erf::erf(node, inputs),
+        "Sin" => elementwise::sin(node, inputs),
+        "Cos" => elementwise::cos(node, inputs),
+        "Relu" => elementwise::relu(node, inputs),
+        "Sigmoid" => elementwise::sigmoid(node, inputs),
+        "HardSigmoid" => elementwise::hard_sigmoid(node, inputs),
+        "HardSwish" => elementwise::hard_swish(node, inputs),
+        "PRelu" => elementwise::prelu(node, inputs),
+        "Not" => elementwise::not(node, inputs),
+        "And" => elementwise::and(node, inputs),
+        "Equal" => elementwise::equal(node, inputs),
+        "Greater" => elementwise::greater(node, inputs),
+        "Less" => elementwise::less(node, inputs),
+        "Where" => elementwise::where_op(node, inputs),
+        "Cast" => cast::cast(node, inputs),
+        "Shape" => shape::shape(node, inputs),
+        "Reshape" => shape::reshape(node, inputs),
+        "Flatten" => shape::flatten(node, inputs),
+        "Transpose" => shape::transpose(node, inputs),
+        "Squeeze" => shape::squeeze(node, inputs),
+        "Unsqueeze" => shape::unsqueeze(node, inputs),
+        "Concat" => shape::concat(node, inputs),
+        "Split" => shape::split(node, inputs),
+        "Slice" => shape::slice(node, inputs),
+        "Gather" => shape::gather(node, inputs),
+        "GatherElements" => shape::gather_elements(node, inputs),
+        "Expand" => shape::expand(node, inputs),
+        "Tile" => shape::tile(node, inputs),
+        "Range" => shape::range(node, inputs),
+        "ConstantOfShape" => shape::constant_of_shape(node, inputs),
+        "ScatterND" => shape::scatter_nd(node, inputs),
+        "ReduceSum" => reduce::reduce_sum(node, inputs),
+        "ReduceMean" => reduce::reduce_mean(node, inputs),
+        "ReduceMax" => reduce::reduce_max(node, inputs),
+        "Softmax" => softmax::softmax(node, inputs),
+        "LayerNormalization" => layer_norm::layer_normalization(node, inputs),
+        "BatchNormalization" => layer_norm::batch_normalization(node, inputs),
+        "GlobalAveragePool" => reduce::global_average_pool(node, inputs),
+        "TopK" => topk::top_k(node, inputs),
+        "MatMul" => matmul::matmul(node, inputs),
+        "Gemm" => matmul::gemm(node, inputs),
+        "Conv" => conv::conv(node, inputs),
+        "ConvTranspose" => conv::conv_transpose(node, inputs),
+        "MaxPool" => conv::max_pool(node, inputs),
+        "AveragePool" => conv::average_pool(node, inputs),
+        "Resize" => resize::resize(node, inputs),
+        "GridSample" => resize::grid_sample(node, inputs),
+        "DynamicQuantizeLinear" => quant::dynamic_quantize_linear(node, inputs),
+        "MatMulInteger" => quant::matmul_integer(node, inputs),
+        "ConvInteger" => conv::conv_integer(node, inputs),
+        other => Err(TurbonnxError::Unsupported {
+            op: other.to_string(),
+            domain: node.proto.domain.clone(),
+            opset: node.opset,
+        }),
+    }
+}
+
+fn identity(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    Ok(vec![Node::input(inputs, 0)?.clone()])
+}
+
+fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    if let Some(t) = node.attr_t("value") {
+        return Ok(vec![t?]);
+    }
+    if let Some(f) = node.attr_f("value_float") {
+        return Ok(vec![Tensor::F32(ArrayD::from_elem(IxDyn(&[]), f))]);
+    }
+    if let Some(fs) = node.attr_floats("value_floats") {
+        let n = fs.len();
+        return Ok(vec![Tensor::F32(
+            ArrayD::from_shape_vec(IxDyn(&[n]), fs).expect("length matches shape"),
+        )]);
+    }
+    if let Some(i) = node.attr_i("value_int") {
+        return Ok(vec![Tensor::I64(ArrayD::from_elem(IxDyn(&[]), i))]);
+    }
+    if let Some(ints) = node.attr_ints("value_ints") {
+        let n = ints.len();
+        return Ok(vec![Tensor::I64(
+            ArrayD::from_shape_vec(IxDyn(&[n]), ints).expect("length matches shape"),
+        )]);
+    }
+    // `sparse_value`, `value_string` and `value_strings` are real Constant
+    // attributes turbonnx doesn't implement: fall through to Unsupported
+    // rather than panic.
+    Err(TurbonnxError::Unsupported {
+        op: "Constant".to_string(),
+        domain: node.proto.domain.clone(),
+        opset: node.opset,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_TENSOR_BYTES_ENV, check_alloc, odometer_step, parse_max_tensor_bytes, try_filled_vec,
+        try_reserved_vec,
+    };
+
+    #[test]
+    fn odometer_step_walks_row_major_and_wraps() {
+        let dims = [2usize, 3];
+        let mut pos = vec![0usize; 2];
+        let mut seen = vec![pos.clone()];
+        for _ in 0..6 {
+            odometer_step(&mut pos, &dims);
+            seen.push(pos.clone());
+        }
+        let want: Vec<Vec<usize>> = vec![
+            vec![0, 0],
+            vec![0, 1],
+            vec![0, 2],
+            vec![1, 0],
+            vec![1, 1],
+            vec![1, 2],
+            vec![0, 0],
+        ];
+        assert_eq!(seen, want);
+    }
+
+    /// An element count that fits `usize` (so `checked_product` alone
+    /// would wave it through) can still be too large to actually allocate.
+    #[test]
+    fn try_filled_vec_rejects_an_unallocatable_length() {
+        // 2^62 elements of `f32` is ~4.6e18 * 4 bytes, past `isize::MAX`
+        // bytes on a 64-bit target -- a plain `vec![0.0f32; len]` panics
+        // with "capacity overflow" here; `try_filled_vec` must not.
+        let huge = 1usize << 62;
+        assert!(try_filled_vec::<f32>("Test", huge, 0.0).is_err());
+    }
+
+    #[test]
+    fn try_filled_vec_accepts_a_small_length() {
+        assert_eq!(try_filled_vec("Test", 3, 7i32).unwrap(), vec![7, 7, 7]);
+    }
+
+    /// 2^38 f32 elements is 1 TiB: far past the 4 GiB default cap, but an
+    /// allocation macOS would grant. The cap must refuse it before any
+    /// reservation, naming the size, the cap and the override variable.
+    #[test]
+    fn a_terabyte_request_is_refused_by_the_byte_cap() {
+        let err = try_reserved_vec::<f32>("Test", 1usize << 38).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("1099511627776 bytes"), "{msg}");
+        assert!(msg.contains("4294967296 bytes"), "{msg}");
+        assert!(msg.contains(MAX_TENSOR_BYTES_ENV), "{msg}");
+    }
+
+    #[test]
+    fn the_byte_cap_counts_bytes_not_elements() {
+        // 2^30 elements: within the cap as u8 (1 GiB), past it as f64 (8 GiB).
+        assert!(check_alloc::<u8>("Test", 1 << 30).is_ok());
+        assert!(check_alloc::<f64>("Test", 1 << 30).is_err());
+    }
+
+    #[test]
+    fn max_tensor_bytes_parses_the_override() {
+        assert_eq!(parse_max_tensor_bytes(None), Ok(4 << 30));
+        assert_eq!(parse_max_tensor_bytes(Some("1024")), Ok(1024));
+        assert!(parse_max_tensor_bytes(Some("0")).is_err());
+        assert!(parse_max_tensor_bytes(Some("4G")).is_err());
+    }
+}

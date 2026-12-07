@@ -1,0 +1,19 @@
+test_gridsample_bicubic                               # not used by M1 models; M2
+test_gridsample_bicubic_align_corners_0_additional_1  # not used by M1 models; M2
+test_gridsample_bicubic_align_corners_1_additional_1  # not used by M1 models; M2
+test_gridsample_volumetric_bilinear_align_corners_0   # not used by M1 models; M2
+test_gridsample_volumetric_bilinear_align_corners_1   # not used by M1 models; M2
+test_gridsample_volumetric_nearest_align_corners_0    # not used by M1 models; M2
+test_gridsample_volumetric_nearest_align_corners_1    # not used by M1 models; M2
+test_resize_downsample_scales_cubic_antialias         # not used by M1 models; M2
+test_resize_downsample_scales_linear_antialias        # not used by M1 models; M2
+test_resize_downsample_sizes_cubic_antialias          # not used by M1 models; M2
+test_resize_downsample_sizes_linear_antialias         # not used by M1 models; M2
+test_resize_downsample_sizes_nearest_not_larger       # not used by M1 models; M2
+test_resize_downsample_sizes_nearest_not_smaller      # not used by M1 models; M2
+test_resize_upsample_sizes_nearest_not_larger         # not used by M1 models; M2
+test_resize_upsample_sizes_nearest_not_smaller        # not used by M1 models; M2
+# ORT 1.32.0's align_corners divides by the integer output length - 1 where the
+# ONNX reference uses scale * input length - 1; this crate matches ORT's numbers.
+test_resize_downsample_scales_cubic_align_corners     # ORT 1.32.0 differs from the ONNX reference
+test_resize_downsample_scales_linear_align_corners    # ORT 1.32.0 differs from the ONNX reference

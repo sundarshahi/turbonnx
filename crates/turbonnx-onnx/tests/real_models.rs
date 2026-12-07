@@ -1,0 +1,783 @@
+//! Real-model parity: every model directory under `$TURBONNX_FIXTURES`
+//! (written by `tools/oracle.py` from `tools/fixtures.toml`) runs each of its
+//! data sets through `Session` and is checked against onnxruntime 1.32.0.
+//! Element-wise models must match every output element at `meta.json`'s
+//! tolerances. Semantic models (the dynamic-int8 ones) must agree with ORT's
+//! default graph at least as well as ORT's own unfused graph does, and each
+//! of their ConvInteger/MatMulInteger nodes must reproduce ORT's outputs
+//! exactly. Every model runs; all failures are reported together at the end.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use common::{close, try_read_pb};
+use ndarray::{ArrayD, IxDyn};
+use prost::Message;
+use turbonnx_onnx::onnx::{
+    GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto, load_model,
+};
+use turbonnx_onnx::{Session, Tensor};
+
+const EXPECTED_MODELS: usize = 10;
+const EXPECTED_SETS: usize = 12;
+/// The only models checked by meaning rather than per element.
+const SEMANTIC_MODELS: &[&str] = &["rfdetr_nano_int8", "stt_int8"];
+
+/// `meta.json` must carry the project's fixed tolerances: f32 rtol 1e-3 /
+/// atol 1e-4 for every element-wise model, and semantic parity for the two
+/// int8 models only.
+fn check_meta(name: &str, meta: &str) -> Result<(), String> {
+    let parity = meta_raw(meta, "parity")?;
+    match (SEMANTIC_MODELS.contains(&name), parity) {
+        (false, "\"elementwise\"") => {
+            let (rtol, atol) = (meta_number(meta, "rtol")?, meta_number(meta, "atol")?);
+            if (rtol, atol) == (1e-3, 1e-4) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "rtol {rtol} / atol {atol}; f32 models use 1e-3 / 1e-4"
+                ))
+            }
+        }
+        (true, "\"semantic\"") => Ok(()),
+        _ => Err(format!(
+            "parity {parity}; only {SEMANTIC_MODELS:?} are semantic"
+        )),
+    }
+}
+
+/// Runs `node` alone (with its initializers from `model`) on the inputs
+/// oracle.py recorded in `dir` and compares every output exactly.
+fn run_int_node(model: &ModelProto, node: &NodeProto, dir: &Path) -> Result<(), String> {
+    let graph = model.graph.as_ref().ok_or("model has no graph")?;
+    let (mut inputs, mut initializer, mut feed) = (Vec::new(), Vec::new(), Vec::new());
+    for name in node.input.iter().filter(|n| !n.is_empty()) {
+        if let Some(t) = graph.initializer.iter().find(|t| &t.name == name) {
+            initializer.push(t.clone());
+        } else {
+            let t = try_read_pb(dir.join(format!("input_{}.pb", feed.len())))?;
+            inputs.push(ValueInfoProto {
+                name: name.clone(),
+                ..Default::default()
+            });
+            feed.push((name.clone(), t));
+        }
+    }
+    let outputs: Vec<&String> = node.output.iter().filter(|n| !n.is_empty()).collect();
+    let one = ModelProto {
+        ir_version: model.ir_version,
+        opset_import: model.opset_import.clone(),
+        graph: Some(GraphProto {
+            node: vec![node.clone()],
+            input: inputs,
+            output: outputs
+                .iter()
+                .map(|n| ValueInfoProto {
+                    name: n.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            initializer,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let session = Session::new(one).map_err(|e| format!("Session::new: {e}"))?;
+    let got = session.run(feed).map_err(|e| format!("run: {e}"))?;
+    for (i, name) in outputs.iter().enumerate() {
+        let want = try_read_pb(dir.join(format!("output_{i}.pb")))?;
+        let (_, g) = got
+            .iter()
+            .find(|(n, _)| &n == name)
+            .ok_or_else(|| format!("output '{name}' missing"))?;
+        close(&format!("output_{i} '{name}'"), g, &want, 0.0, 0.0)?;
+    }
+    Ok(())
+}
+
+/// Integer ops are exact: every ConvInteger/MatMulInteger node oracle.py
+/// recorded under `int_nodes/<node index>/` must match ORT. Returns how
+/// many nodes ran and every failure.
+fn check_int_nodes(name: &str, model_dir: &Path) -> (usize, Vec<String>) {
+    let fail = |e: String| (0, vec![format!("{name} int_nodes: {e}")]);
+    let dirs = match try_subdirs(&model_dir.join("int_nodes"), |_| true) {
+        Ok(d) if !d.is_empty() => d,
+        Ok(_) => return fail("none recorded; rerun tools/oracle.py".to_string()),
+        Err(e) => return fail(e),
+    };
+    let model = match load_model(&model_dir.join("model.onnx")) {
+        Ok(m) => m,
+        Err(e) => return fail(format!("load_model: {e}")),
+    };
+    let nodes = model
+        .graph
+        .as_ref()
+        .map(|g| g.node.as_slice())
+        .unwrap_or(&[]);
+    let mut failures = Vec::new();
+    for dir in &dirs {
+        let index = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.parse::<usize>().ok());
+        let Some(node) = index.and_then(|i| nodes.get(i)) else {
+            failures.push(format!("{name} int_nodes: {dir:?} names no node"));
+            continue;
+        };
+        if let Err(e) = run_int_node(&model, node, dir) {
+            failures.push(format!("{name} int node {dir:?} ({}): {e}", node.op_type));
+        }
+    }
+    (dirs.len(), failures)
+}
+
+/// Sorted subdirectories of `dir` whose name passes `keep`. Panics if `dir`
+/// itself can't be listed -- used only for the fixtures root, where that is
+/// a setup problem, not a broken fixture for one model.
+fn subdirs(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    try_subdirs(dir, keep).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Same as `subdirs`, but returns `Err` instead of panicking when `dir`
+/// can't be listed, so a caller walking one model directory at a time (see
+/// `check_model`) can record that as a failure for just that model.
+fn try_subdirs(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, String> {
+    let mut out: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("read_dir {dir:?}: {e}"))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(&keep))
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+/// The raw JSON text stored under `key` in `meta.json`: a number, a quoted
+/// string or a `[...]` list of numbers. oracle.py writes one flat object, so
+/// a key lookup is enough.
+fn meta_raw<'a>(meta: &'a str, key: &str) -> Result<&'a str, String> {
+    let pat = format!("\"{key}\":");
+    let start = meta
+        .find(&pat)
+        .ok_or_else(|| format!("meta.json has no \"{key}\""))?
+        + pat.len();
+    let rest = meta[start..].trim_start();
+    let end = if rest.starts_with('[') {
+        rest.find(']').map(|i| i + 1)
+    } else {
+        rest.find([',', '}', '\n'])
+    };
+    Ok(rest[..end.unwrap_or(rest.len())].trim())
+}
+
+fn parse_number(key: &str, raw: &str) -> Result<f64, String> {
+    raw.trim()
+        .parse()
+        .map_err(|e| format!("meta.json \"{key}\": {raw:?} is not a number: {e}"))
+}
+
+fn meta_number(meta: &str, key: &str) -> Result<f64, String> {
+    parse_number(key, meta_raw(meta, key)?)
+}
+
+fn meta_list(meta: &str, key: &str) -> Result<Vec<f64>, String> {
+    meta_raw(meta, key)?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|v| parse_number(key, v))
+        .collect()
+}
+
+/// Largest element-wise |got - want|, NaN pairs counting as equal. Printed
+/// for every model; it only decides pass/fail for element-wise models.
+fn max_abs_diff(got: &Tensor, want: &Tensor) -> f64 {
+    fn values(t: &Tensor) -> Vec<f64> {
+        match t {
+            Tensor::F32(a) => a.iter().map(|&v| f64::from(v)).collect(),
+            Tensor::F64(a) => a.iter().copied().collect(),
+            Tensor::I64(a) => a.iter().map(|&v| v as f64).collect(),
+            Tensor::I32(a) => a.iter().map(|&v| f64::from(v)).collect(),
+            Tensor::I8(a) => a.iter().map(|&v| f64::from(v)).collect(),
+            Tensor::U8(a) => a.iter().map(|&v| f64::from(v)).collect(),
+            Tensor::Bool(a) => a.iter().map(|&v| f64::from(u8::from(v))).collect(),
+        }
+    }
+    values(got)
+        .iter()
+        .zip(values(want))
+        .filter(|(g, w)| !(g.is_nan() && w.is_nan()))
+        .map(|(g, w)| if g == &w { 0.0 } else { (g - w).abs() })
+        .fold(0.0, f64::max)
+}
+
+/// `t`'s values (row-major) and shape, if it is F32 of rank 3.
+fn rank3_f32(t: &Tensor, what: &str) -> Result<(Vec<f32>, [usize; 3]), String> {
+    match t {
+        Tensor::F32(a) if a.ndim() == 3 => {
+            let s = a.shape();
+            Ok((a.iter().copied().collect(), [s[0], s[1], s[2]]))
+        }
+        other => Err(format!(
+            "{what}: expected rank-3 F32, got {:?} {:?}",
+            other.dtype(),
+            other.shape()
+        )),
+    }
+}
+
+/// Index of the first largest value, as numpy's argmax picks it.
+fn argmax(values: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, &v) in values.iter().enumerate() {
+        if v > values[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// Per batch row, the argmax token of each frame of `[N, T, V]` logits.
+fn frame_tokens(t: &Tensor) -> Result<Vec<Vec<usize>>, String> {
+    let (values, [_, frames, vocab]) = rank3_f32(t, "CTC logits")?;
+    if frames == 0 || vocab == 0 {
+        return Err(format!("CTC logits have an empty axis: {:?}", t.shape()));
+    }
+    Ok(values
+        .chunks(frames * vocab)
+        .map(|row| row.chunks(vocab).map(argmax).collect())
+        .collect())
+}
+
+/// Greedy CTC: merge repeated frame tokens, then drop the blank.
+fn ctc_collapse(frames: &[usize], blank: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut prev = None;
+    for &token in frames {
+        if Some(token) != prev && token != blank {
+            out.push(token);
+        }
+        prev = Some(token);
+    }
+    out
+}
+
+/// stt_int8's check: (a) per-frame argmax agreement with ORT default reaches
+/// ORT unfused's (`min_agreement`); (b) the CTC sequences are equal.
+fn check_ctc(
+    got: &Tensor,
+    want: &Tensor,
+    blank: usize,
+    min_agreement: f64,
+) -> Result<String, String> {
+    if got.shape() != want.shape() {
+        return Err(format!(
+            "CTC logits shape {:?}, ORT has {:?}",
+            got.shape(),
+            want.shape()
+        ));
+    }
+    let (g, w) = (frame_tokens(got)?, frame_tokens(want)?);
+    let total: usize = w.iter().map(Vec::len).sum();
+    let same: usize = g
+        .iter()
+        .zip(&w)
+        .map(|(a, b)| a.iter().zip(b).filter(|(x, y)| x == y).count())
+        .sum();
+    let agreement = same as f64 / total as f64;
+    if agreement < min_agreement {
+        return Err(format!(
+            "per-frame argmax agreement {agreement:.4} is below ORT unfused's {min_agreement:.4}"
+        ));
+    }
+    for (row, (a, b)) in g.iter().zip(&w).enumerate() {
+        let (ga, wa) = (ctc_collapse(a, blank), ctc_collapse(b, blank));
+        if ga != wa {
+            return Err(format!(
+                "row {row}: CTC sequence differs: got {ga:?}, want {wa:?}"
+            ));
+        }
+    }
+    Ok(format!(
+        "argmax agreement {agreement:.4} >= {min_agreement:.4}, CTC sequence equal"
+    ))
+}
+
+/// One query that passed the score threshold: batch row, class, and its
+/// cx, cy, w, h box.
+type Detection = (usize, usize, [f64; 4]);
+
+/// Queries whose best sigmoid class score reaches `score_threshold`.
+fn detections(
+    boxes: &Tensor,
+    logits: &Tensor,
+    score_threshold: f64,
+) -> Result<Vec<Detection>, String> {
+    let (b, [bn, bq, four]) = rank3_f32(boxes, "detection boxes")?;
+    let (l, [ln, lq, classes]) = rank3_f32(logits, "detection logits")?;
+    if four != 4 || (bn, bq) != (ln, lq) || classes == 0 {
+        return Err(format!(
+            "boxes {:?} and logits {:?} are not [N, Q, 4] and [N, Q, C]",
+            boxes.shape(),
+            logits.shape()
+        ));
+    }
+    let mut out = Vec::new();
+    for (query, (scores, bbox)) in l.chunks(classes).zip(b.chunks(4)).enumerate() {
+        let class = argmax(scores);
+        let score = 1.0 / (1.0 + (-f64::from(scores[class])).exp());
+        if score >= score_threshold {
+            out.push((query / bq, class, [0, 1, 2, 3].map(|i| f64::from(bbox[i]))));
+        }
+    }
+    Ok(out)
+}
+
+/// IoU of two cx, cy, w, h boxes.
+fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+    let corners = |r: &[f64; 4]| {
+        [
+            r[0] - r[2] / 2.0,
+            r[1] - r[3] / 2.0,
+            r[0] + r[2] / 2.0,
+            r[1] + r[3] / 2.0,
+        ]
+    };
+    let (ca, cb) = (corners(a), corners(b));
+    let inter = (ca[2].min(cb[2]) - ca[0].max(cb[0])).max(0.0)
+        * (ca[3].min(cb[3]) - ca[1].max(cb[1])).max(0.0);
+    let union = a[2] * a[3] + b[2] * b[3] - inter;
+    if union > 0.0 { inter / union } else { 0.0 }
+}
+
+/// rfdetr_nano_int8's check: the counts are equal, and every ORT detection
+/// matches exactly one turbonnx detection of the same class at IoU >=
+/// `iou_threshold`, no turbonnx detection matched twice. The matched boxes'
+/// own minimum IoU must also reach `min_iou_floor` (ORT's own unfused-vs-
+/// default self-agreement, from `meta.json`'s `ort_unfused_min_iou`), so
+/// this gate is never looser than ORT's own self-agreement.
+fn check_detection(
+    got: (&Tensor, &Tensor),
+    want: (&Tensor, &Tensor),
+    score_threshold: f64,
+    iou_threshold: f64,
+    min_iou_floor: f64,
+) -> Result<String, String> {
+    let g = detections(got.0, got.1, score_threshold)?;
+    let w = detections(want.0, want.1, score_threshold)?;
+    if g.len() != w.len() {
+        return Err(format!(
+            "{} detections at score >= {score_threshold}, ORT has {}",
+            g.len(),
+            w.len()
+        ));
+    }
+    let mut used = vec![false; g.len()];
+    let mut min_iou = 1.0f64;
+    for (k, (wb, wc, wbox)) in w.iter().enumerate() {
+        let hits: Vec<usize> = (0..g.len())
+            .filter(|&i| g[i].0 == *wb && g[i].1 == *wc && iou(&g[i].2, wbox) >= iou_threshold)
+            .collect();
+        match hits[..] {
+            [i] if !used[i] => {
+                used[i] = true;
+                min_iou = min_iou.min(iou(&g[i].2, wbox));
+            }
+            _ => {
+                return Err(format!(
+                    "ORT detection {k} (class {wc}, box {wbox:?}) matches {} turbonnx \
+                     detections, not exactly one unused one",
+                    hits.len()
+                ));
+            }
+        }
+    }
+    if min_iou < min_iou_floor {
+        return Err(format!(
+            "matched min IoU {min_iou:.4} is below ORT's own unfused-vs-default \
+             self-agreement {min_iou_floor:.4}"
+        ));
+    }
+    Ok(format!(
+        "{} detections matched, min IoU {min_iou:.4}",
+        w.len()
+    ))
+}
+
+/// The per-set verdict for one model's outputs against ORT's.
+fn check_set(
+    meta: &str,
+    k: usize,
+    got: &[(String, Tensor)],
+    want: &[Tensor],
+) -> Result<String, String> {
+    if got.len() != want.len() {
+        return Err(format!("{} outputs, ORT has {}", got.len(), want.len()));
+    }
+    match meta_raw(meta, "parity")? {
+        "\"elementwise\"" => {
+            let (rtol, atol) = (meta_number(meta, "rtol")?, meta_number(meta, "atol")?);
+            for (i, ((output, g), w)) in got.iter().zip(want).enumerate() {
+                close(&format!("output_{i} '{output}'"), g, w, rtol, atol)?;
+            }
+            Ok("element-wise".to_string())
+        }
+        // ponytail: the dynamic-int8 models are checked by meaning, not per
+        // element. DynamicQuantizeLinear turns sub-ulp differences in ORT's
+        // MLAS kernels (exp, softmax, erf) and Eigen's reduction order into
+        // flipped uint8 levels, so even ORT's unfused and default graphs miss
+        // each other by ~100x the 1e-2 tolerance. Ceiling: an op bug that only
+        // moves sub-ulp noise in these models passes. Upgrade path: M2 ports
+        // those MLAS kernels and Eigen's reduction order, then re-tightens
+        // these two models to element-wise.
+        "\"semantic\"" => match meta_raw(meta, "metric")? {
+            "\"ctc\"" => {
+                let blank = meta_number(meta, "blank")? as usize;
+                let min_agreement = *meta_list(meta, "ort_unfused_argmax_agreement")?
+                    .get(k)
+                    .ok_or("meta.json has no ORT unfused argmax agreement for this set")?;
+                check_ctc(&got[0].1, &want[0], blank, min_agreement)
+            }
+            "\"detection\"" => {
+                if got.len() < 2 {
+                    return Err(format!(
+                        "semantic metric \"detection\" needs >= 2 outputs (boxes, logits), \
+                         got {}",
+                        got.len()
+                    ));
+                }
+                let min_iou_floor = *meta_list(meta, "ort_unfused_min_iou")?
+                    .get(k)
+                    .ok_or("meta.json has no ORT unfused min IoU for this set")?;
+                check_detection(
+                    (&got[0].1, &got[1].1),
+                    (&want[0], &want[1]),
+                    meta_number(meta, "score_threshold")?,
+                    meta_number(meta, "iou_threshold")?,
+                    min_iou_floor,
+                )
+            }
+            other => Err(format!("unknown semantic metric {other}")),
+        },
+        other => Err(format!("unknown parity {other}")),
+    }
+}
+
+/// The numeric suffix of a `test_data_set_<k>` directory name, used to sort
+/// data sets in creation order rather than lexicographically by path (which
+/// would put `test_data_set_10` before `test_data_set_2`). A name that
+/// doesn't parse (shouldn't happen -- the caller already filtered on the
+/// `test_data_set_` prefix) sorts last rather than panicking.
+fn data_set_number(p: &Path) -> u64 {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("test_data_set_"))
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
+}
+
+/// Runs every data set of one model directory. Returns its table row and
+/// every failure.
+fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
+    let failed = |e: String| (format!("{name:<20} FAIL"), vec![format!("{name}: {e}")]);
+    let meta_path = model_dir.join("meta.json");
+    let meta = match fs::read_to_string(&meta_path) {
+        Ok(m) => m,
+        Err(e) => return failed(format!("read {meta_path:?}: {e}")),
+    };
+    let session = match load_model(&model_dir.join("model.onnx"))
+        .map_err(|e| format!("load_model: {e}"))
+        .and_then(|m| Session::new(m).map_err(|e| format!("Session::new: {e}")))
+    {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    let input_names = session.input_names();
+    let mut sets = match try_subdirs(model_dir, |n| n.starts_with("test_data_set_")) {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    if sets.is_empty() {
+        return failed("no test_data_set_* directories".to_string());
+    }
+    // `try_subdirs` sorts its result lexicographically by path, which puts
+    // `test_data_set_10` before `test_data_set_2`. Re-sort by the numeric
+    // suffix so sets run (and are reported as `set {k}`) in the order
+    // oracle.py created them.
+    sets.sort_by_key(|p| data_set_number(p));
+
+    let mut failures = Vec::new();
+    let mut notes = Vec::new();
+    let mut worst = 0.0f64;
+    let mut first_ms = 0.0;
+    for (k, set) in sets.iter().enumerate() {
+        let feed: Result<Vec<(String, Tensor)>, String> = input_names
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                try_read_pb(set.join(format!("input_{i}.pb"))).map(|t| (input.clone(), t))
+            })
+            .collect();
+        let feed = match feed {
+            Ok(f) => f,
+            Err(e) => {
+                failures.push(format!("{name} set {k}: {e}"));
+                continue;
+            }
+        };
+        let start = Instant::now();
+        let outputs = match session.run(feed) {
+            Ok(o) => o,
+            Err(e) => {
+                failures.push(format!("{name} set {k}: run: {e}"));
+                continue;
+            }
+        };
+        if k == 0 {
+            first_ms = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        let want: Result<Vec<Tensor>, String> = (0..)
+            .map(|i| set.join(format!("output_{i}.pb")))
+            .take_while(|p| p.exists())
+            .map(try_read_pb)
+            .collect();
+        let want = match want {
+            Ok(w) => w,
+            Err(e) => {
+                failures.push(format!("{name} set {k}: {e}"));
+                continue;
+            }
+        };
+        for ((_, got), w) in outputs.iter().zip(&want) {
+            worst = worst.max(max_abs_diff(got, w));
+        }
+        match check_set(&meta, k, &outputs, &want) {
+            Ok(note) => notes.push(format!("set {k}: {note}")),
+            Err(e) => failures.push(format!("{name} set {k}: {e}")),
+        }
+    }
+
+    let status = if failures.is_empty() { "ok" } else { "FAIL" };
+    (
+        format!(
+            "{name:<20} {:>4} {worst:>14.3e} {first_ms:>12.1}  {status}  {}",
+            sets.len(),
+            notes.join("; ")
+        ),
+        failures,
+    )
+}
+
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+fn real_models_match_ort() {
+    let root = std::env::var_os("TURBONNX_FIXTURES")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "TURBONNX_FIXTURES is unset or empty: point it at the directory \
+                 tools/oracle.py wrote"
+            )
+        });
+
+    println!(
+        "{:<20} {:>4} {:>14} {:>12}  check",
+        "name", "sets", "max_abs_diff", "turbonnx_ms"
+    );
+    let mut ran = 0;
+    let mut sets = 0;
+    let mut failures = Vec::new();
+    for model_dir in subdirs(&root, |_| true) {
+        let name = model_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (row, model_failures) = check_model(&name, &model_dir);
+        println!("{row}");
+        failures.extend(model_failures);
+        ran += 1;
+        sets += try_subdirs(&model_dir, |n| n.starts_with("test_data_set_")).map_or(0, |s| s.len());
+        match fs::read_to_string(model_dir.join("meta.json")) {
+            Ok(meta) => {
+                if let Err(e) = check_meta(&name, &meta) {
+                    failures.push(format!("{name} meta.json: {e}"));
+                }
+            }
+            Err(e) => failures.push(format!("{name} meta.json: {e}")),
+        }
+        if SEMANTIC_MODELS.contains(&name.as_str()) {
+            let (nodes, node_failures) = check_int_nodes(&name, &model_dir);
+            println!("{:<20} {nodes} integer nodes, exact", "");
+            failures.extend(node_failures);
+        }
+    }
+    if (ran, sets) != (EXPECTED_MODELS, EXPECTED_SETS) {
+        failures.push(format!(
+            "expected {EXPECTED_MODELS} model directories and {EXPECTED_SETS} data sets in \
+             {root:?}, found {ran} and {sets}"
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn check_detection_also_enforces_orts_own_self_agreement_floor() {
+    // One query, one class: a box at (0,0)-(1,1) vs. a box at (0.02,0)-
+    // (1.02,1). Intersection 0.98, union 1.02, IoU = 0.98/1.02 ~= 0.9608:
+    // above the fixed 0.9 `iou_threshold` match gate (so it still counts as
+    // one match), but the matched-pair IoU itself is what the self-
+    // agreement floor compares against.
+    let boxes =
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1, 1, 4]), vec![0.5, 0.5, 1.0, 1.0]).unwrap());
+    let logits = Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1, 1, 1]), vec![5.0]).unwrap());
+    let want_boxes =
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1, 1, 4]), vec![0.52, 0.5, 1.0, 1.0]).unwrap());
+    let want_logits = logits.clone();
+
+    check_detection(
+        (&boxes, &logits),
+        (&want_boxes, &want_logits),
+        0.0,
+        0.9,
+        0.95,
+    )
+    .expect("matched IoU ~0.9608 clears a 0.95 floor");
+
+    let err = check_detection(
+        (&boxes, &logits),
+        (&want_boxes, &want_logits),
+        0.0,
+        0.9,
+        0.98,
+    )
+    .expect_err("matched IoU ~0.9608 must not clear a 0.98 floor");
+    assert!(err.contains("self-agreement"), "unexpected error: {err}");
+}
+
+#[test]
+fn data_sets_sort_numerically_not_lexicographically() {
+    let mut paths: Vec<PathBuf> = ["test_data_set_10", "test_data_set_2", "test_data_set_0"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    paths.sort_by_key(|p| data_set_number(p));
+    let names: Vec<&str> = paths
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["test_data_set_0", "test_data_set_2", "test_data_set_10"]
+    );
+}
+
+/// A minimal Identity(x) -> y model, written straight to `model_dir`, for
+/// tests that only need `check_model` to get past loading the model.
+fn write_identity_model(model_dir: &Path) {
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(GraphProto {
+            node: vec![NodeProto {
+                input: vec!["x".to_string()],
+                output: vec!["y".to_string()],
+                op_type: "Identity".to_string(),
+                ..Default::default()
+            }],
+            input: vec![ValueInfoProto {
+                name: "x".to_string(),
+                ..Default::default()
+            }],
+            output: vec![ValueInfoProto {
+                name: "y".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    fs::write(model_dir.join("model.onnx"), model.encode_to_vec()).expect("write model.onnx");
+}
+
+#[test]
+fn corrupt_input_fixture_is_a_collected_failure_not_a_panic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_dir = dir.path().join("broken_model");
+    fs::create_dir_all(&model_dir).expect("create model_dir");
+    write_identity_model(&model_dir);
+    fs::write(model_dir.join("meta.json"), "{}").expect("write meta.json");
+    let set_dir = model_dir.join("test_data_set_0");
+    fs::create_dir_all(&set_dir).expect("create set_dir");
+    fs::write(set_dir.join("input_0.pb"), b"not a valid tensorproto").expect("write input_0.pb");
+
+    let result = std::panic::catch_unwind(|| check_model("broken_model", &model_dir));
+    let (row, failures) =
+        result.expect("check_model must collect a broken fixture as a failure, not panic");
+    assert!(row.contains("FAIL"), "row: {row}");
+    assert_eq!(failures.len(), 1, "failures: {failures:#?}");
+    assert!(
+        failures[0].contains("decode") || failures[0].contains("from_proto"),
+        "unexpected failure message: {}",
+        failures[0]
+    );
+}
+
+#[test]
+fn missing_output_fixture_is_a_collected_failure_not_a_panic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_dir = dir.path().join("broken_model");
+    fs::create_dir_all(&model_dir).expect("create model_dir");
+    write_identity_model(&model_dir);
+    fs::write(model_dir.join("meta.json"), "{}").expect("write meta.json");
+    let set_dir = model_dir.join("test_data_set_0");
+    fs::create_dir_all(&set_dir).expect("create set_dir");
+    let x = Tensor::F32(ArrayD::from_elem(IxDyn(&[1]), 1.0f32));
+    fs::write(set_dir.join("input_0.pb"), x.to_proto("x").encode_to_vec())
+        .expect("write input_0.pb");
+    fs::write(set_dir.join("output_0.pb"), b"not a valid tensorproto").expect("write output_0.pb");
+
+    let result = std::panic::catch_unwind(|| check_model("broken_model", &model_dir));
+    let (row, failures) =
+        result.expect("check_model must collect a broken fixture as a failure, not panic");
+    assert!(row.contains("FAIL"), "row: {row}");
+    assert_eq!(failures.len(), 1, "failures: {failures:#?}");
+    assert!(
+        failures[0].contains("decode") || failures[0].contains("from_proto"),
+        "unexpected failure message: {}",
+        failures[0]
+    );
+}
+
+#[test]
+fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_dir = dir.path().join("no_sets_model");
+    fs::create_dir_all(&model_dir).expect("create model_dir");
+    write_identity_model(&model_dir);
+    fs::write(model_dir.join("meta.json"), "{}").expect("write meta.json");
+    // No test_data_set_* directory at all: `fs::read_dir(model_dir)` itself
+    // succeeds, but there is nothing to run.
+
+    let result = std::panic::catch_unwind(|| check_model("no_sets_model", &model_dir));
+    let (row, failures) =
+        result.expect("check_model must collect a missing-sets fixture as a failure, not panic");
+    assert!(row.contains("FAIL"), "row: {row}");
+    assert_eq!(failures.len(), 1, "failures: {failures:#?}");
+    assert!(
+        failures[0].contains("test_data_set"),
+        "unexpected failure message: {}",
+        failures[0]
+    );
+}

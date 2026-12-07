@@ -1,0 +1,241 @@
+use std::io::Write;
+
+use prost::Message;
+use turbonnx_onnx::TurbonnxError;
+use turbonnx_onnx::onnx::{
+    GraphProto, ModelProto, SparseTensorProto, StringStringEntryProto, TensorProto, load_model,
+};
+
+fn external_data_entry(key: &str, value: &str) -> StringStringEntryProto {
+    StringStringEntryProto {
+        key: key.to_string(),
+        value: value.to_string(),
+    }
+}
+
+fn model_with_one_external_initializer(location: &str) -> ModelProto {
+    let tensor = TensorProto {
+        name: "w".to_string(),
+        data_type: 1,     // FLOAT
+        data_location: 1, // EXTERNAL
+        external_data: vec![external_data_entry("location", location)],
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        name: "g".to_string(),
+        initializer: vec![tensor],
+        ..Default::default()
+    };
+    ModelProto {
+        ir_version: 10,
+        graph: Some(graph),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn loads_vendored_add_model() {
+    let model = load_model(std::path::Path::new("tests/data/node/test_add/model.onnx"))
+        .expect("vendored Add model should load");
+    let graph = model.graph.expect("model has a graph");
+    assert_eq!(graph.node.len(), 1);
+    assert_eq!(graph.node[0].op_type, "Add");
+}
+
+#[test]
+fn rejects_external_data_outside_model_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = model_with_one_external_initializer("../outside.bin");
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+
+    let err = load_model(&model_path).expect_err("escaping external_data must be rejected");
+    match err {
+        TurbonnxError::Model(m) => assert!(
+            m.contains("outside the model directory"),
+            "unexpected error message: {m}"
+        ),
+        other => panic!("expected Model error, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_absolute_external_data_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = model_with_one_external_initializer("/etc/passwd");
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+
+    let err = load_model(&model_path).expect_err("absolute external_data path must be rejected");
+    assert!(matches!(err, TurbonnxError::Model(_)));
+}
+
+#[test]
+fn reads_external_data_with_offset_and_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let weights: Vec<u8> = (0..16u8).collect();
+    std::fs::write(dir.path().join("weights.bin"), &weights).unwrap();
+
+    let tensor = TensorProto {
+        name: "w".to_string(),
+        data_type: 1,
+        data_location: 1,
+        external_data: vec![
+            external_data_entry("location", "weights.bin"),
+            external_data_entry("offset", "4"),
+            external_data_entry("length", "8"),
+        ],
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        name: "g".to_string(),
+        initializer: vec![tensor],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+
+    let loaded = load_model(&model_path).expect("offset/length external data should load");
+    let graph = loaded.graph.expect("model has a graph");
+    assert_eq!(
+        graph.initializer[0].raw_data,
+        vec![4, 5, 6, 7, 8, 9, 10, 11]
+    );
+    assert_eq!(graph.initializer[0].data_location, 0 /* DEFAULT */);
+}
+
+#[test]
+fn empty_external_data_location_is_model_error() {
+    // The problem here is a malformed model (an external_data entry that
+    // names no file), not an I/O failure, so this must not surface as
+    // TurbonnxError::Io.
+    let dir = tempfile::tempdir().unwrap();
+    let model = model_with_one_external_initializer("");
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+
+    let err =
+        load_model(&model_path).expect_err("an empty external_data location must be rejected");
+    assert!(
+        matches!(err, TurbonnxError::Model(_)),
+        "expected Model, got {err:?}"
+    );
+}
+
+#[test]
+fn sparse_initializer_external_data_is_inlined() {
+    let dir = tempfile::tempdir().unwrap();
+    let values_bytes: Vec<u8> = 5.0f32.to_le_bytes().to_vec();
+    std::fs::write(dir.path().join("values.bin"), &values_bytes).unwrap();
+
+    let values_tensor = TensorProto {
+        name: "w_values".to_string(),
+        data_type: 1, // FLOAT
+        dims: vec![1],
+        data_location: 1, // EXTERNAL
+        external_data: vec![external_data_entry("location", "values.bin")],
+        ..Default::default()
+    };
+    let indices_tensor = TensorProto {
+        name: "w_indices".to_string(),
+        data_type: 7, // INT64
+        dims: vec![1],
+        int64_data: vec![0],
+        ..Default::default()
+    };
+    let sparse = SparseTensorProto {
+        values: Some(values_tensor),
+        indices: Some(indices_tensor),
+        dims: vec![1],
+    };
+    let graph = GraphProto {
+        name: "g".to_string(),
+        sparse_initializer: vec![sparse],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+
+    let loaded = load_model(&model_path).expect("sparse initializer external data should load");
+    let graph = loaded.graph.expect("model has a graph");
+    let values = graph.sparse_initializer[0]
+        .values
+        .as_ref()
+        .expect("values present");
+    assert_eq!(values.raw_data, values_bytes);
+    assert_eq!(values.data_location, 0 /* DEFAULT */);
+}
+
+#[test]
+fn truncated_file_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = std::fs::read("tests/data/node/test_add/model.onnx").unwrap();
+    let truncated = &full[..10];
+    let model_path = dir.path().join("model.onnx");
+    let mut f = std::fs::File::create(&model_path).unwrap();
+    f.write_all(truncated).unwrap();
+    drop(f);
+
+    let result = load_model(&model_path);
+    assert!(result.is_err());
+}
+
+/// Writes a one-initializer model whose external data is `target` (made by
+/// `make`) and loads it.
+fn load_with_external_target(make: impl FnOnce(&std::path::Path)) -> TurbonnxError {
+    let dir = tempfile::tempdir().unwrap();
+    make(&dir.path().join("weights.bin"));
+    let model = model_with_one_external_initializer("weights.bin");
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    load_model(&model_path).expect_err("a non-regular external data file must be rejected")
+}
+
+#[test]
+fn rejects_a_directory_as_external_data() {
+    let err = load_with_external_target(|p| std::fs::create_dir(p).unwrap());
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("not a regular file")),
+        "{err:?}"
+    );
+}
+
+/// A FIFO would block the reader forever; it must be refused before any
+/// read. Made with the system `mkfifo` (std has no binding); skipped where
+/// that tool is missing.
+#[cfg(unix)]
+#[test]
+fn rejects_a_fifo_as_external_data_without_blocking() {
+    let probe = tempfile::tempdir().unwrap();
+    if std::process::Command::new("mkfifo")
+        .arg(probe.path().join("p"))
+        .status()
+        .map_or(true, |s| !s.success())
+    {
+        eprintln!("mkfifo unavailable; skipping");
+        return;
+    }
+    let err = load_with_external_target(|p| {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    });
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("not a regular file")),
+        "{err:?}"
+    );
+}

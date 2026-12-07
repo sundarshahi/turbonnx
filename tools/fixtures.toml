@@ -1,0 +1,185 @@
+# Real-model parity fixtures: tools/oracle.py reads this manifest and runs
+# each model through onnxruntime 1.32.0 (CPUExecutionProvider) to write the
+# expected outputs that tests/real_models.rs checks turbonnx against.
+#
+# Model files are not distributed with turbonnx. Put them in one directory,
+# named `<name>.onnx` (plus the `street.jpg` photo), and set TURBONNX_MODELS
+# to it; tools/oracle.py expands `$TURBONNX_MODELS` (and a leading `~`). A
+# gitignored tools/fixtures.local.toml, when present, is used instead of
+# this file.
+#
+# Per model:
+#   path         model file.
+#   rtol, atol   element-wise tolerances, copied into meta.json.
+#   parity       "elementwise" (the default): every output element must be
+#                within rtol/atol. "semantic": the dynamic-int8 models, where
+#                `metric` names the check instead (see those entries).
+#   inputs.<n>   how to fill graph input <n>: `low`/`high` for a seeded
+#                uniform draw, `value` for a fixed fill, `image` for a photo
+#                or `speech` for a spoken sentence (see tools/oracle.py).
+#   sets         one table per test_data_set_<k>: the rng `seed` (uniform
+#                inputs only), and `dims` giving every dim_param of every
+#                input (a missing one is an error). Static dims always come
+#                from the model itself.
+#
+# Image sizes follow two conventions: `W×H` in the comments below for camera
+# and page images, and the dims tables always name height/width explicitly.
+
+# YuNet face detector. Fed raw BGR pixels, so uniform 0-255.
+# Sets: 640×640, then a 320×240 (QVGA) frame, which is the second, dynamic,
+# non-square size. YuNet needs both sides to be multiples of its 32-pixel top
+# stride (ORT rejects a raw 240-high tensor in Add_44: 14 by 15), so the
+# frame is fed padded to 320×256, as OpenCV's FaceDetectorYN pads it.
+[[model]]
+name = "yunet"
+path = "$TURBONNX_MODELS/yunet.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.input = { low = 0.0, high = 255.0 }
+sets = [
+  { seed = 1, dims = { height = 640, width = 640 } },
+  { seed = 2, dims = { height = 256, width = 320 } },
+]
+
+# AuraFace (glintr100 ArcFace ResNet-100), 112×112 face crop. ArcFace
+# preprocessing is (pixel - 127.5) / 127.5, so uniform -1..1. The batch
+# dim_param is literally named "None" in this model.
+[[model]]
+name = "auraface"
+path = "$TURBONNX_MODELS/auraface.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.data = { low = -1.0, high = 1.0 }
+sets = [
+  { seed = 3, dims = { None = 1 } },
+]
+
+# MiniFASNetV2 anti-spoofing, 80×80 face crop. Silent-Face-Anti-Spoofing
+# feeds unnormalised BGR pixels, so uniform 0-255.
+[[model]]
+name = "minifasnet"
+path = "$TURBONNX_MODELS/minifasnet.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.input = { low = 0.0, high = 255.0 }
+sets = [
+  { seed = 4, dims = { batch = 1 } },
+]
+
+# RTMPose-t body pose, 192×256 person crop. MMPose normalises with the
+# ImageNet mean/std on 0-255 pixels, which spans about -2.1..2.6.
+[[model]]
+name = "rtmpose"
+path = "$TURBONNX_MODELS/rtmpose.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.input = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 5, dims = { batch = 1 } },
+]
+
+# RF-DETR nano detector at its native 384×384. ImageNet mean/std on 0-1
+# pixels, which spans about -2.1..2.6.
+[[model]]
+name = "rfdetr_nano"
+path = "$TURBONNX_MODELS/rfdetr_nano.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.pixel_values = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 6, dims = { batch_size = 1, height = 384, width = 384 } },
+]
+
+# The same detector, dynamically quantised to int8. Semantic parity: its
+# DynamicQuantizeLinear nodes turn sub-ulp float differences into flipped
+# uint8 levels, so even ORT's unfused and default graphs miss each other by
+# ~100x the element-wise tolerance. For a semantic model, rtol/atol in
+# meta.json are not used by the check itself -- they're a required field of
+# the schema, nothing more (the printed max_abs_diff uses no tolerance at
+# all; it's informational only, never the pass/fail criterion here).
+# Input: a real street photo (a motorbike, a pedestrian, two benches),
+# resized to 384×384 without keeping the aspect ratio as RF-DETR's predict()
+# does, RGB 0-1, then the ImageNet mean/std.
+# Check: per query, class = argmax logit, score = sigmoid(max logit); keep
+# score >= 0.5. Every ORT-default detection must match exactly one turbonnx
+# detection of the same class with box IoU >= 0.9 (boxes are cxcywh,
+# output 0; logits are output 1), and the counts must be equal.
+[[model]]
+name = "rfdetr_nano_int8"
+path = "$TURBONNX_MODELS/rfdetr_nano_int8.onnx"
+rtol = 1e-2
+atol = 1e-2
+parity = "semantic"
+metric = "detection"
+score_threshold = 0.5
+iou_threshold = 0.9
+inputs.pixel_values = { image = "$TURBONNX_MODELS/street.jpg", mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225] }
+sets = [
+  { dims = { batch_size = 1, height = 384, width = 384 } },
+]
+
+# PP-OCRv6 medium text detector. PaddleOCR normalises 0-1 pixels with the
+# ImageNet mean/std, which spans about -2.1..2.6.
+# Sets: 640×640, and 960×736 (a 960-px long side, short side a multiple of 32).
+[[model]]
+name = "ppocr_v6_det"
+path = "$TURBONNX_MODELS/ppocr_v6_det.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.x = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 7, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 640, "DynamicDimension.2" = 640 } },
+  { seed = 8, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 736, "DynamicDimension.2" = 960 } },
+]
+
+# PP-OCRv5 mobile text detector, 640×640. Same normalisation as v6.
+[[model]]
+name = "ppocr_v5_det"
+path = "$TURBONNX_MODELS/ppocr_v5_det.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.x = { low = -2.1, high = 2.6 }
+sets = [
+  { seed = 9, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 640, "DynamicDimension.2" = 640 } },
+]
+
+# PP-OCRv5 mobile Devanagari recogniser, one 48×320 (H×W) text line. The
+# recogniser normalises with (pixel / 255 - 0.5) / 0.5, so uniform -1..1.
+[[model]]
+name = "ppocr_v5_rec_deva"
+path = "$TURBONNX_MODELS/ppocr_v5_rec_deva.onnx"
+rtol = 1e-3
+atol = 1e-4
+inputs.x = { low = -1.0, high = 1.0 }
+sets = [
+  { seed = 10, dims = { "DynamicDimension.0" = 1, "DynamicDimension.1" = 320 } },
+]
+
+# Omnilingual ASR CTC (int8), 3 s of audio. This model
+# takes the raw 16 kHz waveform [N, num_samples], not 80-dim features: its
+# own Conv front-end extracts features. 3 s = 48000 samples.
+# Semantic parity, for the same DynamicQuantizeLinear reason as
+# rfdetr_nano_int8.
+# Input: real speech, generated with
+#   say -v Daniel -o speech.wav --file-format=WAVE --data-format=LEI16@16000 \
+#     "Please open the door and turn on the lights."
+# (2.35 s), scaled to -1..1 and zero-padded to 48000 samples.
+# Checks: (a) per-frame argmax agreement with ORT default is at least ORT
+# unfused's; (b) the greedy CTC sequence (merge repeats, drop the blank)
+# equals ORT default's exactly.
+# blank = 0: the model's tokens.txt maps id 0 to `<s>`, and the model itself
+# agrees: token 0 is the argmax on 121 of the 149 frames for this input,
+# every padded silent frame included, and collapsing with blank 0 gives a
+# recognisable spelling of the sentence.
+[[model]]
+name = "stt_int8"
+path = "$TURBONNX_MODELS/stt_int8.onnx"
+rtol = 1e-2
+atol = 1e-2
+parity = "semantic"
+metric = "ctc"
+blank = 0
+inputs.x = { speech = "Please open the door and turn on the lights.", voice = "Daniel", rate = 16000 }
+sets = [
+  { dims = { N = 1, num_samples = 48000 } },
+]

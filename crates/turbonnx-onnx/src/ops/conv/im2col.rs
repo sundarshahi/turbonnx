@@ -1,0 +1,511 @@
+// Ported from onnxruntime v1.32.0 onnxruntime/core/util/math.h,
+// onnxruntime/core/util/math_cpu.cc. Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! `im2col`/`col2im`, and the N-d window-walk helpers they share with
+//! MaxPool/AveragePool's direct loops.
+//!
+//! `im2col` is `pub(crate)` and fallible; ConvInteger calls it with its
+//! input zero point as `pad_value`. Its
+//! `pad_head` is the head pad per spatial dim only (length = rank):
+//! that's all a gather needs to locate the input relative to the
+//! (already-computed) output grid, matching `math::Im2col`'s own N-d
+//! generic overload in `math_cpu.cc`, which likewise only ever reads
+//! `pad[d]` (never the tail half) despite being handed the full
+//! `ConvPadVector`. It is signed (`&[i64]`) because Conv's `auto_pad`
+//! SAME_UPPER/SAME_LOWER can compute a genuinely negative head pad (see
+//! geometry.rs's `conv_compute_pad` doc) that must reach this gather as a
+//! literal negative offset, not be clamped to zero -- and ConvInteger
+//! shares the same `ConvAttributes`/`ComputePad` path, so it can produce
+//! one too.
+//!
+//! ponytail: this is a gather/scatter double loop over `(channel * kernel
+//! position, output position)`, not ORT's contiguous-run-copy fast path
+//! -- it still costs one bounds check per *outer* (non-innermost) axis
+//! combination, where ORT's fast path recognizes whole runs as padding or
+//! real data up front. `window_step`/`odometer_step` remove the
+//! allocation cost (no `Vec` per element); `inner_dim_range` removes the
+//! per-element branch along the innermost axis (the one most elements
+//! live on), by computing its single contiguous in-bounds `[lo, hi)`
+//! range once per (channel, kernel-position, outer-axes) row and walking
+//! it as a pad-fill plus a strided copy. What's left on the table is the
+//! same trick applied to the *outer* axes too -- a future direct/NCHWc
+//! MLAS-style conv port is the next step up, if profiling ever calls
+//! for it.
+
+use crate::error::{Result, TurbonnxError};
+use crate::ops::{checked_product, odometer_step, shape_overflow, try_reserved_vec};
+
+/// The gather/scatter window-walk core used by im2col and col2im: writes
+/// the (dilated, strided, padded) coordinate for
+/// each spatial axis into `pos` (reused across every call -- the non-
+/// allocating replacement for materializing a fresh position `Vec` per
+/// kernel/output pair) and returns its row-major flat index into `dims`,
+/// or `None` at the first axis where the window falls outside `dims`
+/// (padding, for a gather; out of the scattered-into image, for a
+/// scatter). `pad_head` is signed; see the module doc for why.
+pub(super) fn window_step(
+    o_pos: &[usize],
+    k_pos: &[usize],
+    strides: &[usize],
+    dilations: &[usize],
+    pad_head: &[i64],
+    dims: &[usize],
+    pos: &mut [usize],
+) -> Option<usize> {
+    let mut idx = 0usize;
+    for d in 0..dims.len() {
+        let coord = axis_coord(o_pos[d], strides[d], k_pos[d], dilations[d], pad_head[d]);
+        if coord < 0 || coord as usize >= dims[d] {
+            return None;
+        }
+        let c2 = coord as usize;
+        pos[d] = c2;
+        // Bounded: `idx < product(dims[..=d])`, a prefix of a product
+        // every caller already took with `checked_product`.
+        idx = idx * dims[d] + c2;
+    }
+    Some(idx)
+}
+
+/// `o*stride + k*dilation - pad_head` as `i64`, saturating instead of
+/// overflowing. `o`/`k` are bounded by a real, allocated output/kernel
+/// dimension, but `stride`/`dilation` come straight from a model attribute
+/// and can be as large as `i64::MAX`, so the product can
+/// overflow `usize` before the cast to `i64` ever runs. Saturating is safe
+/// here: a coordinate this far outside the input is already out of range
+/// by any realistic `dims[d]`, so clamping it to `i64::MAX`/`i64::MIN`
+/// still trips the caller's own out-of-bounds check.
+pub(super) fn axis_coord(o: usize, stride: usize, k: usize, dilation: usize, pad_head: i64) -> i64 {
+    let o_term = i64::try_from(o.saturating_mul(stride)).unwrap_or(i64::MAX);
+    let k_term = i64::try_from(k.saturating_mul(dilation)).unwrap_or(i64::MAX);
+    o_term.saturating_add(k_term).saturating_sub(pad_head)
+}
+
+/// Ceiling division for a signed numerator over a positive denominator,
+/// treating any non-positive numerator as `0` -- the two call shapes
+/// `inner_dim_range` needs (`ceil(-base/step)` and `ceil((limit-base)/step)`)
+/// both want "no earlier than index 0" when the raw quotient would be
+/// non-positive. Written as `(a - 1) / b + 1` rather than the more common
+/// `(a + b - 1) / b` because `a + b` can overflow `i64` even when `a`
+/// itself is small, whenever `b` (the stride or dilation) is near
+/// `i64::MAX`; `a - 1` can't underflow (`a > 0` here) and the quotient is
+/// at most `a - 1`, so the final `+ 1` can't overflow either.
+fn div_ceil_i64(a: i64, b: i64) -> i64 {
+    if a <= 0 { 0 } else { (a - 1) / b + 1 }
+}
+
+/// For a linear sequence `coord(i) = i*step + base` (`i` in `[0, n)`,
+/// `step > 0`, and `n`, `step`, `limit` all `<= i64::MAX`), returns the
+/// single contiguous `[lo, hi)` subrange of `i` where `coord` falls inside
+/// `[0, limit)`. Every `i` in the range has `i*step < i64::MAX` and `0 <=
+/// i*step + base < limit`, so callers compute `coord` unchecked.
+/// `step > 0` makes `coord` strictly increasing in `i`, so the two
+/// inequalities `coord >= 0` and `coord < limit` each cut `i` at one
+/// point -- the valid set is always
+/// one contiguous range, never a scattered one, which is what lets a
+/// caller replace a per-`i` bounds check with a single pad-fill plus a
+/// single strided copy.
+///
+/// Shared by every window walk in this module that has one axis varying
+/// against a fixed base: im2col/col2im step the innermost *output*
+/// position (`step` = stride, `base` = `k*dilation - pad_head`) and the
+/// pool walk steps the *kernel* position on every axis (`step` =
+/// dilation, `base` = `o*stride - pad_head`) -- same question, which
+/// samples of a stepped sequence land inside a window, asked with the
+/// two roles swapped.
+pub(super) fn inner_dim_range(n: usize, step: usize, base: i64, limit: usize) -> (usize, usize) {
+    // `base` can be `i64::MIN` (saturated by `axis_coord`'s callers), so
+    // negating or subtracting it directly could overflow; `checked_neg`/
+    // `saturating_sub` turn that into "no valid position" instead of a
+    // panic or a wrapped value.
+    let lo = if base >= 0 {
+        0
+    } else {
+        div_ceil_i64(base.checked_neg().unwrap_or(i64::MAX), step as i64)
+    };
+    let hi = div_ceil_i64((limit as i64).saturating_sub(base), step as i64);
+    let lo = lo.clamp(0, n as i64) as usize;
+    let hi = hi.clamp(lo as i64, n as i64) as usize;
+    (lo, hi)
+}
+
+/// Fills `dst` (cleared first, then pushed to length `channels *
+/// kernel_size * out_spatial`, row-major `[channel, kernel-position,
+/// output-position]` -- the layout `sgemm`'s `B` operand needs against
+/// `W` reshaped `[M/group, kernel_dim]`) with padding fallback. For a
+/// fixed `(channel, kernel-position, outer-axes)` row, the innermost
+/// output axis's in-bounds range is computed once via `inner_dim_range`
+/// and walked as a pad-fill plus a strided copy, instead of one
+/// `window_step` call per element. Pushing (rather than pre-filling then
+/// overwriting a `&mut [T]`) means no element is written twice; `dst`'s
+/// capacity is reused across calls when the caller keeps the same `Vec`
+/// alive across groups/batches (Conv's own usage), so this still
+/// allocates at most once per `conv()` call, not once per group.
+///
+/// `x` must be at least `channels * in_dims.iter().product()` elements --
+/// every caller here (and every caller in this file) is handed slices
+/// sliced out of an already shape-validated tensor, so this is the one
+/// invariant-violation panic this function is allowed, mirroring
+/// `sgemm`'s own `assert!` for the same reason (a malformed *model* can
+/// never trigger it; only a future caller bug could). The public
+/// `im2col` wrapper below checks this itself and returns `Err` instead.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn im2col_into<T: Copy>(
+    dst: &mut Vec<T>,
+    x: &[T],
+    channels: usize,
+    in_dims: &[usize],
+    kernel: &[usize],
+    pad_head: &[i64],
+    strides: &[usize],
+    dilations: &[usize],
+    out_dims: &[usize],
+    pad_value: T,
+) {
+    let rank = in_dims.len();
+    let last = rank - 1;
+    // Bounded: every caller has already taken `checked_product` of
+    // `kernel`, `in_dims` and `out_dims` (so of every prefix too), and
+    // `channels * in_spatial` is at most the length of the `x` it slices.
+    let kernel_size: usize = kernel.iter().product();
+    let in_spatial: usize = in_dims.iter().product();
+    let out_outer: usize = out_dims[..last].iter().product();
+    assert!(
+        x.len() >= channels * in_spatial,
+        "im2col_into: x is shorter than channels * product(in_dims)"
+    );
+
+    dst.clear();
+    let mut k_pos = vec![0usize; rank];
+    let mut o_outer = vec![0usize; last];
+    let mut scratch = vec![0usize; last];
+
+    for c in 0..channels {
+        let x_c = &x[c * in_spatial..(c + 1) * in_spatial];
+        k_pos.fill(0);
+        for k in 0..kernel_size {
+            if k > 0 {
+                odometer_step(&mut k_pos, kernel);
+            }
+            let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
+            let (lo, hi) = inner_dim_range(out_dims[last], strides[last], base, in_dims[last]);
+
+            o_outer.fill(0);
+            for outer in 0..out_outer {
+                if outer > 0 {
+                    odometer_step(&mut o_outer, &out_dims[..last]);
+                }
+                let outer_idx = window_step(
+                    &o_outer,
+                    &k_pos[..last],
+                    &strides[..last],
+                    &dilations[..last],
+                    &pad_head[..last],
+                    &in_dims[..last],
+                    &mut scratch,
+                );
+
+                for _ in 0..lo {
+                    dst.push(pad_value);
+                }
+                match outer_idx {
+                    Some(outer_base) => {
+                        // Bounded: `outer_base < product(in_dims[..last])`;
+                        // `coord` per `inner_dim_range`'s contract.
+                        let row = &x_c[outer_base * in_dims[last]..];
+                        for o in lo..hi {
+                            let coord = (base + (o * strides[last]) as i64) as usize;
+                            dst.push(row[coord]);
+                        }
+                    }
+                    None => {
+                        for _ in lo..hi {
+                            dst.push(pad_value);
+                        }
+                    }
+                }
+                for _ in hi..out_dims[last] {
+                    dst.push(pad_value);
+                }
+            }
+        }
+    }
+}
+
+/// N-d im2col: gathers `x` (`[channels, in_dims...]`) into the column
+/// matrix `sgemm` multiplies against the reshaped weights, filling any
+/// position that falls outside `x` with `pad_value`. See the module doc
+/// for `pad_head`'s convention and why `im2col_into` does the real work.
+/// `Conv` calls `im2col_into` directly to reuse one buffer across groups.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn im2col<T: Copy>(
+    x: &[T],
+    channels: usize,
+    in_dims: &[usize],
+    kernel: &[usize],
+    pad_head: &[i64],
+    strides: &[usize],
+    dilations: &[usize],
+    out_dims: &[usize],
+    pad_value: T,
+) -> Result<Vec<T>> {
+    // `im2col_into` computes `rank - 1` unconditionally and indexes every
+    // other slice by rank; an empty `in_dims` (rank 0) would underflow
+    // that subtraction, and a length mismatch between the dim/kernel
+    // slices would index out of bounds. Reject both up front instead.
+    let rank = in_dims.len();
+    if rank == 0
+        || kernel.len() != rank
+        || pad_head.len() != rank
+        || strides.len() != rank
+        || dilations.len() != rank
+        || out_dims.len() != rank
+    {
+        return Err(TurbonnxError::Shape(format!(
+            "im2col: in_dims/kernel/pad_head/strides/dilations/out_dims must all share one \
+             non-zero rank, got in_dims rank {rank}, kernel rank {}, out_dims rank {}",
+            kernel.len(),
+            out_dims.len()
+        )));
+    }
+    // `inner_dim_range` divides by each stride/dilation and does its
+    // math in `i64`: a zero stride/dilation would divide by zero, and an
+    // output dim past `i64::MAX` would make its clamp panic.
+    let fits = |v: &usize| *v <= i64::MAX as usize;
+    if strides.iter().chain(dilations).any(|&v| v == 0)
+        || !strides
+            .iter()
+            .chain(dilations)
+            .chain(in_dims)
+            .chain(out_dims)
+            .all(fits)
+    {
+        return Err(TurbonnxError::Shape(format!(
+            "im2col: strides and dilations must be in 1..=i64::MAX and in_dims/out_dims at \
+             most i64::MAX, got strides {strides:?}, dilations {dilations:?}, in_dims \
+             {in_dims:?}, out_dims {out_dims:?}"
+        )));
+    }
+    let in_spatial = checked_product("im2col", in_dims)?;
+    let needed = channels
+        .checked_mul(in_spatial)
+        .ok_or_else(|| shape_overflow("im2col"))?;
+    if x.len() < needed {
+        return Err(TurbonnxError::Shape(format!(
+            "im2col: x has {} elements, need at least channels * product(in_dims) = {needed}",
+            x.len()
+        )));
+    }
+    let kernel_size = checked_product("im2col", kernel)?;
+    let out_spatial = checked_product("im2col", out_dims)?;
+    let len = checked_product("im2col", &[channels, kernel_size, out_spatial])?;
+
+    let mut dst = try_reserved_vec("im2col", len)?;
+    im2col_into(
+        &mut dst, x, channels, in_dims, kernel, pad_head, strides, dilations, out_dims, pad_value,
+    );
+    Ok(dst)
+}
+
+/// Scatter-adds `col` (shape `[channels * kernel_size, free_spatial]`,
+/// `sgemm`'s weight-term output) into `dst` (zeroed first, shape
+/// `[channels, out_dims...]`) -- the transpose of `im2col`, used by
+/// `ConvTranspose` (ORT's `Col2imNd`, generalized to N-d directly here
+/// instead of its fast/slow-path split; see the module `ponytail` note).
+/// `free_dims` is the Gemm's own free spatial dims (X's spatial shape, the
+/// forward-conv input this inverts); `out_dims` is the image scattered
+/// into (Y's spatial shape). Unlike `im2col_into`, this can't be a plain
+/// push: multiple `(channel, kernel-position)` rows can scatter into the
+/// *same* `dst` index (that's the "add" in scatter-add), so `dst` has to
+/// be addressable by index, zeroed up front once rather than per-element.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn col2im_into(
+    dst: &mut [f32],
+    col: &[f32],
+    channels: usize,
+    out_dims: &[usize],
+    kernel: &[usize],
+    pad_head: &[i64],
+    strides: &[usize],
+    dilations: &[usize],
+    free_dims: &[usize],
+) {
+    dst.fill(0.0);
+    let rank = out_dims.len();
+    let last = rank - 1;
+    // Bounded: ConvTranspose has already taken `checked_product` of
+    // `kernel`, `out_dims` and `free_dims` (so of every prefix too), and
+    // every offset below stays inside `dst`/`col`, buffers it sized with
+    // `checked_product` (`channels * out_spatial` and `channels *
+    // kernel_size * free_spatial`).
+    let kernel_size: usize = kernel.iter().product();
+    let out_spatial: usize = out_dims.iter().product();
+    let free_spatial: usize = free_dims.iter().product();
+    let free_outer: usize = free_dims[..last].iter().product();
+
+    let mut k_pos = vec![0usize; rank];
+    let mut f_outer = vec![0usize; last];
+    let mut scratch = vec![0usize; last];
+
+    for c in 0..channels {
+        let img_c = &mut dst[c * out_spatial..(c + 1) * out_spatial];
+        k_pos.fill(0);
+        for k in 0..kernel_size {
+            if k > 0 {
+                odometer_step(&mut k_pos, kernel);
+            }
+            let row = &col
+                [(c * kernel_size + k) * free_spatial..(c * kernel_size + k + 1) * free_spatial];
+
+            let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
+            let (lo, hi) = inner_dim_range(free_dims[last], strides[last], base, out_dims[last]);
+
+            f_outer.fill(0);
+            for outer in 0..free_outer {
+                if outer > 0 {
+                    odometer_step(&mut f_outer, &free_dims[..last]);
+                }
+                let Some(outer_base) = window_step(
+                    &f_outer,
+                    &k_pos[..last],
+                    &strides[..last],
+                    &dilations[..last],
+                    &pad_head[..last],
+                    &out_dims[..last],
+                    &mut scratch,
+                ) else {
+                    continue;
+                };
+                let img_row = &mut img_c[outer_base * out_dims[last]..];
+                let row_base = outer * free_dims[last];
+                for f in lo..hi {
+                    // Bounded per `inner_dim_range`'s contract.
+                    let coord = (base + (f * strides[last]) as i64) as usize;
+                    img_row[coord] += row[row_base + f];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::im2col;
+    use crate::error::TurbonnxError;
+
+    /// A 1-channel 3x3 input, kernel 2x2, stride 1, no padding: the column
+    /// matrix is `[kernel_size=4, out_spatial=4]`, each row the input
+    /// shifted by its kernel offset -- checked directly against a hand
+    /// transcription, independent of `Conv`'s own (buffer-reusing)
+    /// `im2col_into` path.
+    #[test]
+    fn im2col_gathers_sliding_windows() {
+        let x = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]; // [3,3]
+        let col = im2col(
+            &x,
+            1,
+            &[3, 3],
+            &[2, 2],
+            &[0, 0],
+            &[1, 1],
+            &[1, 1],
+            &[2, 2],
+            -1.0,
+        )
+        .unwrap();
+        // row k=(0,0): top-left of every 2x2 window -> x[0,0..2), x[1,0..2)
+        assert_eq!(
+            col,
+            vec![
+                0.0, 1.0, 3.0, 4.0, // k=(0,0)
+                1.0, 2.0, 4.0, 5.0, // k=(0,1)
+                3.0, 4.0, 6.0, 7.0, // k=(1,0)
+                4.0, 5.0, 7.0, 8.0, // k=(1,1)
+            ]
+        );
+    }
+
+    /// Padding is filled with `pad_value`, not zero unconditionally --
+    /// ConvInteger relies on this to pass its own zero point.
+    #[test]
+    fn im2col_fills_padding_with_pad_value() {
+        let x = [5.0f32]; // [1,1]
+        let col = im2col(
+            &x,
+            1,
+            &[1, 1],
+            &[2, 2],
+            &[0, 0],
+            &[1, 1],
+            &[1, 1],
+            &[1, 1],
+            -7.0,
+        )
+        .unwrap();
+        // Single output position, kernel (0,0) hits the real pixel; the
+        // other 3 kernel positions fall outside the 1x1 input.
+        assert_eq!(col, vec![5.0, -7.0, -7.0, -7.0]);
+    }
+
+    /// A negative `pad_head` (Conv's `auto_pad` SAME edge case) shifts the
+    /// window right by `|pad_head|` instead of being clamped to zero or
+    /// rejected -- `window_step`'s whole reason for taking `pad_head`
+    /// signed.
+    #[test]
+    fn im2col_honors_negative_pad_head() {
+        let x = [0.0f32, 1.0, 2.0, 3.0, 4.0]; // [1,5]
+        let col = im2col(&x, 1, &[5], &[1], &[-1], &[2], &[1], &[2], -9.0).unwrap();
+        // k=(0,): idx = o*2 - (-1) = o*2 + 1 -> o=0 -> x[1]=1, o=1 -> x[3]=3.
+        assert_eq!(col, vec![1.0, 3.0]);
+    }
+
+    /// `inner_dim_range` must not overflow when `step` (stride/dilation)
+    /// is near `i64::MAX`: the ceiling division is `(a - 1) / b + 1`, which
+    /// never adds `b`, so the single valid position comes back as `[0, 1)`.
+    #[test]
+    fn inner_dim_range_handles_near_max_step() {
+        assert_eq!(super::inner_dim_range(1, i64::MAX as usize, 0, 4), (0, 1));
+    }
+
+    /// Rank 0 (`in_dims` empty) must be a shape error, not an underflow
+    /// on `rank - 1` inside `im2col_into`.
+    #[test]
+    fn im2col_rejects_rank_zero() {
+        let x = [1.0f32];
+        assert!(im2col(&x, 1, &[], &[], &[], &[], &[], &[], 0.0).is_err());
+    }
+
+    /// A zero stride or dilation must be a shape error, not a division
+    /// by zero inside `inner_dim_range`.
+    #[test]
+    fn im2col_rejects_zero_stride_or_dilation() {
+        let x = [1.0f32, 2.0, 3.0];
+        let run = |strides: &[usize], dilations: &[usize]| {
+            im2col(&x, 1, &[3], &[1], &[0], strides, dilations, &[3], 0.0)
+        };
+        assert!(matches!(run(&[0], &[1]), Err(TurbonnxError::Shape(_))));
+        assert!(matches!(run(&[1], &[0]), Err(TurbonnxError::Shape(_))));
+        assert_eq!(run(&[1], &[1]).unwrap(), vec![1.0, 2.0, 3.0]);
+    }
+
+    /// An output dim past `i64::MAX` (here next to a zero dim, so the
+    /// element count is still 0) must be a shape error, not a panic in
+    /// `inner_dim_range`'s clamp.
+    #[test]
+    fn im2col_rejects_out_dim_past_i64_max() {
+        let x = [1.0f32];
+        let r = im2col(
+            &x,
+            1,
+            &[1, 1],
+            &[1, 1],
+            &[0, 0],
+            &[1, 1],
+            &[1, 1],
+            &[0, usize::MAX],
+            0.0,
+        );
+        assert!(matches!(r, Err(TurbonnxError::Shape(_))));
+    }
+}

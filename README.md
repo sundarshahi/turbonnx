@@ -1,0 +1,176 @@
+# turbonnx
+
+A pure-Rust ONNX inference engine. No C/C++ dependency: no ONNX Runtime
+linking, no BLAS, no system `protoc`.
+
+Milestone 1 (M1) is a CPU runtime that runs a fixed set of 61 ONNX
+operators and matches ONNX Runtime 1.32.0 (`CPUExecutionProvider`) on ten
+real models. See `docs/bench/m1.md` for a measured (not targeted)
+comparison against ORT on this op set.
+
+## Workspace layout
+
+- `crates/turbonnx-onnx/` — the inference engine library: generated ONNX
+  protobuf types, the path-safe model loader, `Tensor`, and `Session`.
+- `crates/turbonnx-cli/` — the `turbonnx` command-line binary.
+- `tools/` — the Python oracle environment (ONNX Runtime 1.32.0) used to
+  generate reference outputs and vendor node-level test fixtures.
+
+## Install
+
+```sh
+cargo install --path crates/turbonnx-cli
+```
+
+This builds the `turbonnx` binary from this checkout.
+
+## CLI
+
+### `turbonnx info <model> [--json]`
+
+Inspects a model without running it: IR version, opsets, every input and
+output (name, dtype, dims, with `dim_param`s shown by name), an op
+histogram (ops outside the default ONNX domain are shown as `domain::op`),
+and every node this build of turbonnx can't run: an op it doesn't support,
+or a supported op with an attribute it doesn't (shown as `Op (attribute)`,
+e.g. `Resize (antialias)`). An unsupported op never fails `info` — it is
+where to look *before* `run` or `bench` reject them — but a model that
+can't be read or decoded exits 1. Limits that depend on input shapes
+(GridSample on 5-D input, cubic Resize on a channels-last layout, a
+LayerNormalization scale or bias that varies over the dims before `axis`)
+only show up when the model runs.
+
+```sh
+turbonnx info model.onnx
+turbonnx info model.onnx --json | jq .unsupported
+```
+
+### `turbonnx run <model> --input <name>=<file.pb>... [--out <dir>]`
+
+Feeds one serialized `TensorProto` (a raw `.pb` file, not wrapped in
+anything else) per named graph input, runs the model, and writes each
+output as `<out>/<mapped-name>.pb` (default `--out .`). The output's own
+name is embedded in the written `TensorProto`; the file name on disk is
+that name with every character outside `[A-Za-z0-9._-]` mapped to `_`, so
+an output can never write outside `--out`. Two outputs that map to the
+same file name is an error, not a silent overwrite; names that differ only
+in letter case count as the same, since `Y.pb` and `y.pb` are one file on a
+case-insensitive filesystem such as macOS's default APFS. Every graph input
+must be fed exactly once: an unknown name, a name given twice or a missing
+input is an error naming it.
+
+```sh
+turbonnx run model.onnx --input x=input_0.pb --input y=input_1.pb --out /tmp/out
+```
+
+### `turbonnx bench <model> [--dims k=v,...] [--iters 20] [--warmup 3] [--seed 0] [--json]`
+
+Times the model against seeded inputs: every input is filled with
+uniform-[0,1) values (integer/bool inputs come out zero — this is a timing
+tool, not a correctness check). `--dims` supplies a value for every
+`dim_param` the model has; a dynamic model with no matching `--dims` entry
+is an error (exit 1) naming the missing dim. Prints the median and p90 of the
+timed runs; `--json` includes at least `median_ms`, `p90_ms`, `iters`, and
+`warmup`.
+
+```sh
+turbonnx bench model.onnx --dims batch=1,height=640,width=640 --json
+```
+
+### Exit codes
+
+0 ok · 1 a runtime or model error (including a model `info` can't read) ·
+2 a usage error, reported by clap: an unknown flag, or an `--input` or
+`--dims` value that isn't `NAME=...` · 3 an unsupported op (`run`/`bench`
+only — `info` lists them instead).
+
+### Memory limit
+
+Every tensor turbonnx allocates is checked against a per-tensor limit of
+4 GiB first, so a small model that asks for a huge output fails with an
+error instead of exhausting memory. A real model that needs a bigger
+tensor can raise it: `TURBONNX_MAX_TENSOR_BYTES=8589934592 turbonnx run ...`.
+
+### Threads
+
+The f32 matrix products of MatMul, Gemm, Conv and ConvTranspose run on the
+`gemm` crate's Rayon pool, one worker per logical CPU by default. Every other op
+runs on the calling thread. `RAYON_NUM_THREADS=1` makes all of turbonnx
+single-threaded; any other value sets the pool size.
+
+## The M1 op set
+
+61 ops: see `tools/m1_ops.txt` for the exact list, which is kept equal to
+the engine's own supported-op list (`turbonnx_onnx::ops::SUPPORTED`).
+`turbonnx info <model>` reports which, if any, a given model needs beyond
+that set.
+
+## Testing
+
+```sh
+# Vendored ONNX node-level backend tests (485 active cases) and the
+# engine's own unit tests:
+cargo test
+
+# Real-model parity against ONNX Runtime 1.32.0. Needs a fixtures
+# directory (see below); point TURBONNX_FIXTURES at it:
+TURBONNX_FIXTURES=/path/to/turbonnx-fixtures cargo test --release --test real_models -- --ignored
+```
+
+Eight of the ten real models are checked element-wise (every output
+element within `rtol 1e-3` / `atol 1e-4` of ORT's default-session output).
+The two int8 models — RF-DETR nano int8 and the int8 streaming STT model —
+are checked semantically instead (same detections, or the same greedy CTC
+transcript), because their `DynamicQuantizeLinear` nodes turn sub-ulp
+float differences into flipped quantization levels: ORT's own default and
+unfused graphs disagree with each other by far more than the element-wise
+tolerance on these two models, so element-wise parity against ORT isn't a
+meaningful bar for them in the first place. Their integer ops are still
+held to exact parity: every ConvInteger and MatMulInteger node is re-run
+alone on the inputs ORT's unfused graph fed it and must reproduce ORT's
+outputs bit for bit.
+
+### The oracle
+
+`tools/oracle.py` drives ONNX Runtime 1.32.0 to write the fixtures
+`real_models.rs` checks against, from the manifest in `tools/fixtures.toml`
+(one `[[model]]` entry per model, with its input-filling recipe and
+per-set dims). Setup, once (Python 3.13):
+
+```sh
+python3.13 -m venv tools/.venv
+tools/.venv/bin/pip install -r tools/requirements.txt
+```
+
+The model files are not part of this repository: put them in one
+directory as `<name>.onnx` (the names in `tools/fixtures.toml`), with the
+photo the int8 detector uses as `street.jpg`, and point `TURBONNX_MODELS`
+at it. A gitignored `tools/fixtures.local.toml` with your own paths is used
+instead of `tools/fixtures.toml` when it exists. The int8 fixtures need
+macOS: the photo is resized with `sips` and the speech input is spoken by
+`say` with the `Daniel` voice (install it under System Settings >
+Accessibility > Spoken Content if it's missing).
+
+```sh
+TURBONNX_MODELS=/path/to/models tools/.venv/bin/python -I tools/oracle.py --out /path/to/turbonnx-fixtures
+tools/.venv/bin/python -I tools/test_oracle.py   # oracle smoke test, no models needed
+```
+
+`--only name,name` rewrites just those models. Each `<fixtures>/<name>/`
+gets `model.onnx`, one `test_data_set_<k>/` per manifest set
+(`input_<i>.pb`, `output_<i>.pb`), and `meta.json` (ORT version,
+tolerances, and the ORT timings used in `docs/bench/m1.md`); the two int8
+models also get `int_nodes/`, the recorded integer-node inputs and
+outputs. The ten models covered: YuNet (face detection),
+AuraFace / glintr100 (face embedding), MiniFASNet v2 (anti-spoofing),
+RTMPose-t (body pose), RF-DETR nano and its dynamically-quantized int8
+variant (object detection), PP-OCRv6 medium det and PP-OCRv5 mobile det
+(text detection), PP-OCRv5 Devanagari rec (text recognition), and an int8
+streaming speech-to-text model (CTC).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option. See [NOTICE](NOTICE) for
+third-party attributions, including operator implementations ported from
+ONNX Runtime (MIT).
