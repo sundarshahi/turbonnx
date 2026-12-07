@@ -258,8 +258,14 @@ pub fn spec_from_config(config: &Value) -> Result<ModelSpec> {
 /// The top-level fields whose null transformers reads as absent, per config class.
 fn nulls(family: Family) -> &'static [&'static str] {
     match family {
-        Family::Llama | Family::Mistral | Family::Granite => &[
+        Family::Llama | Family::Mistral => &[
             "head_dim",
+            "rope_scaling",
+            "rope_parameters",
+            "partial_rotary_factor",
+            "original_max_position_embeddings",
+        ],
+        Family::Granite | Family::SeedOss => &[
             "rope_scaling",
             "rope_parameters",
             "partial_rotary_factor",
@@ -272,18 +278,7 @@ fn nulls(family: Family) -> &'static [&'static str] {
             "partial_rotary_factor",
             "original_max_position_embeddings",
         ],
-        Family::SeedOss => &[
-            "rope_scaling",
-            "rope_parameters",
-            "partial_rotary_factor",
-            "original_max_position_embeddings",
-        ],
-        Family::Phi3 => &[
-            "head_dim",
-            "sliding_window",
-            "rope_scaling",
-            "rope_parameters",
-        ],
+        Family::Phi3 => &["sliding_window", "rope_scaling", "rope_parameters"],
         Family::Gemma4 => &[
             "layer_types",
             "rope_parameters",
@@ -717,20 +712,11 @@ fn rope(
         None => params.str_or("type", "default")?,
     };
     // The dict's nulls transformers reads as absent: yarn's optional numbers, and
-    // partial_rotary_factor where only Phi-3 and Gemma 4 read it from the dict.
-    let partial_ignored = !matches!(family, Family::Phi3 | Family::Gemma4);
+    // partial_rotary_factor where the default rope ignores it (all but Phi-3). linear, llama3
+    // and yarn compute with the dict's value, so a null fails there.
     let params = Cfg {
-        nulls: match (rope_type == "yarn", partial_ignored) {
-            (true, true) => &[
-                "factor",
-                "attention_factor",
-                "mscale",
-                "mscale_all_dim",
-                "beta_fast",
-                "beta_slow",
-                "partial_rotary_factor",
-            ],
-            (true, false) => &[
+        nulls: match rope_type {
+            "yarn" => &[
                 "factor",
                 "attention_factor",
                 "mscale",
@@ -738,8 +724,8 @@ fn rope(
                 "beta_fast",
                 "beta_slow",
             ],
-            (false, true) => &["partial_rotary_factor"],
-            (false, false) => &[],
+            "default" if family != Family::Phi3 => &["partial_rotary_factor"],
+            _ => &[],
         },
         ..params
     };
@@ -780,12 +766,13 @@ fn rope(
     let partial_refused = || unsupported(format_args!("partial_rotary_factor {partial}"), at);
     // A top-level original_max_position_embeddings wins over the dict's (Phi-3's exception in
     // standardize_rope_params), then the dict's, then max_position_embeddings. A top-level null
-    // is put in the dict when the dict has none, where transformers then fails on it.
+    // is copied over the dict's value too, where transformers then fails on it; Gemma 4's
+    // nested dicts keep their own value.
     let original = || -> Result<usize> {
         const KEY: &str = "original_max_position_embeddings";
         match c.opt_usize(KEY)? {
             Some(n) => Ok(n),
-            None if c.is_null(KEY) && params.get(KEY)?.is_none() => {
+            None if c.is_null(KEY) && (family != Family::Gemma4 || params.get(KEY)?.is_none()) => {
                 Err(unsupported(format_args!("{KEY} null"), at))
             }
             None => params.usize_or(KEY, Some(max_pos)),

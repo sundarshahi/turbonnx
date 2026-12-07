@@ -567,6 +567,42 @@ fn null_fields_follow_transformers() {
                 "rope_parameters": {"rope_type": "yarn", "rope_theta": 1e4, "factor": 4.0}})),
             "original_max_position_embeddings null in config",
         ),
+        // standardize_rope_params copies the top-level null over the dict's own value.
+        (
+            llama(json!({"original_max_position_embeddings": null,
+                "rope_parameters": {"rope_type": "llama3", "rope_theta": 5e5, "factor": 8.0,
+                "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 64}})),
+            "original_max_position_embeddings null in config",
+        ),
+        (
+            llama(
+                json!({"rope_parameters": {"rope_type": "linear", "rope_theta": 1e4,
+                "factor": 2.0, "partial_rotary_factor": null}}),
+            ),
+            "partial_rotary_factor null in config",
+        ),
+        (
+            llama(
+                json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 1e4,
+                "factor": 4.0, "partial_rotary_factor": null}}),
+            ),
+            "partial_rotary_factor null in config",
+        ),
+        (
+            with(
+                qwen3(),
+                json!({"architectures": ["GraniteForCausalLM"], "head_dim": null}),
+            ),
+            "head_dim null in config",
+        ),
+        (
+            with(
+                qwen3(),
+                json!({"architectures": ["Phi3ForCausalLM"], "head_dim": null}),
+            ),
+            "head_dim null in config",
+        ),
         (
             with(
                 qwen3(),
@@ -625,6 +661,16 @@ fn null_fields_follow_transformers() {
         llama(json!({"head_dim": null})),
         absent(llama(json!({})), "head_dim"),
     );
+    let mistral = |patch: Value| {
+        with(
+            with(qwen3(), json!({"architectures": ["MistralForCausalLM"]})),
+            patch,
+        )
+    };
+    same(
+        mistral(json!({"head_dim": null})),
+        absent(mistral(json!({})), "head_dim"),
+    );
     same(llama(json!({"rope_parameters": null})), llama(json!({})));
     same(
         llama(
@@ -632,16 +678,17 @@ fn null_fields_follow_transformers() {
         ),
         llama(json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1e4}})),
     );
-    let llama3 = |top: Value| {
-        llama(with(
-            top,
-            json!({"rope_parameters": {"rope_type": "llama3", "rope_theta": 5e5, "factor": 8.0,
-            "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 64}}),
-        ))
-    };
+    // Gemma 4's default rope ignores the factor.
     same(
-        llama3(json!({"original_max_position_embeddings": null})),
-        llama3(json!({})),
+        gemma_with(
+            &[
+                "rope_parameters",
+                "sliding_attention",
+                "partial_rotary_factor",
+            ],
+            json!(null),
+        ),
+        gemma_12b(),
     );
     let phi3 = |patch: Value| {
         with(
