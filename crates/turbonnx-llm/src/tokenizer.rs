@@ -339,6 +339,9 @@ fn check_patterns(v: &Value, in_pre_tokenizer: bool, out: &mut Vec<Regex>) -> Re
 
 /// The model types in transformers 5.26's `MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS` that
 /// register a class of their own: transformers loads that class whatever is declared.
+// ponytail: keyed on model_type only. transformers also forces the class when config.model_name
+// is in that set and model_type registers a specialised class; mirroring that needs its whole
+// model-type → class table. Decoder refuses those architectures anyway.
 const FORCED_CLASSES: [(&str, &str); 7] = [
     ("hyperclovax_vision_v2", "GPT2Tokenizer"),
     ("qwen2", "Qwen2Tokenizer"),
