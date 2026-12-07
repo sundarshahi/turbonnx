@@ -189,6 +189,16 @@ built with `panic = "abort"` are covered too.
 
 - `Namespace::set_value` counts each new attribute toward `patch::MAX_ALLOC`, and `Drop` for
   `Namespace` gives the attributes back.
+- `Namespace::clear` drops every attribute and gives each back.
+
+## `src/functions.rs`
+
+- `namespace` registers each namespace it makes with `patch::track_namespace` (a weak
+  reference per thread, pruned when the list doubles). `patch::clear_namespaces` empties every
+  one still alive and forgets them; turbonnx calls it when a render ends. A namespace can hold
+  itself through a loop or cycler stored in it (`{% set ns.l = loop %}`,
+  `{% set ns.c = cycler(ns) %}`), which the namespace cycle check does not walk, and
+  reference counting never frees such a cycle: each render leaked what it held.
 
 ## `src/value/ops.rs`
 
@@ -311,6 +321,9 @@ built with `panic = "abort"` are covered too.
 - `groupby`'s group tuple counts its list toward `patch::MAX_ALLOC` with a `patch::Held`, and
   its `list` is a list, as in Jinja2 (`g.list is sequence`). Upstream gave an iterable that
   kept the group through a bare `Arc`, so the group's own count was never given back.
+- `sum` refuses a string start or item with `unsupported: the sum filter over strings`
+  (Python's `sum` raises `TypeError` there; upstream concatenated), and charges fuel for each
+  `+` by the size of its result, since each one copies everything summed so far.
 
 ## `src/formatting.rs`
 

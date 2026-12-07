@@ -46,6 +46,17 @@ impl Namespace {
     }
 }
 
+impl Namespace {
+    /// turbonnx patch: drops every attribute, giving back what each counted, so a namespace
+    /// that holds itself through a loop or cycler is no longer kept alive by that cycle.
+    pub(crate) fn clear(&self) {
+        let data = std::mem::take(&mut *self.data.lock().unwrap_or_else(|e| e.into_inner()));
+        data.keys()
+            .for_each(|key| crate::patch::uncount_alloc(attribute_bytes(key)));
+        drop(data);
+    }
+}
+
 fn attribute_bytes(key: &str) -> u64 {
     crate::patch::ALLOC_BASE + (key.len() + std::mem::size_of::<Value>()) as u64
 }

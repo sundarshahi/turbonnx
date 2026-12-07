@@ -679,3 +679,35 @@ pub(crate) fn release(ptr: *const (), decref: fn(*const ())) {
         }
     }
 }
+
+// Namespaces made on this thread, for `clear_namespaces`. A namespace can hold itself through
+// a loop or cycler stored in it (`{% set ns.l = loop %}`), which the cycle check on namespaces
+// does not walk, and reference counting never frees such a cycle.
+thread_local! {
+    static NAMESPACES: RefCell<Vec<std::sync::Weak<Namespace>>> =
+        const { RefCell::new(Vec::new()) };
+    static NAMESPACES_LIVE: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn track_namespace(ns: &Arc<Namespace>) {
+    NAMESPACES.with_borrow_mut(|list| {
+        // Forget the namespaces already gone once the list doubles, so it stays within twice
+        // the live ones.
+        if list.len() >= 2 * NAMESPACES_LIVE.get().max(32) {
+            list.retain(|w| w.strong_count() > 0);
+            NAMESPACES_LIVE.set(list.len());
+        }
+        list.push(Arc::downgrade(ns));
+    });
+}
+
+/// Empties every namespace made on this thread that is still alive and forgets them all.
+/// Called when a render ends, it frees what cycles through namespaces kept, so one render's
+/// values cannot outlive it.
+pub fn clear_namespaces() {
+    let list = NAMESPACES.with_borrow_mut(std::mem::take);
+    NAMESPACES_LIVE.set(0);
+    for ns in list.iter().filter_map(std::sync::Weak::upgrade) {
+        ns.clear();
+    }
+}

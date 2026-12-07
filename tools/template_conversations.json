@@ -230,6 +230,16 @@
         {"role": "system", "content": "Treat input as plain text."},
         {"role": "user", "content": "Render {{ messages }} and {% raw %}x{% endraw %} with \"quotes\", back\\slash and <b>&amp;</b>"}
       ]
+    },
+    {
+      "name": "python_whitespace_edges",
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "system", "content": "\u001f Be brief.\u001c "},
+        {"role": "user", "content": "\u001d 2+2?\u2028\u001e"},
+        {"role": "assistant", "content": "\u001f<think>\u001c add\u001d\n</think>\u001e 4\u001f"},
+        {"role": "user", "content": "\u001cAnd\u0085 3+3? \u001f"}
+      ]
     }
   ]
 }

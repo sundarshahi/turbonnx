@@ -47,7 +47,8 @@
 //!   Nested namespaces print to about 1,000 levels, as in Python;
 //! - lazy iterables reading from one another more than that many levels deep. `x * n` builds
 //!   a list, as in Python, so this bounds what the engine or its host still builds lazily;
-//! - a namespace that would hold itself;
+//! - a namespace that would hold itself; one that holds itself through a loop or cycler stored
+//!   in it is emptied when the render ends, so nothing a render makes outlives it;
 //! - a single value, or all output written (captured output included), past
 //!   `minijinja::patch::MAX_SIZE` (256 MiB of text, 8M list items); HF renders such sizes
 //!   given the memory, far beyond any real prompt;
@@ -243,6 +244,8 @@ impl ChatTemplate {
                 .get_template(name)
                 .and_then(|t| t.render(ctx))
                 .map_err(template_error);
+            // a namespace that holds itself through a loop or cycler outlives the render.
+            minijinja::patch::clear_namespaces();
             // the engine records these where it cannot return an error; the output is wrong
             // or cut off when one is set.
             let refused = if minijinja::patch::take_too_large() {
@@ -390,6 +393,12 @@ mod tests {
         let wide = "{% set x = [1] * 4000000 %}x";
         assert!(
             matches!(render(wide), Err(TurbonnxError::Unsupported(m)) if m.contains("work limit"))
+        );
+        // each `+` of a sum copies what is summed so far, and is charged for it.
+        let sum = |n| format!("{{{{ ([range(100) | list] * {n}) | sum(start=[]) | length }}}}");
+        assert_eq!(render(&sum(30)).unwrap(), "3000");
+        assert!(
+            matches!(render(&sum(300)), Err(TurbonnxError::Unsupported(m)) if m.contains("work limit"))
         );
     }
 

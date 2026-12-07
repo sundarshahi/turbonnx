@@ -569,7 +569,11 @@ mod builtins {
                 ));
             }
         }
-        Ok(Value::from_object(ns))
+        // turbonnx patch: the namespace is registered so `patch::clear_namespaces` can empty
+        // it when the render ends.
+        let ns = std::sync::Arc::new(ns);
+        crate::patch::track_namespace(&ns);
+        Ok(Value::from_dyn_object(ns))
     }
 }
 

@@ -11,7 +11,7 @@ use fancy_regex::Regex;
 use minijinja::patch::Held;
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{
-    Enumerator, Kwargs, Object, ObjectRepr, Rest, Tuple, ValueKind, ValueOrKwargs,
+    Enumerator, Kwargs, Object, ObjectRepr, Rest, StringInput, Tuple, ValueKind, ValueOrKwargs,
 };
 use minijinja::{Environment, Error, ErrorKind, State, Value as Jv};
 
@@ -182,6 +182,15 @@ pub(crate) fn environment() -> Environment<'static> {
         minijinja::filters::max(s, v, attr_kwargs(kwargs)?)
     });
     env.add_filter("sum", sum);
+    env.add_filter(
+        "trim",
+        |value: StringInput<'_>, chars: Option<Cow<'_, str>>| -> Jv {
+            if chars.is_some() {
+                return minijinja::filters::trim(value, chars);
+            }
+            value.preserve_safety(value.as_str().trim_matches(is_py_space).to_string())
+        },
+    );
     env.add_filter("groupby", groupby);
     // The engine's own names. Jinja2 has none of them, so HF fails on a template that uses one.
     for name in ENGINE_ONLY_FILTERS {
@@ -1080,7 +1089,167 @@ fn methods(state: &mut State, v: &Jv, method: &str, args: &[Jv]) -> R<Jv> {
         }
         return Ok(Jv::from(out));
     }
+    if let Some(s) = v.as_str()
+        && let Some(out) = py_str_method(s, method, args)?
+    {
+        return Ok(out);
+    }
     minijinja_contrib::pycompat::unknown_method_callback(state, v, method, args)
+}
+
+/// Python's `str.isspace()`: Unicode White_Space plus the separators U+001C..=U+001F.
+fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// Where Python's `str.splitlines()` breaks a line.
+fn is_py_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{1c}'
+            | '\u{1d}'
+            | '\u{1e}'
+            | '\u{85}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// The `str` methods whose rules for whitespace, line breaks or case differ between Rust and
+/// Python, as Python has them; `None` leaves a method (or a form of it, such as `strip` with
+/// characters) to minijinja-contrib.
+fn py_str_method(s: &str, method: &str, args: &[Jv]) -> R<Option<Jv>> {
+    if args.iter().any(Jv::is_kwargs) {
+        return Ok(None);
+    }
+    let none_or_absent = |i: usize| args.get(i).is_none_or(Jv::is_none);
+    let list = |items: Vec<&str>| {
+        Some(Jv::from(
+            items.into_iter().map(Jv::from).collect::<Vec<_>>(),
+        ))
+    };
+    Ok(match method {
+        "strip" | "lstrip" | "rstrip" if args.len() <= 1 && none_or_absent(0) => {
+            Some(Jv::from(match method {
+                "strip" => s.trim_matches(is_py_space),
+                "lstrip" => s.trim_start_matches(is_py_space),
+                _ => s.trim_end_matches(is_py_space),
+            }))
+        }
+        "isspace" if args.is_empty() => Some(Jv::from(!s.is_empty() && s.chars().all(is_py_space))),
+        "split" | "rsplit" if args.len() <= 2 => {
+            let max = match args.get(1) {
+                None => -1,
+                Some(m) => i64::try_from(m.clone())?,
+            };
+            let max = usize::try_from(max).ok();
+            let sep = args.first().filter(|a| !a.is_none());
+            match sep.map(|a| a.as_str().ok_or_else(|| type_error("must be str or None"))) {
+                Some(Err(e)) => return Err(e),
+                Some(Ok("")) => return Err(type_error("empty separator")),
+                Some(Ok(sep)) => list(match (method, max) {
+                    ("split", None) => s.split(sep).collect(),
+                    ("split", Some(n)) => s.splitn(n.saturating_add(1), sep).collect(),
+                    (_, None) => s
+                        .rsplit(sep)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect(),
+                    (_, Some(n)) => s
+                        .rsplitn(n.saturating_add(1), sep)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect(),
+                }),
+                None if method == "split" => list(split_py_space(s, max)),
+                None => list(rsplit_py_space(s, max)),
+            }
+        }
+        "splitlines" if args.len() <= 1 => {
+            let keep = args.first().is_some_and(Jv::is_true);
+            let mut lines = Vec::new();
+            let mut rest = s;
+            while let Some(i) = rest.find(is_py_line_break) {
+                let end = if rest[i..].starts_with("\r\n") {
+                    i + 2
+                } else {
+                    i + rest[i..].chars().next().map_or(1, char::len_utf8)
+                };
+                lines.push(&rest[..if keep { end } else { i }]);
+                rest = &rest[end..];
+            }
+            if !rest.is_empty() {
+                lines.push(rest);
+            }
+            list(lines)
+        }
+        // Python title-cases a letter after any character that is not a cased letter (`_`,
+        // digits, apostrophes included); its Unicode titlecase and final-sigma rules are not
+        // ported, so only ASCII text is cased here.
+        "title" | "capitalize" if args.is_empty() => {
+            if !s.is_ascii() {
+                return Err(unsupported(&format!("str.{method}() of non-ASCII text")));
+            }
+            let mut out = String::with_capacity(s.len());
+            let mut after_cased = false;
+            for (i, c) in s.chars().enumerate() {
+                let upper = if method == "title" {
+                    !after_cased
+                } else {
+                    i == 0
+                };
+                out.push(if upper {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                });
+                after_cased = c.is_ascii_alphabetic();
+            }
+            Some(Jv::from(out))
+        }
+        _ => None,
+    })
+}
+
+/// Python's `str.split()` without a separator: runs of whitespace separate, and after
+/// `max` splits the rest is one item without its leading whitespace.
+fn split_py_space(s: &str, max: Option<usize>) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s.trim_start_matches(is_py_space);
+    while !rest.is_empty() {
+        if max.is_some_and(|m| out.len() == m) {
+            out.push(rest);
+            break;
+        }
+        let end = rest.find(is_py_space).unwrap_or(rest.len());
+        out.push(&rest[..end]);
+        rest = rest[end..].trim_start_matches(is_py_space);
+    }
+    out
+}
+
+/// Python's `str.rsplit()` without a separator, `split_py_space` from the right.
+fn rsplit_py_space(s: &str, max: Option<usize>) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s.trim_end_matches(is_py_space);
+    while !rest.is_empty() {
+        if max.is_some_and(|m| out.len() == m) {
+            out.push(rest);
+            break;
+        }
+        let start = rest.rfind(is_py_space).map_or(0, |i| {
+            i + rest[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        out.push(&rest[start..]);
+        rest = rest[..start].trim_end_matches(is_py_space);
+    }
+    out.reverse();
+    out
 }
 
 fn generator(v: Jv) -> R<Jv> {

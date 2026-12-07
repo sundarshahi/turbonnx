@@ -43,7 +43,7 @@ fn template_matches_hf() {
         .collect();
     let spec: Value = serde_json::from_slice(&bytes).unwrap();
     let conversations = spec["conversations"].as_array().unwrap();
-    assert_eq!(conversations.len(), 20);
+    assert_eq!(conversations.len(), 21);
     let mut failures = Vec::new();
     for repo in MODELS {
         let oracle_path = home().join("oracle").join(repo).join("templates.json");
@@ -2172,4 +2172,73 @@ fn message_new_builds_role_and_content() {
         &[Message::new("user", "hi")],
     );
     assert_eq!(out.unwrap(), "user=hi");
+}
+
+/// `trim` and the `str` methods use Python's whitespace (U+001C..=U+001F included), line
+/// breaks and title-casing rule, as transformers renders them; message text is where the
+/// differences show. Title-casing non-ASCII text, which needs Unicode titlecase tables, is
+/// unsupported.
+#[test]
+fn string_methods_follow_python_rules() {
+    let cases = [
+        (
+            "{{ messages[0].content | trim }}|",
+            "\u{1c} a b\u{1f} ",
+            "a b|",
+        ),
+        (
+            "{{ messages[0].content.strip() }}|{{ messages[0].content.lstrip() }}|{{ messages[0].content.rstrip() }}|",
+            "\u{1d} x \u{1e}",
+            "x|x \u{1e}|\u{1d} x|",
+        ),
+        (
+            "{{ messages[0].content.split() }} {{ messages[0].content.split(none, 1) }} \
+             {{ messages[0].content.rsplit(none, 1) }} {{ messages[0].content.split(none, 0) }}",
+            " a\u{1c}b  c\u{1f}d ",
+            r"['a', 'b', 'c', 'd'] ['a', 'b  c\x1fd '] [' a\x1cb  c', 'd'] ['a\x1cb  c\x1fd ']",
+        ),
+        (
+            "{{ 'aaa'.rsplit('aa') }} {{ 'aaa'.split('aa') }} {{ 'a,b,c'.rsplit(',', 1) }} {{ 'a,b,c'.split(',', 1) }}",
+            "",
+            "['a', ''] ['', 'a'] ['a,b', 'c'] ['a', 'b,c']",
+        ),
+        (
+            "{{ messages[0].content.splitlines() }} {{ messages[0].content.splitlines(true) }}",
+            "a\u{2028}b\r\nc\u{1c}d\n\ne\u{85}",
+            r"['a', 'b', 'c', 'd', '', 'e'] ['a\u2028', 'b\r\n', 'c\x1c', 'd\n', '\n', 'e\x85']",
+        ),
+        (
+            "{{ 'get_weather'.title() }} {{ 'a1b'.title() }} {{ \"they're\".title() }} \
+             {{ 'hELLO wORLD'.capitalize() }} {{ ''.title() }}",
+            "",
+            "Get_Weather A1B They'Re Hello world ",
+        ),
+        (
+            "{{ messages[0].content.isspace() }} {{ ''.isspace() }} {{ ' x'.isspace() }}",
+            "\u{1f}  ",
+            "True False False",
+        ),
+    ];
+    for (src, content, want) in cases {
+        let got = render_with(src, &[Message::new("user", content)]);
+        assert_eq!(got.as_deref().ok(), Some(want), "{src}: {got:?}");
+    }
+    for src in ["{{ '\u{fb01}x'.title() }}", "{{ '\u{e9}'.capitalize() }}"] {
+        assert!(
+            matches!(render_with(src, &[]), Err(TurbonnxError::Unsupported(_))),
+            "{src}"
+        );
+    }
+}
+
+/// Python's `sum` refuses strings, so a string start or item is unsupported rather than
+/// concatenated; numbers and lists still add.
+#[test]
+fn sum_refuses_strings() {
+    check(&[
+        ("{{ ['a', 'b'] | sum(start='') }}", "!UNSUPPORTED"),
+        ("{{ [['a'], 'b'] | sum(start=[]) }}", "!UNSUPPORTED"),
+        ("{{ [1, 2.5, true] | sum }}", "4.5"),
+        ("{{ [[1], [2, 3]] | sum(start=[]) }}", "[1, 2, 3]"),
+    ]);
 }

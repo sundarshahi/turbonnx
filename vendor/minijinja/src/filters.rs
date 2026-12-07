@@ -1181,6 +1181,19 @@ mod builtins {
         };
         ok!(kwargs.assert_all_used());
 
+        // turbonnx patch: Python's `sum` refuses strings (TypeError), so a string start or item
+        // is refused here instead of being concatenated.
+        let refuse_strings = |v: &Value| {
+            if v.kind() == ValueKind::String {
+                Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "unsupported: the sum filter over strings in chat template",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        ok!(refuse_strings(&start));
         let mut rv = start;
         let iter = state.fuel_iter(ok!(state.undefined_behavior().try_iter(values)));
         for value in iter.map(|item| map_attribute(item, attribute)) {
@@ -1193,7 +1206,11 @@ mod builtins {
                     format!("can only sum numbers, got {}", value.kind()),
                 ));
             }
+            ok!(refuse_strings(&value));
             rv = ok!(ops::add(&rv, &value));
+            // turbonnx patch: each `+` copies what is summed so far, so it is charged as work by
+            // the size of its result; summing lists is quadratic, as in Python.
+            ok!(state.consume_fuel(rv.len().unwrap_or(1) as u64));
         }
 
         Ok(rv)

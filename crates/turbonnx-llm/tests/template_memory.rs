@@ -46,6 +46,9 @@ unsafe impl GlobalAlloc for Tracking {
 #[global_allocator]
 static ALLOCATOR: Tracking = Tracking;
 
+/// The tests share the allocator's counters, so they run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The error of a render that must fail, and the most bytes it held at once.
 fn refused(source: &str) -> (String, usize) {
     let dir = tempfile::tempdir().unwrap();
@@ -65,6 +68,7 @@ fn refused(source: &str) -> (String, usize) {
 /// limit). Real templates build a few megabytes for a 10,000 message conversation.
 #[test]
 fn a_render_stops_at_its_memory_limit() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let big = "{% set big = 'x' * 100000000 %}";
     let bigs = ["big"; 30].join(", ");
     // 256 MiB of a character that every escape writes as four or six.
@@ -113,8 +117,8 @@ fn a_render_stops_at_its_memory_limit() {
             "too large",
         ),
         (
-            format!("{big}{{{{ ([big] * 30) | sum(start='') | length }}}}"),
-            "too large",
+            format!("{big}{{{{ ([big] * 30) | sum(start=[]) | length }}}}"),
+            "sum filter over strings",
         ),
         (
             format!("{ctrl}{{{{ ns.s | tojson | length }}}}"),
@@ -137,5 +141,38 @@ fn a_render_stops_at_its_memory_limit() {
         let (err, peak) = refused(src);
         assert!(err.contains(want), "{src}\n    got {err}");
         assert!(peak < 3 << 29, "{src}\n    held {} MiB", peak >> 20);
+    }
+}
+
+/// A namespace that holds itself through a cycler or a loop is a cycle reference counting
+/// never frees; it is emptied when its render ends, so 100 renders hold what one does.
+#[test]
+fn renders_give_back_what_they_held() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let big = "{% set ns = namespace(b='x' * 1000000) %}";
+    for cycle in [
+        "{% set ns.c = cycler(ns) %}",
+        "{% for x in [ns] %}{% set ns.l = loop %}{% endfor %}",
+        "{% set ns.c = [cycler([ns])] %}",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("chat_template.jinja"),
+            format!("{big}{cycle}ok"),
+        )
+        .unwrap();
+        fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+        let template = ChatTemplate::from_dir(dir.path()).unwrap();
+        assert_eq!(template.render(&[], false, None).unwrap(), "ok");
+        let before = LIVE.load(Relaxed);
+        for _ in 0..100 {
+            template.render(&[], false, None).unwrap();
+        }
+        let grew = LIVE.load(Relaxed).saturating_sub(before);
+        assert!(
+            grew < 1 << 20,
+            "{cycle}: 100 renders kept {} KiB",
+            grew >> 10
+        );
     }
 }
