@@ -13,6 +13,8 @@ const MODELS: [&str; 5] = [
     "openai/gpt-oss-20b",
 ];
 
+const BACKEND: &str = r#"{"tokenizer_class": "TokenizersBackend"}"#;
+
 fn home() -> PathBuf {
     turbonnx_llm::turbonnx_home().expect("set TURBONNX_HOME or HOME")
 }
@@ -250,7 +252,7 @@ fn tokenizer_json_with_a_pattern_fancy_regex_cannot_compile_is_unsupported() {
         "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}
     });
     fs::write(dir.path().join("tokenizer.json"), json.to_string()).unwrap();
-    fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+    fs::write(dir.path().join("tokenizer_config.json"), BACKEND).unwrap();
     assert_unsupported_pattern(dir.path());
 }
 
@@ -332,7 +334,7 @@ fn tokenizer_json_truncation_and_padding_are_ignored() {
         "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []}
     });
     fs::write(dir.path().join("tokenizer.json"), json.to_string()).unwrap();
-    fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+    fs::write(dir.path().join("tokenizer_config.json"), BACKEND).unwrap();
     let tok = Tokenizer::from_dir(dir.path()).unwrap();
     assert_eq!(tok.encode("aaaaaa", false).unwrap(), vec![0; 6]);
     assert_eq!(tok.encode("a", true).unwrap(), vec![0]);
@@ -345,4 +347,183 @@ fn missing_tokenizer_files_are_a_model_error() {
         Tokenizer::from_dir(dir.path()),
         Err(TurbonnxError::Model(_))
     ));
+}
+
+/// A byte-for-byte BPE tokenizer.json with a Lowercase normalizer and the given split regex.
+fn json_dir(config: Value, split: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let vocab: serde_json::Map<String, Value> = (0u8..128)
+        .map(|b| ((b as char).to_string(), Value::from(b)))
+        .collect();
+    let json = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null,
+        "added_tokens": [{"id": 127, "content": "\u{7f}", "single_word": false, "lstrip": false,
+                          "rstrip": false, "normalized": false, "special": true}],
+        "normalizer": {"type": "Lowercase"},
+        "pre_tokenizer": {"type": "Split", "pattern": {"Regex": split}, "behavior": "Isolated", "invert": false},
+        "post_processor": null, "decoder": null,
+        "model": {"type": "BPE", "vocab": vocab, "merges": []}
+    });
+    fs::write(dir.path().join("tokenizer.json"), json.to_string()).unwrap();
+    fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+    dir
+}
+
+fn unsupported(dir: &Path) -> String {
+    match Tokenizer::from_dir(dir) {
+        Err(TurbonnxError::Unsupported(m)) => m,
+        other => panic!("expected unsupported, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// transformers 5.26 builds PreTrainedTokenizerFast and TokenizersBackend from tokenizer.json as
+/// written, and rebuilds the others from vocab and merges (a Lowercase normalizer is dropped);
+/// a rebuilding class is accepted only with the pipeline its ids were proven on.
+#[test]
+fn tokenizer_classes_transformers_rebuilds_are_unsupported() {
+    let split = r"\s+|\S+";
+    for class in ["TokenizersBackend", "PreTrainedTokenizerFast"] {
+        let dir = json_dir(serde_json::json!({"tokenizer_class": class}), split);
+        assert_eq!(
+            Tokenizer::from_dir(dir.path())
+                .unwrap()
+                .encode("Ab", false)
+                .unwrap(),
+            vec![97, 98]
+        );
+    }
+    let dir = json_dir(serde_json::json!({}), split);
+    fs::write(dir.path().join("config.json"), BACKEND).unwrap();
+    assert!(
+        Tokenizer::from_dir(dir.path()).is_ok(),
+        "class from config.json"
+    );
+    fs::remove_file(dir.path().join("config.json")).unwrap();
+    assert_eq!(
+        unsupported(dir.path()),
+        "unsupported: no tokenizer class in config"
+    );
+
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "LlamaTokenizerFast"}),
+        split,
+    );
+    assert_eq!(
+        unsupported(dir.path()),
+        "unsupported: tokenizer class LlamaTokenizerFast in config"
+    );
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "Qwen2Tokenizer"}),
+        split,
+    );
+    assert!(unsupported(dir.path()).contains("other than the one proven for it"));
+    // for qwen2 transformers takes Qwen2Tokenizer whatever the config declares.
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "TokenizersBackend"}),
+        split,
+    );
+    fs::write(dir.path().join("config.json"), r#"{"model_type": "qwen2"}"#).unwrap();
+    assert!(unsupported(dir.path()).contains("Qwen2Tokenizer"));
+
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "TokenizersBackend",
+                           "added_tokens_decoder": {"126": {"content": "<new>", "special": true}}}),
+        split,
+    );
+    assert_eq!(
+        unsupported(dir.path()),
+        r#"unsupported: added token "<new>" only in tokenizer_config.json"#
+    );
+}
+
+/// The real tokenizers each pass as the class they declare, with their pipeline.
+#[test]
+#[ignore = "needs $TURBONNX_HOME tokenizer files"]
+fn proven_tokenizer_classes_load() {
+    for repo in MODELS {
+        Tokenizer::from_dir(&home().join("models").join(repo)).unwrap();
+    }
+}
+
+/// tokenizers panics on a malformed Precompiled charsmap; it is refused before it is parsed.
+#[test]
+fn a_precompiled_normalizer_is_unsupported() {
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "TokenizersBackend"}),
+        r"\S+",
+    );
+    let path = dir.path().join("tokenizer.json");
+    let mut json: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    json["normalizer"] = serde_json::json!({"type": "Precompiled", "precompiled_charsmap": "AAAA"});
+    fs::write(&path, json.to_string()).unwrap();
+    assert_eq!(
+        unsupported(dir.path()),
+        "unsupported: Precompiled normalizer in tokenizer.json"
+    );
+}
+
+#[test]
+fn sanitize_control_tokens_is_unsupported() {
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "TokenizersBackend", "sanitize_control_tokens": true}),
+        r"\S+",
+    );
+    assert_eq!(
+        unsupported(dir.path()),
+        "unsupported: sanitize_control_tokens in tokenizer_config.json"
+    );
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "TokenizersBackend", "sanitize_control_tokens": false}),
+        r"\S+",
+    );
+    assert!(Tokenizer::from_dir(dir.path()).is_ok());
+}
+
+/// Without generation_config.json, HF's generate stops on config.json's eos_token_id (or its
+/// text_config's), and only then on the tokenizer's eos_token.
+#[test]
+fn eos_ids_fall_back_to_config_json_before_eos_token() {
+    let dir = tiktoken_dir(Some(r" ?\p{L}+|\s+"));
+    let config = dir.path().join("config.json");
+    fs::write(&config, r#"{"eos_token_id": [4, 6]}"#).unwrap();
+    assert_eq!(Tokenizer::from_dir(dir.path()).unwrap().eos_ids, vec![4, 6]);
+    fs::write(
+        &config,
+        r#"{"eos_token_id": null, "text_config": {"eos_token_id": 2}}"#,
+    )
+    .unwrap();
+    assert_eq!(Tokenizer::from_dir(dir.path()).unwrap().eos_ids, vec![2]);
+    fs::write(
+        dir.path().join("generation_config.json"),
+        r#"{"eos_token_id": 5}"#,
+    )
+    .unwrap();
+    assert_eq!(Tokenizer::from_dir(dir.path()).unwrap().eos_ids, vec![5]);
+    fs::write(&config, "{}").unwrap();
+    fs::remove_file(dir.path().join("generation_config.json")).unwrap();
+    assert_eq!(Tokenizer::from_dir(dir.path()).unwrap().eos_ids, vec![6]);
+}
+
+/// fancy-regex gives up backtracking on a million spaces; tokenizers would then end the split
+/// early and change the ids, so the text is refused instead.
+#[test]
+fn a_split_regex_that_gives_up_is_refused() {
+    let split = r"\s+(?!\S)|\s+|\S+";
+    let dir = json_dir(
+        serde_json::json!({"tokenizer_class": "TokenizersBackend"}),
+        split,
+    );
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    let long = format!("{}a", " ".repeat(1_000_000));
+    let re = fancy_regex::Regex::new(split).unwrap();
+    assert!(
+        re.find_iter(&long).any(|m| m.is_err()),
+        "the limit is reached"
+    );
+    assert!(matches!(
+        tok.encode(&long, false),
+        Err(TurbonnxError::Unsupported(_))
+    ));
+    let short = format!("{}a", " ".repeat(100_000));
+    assert_eq!(tok.encode(&short, false).unwrap().len(), 100_001);
 }

@@ -198,7 +198,7 @@ fn write_model(dir: &Path, tensors: &Tensors, tied: bool) {
     std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
     std::fs::write(
         dir.join("tokenizer_config.json"),
-        json!({"eos_token": "w1"}).to_string(),
+        json!({"eos_token": "w1", "tokenizer_class": "TokenizersBackend"}).to_string(),
     )
     .unwrap();
     let views: Vec<(String, TensorView)> = tensors

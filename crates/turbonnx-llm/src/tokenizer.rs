@@ -16,31 +16,54 @@ pub struct Tokenizer {
     inner: Inner,
     /// `bos_token` from `tokenizer_config.json`, as HF's `bos_token_id`; `None` when the model has none.
     pub bos_id: Option<u32>,
-    /// `generation_config.json`'s `eos_token_id` (an int or a list) when present, else `eos_token`.
+    /// The ids `generate` stops on, as HF's: `eos_token_id` (an int or a list) from
+    /// `generation_config.json`, else from `config.json` (or its `text_config`), else
+    /// `eos_token`.
     pub eos_ids: Vec<u32>,
 }
 
 enum Inner {
-    Hf(Box<tokenizers::Tokenizer>),
+    /// The tokenizer and its split regexes, run again before each encode (see `encode`).
+    Hf(Box<tokenizers::Tokenizer>, Vec<Regex>),
     Tiktoken(Box<Tiktoken>),
 }
+
+/// Tokenizer classes transformers 5.26 builds from `tokenizer.json` as written.
+const VERBATIM_CLASSES: [&str; 2] = ["PreTrainedTokenizerFast", "TokenizersBackend"];
+
+/// Classes transformers rebuilds from the vocabulary and merges with a pipeline of their own.
+/// Each entry holds the `tokenizer.json` pipeline and config keys of the model whose ids were
+/// compared with transformers; the class is accepted only with exactly that pipeline.
+const PROVEN_PIPELINES: &str = include_str!("proven_tokenizers.json");
+
+/// The split regex of a `ByteLevel` pre-tokenizer with `use_regex` (GPT-2's).
+const BYTE_LEVEL_REGEX: &str =
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
 impl Tokenizer {
     /// Loads `tokenizer.json`, or else `tiktoken.model` with `pat_str` and added tokens from
     /// `tokenizer_config.json`.
     pub fn from_dir(dir: &Path) -> Result<Tokenizer> {
         let config = read_json(&dir.join("tokenizer_config.json"))?.unwrap_or_default();
+        if config.get("sanitize_control_tokens") == Some(&Value::Bool(true)) {
+            return Err(TurbonnxError::Unsupported(
+                "unsupported: sanitize_control_tokens in tokenizer_config.json".into(),
+            ));
+        }
+        let model_config = read_json(&dir.join("config.json"))?;
         let json_path = dir.join("tokenizer.json");
         let inner = if json_path.is_file() {
             let text = fs::read_to_string(&json_path)?;
             let json: Value = serde_json::from_str(&text).map_err(|e| model(&json_path, e))?;
-            check_patterns(&json)?;
+            check_class(&config, model_config.as_ref(), &json)?;
+            let mut patterns = Vec::new();
+            check_patterns(&json, false, &mut patterns)?;
             let mut tok: tokenizers::Tokenizer = text.parse().map_err(|e| model(&json_path, e))?;
             // transformers turns these off unless a call asks for truncation or padding.
             tok.with_truncation(None)
                 .map_err(|e| model(&json_path, e))?
                 .with_padding(None);
-            Inner::Hf(Box::new(tok))
+            Inner::Hf(Box::new(tok), patterns)
         } else if dir.join("tiktoken.model").is_file() {
             Inner::Tiktoken(Box::new(Tiktoken::load(dir, &config)?))
         } else {
@@ -57,13 +80,28 @@ impl Tokenizer {
                 .and_then(|t| inner.token_to_id(t))
         };
         let bos_id = id_of("bos_token");
-        let eos_ids = match read_json(&dir.join("generation_config.json"))?
-            .and_then(|g| g.get("eos_token_id").cloned())
-            .filter(|v| !v.is_null())
+        let generation = read_json(&dir.join("generation_config.json"))?;
+        let text_config = model_config.as_ref().and_then(|c| c.get("text_config"));
+        let declared = [
+            (
+                "generation_config.json",
+                generation.as_ref().and_then(|g| g.get("eos_token_id")),
+            ),
+            (
+                "config.json",
+                model_config.as_ref().and_then(|c| c.get("eos_token_id")),
+            ),
+            (
+                "config.json",
+                text_config.and_then(|c| c.get("eos_token_id")),
+            ),
+        ];
+        let eos_ids = match declared
+            .into_iter()
+            .find_map(|(file, v)| v.filter(|v| !v.is_null()).map(|v| (file, v)))
         {
-            Some(v) => token_ids(&v).ok_or_else(|| {
-                TurbonnxError::Model(format!("generation_config.json: bad eos_token_id {v}"))
-            })?,
+            Some((file, v)) => token_ids(v)
+                .ok_or_else(|| TurbonnxError::Model(format!("{file}: bad eos_token_id {v}")))?,
             None => id_of("eos_token").into_iter().collect(),
         };
         Ok(Tokenizer {
@@ -75,20 +113,36 @@ impl Tokenizer {
 
     /// Token ids for `text`. `add_special` applies the model's post-processor, as HF's
     /// `add_special_tokens`. Added-token strings in `text` always map to their ids.
+    ///
+    /// tokenizers ends a regex split silently where fancy-regex gives up on backtracking (about
+    /// a million whitespace characters in a row), which changes the split; such text is refused.
     pub fn encode(&self, text: &str, add_special: bool) -> Result<Vec<u32>> {
         match &self.inner {
-            Inner::Hf(t) => Ok(t
-                .encode(text, add_special)
-                .map_err(|e| TurbonnxError::Model(format!("tokenizer: {e}")))?
-                .get_ids()
-                .to_vec()),
+            Inner::Hf(t, patterns) => {
+                // ponytail: checks the whole text, not each piece tokenizers splits it into; a
+                // piece is part of the text, so it can only backtrack less.
+                if patterns
+                    .iter()
+                    .any(|re| re.find_iter(text).any(|m| m.is_err()))
+                {
+                    return Err(TurbonnxError::Unsupported(
+                        "unsupported: text the tokenizer's split regex gives up on \
+                         (a run of about a million similar characters)"
+                            .into(),
+                    ));
+                }
+                Ok(t.encode(text, add_special)
+                    .map_err(|e| TurbonnxError::Model(format!("tokenizer: {e}")))?
+                    .get_ids()
+                    .to_vec())
+            }
             Inner::Tiktoken(t) => t.encode(text),
         }
     }
 
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> Result<String> {
         match &self.inner {
-            Inner::Hf(t) => t
+            Inner::Hf(t, _) => t
                 .decode(ids, skip_special)
                 .map_err(|e| TurbonnxError::Model(format!("tokenizer: {e}"))),
             Inner::Tiktoken(t) => t.decode(ids, skip_special),
@@ -101,7 +155,7 @@ impl Tokenizer {
     /// with the byte tokens around it.
     pub fn is_byte_token(&self, id: u32) -> bool {
         match &self.inner {
-            Inner::Hf(t) => t.id_to_token(id).is_some_and(|t| {
+            Inner::Hf(t, _) => t.id_to_token(id).is_some_and(|t| {
                 t.len() == 6
                     && t.starts_with("<0x")
                     && t.ends_with('>')
@@ -114,7 +168,7 @@ impl Tokenizer {
     /// Whether `decode(.., true)` drops `id`.
     pub fn is_skipped_special(&self, id: u32) -> bool {
         match &self.inner {
-            Inner::Hf(t) => t
+            Inner::Hf(t, _) => t
                 .id_to_token(id)
                 .is_some_and(|token| t.get_added_vocabulary().is_special_token(&token)),
             Inner::Tiktoken(t) => t.special.contains(&id),
@@ -125,7 +179,7 @@ impl Tokenizer {
 impl Inner {
     fn token_to_id(&self, token: &str) -> Option<u32> {
         match self {
-            Inner::Hf(t) => t.token_to_id(token),
+            Inner::Hf(t, _) => t.token_to_id(token),
             Inner::Tiktoken(t) => t
                 .added
                 .get(token)
@@ -232,23 +286,137 @@ fn token_ids(v: &Value) -> Option<Vec<u32>> {
     }
 }
 
-/// Refuses a `tokenizer.json` whose split or replace regexes fancy-regex cannot compile.
-fn check_patterns(v: &Value) -> Result<()> {
+/// Refuses a `tokenizer.json` whose split or replace regexes fancy-regex cannot compile, or
+/// with a `Precompiled` normalizer (tokenizers panics on a malformed one), and collects every
+/// regex it runs over text, `ByteLevel` pre-tokenizer splits included.
+fn check_patterns(v: &Value, in_pre_tokenizer: bool, out: &mut Vec<Regex>) -> Result<()> {
     match v {
         Value::Object(map) => {
-            if let Some(re) = map
+            let kind = map.get("type").and_then(Value::as_str);
+            if kind == Some("Precompiled") {
+                return Err(TurbonnxError::Unsupported(
+                    "unsupported: Precompiled normalizer in tokenizer.json".into(),
+                ));
+            }
+            let regex = map
                 .get("pattern")
                 .and_then(|p| p.get("Regex"))
                 .and_then(Value::as_str)
-            {
-                Regex::new(re)
-                    .map_err(|_| TurbonnxError::Unsupported(UNSUPPORTED_PATTERN.into()))?;
+                .or_else(|| {
+                    (kind == Some("ByteLevel")
+                        && in_pre_tokenizer
+                        && map.get("use_regex") != Some(&Value::Bool(false)))
+                    .then_some(BYTE_LEVEL_REGEX)
+                });
+            if let Some(re) = regex {
+                out.push(
+                    Regex::new(re)
+                        .map_err(|_| TurbonnxError::Unsupported(UNSUPPORTED_PATTERN.into()))?,
+                );
             }
-            map.values().try_for_each(check_patterns)
+            map.iter().try_for_each(|(key, v)| {
+                check_patterns(v, in_pre_tokenizer || key == "pre_tokenizer", out)
+            })
         }
-        Value::Array(items) => items.iter().try_for_each(check_patterns),
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|v| check_patterns(v, in_pre_tokenizer, out)),
         _ => Ok(()),
     }
+}
+
+/// Refuses a tokenizer transformers would not build from `tokenizer.json` as written: a class
+/// outside [`VERBATIM_CLASSES`] that rebuilds a pipeline other than the one proven for it, or
+/// added tokens listed only in `tokenizer_config.json`, which transformers adds and we would not.
+fn check_class(
+    config: &Map<String, Value>,
+    model_config: Option<&Map<String, Value>>,
+    json: &Value,
+) -> Result<()> {
+    fn str_of<'a>(m: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
+        m?.get(key)?.as_str()
+    }
+    let declared =
+        str_of(Some(config), "tokenizer_class").or_else(|| str_of(model_config, "tokenizer_class"));
+    // transformers 5.26 takes the class from the model type for qwen2 whatever is declared, and
+    // for qwen3 when nothing is; any other undeclared class depends on its model-type table.
+    let class = match (str_of(model_config, "model_type"), declared) {
+        (Some("qwen2"), _) | (Some("qwen3"), None) => "Qwen2Tokenizer",
+        (_, Some(class)) => class,
+        (_, None) => {
+            return Err(TurbonnxError::Unsupported(
+                "unsupported: no tokenizer class in config".into(),
+            ));
+        }
+    };
+    if !VERBATIM_CLASSES.contains(&class) {
+        let proven: Value =
+            serde_json::from_str(PROVEN_PIPELINES).expect("proven_tokenizers.json is JSON");
+        let Some(want) = proven.get(class.strip_suffix("Fast").unwrap_or(class)) else {
+            return Err(TurbonnxError::Unsupported(format!(
+                "unsupported: tokenizer class {class} in config"
+            )));
+        };
+        if pipeline(json, config) != want["pipeline"] {
+            return Err(TurbonnxError::Unsupported(format!(
+                "unsupported: tokenizer class {class} in config, with a tokenizer.json pipeline \
+                 other than the one proven for it"
+            )));
+        }
+    }
+    let listed: HashSet<(u64, &str)> = json
+        .get("added_tokens")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((t.get("id")?.as_u64()?, t.get("content")?.as_str()?)))
+        .collect();
+    if let Some(Value::Object(decoder)) = config.get("added_tokens_decoder") {
+        for (id, token) in decoder {
+            let content = token.get("content").and_then(Value::as_str).unwrap_or("");
+            if !id
+                .parse::<u64>()
+                .is_ok_and(|id| listed.contains(&(id, content)))
+            {
+                return Err(TurbonnxError::Unsupported(format!(
+                    "unsupported: added token {content:?} only in tokenizer_config.json"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a rebuilding tokenizer class keeps or reads: the `tokenizer.json` pipeline without its
+/// vocabulary and merges, and the config keys that change the rebuilt pipeline.
+fn pipeline(json: &Value, config: &Map<String, Value>) -> Value {
+    let part = |key: &str| json.get(key).cloned().unwrap_or(Value::Null);
+    let model: Map<String, Value> = json
+        .get("model")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| *k != "vocab" && *k != "merges")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let keys = [
+        "add_prefix_space",
+        "add_bos_token",
+        "add_eos_token",
+        "unk_token",
+    ];
+    let config: Map<String, Value> = keys
+        .iter()
+        .map(|&k| (k.to_owned(), config.get(k).cloned().unwrap_or(Value::Null)))
+        .collect();
+    serde_json::json!({
+        "normalizer": part("normalizer"),
+        "pre_tokenizer": part("pre_tokenizer"),
+        "post_processor": part("post_processor"),
+        "decoder": part("decoder"),
+        "model": model,
+        "config": config,
+    })
 }
 
 /// tiktoken BPE: base64 token ranks, a split regex and added tokens matched before splitting.

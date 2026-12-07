@@ -267,6 +267,11 @@ mod tests {
             "decoder": decoder, "model": {"type": "WordLevel", "unk_token": "a", "vocab": vocab}
         });
         std::fs::write(dir.path().join("tokenizer.json"), tokenizer.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"tokenizer_class": "TokenizersBackend"}"#,
+        )
+        .unwrap();
         let tok = Tokenizer::from_dir(dir.path()).unwrap();
         (dir, tok)
     }
