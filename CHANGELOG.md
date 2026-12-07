@@ -28,8 +28,11 @@ transformers 5.26 layer by layer.
 - CLI: `turbonnx fetch`, `generate`, `chat` and `verify`.
 - Real-model parity (`crates/turbonnx-llm/tests/llm_models.rs`, models in
   `tools/llm_models.toml`): Qwen3-0.6B whole, with 64 greedy tokens identical to
-  transformers; Granite-4.2-3B layers 0..4; Gemma-4-12B-it layers 0..6. Seed-OSS-36B-Instruct
-  layers 0..2 is listed but not yet checked (its f32 reference did not fit in 16 GB of RAM).
+  transformers; Granite-4.2-3B layers 0..4; Gemma-4-12B-it layers 0..6; Seed-OSS-36B-Instruct
+  layers 0..2, including a prompt led by its BOS token.
+- `tools/llm_oracle.py dump --low-memory`: embeddings and lm_head stay bf16 in memory, compute
+  stays f32. Seed-OSS's plain f32 reference was paused by the Mac's memory governor under swap
+  pressure from other processes; its reference is dumped this way.
 - `docs/bench/l1.md`: measured Qwen3-0.6B decode speed on an M2 Pro.
 
 ## 0.1.0 — 2026-12-05

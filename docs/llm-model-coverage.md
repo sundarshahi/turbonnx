@@ -34,7 +34,13 @@ every layer at cosine ≥ 0.9999 and `max|a-b| / max|b_row|` ≤ 1e-3. Models an
 | Qwen/Qwen3-0.6B | A | whole model + 64 greedy tokens identical | en, ne, code | 2.4e-10 | 1.8e-5 | verified |
 | ibm-granite/granite-4.2-3b | A | layers 0..4 | en, ne, code | 1.0e-11 | 8.4e-6 | verified |
 | google/gemma-4-12B-it | B | layers 0..6 (5 sliding + the first full-attention layer) | en, ne, code, long (1,112 tokens > 1,024 window) | 7.8e-10 | 4.8e-5 | verified |
-| ByteDance-Seed/Seed-OSS-36B-Instruct | A | layers 0..2 | en, ne, code | — | — | not run: the transformers f32 reference for the slice (~10.7 GB) did not fit beside the rest of the 16 GB Mac's load |
+| ByteDance-Seed/Seed-OSS-36B-Instruct | A | layers 0..2; reference dumped with `--low-memory` (embeddings and head kept bf16, compute f32) | en, ne, code, seed_bos (led by `<seed:bos>`) | 5.1e-12 | 5.5e-6 | verified |
+
+The Seed-OSS reference was first dumped in plain f32 (~10.7 GB in transformers); the Mac's
+memory governor paused that run under swap pressure from other processes, so it is dumped with
+`llm_oracle.py dump --low-memory`, whose activations equal the plain dump's bit for bit (checked
+on tiny bf16 models in `tools/test_llm_oracle.py`). Gemma's prompts carry no `<bos>` (its
+tokenizer adds none), so its real BOS row is not compared yet.
 
 ## Building blocks needed across all families
 

@@ -220,10 +220,13 @@ TURBONNX_LLM_MODELS=qwen3-0.6b cargo test --release -p turbonnx-llm --test llm_m
 ```
 
 Verified on real checkpoints (see `docs/llm-model-coverage.md`): Qwen3-0.6B whole (and 64
-greedy tokens identical on three prompts), Granite-4.2-3B layers 0..4 and Gemma-4-12B-it layers
-0..6 (including a prompt longer than its 1,024-token sliding window). Seed-OSS-36B-Instruct
-layers 0..2 is listed but not yet checked: its f32 reference needs about 11 GB for transformers
-alone. Decode speed is in `docs/bench/l1.md`.
+greedy tokens identical on three prompts), Granite-4.2-3B layers 0..4, Gemma-4-12B-it layers
+0..6 (including a prompt longer than its 1,024-token sliding window) and Seed-OSS-36B-Instruct
+layers 0..2. Decode speed is in `docs/bench/l1.md`.
+
+For a bf16 checkpoint whose embeddings and head dominate a slice, `llm_oracle.py dump
+--low-memory` keeps those two bf16 in memory and widens them per use (all compute stays f32;
+activations equal the plain dump bit for bit), roughly halving the reference's memory.
 
 ## Chat template limits
 
