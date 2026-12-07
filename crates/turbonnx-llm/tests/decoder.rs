@@ -653,3 +653,17 @@ fn generate_stops_at_eos_or_max_tokens() {
     }
     assert_eq!(&seq[2..], out.ids.as_slice());
 }
+
+/// A missing model dir or oracle file names the path it looked for.
+#[test]
+fn missing_files_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("gone");
+    let err = Decoder::load(&gone).err().unwrap().to_string();
+    assert!(err.contains(&gone.join("config.json").display().to_string()), "{err}");
+    let oracle = dir.path().join("oracle.safetensors");
+    let err = turbonnx_llm::verify::compare_layers(&[], &oracle)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&oracle.display().to_string()), "{err}");
+}

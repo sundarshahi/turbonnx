@@ -64,7 +64,7 @@ const SINGLE_ROW: &str = "logits";
 /// Runs `model` on the oracle's prompt `ids` with hooks at the oracle's capture points and
 /// compares every captured tensor (see [`compare_layers`]).
 pub fn compare(model: &Decoder, oracle: &Path) -> Result<VerifyReport> {
-    let bytes = std::fs::read(oracle)?;
+    let bytes = std::fs::read(oracle).map_err(|e| crate::path_error(oracle, e))?;
     let ids = oracle_ids(&open(&bytes, oracle)?, oracle)?;
     let mut captured = Vec::new();
     let mut keep = |name: &str, v: &[f32]| captured.push((name.to_string(), v.to_vec()));
@@ -129,7 +129,7 @@ fn oracle_ids(file: &SafeTensors, oracle: &Path) -> Result<Vec<u32>> {
 /// must be stored `[.., T, H]` with one row per token of `ids`, so a flattened tensor cannot
 /// fall back to a whole-tensor bar; `logits` must be `[V]`.
 pub fn compare_layers(captured: &[(String, Vec<f32>)], oracle: &Path) -> Result<VerifyReport> {
-    let bytes = std::fs::read(oracle)?;
+    let bytes = std::fs::read(oracle).map_err(|e| crate::path_error(oracle, e))?;
     let file = open(&bytes, oracle)?;
     let tokens = oracle_ids(&file, oracle)?.len();
     let mut expected: BTreeMap<String, TensorView> = file

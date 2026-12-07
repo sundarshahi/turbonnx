@@ -331,7 +331,8 @@ impl Decoder {
     /// the chat template. Every tensor must be consumed by the spec, except the multimodal
     /// globals a text-only decoder skips on purpose.
     pub fn load(dir: &Path) -> Result<Decoder> {
-        let text = std::fs::read_to_string(dir.join("config.json"))?;
+        let path = dir.join("config.json");
+        let text = std::fs::read_to_string(&path).map_err(|e| crate::path_error(&path, e))?;
         let config: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| TurbonnxError::Model(format!("config.json: {e}")))?;
         let spec = spec_from_config(&config)?;

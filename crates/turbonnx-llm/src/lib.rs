@@ -21,6 +21,14 @@ pub use weights::Weights;
 const DEFAULT_HOME_UNDER_HOME_DIR: &str = ".turbonnx/home";
 
 /// `$TURBONNX_HOME`, else `$HOME/.turbonnx/home`; `None` when neither is set.
+/// An I/O error that names the file it is about.
+pub(crate) fn path_error(path: &std::path::Path, e: std::io::Error) -> TurbonnxError {
+    TurbonnxError::Io(std::io::Error::new(
+        e.kind(),
+        format!("{}: {e}", path.display()),
+    ))
+}
+
 pub fn turbonnx_home() -> Option<std::path::PathBuf> {
     if let Some(home) = std::env::var_os("TURBONNX_HOME").filter(|h| !h.is_empty()) {
         return Some(home.into());
