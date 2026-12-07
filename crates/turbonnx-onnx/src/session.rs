@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::time::Instant;
 
 use ndarray::{ArrayD, IxDyn};
 
@@ -13,6 +14,14 @@ use crate::error::{Result, TurbonnxError};
 use crate::onnx::{GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto};
 use crate::ops::{self, Node};
 use crate::tensor::Tensor;
+
+/// One executed node's kernel time, from `Session::run_profiled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeTiming {
+    pub op_type: String,
+    pub node_name: String,
+    pub nanos: u64,
+}
 
 /// A validated, ready-to-run graph: node domains/ops are all supported,
 /// every input resolves to an initializer/graph input/earlier node output,
@@ -382,6 +391,27 @@ impl Session {
     /// that is also listed as a graph input may be fed, overriding it, as
     /// in ORT); every graph input without an initializer must be fed.
     pub fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<(String, Tensor)>> {
+        self.run_inner(inputs, None)
+    }
+
+    /// `run`, plus one `NodeTiming` per executed node, in execution order.
+    /// Each timing covers only that node's kernel (`ops::run_op`), not the
+    /// value-map inserts and evictions around it.
+    #[allow(clippy::type_complexity)] // `run`'s outputs plus the timings, spelled out.
+    pub fn run_profiled(
+        &self,
+        inputs: Vec<(String, Tensor)>,
+    ) -> Result<(Vec<(String, Tensor)>, Vec<NodeTiming>)> {
+        let mut timings = Vec::with_capacity(self.order.len());
+        let outputs = self.run_inner(inputs, Some(&mut timings))?;
+        Ok((outputs, timings))
+    }
+
+    fn run_inner(
+        &self,
+        inputs: Vec<(String, Tensor)>,
+        mut timings: Option<&mut Vec<NodeTiming>>,
+    ) -> Result<Vec<(String, Tensor)>> {
         let mut values: HashMap<String, Tensor> = HashMap::new();
         for (name, tensor) in inputs {
             if !self.graph.input.iter().any(|vi| vi.name == name) {
@@ -419,7 +449,20 @@ impl Session {
                 })
                 .collect();
 
-            let outputs = ops::run_op(&node, &in_refs)?;
+            let outputs = match timings.as_deref_mut() {
+                None => ops::run_op(&node, &in_refs)?,
+                Some(timings) => {
+                    let start = Instant::now();
+                    let outputs = ops::run_op(&node, &in_refs)?;
+                    let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    timings.push(NodeTiming {
+                        op_type: node_proto.op_type.clone(),
+                        node_name: node_proto.name.clone(),
+                        nanos,
+                    });
+                    outputs
+                }
+            };
 
             for (name, tensor) in node_proto.output.iter().zip(outputs) {
                 if !name.is_empty() {

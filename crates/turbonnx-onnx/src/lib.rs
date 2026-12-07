@@ -5,5 +5,5 @@ pub mod session;
 pub mod tensor;
 
 pub use error::{Result, TurbonnxError};
-pub use session::Session;
+pub use session::{NodeTiming, Session};
 pub use tensor::{DType, Tensor};

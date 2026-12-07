@@ -15,6 +15,9 @@ serde_json = { workspace = true }
 turbonnx-llm = { version = "0.2.0", path = "../turbonnx-llm" }
 turbonnx-onnx = { version = "0.2.0", path = "../turbonnx-onnx" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 safetensors = { workspace = true }
 tempfile = "3.27.0"
