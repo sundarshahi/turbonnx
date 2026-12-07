@@ -235,8 +235,9 @@ from the vocabulary and merges; turbonnx accepts `Qwen2Tokenizer`, `GPT2Tokenize
 `GemmaTokenizer` only with the pipeline of the model whose ids were compared with transformers
 (Qwen3-0.6B, Granite-4.2-3B, Gemma-4-12B-it), and refuses every other class with
 `unsupported: tokenizer class <X> in config` (exit 3). That includes `LlamaTokenizer`, which
-Llama 2, Mistral and Phi-3 checkpoints often declare: `generate`, `chat` and `verify` refuse
-such a checkpoint until the Llama rebuild is ported. Also refused: added tokens listed only in
+Llama 2, Mistral and Phi-3 checkpoints often declare: `generate` and `chat` refuse such a
+checkpoint until the Llama rebuild is ported, while `verify`, which runs on the dump's ids,
+still works. Also refused: added tokens listed only in
 `tokenizer_config.json`, a `Precompiled` normalizer, `sanitize_control_tokens: true`, and text
 whose split regex gives up on backtracking (a run of about a million similar characters),
 which tokenizers would otherwise split differently. The stop ids are `eos_token_id` from

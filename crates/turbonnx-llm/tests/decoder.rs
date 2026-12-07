@@ -423,7 +423,10 @@ fn chat_turns_reuse_the_cache() {
     )
     .unwrap();
     let decoder = Decoder::load(dir.path()).unwrap();
-    let (tok, template) = (decoder.tokenizer(), decoder.chat_template().unwrap());
+    let (tok, template) = (
+        decoder.tokenizer().unwrap(),
+        decoder.chat_template().unwrap(),
+    );
 
     let mut messages = vec![Message::new("user", "w7 w8")];
     let mut cache = KvCache::new(&decoder);
@@ -631,7 +634,7 @@ fn generate_stops_at_eos_or_max_tokens() {
         .unwrap();
     assert_eq!(out.ids, streamed);
     assert!(out.ids.len() <= 5);
-    let eos = decoder.tokenizer().eos_ids.clone();
+    let eos = decoder.tokenizer().unwrap().eos_ids.clone();
     assert_eq!(eos, [1]);
     match out.ids.iter().position(|t| eos.contains(t)) {
         Some(i) => {
@@ -669,4 +672,62 @@ fn missing_files_are_named() {
         .unwrap_err()
         .to_string();
     assert!(err.contains(&oracle.display().to_string()), "{err}");
+}
+
+/// A tokenizer class turbonnx refuses stops only what needs the tokenizer: `verify` runs on
+/// the oracle's ids, while `generate` and `tokenizer()` give the refusal.
+#[test]
+fn verify_runs_on_ids_when_the_tokenizer_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_model(dir.path(), &llama_tensors(false), false);
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"eos_token": "w1", "tokenizer_class": "LlamaTokenizerFast"}).to_string(),
+    )
+    .unwrap();
+    let decoder = Decoder::load(dir.path()).unwrap();
+
+    let ids = [3u32, 7, 1, 12];
+    let mut captured = Vec::new();
+    let mut keep = |name: &str, v: &[f32]| captured.push((name.to_string(), v.to_vec()));
+    decoder
+        .forward(&ids, &mut KvCache::new(&decoder), Some(&mut keep))
+        .unwrap();
+    let id_bytes: Vec<u8> = ids
+        .iter()
+        .flat_map(|&i| i64::from(i).to_le_bytes())
+        .collect();
+    let mut tensors = vec![("ids".to_string(), (Dtype::I64, vec![ids.len()], id_bytes))];
+    for (name, v) in &captured {
+        let shape = if name == "logits" {
+            vec![v.len()]
+        } else {
+            vec![ids.len(), v.len() / ids.len()]
+        };
+        tensors.push((name.clone(), f32_tensor(shape, v)));
+    }
+    let views: Vec<(String, TensorView)> = tensors
+        .iter()
+        .map(|(n, (d, s, b))| (n.clone(), TensorView::new(*d, s.clone(), b).unwrap()))
+        .collect();
+    let oracle = dir.path().join("oracle.safetensors");
+    safetensors::serialize_to_file(views, None, &oracle).unwrap();
+
+    assert!(
+        turbonnx_llm::verify::compare(&decoder, &oracle)
+            .unwrap()
+            .pass
+    );
+
+    let refusal = "unsupported: tokenizer class LlamaTokenizerFast in config";
+    let mut sampler = Sampler::new(greedy()).unwrap();
+    match decoder.generate(&ids, 2, &mut sampler, |_| Ok(())) {
+        Err(TurbonnxError::Unsupported(m)) => assert_eq!(m, refusal),
+        other => panic!("expected the tokenizer refusal, got {other:?}"),
+    }
+    match decoder.tokenizer() {
+        Err(TurbonnxError::Unsupported(m)) => assert_eq!(m, refusal),
+        Err(e) => panic!("expected the tokenizer refusal, got {e:?}"),
+        Ok(_) => panic!("expected the tokenizer refusal"),
+    }
 }

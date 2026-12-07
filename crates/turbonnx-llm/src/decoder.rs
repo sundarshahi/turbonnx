@@ -98,7 +98,8 @@ struct Layer {
 
 pub struct Decoder {
     spec: ModelSpec,
-    tokenizer: Tokenizer,
+    /// The load error is kept: only what needs the tokenizer gives it.
+    tokenizer: Result<Tokenizer>,
     chat_template: Option<ChatTemplate>,
     // ponytail: the embeddings and an untied head stay in their stored dtype (mmapped) and are
     // widened per use: one row per token for the lookup, HEAD_CHUNK rows at a time for the
@@ -329,7 +330,8 @@ fn widen(t: &Tensor, start: usize, out: &mut [f32]) -> Result<()> {
 impl Decoder {
     /// Reads `config.json`, the safetensors weights, the tokenizer and (when the model has one)
     /// the chat template. Every tensor must be consumed by the spec, except the multimodal
-    /// globals a text-only decoder skips on purpose.
+    /// globals a text-only decoder skips on purpose. A tokenizer that fails to load fails only
+    /// [`Decoder::tokenizer`] and generation, so a model is still verified on ids.
     pub fn load(dir: &Path) -> Result<Decoder> {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path).map_err(|e| crate::path_error(&path, e))?;
@@ -337,7 +339,7 @@ impl Decoder {
             .map_err(|e| TurbonnxError::Model(format!("config.json: {e}")))?;
         let spec = spec_from_config(&config)?;
         let weights = Weights::open(dir)?;
-        let tokenizer = Tokenizer::from_dir(dir)?;
+        let tokenizer = Tokenizer::from_dir(dir);
         let chat_template = match ChatTemplate::from_dir(dir) {
             Ok(t) => Some(t),
             Err(TurbonnxError::Model(m)) if m.starts_with("no chat template") => None,
@@ -418,8 +420,16 @@ impl Decoder {
         &self.spec
     }
 
-    pub fn tokenizer(&self) -> &Tokenizer {
-        &self.tokenizer
+    /// The tokenizer, or the error loading it gave.
+    pub fn tokenizer(&self) -> Result<&Tokenizer> {
+        self.tokenizer.as_ref().map_err(|e| match e {
+            TurbonnxError::Io(e) => TurbonnxError::Io(std::io::Error::new(e.kind(), e.to_string())),
+            TurbonnxError::Model(m) => TurbonnxError::Model(m.clone()),
+            TurbonnxError::Unsupported(m) => TurbonnxError::Unsupported(m.clone()),
+            TurbonnxError::Shape(m) => TurbonnxError::Shape(m.clone()),
+            TurbonnxError::Type(m) => TurbonnxError::Type(m.clone()),
+            TurbonnxError::Network(m) => TurbonnxError::Network(m.clone()),
+        })
     }
 
     /// `None` when the model ships no chat template.
@@ -670,6 +680,7 @@ impl Decoder {
         cache: &mut KvCache,
         mut on_token: impl FnMut(u32) -> Result<()>,
     ) -> Result<Generation> {
+        let eos_ids = &self.tokenizer()?.eos_ids;
         // At least one prompt token runs, for the logits of the first new token.
         let reused = cache
             .ids
@@ -700,7 +711,7 @@ impl Decoder {
             history.push(token);
             out.ids.push(token);
             on_token(token)?;
-            if self.tokenizer.eos_ids.contains(&token) {
+            if eos_ids.contains(&token) {
                 out.stop = Stop::Eos;
                 return Ok(out);
             }

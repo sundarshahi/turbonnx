@@ -290,7 +290,7 @@ fn llm_models_match_hf() {
                 let text =
                     std::fs::read_to_string(repo_root().join(format!("tools/llm_prompts/{p}.txt")))
                         .unwrap();
-                if decoder.tokenizer().encode(&text, true).unwrap() != prompt {
+                if decoder.tokenizer().unwrap().encode(&text, true).unwrap() != prompt {
                     failures.push(format!(
                         "{} {p}: prompt ids differ from the oracle's",
                         m.name
@@ -310,7 +310,7 @@ fn llm_models_match_hf() {
                     .unwrap();
                 let mut got = prompt.clone();
                 got.extend(&generation.ids);
-                let eos = &decoder.tokenizer().eos_ids;
+                let eos = &decoder.tokenizer().unwrap().eos_ids;
                 match greedy_problem(prompt.len(), &got, &want, m.generate, eos) {
                     None => "equal",
                     Some(problem) => {

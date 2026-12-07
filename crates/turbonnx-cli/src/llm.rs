@@ -107,7 +107,7 @@ pub(crate) struct GenerateArgs<'a> {
 pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> {
     let mut sampler = Sampler::new(a.sampler)?;
     let model = Decoder::load(dir)?;
-    let tok = model.tokenizer();
+    let tok = model.tokenizer()?;
     let prompt_ids = match (a.prompt, a.chat) {
         // A raw prompt gets the tokenizer's special tokens, as HF's tokenizer(prompt) does; a
         // rendered chat already holds them, as apply_chat_template(tokenize=True).
@@ -160,6 +160,7 @@ pub(crate) fn chat_cmd(
 ) -> Result<(), CliError> {
     let mut sampler = Sampler::new(sampler)?;
     let model = Decoder::load(dir)?;
+    let tok = model.tokenizer()?;
     let template = template(&model)?;
     let mut messages: Vec<Message> = Vec::new();
     let mut cache = KvCache::new(&model);
@@ -182,8 +183,8 @@ pub(crate) fn chat_cmd(
         messages.push(Message::new("user", line.trim_end_matches(['\n', '\r'])));
         let mut turn = || -> Result<String, TurbonnxError> {
             let text = template.render(&messages, true, None)?;
-            let ids = model.tokenizer().encode(&text, false)?;
-            let mut streamer = Streamer::new(model.tokenizer(), std::io::stdout());
+            let ids = tok.encode(&text, false)?;
+            let mut streamer = Streamer::new(tok, std::io::stdout());
             let generation =
                 model.generate_with_cache(&ids, max_tokens, &mut sampler, &mut cache, |id| {
                     streamer.push(id)
