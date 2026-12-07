@@ -22,9 +22,6 @@ fn vec1(v: Vec<f32>) -> Tensor {
 /// `Some(None)` when it has none, `None` when it has one that is not a
 /// constant F32 `[M]`.
 fn conv_consts<'a>(cx: &'a Ctx, i: usize) -> Option<(&'a ArrayD<f32>, Option<&'a ArrayD<f32>>)> {
-    if !cx.arity(i, 2, 3) {
-        return None;
-    }
     let ins = &cx.node(i).input;
     let w = cx.f32_constant(ins.get(1)?)?;
     if w.ndim() <= 2 {
@@ -46,8 +43,13 @@ fn lone_next(cx: &Ctx, i: usize, op: &str, since: i64) -> Option<(usize, String)
         .then(|| cx.sole_output(n).map(|o| (n, o.to_string())))?
 }
 
-/// The node that alone reads Conv `i`'s one output, at slot 0.
+/// The node that alone reads Conv `i`'s one output, at slot 0, when the Conv
+/// has 2 or 3 inputs (a 4th would be read as FusedConv's Z). Every pass that
+/// absorbs a Conv's reader goes through here.
 fn conv_reader(cx: &Ctx, i: usize) -> Option<usize> {
+    if !cx.arity(i, 2, 3) {
+        return None;
+    }
     match cx.lone_reader(cx.sole_output(i)?)? {
         (n, 0) => Some(n),
         _ => None,

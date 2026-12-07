@@ -524,6 +524,19 @@ fn malformed_neighbours_are_left_alone() {
             ],
         ),
         (
+            "conv with four inputs",
+            vec![
+                node(
+                    "Conv",
+                    &["x", "w2", "b2", "k"],
+                    &["c"],
+                    vec![ints("pads", &[1, 1, 1, 1])],
+                ),
+                node("Relu", &["c"], &["r"], vec![]),
+                tail(),
+            ],
+        ),
+        (
             "conv with two outputs",
             vec![
                 node(

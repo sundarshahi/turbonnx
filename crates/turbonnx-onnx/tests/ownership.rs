@@ -134,28 +134,61 @@ fn shared_value_is_not_moved() {
     assert_eq!(values(&out[1]), want);
 }
 
+/// Sets `DISABLE_OPT_ENV=all` until dropped, a panic included. Hold
+/// `COUNTER` while it lives: every test here that builds a session holds it,
+/// so none of them sees the variable, and so does
+/// `load_peak_rss_is_near_weight_size`, whose children inherit the
+/// environment.
+struct OptimiserOff;
+
+impl OptimiserOff {
+    fn new() -> Self {
+        // SAFETY: the variable is only written under `COUNTER`, and no test
+        // reads the environment on another thread while one holds it.
+        unsafe { std::env::set_var(turbonnx_onnx::DISABLE_OPT_ENV, "all") };
+        OptimiserOff
+    }
+}
+
+impl Drop for OptimiserOff {
+    fn drop(&mut self) {
+        // SAFETY: as in `new`.
+        unsafe { std::env::remove_var(turbonnx_onnx::DISABLE_OPT_ENV) };
+    }
+}
+
+#[test]
+fn optimiser_off_is_undone_on_panic() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let r = std::panic::catch_unwind(|| {
+        let _off = OptimiserOff::new();
+        panic!("session build failed");
+    });
+    assert!(r.is_err());
+    assert_eq!(std::env::var_os(turbonnx_onnx::DISABLE_OPT_ENV), None);
+}
+
 #[test]
 fn initializer_and_graph_output_never_owned() {
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
     // `w` is an initializer and `t` a graph output that is also read later:
     // both must be lent (each Identity on them copies); `x` is neither, so
     // its one consumer takes it. The optimiser is off for this session, so
-    // constant folding leaves `Identity(w)` to run. `COUNTER` serialises this
-    // file's sessions, so no other test sees the variable.
+    // constant folding leaves `Identity(w)` to run.
     let w = ramp(&[2, 2]);
-    // SAFETY: every test in this file builds its sessions under `COUNTER`.
-    unsafe { std::env::set_var(turbonnx_onnx::DISABLE_OPT_ENV, "all") };
-    let s = session(
-        vec![
-            node("Identity", &["w"], &["p"]),
-            node("Identity", &["x"], &["t"]),
-            node("Identity", &["t"], &["u"]),
-        ],
-        &["x"],
-        &["p", "t", "u"],
-        vec![w.to_proto("w")],
-    );
-    unsafe { std::env::remove_var(turbonnx_onnx::DISABLE_OPT_ENV) };
+    let s = {
+        let _off = OptimiserOff::new();
+        session(
+            vec![
+                node("Identity", &["w"], &["p"]),
+                node("Identity", &["x"], &["t"]),
+                node("Identity", &["t"], &["u"]),
+            ],
+            &["x"],
+            &["p", "t", "u"],
+            vec![w.to_proto("w")],
+        )
+    };
     for _ in 0..2 {
         let x = ramp(&[3]);
         let (out, copied) = run_counted(&s, vec![("x", x.clone())]);
@@ -347,6 +380,8 @@ fn load_rss_child() {
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES (auraface, stt_int8); run with --release"]
 fn load_peak_rss_is_near_weight_size() {
+    // Held so the children it spawns never inherit `OptimiserOff`'s variable.
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::var_os("TURBONNX_FIXTURES")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
