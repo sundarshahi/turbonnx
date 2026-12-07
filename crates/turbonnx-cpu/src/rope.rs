@@ -77,8 +77,9 @@ fn invalid(what: String) -> TurbonnxError {
     TurbonnxError::Model(format!("invalid rope parameters: {what}"))
 }
 
+/// Finite and > 0, and still a normal number once the table is built in f32.
 fn positive(name: &str, v: f64) -> Result<f64> {
-    if v.is_finite() && v > 0.0 {
+    if v > 0.0 && (v as f32).is_normal() {
         Ok(v)
     } else {
         Err(invalid(format!("{name} = {v}")))
@@ -277,7 +278,8 @@ impl RopeTable {
                 (inv, attention_factor)
             }
         };
-        if !attention_scaling.is_finite() {
+        // rope_apply multiplies it in f32.
+        if !(attention_scaling as f32).is_finite() {
             return Err(invalid(format!("attention scaling {attention_scaling}")));
         }
         Ok(Self {

@@ -55,10 +55,19 @@ impl<'a, W: Write> Streamer<'a, W> {
             return Ok(());
         }
         self.ids.push(id);
-        let text = self.tok.decode(&self.ids, true)?;
-        // A later token can still change the end of the text: a character whose bytes are not
-        // all in yet decodes to U+FFFD, and clean-up rules (` .` -> `.`, ` ' ` -> `'`) delete
-        // the whitespace they start at. So text from the last whitespace on waits.
+        // A later token can still change the end of the text: a ByteFallback decoder turns a
+        // whole run of byte tokens into U+FFFDs once one byte in it is invalid (even characters
+        // the run already completed), so a trailing run waits for a token that ends it; a
+        // character whose bytes are not all in yet decodes to U+FFFD; and clean-up rules
+        // (` .` -> `.`, ` ' ` -> `'`) delete the whitespace they start at, so text from the last
+        // whitespace on waits too.
+        let run = self
+            .ids
+            .iter()
+            .rev()
+            .take_while(|&&id| self.tok.is_byte_token(id))
+            .count();
+        let text = self.tok.decode(&self.ids[..self.ids.len() - run], true)?;
         let ready = text.trim_end_matches('\u{FFFD}');
         let ready = ready
             .rfind(char::is_whitespace)
@@ -217,7 +226,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vocab = json!({
             "a": 0, " '": 1, " b": 2, " do": 3, " no": 4, "t": 5, " .": 6, "x": 7,
-            "<0xE2>": 8, "<0x82>": 9, "<0xAC>": 10, "b": 11
+            "<0xE2>": 8, "<0x82>": 9, "<0xAC>": 10, "b": 11, "中文": 12, "好": 13,
+            "<0xF0>": 14, "<0x9F>": 15, "<0x98>": 16, "<0x80>": 17
         });
         let tokenizer = json!({
             "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
@@ -253,6 +263,30 @@ mod tests {
             (vec![7, 3, 4, 5, 6], "x don't."),
             (vec![7, 8, 9, 10, 1, 2], "x\u{20AC}'b"),
             (vec![0, 2, 6, 1, 2, 1], "a b.'b '"),
+        ] {
+            let (out, reply) = stream(&tok, &ids);
+            assert_eq!(reply, want);
+            assert_eq!(out, format!("{reply}\n"), "{ids:?}");
+        }
+    }
+
+    /// Gemma's decoder turns a whole run of byte tokens into U+FFFDs once one byte in it is
+    /// invalid, including a character the run had already completed: 中文, then 😀 as four
+    /// byte tokens, then a stray continuation byte, then 好.
+    #[test]
+    fn a_byte_run_is_held_until_it_ends() {
+        let (_dir, tok) = tokenizer(json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+        ]}));
+        for (ids, want) in [
+            (
+                vec![12, 14, 15, 16, 17, 17, 13],
+                "中文\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}好",
+            ),
+            (vec![12, 14, 15, 16, 17, 13], "中文\u{1F600}好"),
+            (vec![12, 14, 15, 16, 17], "中文\u{1F600}"),
         ] {
             let (out, reply) = stream(&tok, &ids);
             assert_eq!(reply, want);

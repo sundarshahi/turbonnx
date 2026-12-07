@@ -148,11 +148,12 @@ impl<'a> Cfg<'a> {
 
     /// A number the decoder computes with in f32: finite there too, and inside `ok`.
     fn f32_or(&self, key: &str, default: f64, ok: impl Fn(f32) -> bool) -> Result<f32> {
-        let x = self.f64_or(key, default)? as f32;
+        let v = self.f64_or(key, default)?;
+        let x = v as f32;
         if x.is_finite() && ok(x) {
             Ok(x)
         } else {
-            Err(bad(key, format_args!("is out of range: {x}")))
+            Err(unsupported(format_args!("{key} {v}"), None))
         }
     }
 
@@ -233,10 +234,15 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
     }
     let vocab_size = c.positive("vocab_size", None)?;
     let intermediate_size = c.positive("intermediate_size", None)?;
-    // Absent is the class default; an explicit null is one kv head per head (every L1 config's
-    // __post_init__ except Gemma 4's, whose field is not optional).
+    // Absent is the class default; an explicit null is one kv head per head (the config's
+    // __post_init__), except where the class types the field `int` and transformers refuses
+    // the null.
+    let null_kv = c.0.get("num_key_value_heads") == Some(&Value::Null);
+    if null_kv && matches!(family, Family::Mistral | Family::Gemma4) {
+        return Err(unsupported("num_key_value_heads null", None));
+    }
     let default_kv = match family {
-        _ if !gemma && c.0.get("num_key_value_heads") == Some(&Value::Null) => n_heads,
+        _ if null_kv => n_heads,
         Family::Qwen3 => 32,
         Family::Mistral | Family::SeedOss => 8,
         Family::Gemma4 => 4,
@@ -296,7 +302,7 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
     let multiplier = |key: &str| -> Result<Option<f32>> {
         Ok(if granite {
             // logits are divided by logits_scaling.
-            Some(c.f32_or(key, 1.0, |x| x != 0.0 || key != "logits_scaling")?)
+            Some(c.f32_or(key, 1.0, |x| x.is_normal() || key != "logits_scaling")?)
         } else {
             None
         })
@@ -375,7 +381,9 @@ fn build(arch: &str, family: Family, c: &Cfg) -> Result<ModelSpec> {
         residual_multiplier: multiplier("residual_multiplier")?,
         logits_scaling: multiplier("logits_scaling")?,
         final_logit_softcap: match c.get("final_logit_softcapping") {
-            Some(_) if gemma => Some(c.f32_or("final_logit_softcapping", 0.0, |x| x > 0.0)?),
+            Some(_) if gemma => {
+                Some(c.f32_or("final_logit_softcapping", 0.0, |x| x.is_normal() && x > 0.0)?)
+            }
             _ => None,
         },
         tie_word_embeddings,
@@ -594,10 +602,27 @@ fn rope(
     } else {
         (params.unwrap_or(Cfg(&empty)), None)
     };
+    // The rope table is built and applied in f32: each number must stay finite there, and be a
+    // normal number > 0 where it divides or is a logarithm's argument.
+    let in_f32 = |key: &str, v: f64, positive: bool| -> Result<f64> {
+        let x = v as f32;
+        if x.is_finite() && (!positive || (x.is_normal() && x > 0.0)) {
+            Ok(v)
+        } else {
+            Err(unsupported(format_args!("{key} {v}"), at))
+        }
+    };
+    let opt_in_f32 = |key: &str, positive: bool| -> Result<Option<f64>> {
+        params
+            .opt_f64(key)?
+            .map(|v| in_f32(key, v, positive))
+            .transpose()
+    };
     let theta = match params.get("rope_theta") {
         Some(_) => params.f64_or("rope_theta", 0.0)?,
         None => c.f64_or("rope_theta", 10_000.0)?,
     };
+    let theta = in_f32("rope_theta", theta, true)?;
     let rope_type = match params.get("rope_type") {
         Some(_) => params.str_or("rope_type", "default")?,
         None => params.str_or("type", "default")?,
@@ -624,10 +649,13 @@ fn rope(
             None => params.usize_or("original_max_position_embeddings", Some(max_pos)),
         }
     };
-    let factor = || -> Result<f64> {
-        params
-            .opt_f64("factor")?
-            .ok_or_else(|| bad("rope factor", "is missing"))
+    let required =
+        |key: &str| -> Result<f64> { opt_in_f32(key, true)?.ok_or_else(|| bad(key, "is missing")) };
+    let beta = |key: &str| -> Result<Option<f64>> {
+        match params.opt_f64(key)? {
+            Some(0.0) => Ok(Some(0.0)),
+            _ => opt_in_f32(key, true),
+        }
     };
     // dynamic (NTK) and longrope are not ported.
     if !matches!(
@@ -656,16 +684,21 @@ fn rope(
         "proportional" => {
             // transformers: rope_angles = int(partial_rotary_factor * head_dim // 2).
             let angles = (partial * head_dim as f64 / 2.0).floor() as usize;
-            let factor = params.f64_or("factor", 1.0)?;
+            let factor = opt_in_f32("factor", true)?.unwrap_or(1.0);
             (RopeKind::Proportional { factor }, 2 * angles)
         }
         _ if partial != 1.0 => return Err(partial_refused()),
-        "linear" => (RopeKind::Linear { factor: factor()? }, head_dim),
+        "linear" => (
+            RopeKind::Linear {
+                factor: required("factor")?,
+            },
+            head_dim,
+        ),
         "llama3" => (
             RopeKind::Llama3 {
-                factor: factor()?,
-                low_freq_factor: params.f64_or("low_freq_factor", f64::NAN)?,
-                high_freq_factor: params.f64_or("high_freq_factor", f64::NAN)?,
+                factor: required("factor")?,
+                low_freq_factor: required("low_freq_factor")?,
+                high_freq_factor: required("high_freq_factor")?,
                 original_max_position_embeddings: original()?,
             },
             head_dim,
@@ -674,13 +707,14 @@ fn rope(
         // MLA models, none of which are in this table.
         "yarn" => (
             RopeKind::Yarn {
-                factor: params.opt_f64("factor")?,
+                factor: opt_in_f32("factor", true)?,
                 original_max_position_embeddings: original()?,
-                beta_fast: params.opt_f64("beta_fast")?,
-                beta_slow: params.opt_f64("beta_slow")?,
-                attention_factor: params.opt_f64("attention_factor")?,
-                mscale: params.opt_f64("mscale")?,
-                mscale_all_dim: params.opt_f64("mscale_all_dim")?,
+                // 0 means the default, as None does.
+                beta_fast: beta("beta_fast")?,
+                beta_slow: beta("beta_slow")?,
+                attention_factor: opt_in_f32("attention_factor", false)?,
+                mscale: opt_in_f32("mscale", false)?,
+                mscale_all_dim: opt_in_f32("mscale_all_dim", false)?,
                 truncate: params.bool_or("truncate", true)?,
             },
             head_dim,

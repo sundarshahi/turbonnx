@@ -321,13 +321,24 @@ fn sliding_windows_follow_each_family() {
     );
 }
 
-/// A null num_key_value_heads means one kv head per attention head (each config's
-/// `__post_init__`); an absent one is the class default (Qwen3 32, Mistral and Seed-OSS 8).
+/// A null num_key_value_heads means one kv head per attention head where the config class
+/// allows None (its `__post_init__`); MistralConfig and Gemma4UnifiedTextConfig type it `int`
+/// and refuse a null. An absent one is the class default (Qwen3 32, Seed-OSS 8).
 #[test]
 fn null_kv_heads_follow_transformers() {
+    let m = unsupported(&with(
+        qwen3(),
+        json!({"architectures": ["MistralForCausalLM"], "num_key_value_heads": null}),
+    ));
+    assert_eq!(m, "unsupported: num_key_value_heads null in config");
+    let mut gemma = gemma_12b();
+    gemma["text_config"]["num_key_value_heads"] = json!(null);
+    assert_eq!(
+        unsupported(&gemma),
+        "unsupported: num_key_value_heads null in config"
+    );
     for arch in [
         "Qwen3ForCausalLM",
-        "MistralForCausalLM",
         "SeedOssForCausalLM",
         "LlamaForCausalLM",
         "GraniteForCausalLM",
@@ -349,6 +360,69 @@ fn null_kv_heads_follow_transformers() {
     config["hidden_size"] = json!(1024);
     let spec = spec_from_config(&config).unwrap();
     assert!(spec.layers.iter().all(|l| l.n_kv_heads == 32));
+}
+
+/// A config float the decoder uses in f32 must stay finite there, and be a normal (non-zero,
+/// non-subnormal) number wherever it divides; otherwise the config is unsupported.
+#[test]
+fn config_floats_must_survive_f32() {
+    let seed = |rope: Value| {
+        with(
+            qwen3(),
+            json!({"architectures": ["SeedOssForCausalLM"], "rope_scaling": rope}),
+        )
+    };
+    let yarn = |extra: Value| {
+        let mut rope = json!(
+            {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 128}
+        );
+        for (k, v) in extra.as_object().unwrap() {
+            rope[k] = v.clone();
+        }
+        seed(rope)
+    };
+    let llama3 = |factor: f64, low: f64| {
+        with(
+            qwen3(),
+            json!({"rope_scaling": {"rope_type": "llama3", "factor": factor,
+                "low_freq_factor": low, "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 64}}),
+        )
+    };
+    let mut configs = vec![
+        yarn(json!({"attention_factor": 1e39})),
+        yarn(json!({"attention_factor": 1e300})),
+        yarn(json!({"factor": 1e-300})),
+        yarn(json!({"mscale": 1e300, "mscale_all_dim": 1.0})),
+        with(
+            qwen3(),
+            json!({"rope_scaling": {"rope_type": "linear", "factor": 1e-300}}),
+        ),
+        llama3(1e-300, 1.0),
+        llama3(8.0, 1e-300),
+        with(qwen3(), json!({"rope_theta": 1e-300})),
+        with(qwen3(), json!({"rope_theta": 1e39})),
+        with(
+            qwen3(),
+            json!({"architectures": ["GraniteForCausalLM"], "logits_scaling": 1e-40}),
+        ),
+    ];
+    let mut gemma = gemma_12b();
+    gemma["text_config"]["rope_parameters"]["full_attention"]["factor"] = json!(1e-300);
+    configs.push(gemma);
+    let mut gemma = gemma_12b();
+    gemma["text_config"]["rope_parameters"]["sliding_attention"]["rope_theta"] = json!(1e-300);
+    configs.push(gemma);
+    let mut gemma = gemma_12b();
+    gemma["text_config"]["final_logit_softcapping"] = json!(1e-40);
+    configs.push(gemma);
+    for config in configs {
+        match spec_from_config(&config) {
+            Err(TurbonnxError::Unsupported(_)) => {}
+            Ok(_) => panic!("{config}: accepted"),
+            Err(e) => panic!("{config}: expected Unsupported, got {e:?}"),
+        }
+    }
 }
 
 /// Hostile numbers are Model or Unsupported errors: never a panic (the tests run in debug, so

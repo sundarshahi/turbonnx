@@ -337,6 +337,24 @@ fn a_failed_forward_rolls_the_cache_back() {
     assert!(worst < 1e-5, "logits after the rollback differ by {worst}");
 }
 
+/// Logits that are not finite are an error, not a value for the sampler; the cache stays as it was.
+#[test]
+fn non_finite_logits_are_an_error() {
+    let mut t = llama_tensors(false);
+    t.insert(
+        "model.norm.weight".into(),
+        f32_tensor(vec![H], &[f32::INFINITY; H]),
+    );
+    let (_dir, decoder) = model(&t, false);
+    let decoder = decoder.unwrap();
+    let mut cache = KvCache::new(&decoder);
+    match decoder.forward(&[2, 3], &mut cache, None) {
+        Err(TurbonnxError::Model(m)) => assert!(m.contains("non-finite logits"), "{m}"),
+        other => panic!("expected Model error, got {other:?}"),
+    }
+    assert_eq!(cache.len(), 0);
+}
+
 /// A config naming more layers than the weights hold is refused before any layer is widened.
 #[test]
 fn layer_count_is_checked_against_the_weights() {

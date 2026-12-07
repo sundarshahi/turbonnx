@@ -96,6 +96,22 @@ impl Tokenizer {
     }
 }
 
+impl Tokenizer {
+    /// Whether `id` is a byte token (`<0xNN>`), which a ByteFallback decoder decodes together
+    /// with the byte tokens around it.
+    pub fn is_byte_token(&self, id: u32) -> bool {
+        match &self.inner {
+            Inner::Hf(t) => t.id_to_token(id).is_some_and(|t| {
+                t.len() == 6
+                    && t.starts_with("<0x")
+                    && t.ends_with('>')
+                    && u8::from_str_radix(&t[3..5], 16).is_ok()
+            }),
+            Inner::Tiktoken(_) => false,
+        }
+    }
+}
+
 impl Inner {
     fn token_to_id(&self, token: &str) -> Option<u32> {
         match self {

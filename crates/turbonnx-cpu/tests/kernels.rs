@@ -326,6 +326,22 @@ fn rope_rejects_bad_tables_and_inputs() {
         )),
         "nan theta"
     );
+    // Finite in f64 but 0 or infinite once rope_apply works in f32.
+    assert!(
+        model(new(RopeKind::Linear { factor: 1e-300 }, 64, 64)),
+        "factor that is 0 in f32"
+    );
+    let yarn = RopeKind::Yarn {
+        factor: Some(4.0),
+        original_max_position_embeddings: 64,
+        beta_fast: None,
+        beta_slow: None,
+        attention_factor: Some(1e39),
+        mscale: None,
+        mscale_all_dim: None,
+        truncate: true,
+    };
+    assert!(model(new(yarn, 64, 64)), "attention scaling past f32");
 
     let table = new(RopeKind::Default, 8, 8).unwrap();
     let mut x = vec![1.0; 8 * 3];

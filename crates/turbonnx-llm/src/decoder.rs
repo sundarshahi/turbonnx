@@ -455,6 +455,14 @@ impl Decoder {
             logits.iter_mut().for_each(|v| *v = (*v / cap).tanh() * cap);
         }
         emit("logits", &logits);
+        // The config's numbers are all finite in f32, so this only trips on weights that
+        // overflow; the sampler must never see it.
+        if let Some(i) = logits.iter().position(|v| !v.is_finite()) {
+            return Err(TurbonnxError::Model(format!(
+                "forward produced non-finite logits (first at token {i}: {})",
+                logits[i]
+            )));
+        }
         Ok(logits)
     }
 
