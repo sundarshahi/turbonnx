@@ -638,9 +638,11 @@ fn max_tensor_bytes_env_overrides_the_cap() {
     );
 }
 
-/// An int8 packing counts against the cap too: test_matmulinteger's A is
-/// 12 bytes, but packed (4 rows padded to 8, k = 3 to 8) it is 64, more
-/// than its 32-byte output.
+/// An int8 packing counts against the cap too, through the CLI:
+/// test_matmulinteger's A ([4, 3], 12 bytes) and B ([3, 2]) each pack to 8 x
+/// 8, 64 bytes, more than the 32-byte output, so cap 63 refuses a packing
+/// (B's is checked first). Which packing is refused, A's alone included, is
+/// pinned by ops_quant's `int8_packings_obey_the_tensor_cap`.
 #[test]
 fn max_tensor_bytes_caps_int8_packings() {
     let tmp = TempDir::new("max_tensor_bytes_packing");
