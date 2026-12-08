@@ -38,8 +38,12 @@ const KB: usize = 8;
 const TILE: usize = MR * NR;
 
 /// The SDOT path's cache block (MLAS `MLAS_GEMM_U8X8_KERNEL_UDOT::Strides`, 24 x 128 x 256), in
-/// row panels, column panels and k blocks: A's 24 x 256 bytes and B's 128 x 256 stay in L1
-/// while the block's 3 x 16 tiles sum their part of k into i32, which is exact.
+/// row panels, column panels and k blocks, looped column block, row block, then k block (MLAS
+/// loops k block, column block, row block). Per k block, A's 24 x 256 bytes and B's 128 x 256
+/// (32 KB) are what the block's 3 x 16 tiles read, summing their part of k into i32, which is
+/// exact; B's block is reused across 24 rows, so a thread re-reads B's whole column strip from
+/// L2 once per 24 rows, where MLAS reads it once per part. MLAS's order measured 0.62-0.73x of
+/// this one on an M2 (G1 Task 2 fix round 1) with the partial sums kept in `out`.
 const DOT_PANELS_M: usize = 24 / MR;
 const DOT_PANELS_N: usize = 128 / NR;
 const DOT_BLOCKS_K: usize = 256 / KB;
@@ -501,7 +505,8 @@ fn gemm(
     };
     // Row panels `ps` by column panels `qs`, column panel by column panel so a B panel stays in
     // cache across the rows. SMMLA and the scalar reader: one tile at a time over all of k.
-    // SDOT: MLAS's blocks of 3 x 16 tiles, k block by k block, a row panel across the columns.
+    // SDOT: MLAS-sized blocks of 3 x 16 tiles, each summed k block by k block, a row panel
+    // across the columns (not MLAS's loop order; see `DOT_PANELS_M`).
     let run = |ps: Range<usize>, qs: Range<usize>| {
         if isa != Isa::Dotprod {
             let mut acc = [0i32; TILE];
@@ -563,9 +568,9 @@ fn runnable(isa: Isa, supported: impl Fn(Isa) -> bool) -> Isa {
     if supported(isa) { isa } else { Isa::Scalar }
 }
 
-/// `acc[r * NR + c] = Σ a'[r]·b'[c]` (`+=` unless `first`), wrapping, over `kblocks` packed
-/// blocks of one A and one B panel in the layout of `group` bytes; rows from `rows` on may be
-/// skipped.
+/// `acc[r * NR + c] = Σ a'[r]·b'[c]` (`+=` unless `first`, which only SDOT's k blocking
+/// clears), wrapping, over `kblocks` packed blocks of one A and one B panel in the layout of
+/// `group` bytes; rows from `rows` on may be skipped.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
 fn kernel(
@@ -578,14 +583,16 @@ fn kernel(
     acc: &mut [i32; TILE],
     first: bool,
 ) {
+    debug_assert!(first || isa == Isa::Dotprod);
     match isa {
         // SAFETY: `gemm` keeps Dotprod (for a `Dot4` B) and I8mm (for `Mmla8`) only when
         // `is_supported` says `isa::caps`, which never exceeds what was detected, has them.
         #[cfg(target_arch = "aarch64")]
         Isa::Dotprod => unsafe { dotprod::tile(rows, kblocks, a, b, acc, first) },
         #[cfg(target_arch = "aarch64")]
-        Isa::I8mm => unsafe { i8mm::tile(kblocks, a, b, acc, first) },
-        _ => scalar::tile(group, kblocks, a, b, acc, first),
+        Isa::I8mm => unsafe { i8mm::tile(kblocks, a, b, acc) },
+        _ if group == 8 => scalar::tile::<8>(kblocks, a, b, acc),
+        _ => scalar::tile::<4>(kblocks, a, b, acc),
     }
 }
 

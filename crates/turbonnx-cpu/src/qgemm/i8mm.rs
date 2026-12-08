@@ -28,12 +28,12 @@ unsafe fn smmla(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     acc
 }
 
-/// `acc[r * NR + c] = Σ a'[r]·b'[c]` (`+=` unless `first`), wrapping, over `kblocks` blocks.
+/// `acc[r * NR + c] = Σ a'[r]·b'[c]`, wrapping, over `kblocks` blocks.
 ///
 /// # Safety
 /// The CPU must support i8mm.
 #[target_feature(enable = "i8mm")]
-pub(super) unsafe fn tile(kblocks: usize, a: &[i8], b: &[i8], acc: &mut [i32; TILE], first: bool) {
+pub(super) unsafe fn tile(kblocks: usize, a: &[i8], b: &[i8], acc: &mut [i32; TILE]) {
     assert!(a.len() >= kblocks * MR * KB && b.len() >= kblocks * NR * KB);
     // SAFETY: each load reads 16 bytes at most `kblocks` blocks in, which the assert keeps
     // inside `a` and `b`; the store writes a local array.
@@ -67,7 +67,7 @@ pub(super) unsafe fn tile(kblocks: usize, a: &[i8], b: &[i8], acc: &mut [i32; TI
                 let (r0, c0) = (2 * p, 2 * q);
                 let (top, bottom) = (r0 * NR + c0, (r0 + 1) * NR + c0);
                 for (at, v) in [top, top + 1, bottom, bottom + 1].into_iter().zip(t) {
-                    acc[at] = if first { v } else { acc[at].wrapping_add(v) };
+                    acc[at] = v;
                 }
             }
         }

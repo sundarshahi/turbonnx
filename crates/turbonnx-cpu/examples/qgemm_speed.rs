@@ -1,4 +1,4 @@
-//! Int8 GEMM speed per ISA at 1 and 2 threads, and the SDOT peak per core.
+//! Int8 GEMM speed per ISA (scalar reader included) at 1 and 2 threads, and the SDOT peak per core.
 //!
 //! `cargo run --release -p turbonnx-cpu --example qgemm_speed`
 //!
@@ -130,10 +130,15 @@ fn main() {
         Some(p) => println!("SDOT peak, one core: {p:.1} GMAC/s"),
         None => println!("SDOT peak: no dotprod at the effective level"),
     }
-    let isas: Vec<(Isa, Level)> = [(Isa::Dotprod, Level::Dotprod), (Isa::I8mm, Level::I8mm)]
-        .into_iter()
-        .filter(|&(isa, _)| isa.is_supported())
-        .collect();
+    // Scalar packs Dot4: the reader a host without SDOT/SMMLA runs.
+    let isas: Vec<(Isa, Level)> = [
+        (Isa::Dotprod, Level::Dotprod),
+        (Isa::I8mm, Level::I8mm),
+        (Isa::Scalar, Level::Scalar),
+    ]
+    .into_iter()
+    .filter(|&(isa, _)| isa.is_supported())
+    .collect();
     println!("| shape | m | k | n | ISA | GMAC/s 1T | GMAC/s 2T | 1T / SDOT peak |");
     println!("|---|---|---|---|---|---|---|---|");
     for (s, &(name, m, k, n)) in SHAPES.iter().enumerate() {
