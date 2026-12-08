@@ -25,20 +25,21 @@
 //! own constructors) cannot use a block the arena holds, where libmalloc
 //! would have handed it the freed region; stt_int8 peaked 41 MiB higher
 //! that way. Hence:
-//! - the arena keeps blocks only in a run that replays the last run's
-//!   requests (same types and lengths, in order: `replaying`). The first
-//!   run, and a run whose shapes changed, give every block straight back, as
-//!   plain allocation does, and only record the requests. In a replayed run
-//!   an outside allocation of a size seen before gets its own region of the
-//!   last run back from libmalloc;
 //! - every node output of at least `MIN_BLOCK` bytes the arena did not hand
 //!   out is counted (`ArenaStats::foreign`) and makes the arena free its
-//!   smallest held block at least as large, so the process never holds both
-//!   (`note_outputs`). The node and size are remembered, and in the next run
-//!   that block is freed just before that node runs (`before_node`), so its
-//!   own allocation gets the freed region from libmalloc, as without the
-//!   arena;
+//!   smallest held block at least as large, so the process does not go on
+//!   holding both (`note_outputs`). The node and size are remembered, and in
+//!   later runs that block is freed just before that node runs
+//!   (`before_node`), so its own allocation gets the freed region from
+//!   libmalloc, as without the arena. Only the first run of a shape can pay
+//!   for such a kernel, at most one block per such output
+//!   (`ArenaStats::foreign_held`);
 //! - the common large-output kernels allocate through the arena.
+//!
+//! Keeping blocks from the first run on is what makes the arena pay: a first
+//! run that gave its blocks back (to learn the foreign outputs first) left
+//! them in libmalloc's large cache under the arena's own, and measured
+//! 6-9 MiB over plain allocation on PP-OCRv5/v6 det at 10 runs.
 
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -150,6 +151,11 @@ pub struct ArenaStats {
     /// Node outputs of at least `MIN_BLOCK` bytes in buffers the arena did
     /// not hand out (a kernel that allocated around it).
     pub foreign: u64,
+    /// `foreign` outputs made while the arena held a free block at least as
+    /// large that it had not freed ahead of their node: a region the
+    /// kernel's allocation could have reused. Only a shape's first run should
+    /// add to it.
+    pub foreign_held: u64,
     /// Bytes held free now.
     pub held: usize,
 }
@@ -208,9 +214,6 @@ pub(crate) struct Arena {
     /// blocks. Any other request takes the smallest free block that holds
     /// it, or a new one of its own length.
     plan: Vec<(TypeId, usize, usize)>,
-    /// Whether every request of this run so far matched `plan`. Only then
-    /// are given-back blocks kept (see the module doc).
-    replaying: bool,
     stats: ArenaStats,
 }
 
@@ -251,7 +254,6 @@ impl Arena {
         self.known.clear();
         self.plan = std::mem::take(&mut self.seen);
         self.foreign_plan = std::mem::take(&mut self.foreign_seen);
-        self.replaying = !self.plan.is_empty();
         self.runs += 1;
     }
 
@@ -300,7 +302,6 @@ impl Arena {
                 v
             }
         };
-        self.replaying &= planned.is_some();
         self.seen.push((ty, len, v.capacity()));
         let start = v.as_ptr() as usize;
         let bytes = v.capacity() * std::mem::size_of::<T>();
@@ -312,9 +313,6 @@ impl Arena {
         hooks::count_call();
         let bytes = v.capacity() * std::mem::size_of::<T>();
         if bytes < MIN_BLOCK || self.out.remove(&(v.as_ptr() as usize)).is_none() {
-            return;
-        }
-        if !self.replaying {
             return;
         }
         if self.stats.held.saturating_add(bytes) > self.cap {
@@ -345,8 +343,8 @@ impl Arena {
         self.foreign_seen.push((self.node, bytes));
         if self.freed_ahead > 0 {
             self.freed_ahead -= 1;
-        } else {
-            self.free_one(bytes);
+        } else if self.free_one(bytes) {
+            self.stats.foreign_held += 1;
         }
     }
 
@@ -367,8 +365,9 @@ impl Arena {
         }
     }
 
-    /// Frees the smallest held block of at least `bytes`, of any type.
-    fn free_one(&mut self, bytes: usize) {
+    /// Frees the smallest held block of at least `bytes`, of any type;
+    /// whether there was one.
+    fn free_one(&mut self, bytes: usize) -> bool {
         let best = [
             self.f32.smallest_from(bytes),
             self.i32.smallest_from(bytes),
@@ -380,17 +379,19 @@ impl Arena {
         .enumerate()
         .filter_map(|(k, c)| c.map(|(i, b)| (k, i, b)))
         .min_by_key(|&(_, _, b)| b);
-        if let Some((k, i, b)) = best {
-            match k {
-                0 => drop(self.f32.0.swap_remove(i)),
-                1 => drop(self.i32.0.swap_remove(i)),
-                2 => drop(self.i64.0.swap_remove(i)),
-                3 => drop(self.i8.0.swap_remove(i)),
-                _ => drop(self.u8.0.swap_remove(i)),
-            }
-            self.stats.held -= b;
-            self.stats.evicted += 1;
+        let Some((k, i, b)) = best else {
+            return false;
+        };
+        match k {
+            0 => drop(self.f32.0.swap_remove(i)),
+            1 => drop(self.i32.0.swap_remove(i)),
+            2 => drop(self.i64.0.swap_remove(i)),
+            3 => drop(self.i8.0.swap_remove(i)),
+            _ => drop(self.u8.0.swap_remove(i)),
         }
+        self.stats.held -= b;
+        self.stats.evicted += 1;
+        true
     }
 }
 

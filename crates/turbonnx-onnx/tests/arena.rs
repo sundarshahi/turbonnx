@@ -1,8 +1,8 @@
-//! The session's activation arena: buffers over 8 MiB freed in a run that replays the last
-//! one are reused by later allocations, the outputs keep their bits, no reused block is read
-//! before it is written, what the arena keeps is capped and freed by `trim`, a kernel that
-//! allocates around the arena never costs memory over plain allocation, and
-//! `TURBONNX_ARENA_BYTES=0` makes no arena call at all.
+//! The session's activation arena: buffers over 8 MiB freed in a run are reused by later
+//! allocations, the outputs keep their bits, no reused block is read before it is written, what
+//! the arena keeps is capped and freed by `trim`, a kernel that allocates around the arena costs
+//! at most one block and only in the first run, and `TURBONNX_ARENA_BYTES=0` makes no arena
+//! call at all.
 //!
 //! The arena's cap is read once per process (`TURBONNX_ARENA_BYTES`), so the runs with no
 //! arena or a small cap happen in a child process: this test binary run again on the ignored
@@ -195,9 +195,13 @@ fn arena_child() {
         f32s(&SHAPE, 1)
     };
     let mut out = Vec::new();
-    for _ in 0..6 {
+    let mut rss1 = 0;
+    for run in 0..6 {
         drop(out);
         out = s.run(vec![("x".to_string(), feed.clone())]).expect("run");
+        if run == 0 {
+            rss1 = max_rss();
+        }
     }
     // Read before the outputs are serialised, which allocates on its own.
     let rss = max_rss();
@@ -208,8 +212,10 @@ fn arena_child() {
     println!("OVER_CAP={}", st.over_cap);
     println!("REUSED={}", st.reused);
     println!("FOREIGN={}", st.foreign);
+    println!("FOREIGN_HELD={}", st.foreign_held);
     println!("CALLS={}", arena_calls());
     println!("MAXRSS={rss}");
+    println!("MAXRSS1={rss1}");
 }
 
 /// What a child reported.
@@ -219,7 +225,10 @@ struct Child {
     over_cap: u64,
     reused: u64,
     foreign: u64,
+    foreign_held: u64,
     calls: u64,
+    /// Peak RSS after run 1, and after all six.
+    max_rss1: u64,
     max_rss: u64,
 }
 
@@ -255,7 +264,9 @@ fn child(model: &str, cap: &str) -> Child {
         over_cap: field("OVER_CAP="),
         reused: field("REUSED="),
         foreign: field("FOREIGN="),
+        foreign_held: field("FOREIGN_HELD="),
         calls: field("CALLS="),
+        max_rss1: field("MAXRSS1="),
         max_rss: field("MAXRSS="),
     }
 }
@@ -268,21 +279,15 @@ fn delta(s: &Session, f: impl FnOnce()) -> (u64, u64) {
     (now.fresh - before.fresh, now.reused - before.reused)
 }
 
-/// Run 1 has no plan, so it keeps nothing: c, t, d and y are all new, as with plain
-/// allocation. Run 2 replays it: c and t are new, d takes c's block. From run 3 on, c and t
-/// take run 2's t and d, d takes c's: only y, which the caller keeps, is new.
+/// Run 1 makes c, t and y and reuses c's block for d. Every later run takes c, t and d from
+/// the blocks the run before freed (the same sizes in the same order), so it makes only y,
+/// which the caller keeps.
 #[test]
 fn arena_reuses_buffers() {
     let _serial = serial();
     let s = session();
-    assert_eq!(delta(&s, || drop(run_bytes(&s))), (4, 0), "run 1");
-    assert_eq!(
-        s.arena_stats().expect("arena").kept,
-        0,
-        "run 1 keeps nothing"
-    );
-    assert_eq!(delta(&s, || drop(run_bytes(&s))), (3, 1), "run 2");
-    for run in 3..=5 {
+    assert_eq!(delta(&s, || drop(run_bytes(&s))), (3, 1), "run 1");
+    for run in 2..=5 {
         assert_eq!(delta(&s, || drop(run_bytes(&s))), (1, 3), "run {run}");
     }
 }
@@ -388,40 +393,55 @@ fn arena_capped_and_trim_releases() {
     assert!(s.arena_stats().is_none(), "trim frees the arena");
     assert_eq!(
         delta(&s, || assert!(run_bytes(&s) == want, "a run after trim")),
-        (4, 0),
+        (3, 1),
         "the run after trim starts afresh"
     );
 }
 
-/// A kernel that allocates around the arena (Tile here) never costs memory over plain
-/// allocation: the peak RSS of six runs with the arena is at most that of six runs without
-/// one (plus 4 MiB of noise; one block is 24 MiB). The Tile output is counted as foreign, and
-/// from run 3 the arena frees a held block before Tile runs, so Tile's own allocation reuses it
-/// through libmalloc instead of taking a new region (a block held across it measured +24 MiB).
+/// A kernel that allocates around the arena (Tile here) costs at most one block, and only in
+/// the first run: Tile's output is counted as foreign every run, but only run 1 makes it while
+/// the arena holds a block it could have reused (`foreign_held`). From run 2 the arena frees
+/// that block just before Tile runs, so Tile's allocation reuses it through libmalloc. The peak
+/// RSS after run 1 is at most one 24 MiB block over plain allocation's, and runs 2-6 add no
+/// more than they do without an arena (4 MiB of noise allowed).
 #[test]
-fn arena_foreign_output_never_costs_memory() {
+fn arena_foreign_output_costs_one_first_run_block_at_most() {
     let _serial = serial();
     let off = child("tile", "0");
     let on = child("tile", &DEFAULT_CAP.to_string());
+    let mib = |b: u64| b as f64 / MIB as f64;
     println!(
-        "max RSS: no arena {:.1} MiB, arena {:.1} MiB; foreign {}",
-        off.max_rss as f64 / MIB as f64,
-        on.max_rss as f64 / MIB as f64,
-        on.foreign
+        "max RSS after run 1 / 6: no arena {:.1} / {:.1} MiB, arena {:.1} / {:.1} MiB; \
+         foreign {}, held at the time {}",
+        mib(off.max_rss1),
+        mib(off.max_rss),
+        mib(on.max_rss1),
+        mib(on.max_rss),
+        on.foreign,
+        on.foreign_held
     );
     assert!(on.bytes == off.bytes, "the arena changed the outputs");
-    assert!(on.foreign >= 6, "the Tile output is foreign in every run");
+    assert_eq!(on.foreign, 6, "the Tile output is foreign in every run");
+    assert_eq!(
+        on.foreign_held, 1,
+        "only run 1 makes it while a block is held"
+    );
+    let (block, noise) = (24 * MIB as u64, 4 * MIB as u64);
     assert!(
-        on.max_rss <= off.max_rss + 4 * MIB as u64,
-        "arena peak {} B over no-arena {} B",
-        on.max_rss,
-        off.max_rss
+        on.max_rss1 <= off.max_rss1 + block + noise,
+        "run 1: arena {} B over no-arena {} B by more than a block",
+        on.max_rss1,
+        off.max_rss1
+    );
+    assert!(
+        on.max_rss - on.max_rss1 <= off.max_rss - off.max_rss1 + noise,
+        "runs 2-6 grew the arena's peak"
     );
 }
 
-/// A foreign output frees the smallest held block at least as large. Runs 1 and 2 of the Tile
-/// model: run 2 keeps a's block when b is made, and frees it before Tile runs (planned from
-/// run 1's foreign output).
+/// A foreign output frees the smallest held block at least as large. Run 1 of the Tile model
+/// holds a's block when Tile runs and frees it after; every later run frees it before Tile
+/// runs (planned from the run before), so no later Tile output is made while it is held.
 #[test]
 fn arena_foreign_output_evicts_a_block() {
     let _serial = serial();
@@ -434,19 +454,19 @@ fn arena_foreign_output_evicts_a_block() {
     };
     run();
     let one = s.arena_stats().expect("arena");
-    assert_eq!(
-        (one.foreign, one.kept, one.evicted),
-        (1, 0, 0),
-        "run 1: {one:?}"
-    );
-    run();
-    let two = s.arena_stats().expect("arena");
-    assert_eq!(two.foreign, 2, "run 2: {two:?}");
-    assert!(two.kept >= 1, "run 2 keeps a's block: {two:?}");
-    assert!(
-        two.evicted >= 1,
-        "Tile's output evicts a held block: {two:?}"
-    );
+    assert_eq!((one.foreign, one.foreign_held), (1, 1), "run 1: {one:?}");
+    assert!(one.evicted >= 1, "Tile's output evicts a's block: {one:?}");
+    let mut last = one;
+    for k in 2..=5 {
+        run();
+        let now = s.arena_stats().expect("arena");
+        assert_eq!((now.foreign, now.foreign_held), (k, 1), "run {k}: {now:?}");
+        assert!(
+            now.evicted > last.evicted,
+            "run {k} frees a block ahead: {now:?}"
+        );
+        last = now;
+    }
 }
 
 /// Every fixture model (`TURBONNX_FIXTURES`): runs 2 to 4 reuse blocks, filled with NaN when
@@ -549,19 +569,22 @@ fn arena_serves_cast_and_layer_norm() {
             .expect("run");
         out.iter().flat_map(|(n, t)| t.to_pb_bytes(n)).collect()
     };
-    // Run 1 keeps nothing; run 2 keeps c's block once y is made; run 3 takes it for c, and only
-    // y, which the caller keeps, is new. Nothing is made around the arena.
-    let want = run();
+    // Run 1: c and y are new, and c's block is kept once y is made. Run 2 takes it for c, and
+    // only y, which the caller keeps, is new. Nothing is made around the arena.
+    let mut want = Vec::new();
+    assert_eq!(delta(&s, || want = run()), (2, 0), "run 1");
     assert_eq!(
-        delta(&s, || assert!(run() == want, "run 2 differs")),
-        (2, 0),
-        "run 2"
+        s.arena_stats().expect("arena").kept,
+        1,
+        "run 1 keeps c's block"
     );
-    assert_eq!(
-        delta(&s, || assert!(run() == want, "run 3 differs")),
-        (1, 1),
-        "run 3"
-    );
+    for k in 2..=3 {
+        assert_eq!(
+            delta(&s, || assert!(run() == want, "run {k} differs")),
+            (1, 1),
+            "run {k}"
+        );
+    }
     let st = s.arena_stats().expect("arena");
     assert_eq!(
         st.foreign, 0,
