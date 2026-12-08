@@ -33,6 +33,8 @@
 //! MLAS-style conv port is the next step up, if profiling ever calls
 //! for it.
 
+use rayon::prelude::*;
+
 use crate::ops::odometer_step;
 
 /// The gather/scatter window-walk core used by im2col and col2im: writes
@@ -150,7 +152,7 @@ pub(super) fn inner_dim_range(n: usize, step: usize, base: i64, limit: usize) ->
 /// never trigger it; only a future caller bug could). The public
 /// `im2col` wrapper below checks this itself and returns `Err` instead.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn im2col_into<T: Copy>(
+pub(super) fn im2col_into<T: Copy + Send + Sync>(
     dst: &mut Vec<T>,
     x: &[T],
     channels: usize,
@@ -175,62 +177,87 @@ pub(super) fn im2col_into<T: Copy>(
         "im2col_into: x is shorter than channels * product(in_dims)"
     );
 
-    dst.clear();
-    let mut k_pos = vec![0usize; rank];
-    let mut o_outer = vec![0usize; last];
-    let mut scratch = vec![0usize; last];
+    let out_last = out_dims[last];
+    let row_len = out_outer * out_last;
+    let total = channels * kernel_size * row_len;
+    // A buffer already `total` long (Conv's, reused across groups) is
+    // written in place; every element is overwritten below.
+    dst.truncate(total);
+    dst.resize(total, pad_value);
+    if total == 0 {
+        return;
+    }
 
-    for c in 0..channels {
+    // Row `r` is channel `r / kernel_size` at kernel position `r %
+    // kernel_size` (row-major over `kernel`): one row per call, so the rows
+    // can be filled in any order, on any thread, with the same values.
+    let fill_row = |r: usize, dst: &mut [T], (k_pos, o_outer, scratch): &mut RowScratch| {
+        let (c, mut k) = (r / kernel_size, r % kernel_size);
+        for d in (0..rank).rev() {
+            k_pos[d] = k % kernel[d];
+            k /= kernel[d];
+        }
         let x_c = &x[c * in_spatial..(c + 1) * in_spatial];
-        k_pos.fill(0);
-        for k in 0..kernel_size {
-            if k > 0 {
-                odometer_step(&mut k_pos, kernel);
+        let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
+        let (lo, hi) = inner_dim_range(out_last, strides[last], base, in_dims[last]);
+        o_outer.fill(0);
+        for (outer, seg) in dst.chunks_exact_mut(out_last).enumerate() {
+            if outer > 0 {
+                odometer_step(o_outer, &out_dims[..last]);
             }
-            let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
-            let (lo, hi) = inner_dim_range(out_dims[last], strides[last], base, in_dims[last]);
-
-            o_outer.fill(0);
-            for outer in 0..out_outer {
-                if outer > 0 {
-                    odometer_step(&mut o_outer, &out_dims[..last]);
-                }
-                let outer_idx = window_step(
-                    &o_outer,
-                    &k_pos[..last],
-                    &strides[..last],
-                    &dilations[..last],
-                    &pad_head[..last],
-                    &in_dims[..last],
-                    &mut scratch,
-                );
-
-                for _ in 0..lo {
-                    dst.push(pad_value);
-                }
-                match outer_idx {
-                    Some(outer_base) => {
-                        // Bounded: `outer_base < product(in_dims[..last])`;
-                        // `coord` per `inner_dim_range`'s contract.
-                        let row = &x_c[outer_base * in_dims[last]..];
-                        for o in lo..hi {
-                            let coord = (base + (o * strides[last]) as i64) as usize;
-                            dst.push(row[coord]);
-                        }
-                    }
-                    None => {
-                        for _ in lo..hi {
-                            dst.push(pad_value);
+            let outer_idx = window_step(
+                o_outer,
+                &k_pos[..last],
+                &strides[..last],
+                &dilations[..last],
+                &pad_head[..last],
+                &in_dims[..last],
+                scratch,
+            );
+            seg[..lo].fill(pad_value);
+            seg[hi..].fill(pad_value);
+            let mid = &mut seg[lo..hi];
+            match outer_idx {
+                // Bounded: `outer_base < product(in_dims[..last])`; every
+                // coordinate per `inner_dim_range`'s contract, the first
+                // `base + lo * stride`, each next `stride` further on.
+                Some(outer_base) if lo < hi => {
+                    let row = &x_c[outer_base * in_dims[last]..];
+                    let first = (base + (lo * strides[last]) as i64) as usize;
+                    if strides[last] == 1 {
+                        mid.copy_from_slice(&row[first..first + mid.len()]);
+                    } else {
+                        let src = row[first..].iter().step_by(strides[last]);
+                        for (d, &v) in mid.iter_mut().zip(src) {
+                            *d = v;
                         }
                     }
                 }
-                for _ in hi..out_dims[last] {
-                    dst.push(pad_value);
-                }
+                _ => mid.fill(pad_value),
             }
+        }
+    };
+    let scratch = || (vec![0usize; rank], vec![0usize; last], vec![0usize; last]);
+    if total >= 2 * IM2COL_PAR_MIN && rayon::current_num_threads() > 1 {
+        dst.par_chunks_mut(row_len)
+            .with_min_len(IM2COL_PAR_MIN.div_ceil(row_len))
+            .enumerate()
+            .for_each_init(scratch, |s, (r, row)| fill_row(r, row, s));
+    } else {
+        let mut s = scratch();
+        for (r, row) in dst.chunks_exact_mut(row_len).enumerate() {
+            fill_row(r, row, &mut s);
         }
     }
 }
+
+/// One row's kernel position, outer output position and `window_step`
+/// scratch.
+type RowScratch = (Vec<usize>, Vec<usize>, Vec<usize>);
+
+/// Fewest column-matrix elements per rayon task in `im2col_into`: a copy
+/// this size takes ~20 us, about what a parallel region costs to start.
+const IM2COL_PAR_MIN: usize = 64 * 1024;
 
 /// Scatter-adds `col` (shape `[channels * kernel_size, free_spatial]`,
 /// `sgemm`'s weight-term output) into `dst` (zeroed first, shape
@@ -315,8 +342,9 @@ pub(super) fn col2im_into(
 
 #[cfg(test)]
 mod tests {
-    use super::im2col_into;
+    use super::{axis_coord, im2col_into, inner_dim_range, window_step};
     use crate::error::{Result, TurbonnxError};
+    use crate::ops::odometer_step;
     use crate::ops::{checked_product, shape_overflow, try_reserved_vec};
 
     /// N-d im2col: gathers `x` (`[channels, in_dims...]`) into the column
@@ -326,7 +354,7 @@ mod tests {
     /// `Conv` and `ConvInteger` call `im2col_into` directly to reuse one buffer
     /// across groups; this checked form serves the tests.
     #[allow(clippy::too_many_arguments)]
-    fn im2col<T: Copy>(
+    fn im2col<T: Copy + Send + Sync>(
         x: &[T],
         channels: usize,
         in_dims: &[usize],
@@ -394,6 +422,187 @@ mod tests {
             pad_value,
         );
         Ok(dst)
+    }
+
+    /// `im2col_into` at 2015828: one element pushed at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn im2col_previous(
+        x: &[f32],
+        channels: usize,
+        in_dims: &[usize],
+        kernel: &[usize],
+        pad_head: &[i64],
+        strides: &[usize],
+        dilations: &[usize],
+        out_dims: &[usize],
+        pad_value: f32,
+    ) -> Vec<f32> {
+        let rank = in_dims.len();
+        let last = rank - 1;
+        let kernel_size: usize = kernel.iter().product();
+        let in_spatial: usize = in_dims.iter().product();
+        let out_outer: usize = out_dims[..last].iter().product();
+        let mut dst = Vec::new();
+        let mut k_pos = vec![0usize; rank];
+        let mut o_outer = vec![0usize; last];
+        let mut scratch = vec![0usize; last];
+        for c in 0..channels {
+            let x_c = &x[c * in_spatial..(c + 1) * in_spatial];
+            k_pos.fill(0);
+            for k in 0..kernel_size {
+                if k > 0 {
+                    odometer_step(&mut k_pos, kernel);
+                }
+                let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
+                let (lo, hi) = inner_dim_range(out_dims[last], strides[last], base, in_dims[last]);
+                o_outer.fill(0);
+                for outer in 0..out_outer {
+                    if outer > 0 {
+                        odometer_step(&mut o_outer, &out_dims[..last]);
+                    }
+                    let outer_idx = window_step(
+                        &o_outer,
+                        &k_pos[..last],
+                        &strides[..last],
+                        &dilations[..last],
+                        &pad_head[..last],
+                        &in_dims[..last],
+                        &mut scratch,
+                    );
+                    dst.extend(std::iter::repeat_n(pad_value, lo));
+                    match outer_idx {
+                        Some(outer_base) => {
+                            let row = &x_c[outer_base * in_dims[last]..];
+                            for o in lo..hi {
+                                dst.push(row[(base + (o * strides[last]) as i64) as usize]);
+                            }
+                        }
+                        None => dst.extend(std::iter::repeat_n(pad_value, hi - lo)),
+                    }
+                    dst.extend(std::iter::repeat_n(pad_value, out_dims[last] - hi));
+                }
+            }
+        }
+        dst
+    }
+
+    /// The row-at-a-time, threaded `im2col_into` gives the previous
+    /// element-at-a-time values, 1-D to 3-D, with strides, dilations and
+    /// positive, zero and negative head pads, small and above the threading
+    /// threshold, on 1 and 8 threads, into a fresh buffer and into a reused
+    /// longer one.
+    #[test]
+    fn im2col_matches_previous() {
+        type Case = (
+            usize,
+            Vec<usize>,
+            Vec<usize>,
+            Vec<i64>,
+            Vec<usize>,
+            Vec<usize>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                3,
+                vec![9, 11],
+                vec![3, 3],
+                vec![1, 1],
+                vec![1, 1],
+                vec![1, 1],
+            ),
+            (
+                2,
+                vec![9, 11],
+                vec![3, 3],
+                vec![1, 2],
+                vec![2, 2],
+                vec![1, 1],
+            ),
+            (
+                2,
+                vec![10, 13],
+                vec![2, 3],
+                vec![0, 3],
+                vec![1, 3],
+                vec![2, 1],
+            ),
+            (
+                2,
+                vec![7, 8],
+                vec![3, 2],
+                vec![-1, 1],
+                vec![1, 2],
+                vec![1, 3],
+            ),
+            (4, vec![17], vec![5], vec![2], vec![2], vec![2]),
+            (
+                2,
+                vec![4, 5, 6],
+                vec![2, 3, 2],
+                vec![1, 0, 1],
+                vec![1, 2, 1],
+                vec![1, 1, 2],
+            ),
+            (
+                16,
+                vec![40, 44],
+                vec![3, 3],
+                vec![1, 1],
+                vec![1, 1],
+                vec![1, 1],
+            ),
+            (
+                8,
+                vec![61, 67],
+                vec![7, 1],
+                vec![3, 0],
+                vec![1, 1],
+                vec![1, 1],
+            ),
+        ];
+        let pool = |t| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(t)
+                .build()
+                .unwrap()
+        };
+        for (ch, in_dims, kernel, pad, strides, dil) in cases {
+            let rank = in_dims.len();
+            // The output size from the head pad on both sides, as Conv's
+            // explicit `pads` gives it.
+            let out_dims: Vec<usize> = (0..rank)
+                .map(|d| {
+                    let span = (kernel[d] - 1) * dil[d] + 1;
+                    let padded = in_dims[d] as i64 + 2 * pad[d];
+                    ((padded - span as i64) / strides[d] as i64 + 1).max(0) as usize
+                })
+                .collect();
+            let n: usize = ch * in_dims.iter().product::<usize>();
+            let x: Vec<f32> = (0..n).map(|i| i as f32 * 0.25 - 3.0).collect();
+            let args = (&in_dims[..], &kernel[..], &pad[..], &strides[..], &dil[..]);
+            let want = im2col_previous(
+                &x, ch, args.0, args.1, args.2, args.3, args.4, &out_dims, -7.5,
+            );
+            for threads in [1, 8] {
+                for start_len in [0, want.len() + 5] {
+                    let mut got = vec![9.0f32; start_len];
+                    pool(threads).install(|| {
+                        im2col_into(
+                            &mut got, &x, ch, args.0, args.1, args.2, args.3, args.4, &out_dims,
+                            -7.5,
+                        )
+                    });
+                    assert!(
+                        got.len() == want.len()
+                            && got
+                                .iter()
+                                .zip(&want)
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "im2col {in_dims:?} k{kernel:?} pad{pad:?} s{strides:?} d{dil:?} at {threads} threads"
+                    );
+                }
+            }
+        }
     }
 
     /// A 1-channel 3x3 input, kernel 2x2, stride 1, no padding: the column

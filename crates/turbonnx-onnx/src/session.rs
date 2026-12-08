@@ -482,6 +482,11 @@ impl Session {
     /// Every feed must name a graph input, at most once (an initializer
     /// that is also listed as a graph input may be fed, overriding it, as
     /// in ORT); every graph input without an initializer must be fed.
+    ///
+    /// The kernels use rayon's current pool (`RAYON_NUM_THREADS` sizes the
+    /// global one). With more than one thread the nodes run on one of its
+    /// workers while the caller waits; with one, on the caller's thread
+    /// alone. The outputs are the same bits either way.
     pub fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<(String, Tensor)>> {
         self.run_inner(inputs, None)
     }
@@ -502,7 +507,7 @@ impl Session {
     fn run_inner(
         &self,
         inputs: Vec<(String, Tensor)>,
-        mut timings: Option<&mut Vec<NodeTiming>>,
+        timings: Option<&mut Vec<NodeTiming>>,
     ) -> Result<Vec<(String, Tensor)>> {
         let mut values: HashMap<String, Tensor> = HashMap::new();
         for (name, tensor) in inputs {
@@ -521,7 +526,31 @@ impl Session {
                 return Err(TurbonnxError::Model(format!("missing input: {name}")));
             }
         }
+        // With several threads the nodes run on a pool worker, so each
+        // kernel's parallel region starts and ends inside the pool: no
+        // hand-off from this thread and back per region, which cost each
+        // region 10-30 us. One thread, or a caller already on a pool
+        // worker, runs them right here. Where the nodes run never changes
+        // how a kernel splits its work, so it never changes a bit.
+        // ponytail: two runs started at once from different threads can
+        // nest, one inside the other's wait on the same worker, so the
+        // outer finishes no sooner than the inner. Give each session its
+        // own scheduling if concurrent sessions ever matter for latency.
+        if rayon::current_num_threads() > 1 && rayon::current_thread_index().is_none() {
+            let (outputs, direct) =
+                rayon::scope(|_| ops::counting_direct(|| self.run_nodes(values, timings)));
+            ops::add_direct(direct);
+            return outputs;
+        }
+        self.run_nodes(values, timings)
+    }
 
+    /// `run_inner` after the feeds are checked: every node in order.
+    fn run_nodes(
+        &self,
+        mut values: HashMap<String, Tensor>,
+        mut timings: Option<&mut Vec<NodeTiming>>,
+    ) -> Result<Vec<(String, Tensor)>> {
         for (pos, &idx) in self.order.iter().enumerate() {
             let node_proto = &self.graph.node[idx];
             let node = Node {

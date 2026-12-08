@@ -16,6 +16,10 @@
 //! columns, then those rows' maxima over `kh`, the same bits in `kh + kw`
 //! steps instead of `kh * kw`. Average sums in window order, as the scalar
 //! path does, then divides once. Work is split as `conv2d`'s.
+//!
+//! A max with no leading pad that does not take the separable way skips
+//! the copy: the outputs whose windows lie inside the input read it in
+//! place, the edge outputs fold their in-bounds taps one by one.
 
 use crate::conv2d::{Conv2dGeom, for_tiles, taps};
 
@@ -69,11 +73,23 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
     let full = (g.kh * g.kw) as f32;
     let fill = if MAX { f32::NEG_INFINITY } else { 0.0 };
     let work = g.ow.saturating_mul(g.kh * g.kw);
+    // With no leading pad every in-bounds tap is at its padded-plane
+    // position in the input itself, so a max that does not take the
+    // separable way reads the input in place: no padded copy.
+    let in_place = MAX && g.pad_top == 0 && g.pad_left == 0 && !separable(g);
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
-        let pw = gb.pad_plane(&x[p * x_plane..(p + 1) * x_plane], fill, buf);
+        let plane = &x[p * x_plane..(p + 1) * x_plane];
         let ky = &ky[oy0..oy0 + gb.oh];
-        if !(MAX && max_separable(buf, pw, gb, o)) {
-            pool_plane::<MAX>(buf, pw, gb, (ky, &kx), o);
+        if in_place {
+            // The band's rows start at input row `oy0 * sh`.
+            let start = (oy0 * g.sh).saturating_mul(g.w).min(plane.len());
+            let gi = Conv2dGeom { pad_top: 0, ..*gb };
+            max_in_place(&plane[start..], &gi, (ky, &kx), o);
+        } else {
+            let pw = gb.pad_plane(plane, fill, buf);
+            if !(MAX && max_separable(buf, pw, gb, o)) {
+                pool_plane::<MAX>(buf, pw, gb, (ky, &kx), o);
+            }
         }
         if !finish {
             return;
@@ -100,7 +116,7 @@ type Taps = (usize, usize);
 /// having done nothing, where that is not the faster way.
 #[cfg(target_arch = "aarch64")]
 fn max_separable(buf: &mut Vec<f32>, pw: usize, g: &Conv2dGeom, out: &mut [f32]) -> bool {
-    if g.sw > 2 || g.kh * g.kw <= g.kh + g.kw {
+    if !separable(g) {
         return false;
     }
     // At most the padded plane again (`sw <= 2`), which `planes` allows for.
@@ -120,6 +136,47 @@ fn max_separable(_: &mut [f32], _: usize, _: &Conv2dGeom, _: &mut [f32]) -> bool
     false
 }
 
+/// Whether the max takes the separable way (on NEON): more taps than `kh +
+/// kw`, at a stride NEON runs.
+fn separable(g: &Conv2dGeom) -> bool {
+    cfg!(target_arch = "aarch64") && g.sw <= 2 && g.kh * g.kw > g.kh + g.kw
+}
+
+/// One plane's max over the input plane `x` itself (rows of `w`, starting
+/// at the band's first input row, no leading pad): on NEON the outputs
+/// whose windows, and the vector loads that cover them, lie inside `x`,
+/// then the rest one by one over their in-bounds taps. The same values as
+/// over the padded plane, whose extra taps are `-inf`.
+fn max_in_place(x: &[f32], g: &Conv2dGeom, (ky, kx): (&[Taps], &[Taps]), out: &mut [f32]) {
+    let w = g.w;
+    // Rows whose whole window lies inside `x`.
+    let rows = x.len() / w.max(1);
+    let reach_y = (g.kh - 1) * g.dh;
+    let inner_rows = if rows > reach_y {
+        g.oh.min((rows - 1 - reach_y) / g.sh + 1)
+    } else {
+        0
+    };
+    // Whole four-column vectors whose loads (8 values apart at stride 2)
+    // stay inside each row.
+    #[cfg(target_arch = "aarch64")]
+    let cols = if g.sw <= 2 && inner_rows > 0 {
+        let fit = w.saturating_sub((g.kw - 1) * g.dw) / g.sw;
+        let cols = fit.min(g.ow) / 4 * 4;
+        // SAFETY: rows `..inner_rows` and the vectors of columns `..cols`
+        // read only inside `x` (rows of `w`), by the two bounds above; `ky`
+        // and `kx` hold `oh` and `ow` ranges within the kernel.
+        unsafe { neon::plane_part::<true>(x, w, g, (ky, kx), out, (inner_rows, cols)) };
+        cols
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let cols = 0;
+    scalar_rows::<true>(x, w, g, (ky, kx), out, (0..inner_rows, cols));
+    scalar_rows::<true>(x, w, g, (ky, kx), out, (inner_rows..g.oh, 0));
+}
+
 /// One plane's max, or sum, over the padded plane `pad`; `ky` and `kx` are
 /// the in-bounds taps of each output row and column.
 fn pool_plane<const MAX: bool>(
@@ -134,14 +191,29 @@ fn pool_plane<const MAX: bool>(
     let done = if g.sw <= 2 {
         // SAFETY: as `conv2d::dw_plane`'s; `ky` and `kx` hold `oh` and `ow`
         // ranges within the kernel.
-        unsafe { neon::plane::<MAX>(pad, pw, g, (ky, kx), out) }
+        unsafe { neon::plane_part::<MAX>(pad, pw, g, (ky, kx), out, (g.oh, g.ow)) }
     } else {
         0
     };
     #[cfg(not(target_arch = "aarch64"))]
     let done = 0;
-    for (oy, row) in out.chunks_exact_mut(g.ow).enumerate() {
-        for (ox, v) in row.iter_mut().enumerate().skip(done) {
+    scalar_rows::<MAX>(pad, pw, g, (ky, kx), out, (0..g.oh, done));
+}
+
+/// Outputs of rows `rows`, from column `from` on, one by one over their
+/// in-bounds taps of `pad` (rows of `pw`, output `(oy, ox)`'s first tap at
+/// `oy * sh * pw + ox * sw`).
+fn scalar_rows<const MAX: bool>(
+    pad: &[f32],
+    pw: usize,
+    g: &Conv2dGeom,
+    (ky, kx): (&[Taps], &[Taps]),
+    out: &mut [f32],
+    (rows, from): (std::ops::Range<usize>, usize),
+) {
+    for oy in rows {
+        let row = &mut out[oy * g.ow..(oy + 1) * g.ow];
+        for (ox, v) in row.iter_mut().enumerate().skip(from) {
             let mut acc = if MAX { f32::NEG_INFINITY } else { 0.0 };
             for ky in ky[oy].0..ky[oy].1 {
                 let pr = &pad[(oy * g.sh + ky * g.dh) * pw + ox * g.sw..];
@@ -228,6 +300,8 @@ mod neon {
         }
     }
 
+    /// Output rows `oy..oy + R`, columns `..cols` (`cols <= ow`; a partial
+    /// last vector only when `cols` is not a multiple of 4).
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     unsafe fn rows<const MAX: bool, const S: usize, const R: usize>(
@@ -238,28 +312,29 @@ mod neon {
         (ky, kx): (&[Taps], &[Taps]),
         oy: usize,
         out: *mut f32,
+        cols: usize,
     ) {
         let (mut ox, ow) = (0, g.ow);
         let ty = span(&ky[oy..oy + R]);
         let t = |ox: usize, n: usize| (ty, span(&kx[ox..(ox + n).min(ow)]));
         unsafe {
             let out = out.add(oy * ow);
-            while ox + 16 <= ow {
+            while ox + 16 <= cols {
                 block::<MAX, S, R, 4>(pad, pw, g, k, t(ox, 16), (oy, ox), out.add(ox), ow);
                 ox += 16;
             }
-            while ox + 4 <= ow {
+            while ox + 4 <= cols {
                 block::<MAX, S, R, 1>(pad, pw, g, k, t(ox, 4), (oy, ox), out.add(ox), ow);
                 ox += 4;
             }
             // As `conv2d::neon::rows`: the partial vector via a stack tile.
-            if ox < ow {
+            if ox < cols {
                 let mut tile = [0.0f32; 16];
                 let (tt, o) = (t(ox, 4), (oy, ox));
                 block::<MAX, S, R, 1>(pad, pw, g, k, tt, o, tile.as_mut_ptr(), 4);
                 for r in 0..R {
                     let dst = out.add(r * ow + ox);
-                    store_n(dst, vld1q_f32(tile.as_ptr().add(4 * r)), ow - ox);
+                    store_n(dst, vld1q_f32(tile.as_ptr().add(4 * r)), cols - ox);
                 }
             }
         }
@@ -273,41 +348,45 @@ mod neon {
         k: (usize, usize),
         t: (&[Taps], &[Taps]),
         out: &mut [f32],
+        (oh, cols): (usize, usize),
     ) {
         let (pp, op) = (pad.as_ptr(), out.as_mut_ptr());
         let mut oy = 0;
         unsafe {
-            while oy + 4 <= g.oh {
-                rows::<MAX, S, 4>(pp, pw, g, k, t, oy, op);
+            while oy + 4 <= oh {
+                rows::<MAX, S, 4>(pp, pw, g, k, t, oy, op, cols);
                 oy += 4;
             }
-            while oy < g.oh {
-                rows::<MAX, S, 1>(pp, pw, g, k, t, oy, op);
+            while oy < oh {
+                rows::<MAX, S, 1>(pp, pw, g, k, t, oy, op, cols);
                 oy += 1;
             }
         }
     }
 
-    /// As `conv2d::neon::dw_plane`, for the pool folds; `t` holds the
-    /// in-bounds taps of each output row and column.
-    pub(super) unsafe fn plane<const MAX: bool>(
+    /// As `conv2d::neon::dw_plane`, for the pool folds, over output rows
+    /// `..oh` and columns `..cols` (`cols`, which it returns, is the whole
+    /// row or a multiple of 4); `t` holds the in-bounds taps of each output
+    /// row and column.
+    pub(super) unsafe fn plane_part<const MAX: bool>(
         pad: &[f32],
         pw: usize,
         g: &Conv2dGeom,
         t: (&[Taps], &[Taps]),
         out: &mut [f32],
+        part: (usize, usize),
     ) -> usize {
         unsafe {
             match (g.sw, g.kh, g.kw) {
-                (1, 2, 2) => run::<MAX, 1>(pad, pw, g, (2, 2), t, out),
-                (1, 3, 3) => run::<MAX, 1>(pad, pw, g, (3, 3), t, out),
-                (1, kh, kw) => run::<MAX, 1>(pad, pw, g, (kh, kw), t, out),
-                (_, 2, 2) => run::<MAX, 2>(pad, pw, g, (2, 2), t, out),
-                (_, 3, 3) => run::<MAX, 2>(pad, pw, g, (3, 3), t, out),
-                (_, kh, kw) => run::<MAX, 2>(pad, pw, g, (kh, kw), t, out),
+                (1, 2, 2) => run::<MAX, 1>(pad, pw, g, (2, 2), t, out, part),
+                (1, 3, 3) => run::<MAX, 1>(pad, pw, g, (3, 3), t, out, part),
+                (1, kh, kw) => run::<MAX, 1>(pad, pw, g, (kh, kw), t, out, part),
+                (_, 2, 2) => run::<MAX, 2>(pad, pw, g, (2, 2), t, out, part),
+                (_, 3, 3) => run::<MAX, 2>(pad, pw, g, (3, 3), t, out, part),
+                (_, kh, kw) => run::<MAX, 2>(pad, pw, g, (kh, kw), t, out, part),
             }
         }
-        g.ow
+        part.1
     }
 
     /// `max(-inf, x[r * rs + t * step + 4 * S * b + S * lane])` over

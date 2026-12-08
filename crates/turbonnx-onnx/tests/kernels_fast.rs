@@ -1187,3 +1187,263 @@ fn gemm_m1_has_no_operand_copy() {
         &gemv_branch(a, b, Some(c), 1.0, 1.0),
     );
 }
+
+// ---------------------------------------------------------------------------
+// DynamicQuantizeLinear and MaxPool (Task 8b).
+
+/// turbonnx-onnx's DynamicQuantizeLinear at 2015828: one scalar pass for the range (NEON lanes
+/// over the first `len - len % 4` values, where a NaN sticks, then a `std::min`/`std::max`
+/// tail that skips one), then one scalar pass to quantise.
+fn dql_previous(x: &ArrayD<f32>) -> (Vec<u8>, f32, u8) {
+    let cpp_min = |a: f32, b: f32| if b < a { b } else { a };
+    let cpp_max = |a: f32, b: f32| if a < b { b } else { a };
+    let lanes_end = x.len() - x.len() % 4;
+    let (mut min, mut max) = (f32::MAX, f32::MIN);
+    for (i, &v) in x.iter().enumerate() {
+        if i < lanes_end {
+            if min.is_nan() || v.is_nan() {
+                (min, max) = (f32::NAN, f32::NAN);
+            } else {
+                (min, max) = (min.min(v), max.max(v));
+            }
+        } else {
+            (min, max) = (cpp_min(min, v), cpp_max(max, v));
+        }
+    }
+    let min = cpp_min(min, 0.0);
+    let max = cpp_max(max, 0.0);
+    let scale = if max == min { 1.0 } else { (max - min) / 255.0 };
+    let initial_zero_point = 0.0 - min / scale;
+    let zp = cpp_max(0.0, cpp_min(255.0, initial_zero_point)).round_ties_even() as u8;
+    let zpf = f32::from(zp);
+    let y = x
+        .iter()
+        .map(|&v| ((v / scale).max(-zpf).min(255.0 - zpf).round_ties_even() + zpf) as u8)
+        .collect();
+    (y, scale, zp)
+}
+
+/// DynamicQuantizeLinear through `run_op`: the U8 output in logical order, the scale, the zero
+/// point.
+fn dql_case(x: &ArrayD<f32>) -> (Vec<u8>, f32, u8) {
+    let proto = NodeProto {
+        input: vec!["x".into()],
+        output: vec!["y".into(), "s".into(), "z".into()],
+        op_type: "DynamicQuantizeLinear".into(),
+        ..Default::default()
+    };
+    let node = Node::new("DynamicQuantizeLinear", 11, &proto);
+    let x = f32t(x);
+    let out = run_op(&node, vec![Some(Cow::Borrowed(&x))]).expect("DynamicQuantizeLinear");
+    match &out[..] {
+        [Tensor::U8(y), Tensor::F32(s), Tensor::U8(z)] => (
+            y.iter().copied().collect(),
+            s.first().copied().expect("scale"),
+            z.first().copied().expect("zero point"),
+        ),
+        other => panic!("DynamicQuantizeLinear gave {other:?}"),
+    }
+}
+
+fn assert_dql(label: &str, got: &(Vec<u8>, f32, u8), want: &(Vec<u8>, f32, u8)) {
+    assert_eq!(
+        got.1.to_bits(),
+        want.1.to_bits(),
+        "{label}: scale {} vs {}",
+        got.1,
+        want.1
+    );
+    assert_eq!(got.2, want.2, "{label}: zero point");
+    assert_eq!(got.0.len(), want.0.len(), "{label}: length");
+    if let Some(i) = (0..got.0.len()).find(|&i| got.0[i] != want.0[i]) {
+        panic!("{label} at {i}: got {}, want {}", got.0[i], want.0[i]);
+    }
+}
+
+/// Seeded inputs of every length class (empty, tail only, whole lanes, lanes plus a tail,
+/// above the threading threshold), each with NaN, infinities, signed zeros, one repeated value
+/// and values on rounding ties, bit for bit against the previous kernel on 1, 8 and 3
+/// threads.
+#[test]
+fn dql_matches_previous() {
+    let mut rng = Rng(8);
+    let lens = [
+        0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 1000, 131_072, 131_075, 300_001,
+    ];
+    for &len in &lens {
+        let random: Vec<f32> = (0..len).map(|_| rng.uniform(6.0)).collect();
+        let mut cases: Vec<(String, Vec<f32>)> = vec![
+            ("random".into(), random.clone()),
+            ("all equal".into(), vec![3.5; len]),
+            ("all +0".into(), vec![0.0; len]),
+            ("all -0".into(), vec![-0.0; len]),
+            (
+                "all positive".into(),
+                random.iter().map(|v| v.abs() + 1.0).collect(),
+            ),
+            (
+                "all negative".into(),
+                random.iter().map(|v| -v.abs() - 1.0).collect(),
+            ),
+            ("all +inf".into(), vec![f32::INFINITY; len]),
+            (
+                "signed zeros".into(),
+                (0..len)
+                    .map(|i| if i % 3 == 0 { -0.0 } else { 0.0 })
+                    .collect(),
+            ),
+            // Multiples of 255 / 510: x / scale lands on .5 ties.
+            (
+                "ties".into(),
+                (0..len).map(|i| (i % 511) as f32 / 2.0 - 64.0).collect(),
+            ),
+        ];
+        for (at, what) in [
+            (0, "first"),
+            (len / 2, "middle"),
+            (len.wrapping_sub(1), "last"),
+        ] {
+            if len == 0 {
+                break;
+            }
+            for (v, name) in [
+                (f32::NAN, "NaN"),
+                (f32::INFINITY, "+inf"),
+                (f32::NEG_INFINITY, "-inf"),
+            ] {
+                let mut x = random.clone();
+                x[at] = v;
+                cases.push((format!("{name} {what}"), x));
+            }
+        }
+        for (label, data) in cases {
+            let x = ArrayD::from_shape_vec(IxDyn(&[len]), data).expect("shape");
+            let label = format!("DynamicQuantizeLinear {label}, len {len}");
+            let want = dql_previous(&x);
+            let one = pool(1).install(|| dql_case(&x));
+            assert_dql(&label, &one, &want);
+            for threads in [8, 3] {
+                let got = pool(threads).install(|| dql_case(&x));
+                assert_dql(&format!("{label} at {threads} threads"), &got, &want);
+            }
+        }
+    }
+    // A transposed view: not standard layout, read in logical order.
+    let x = rng.tensor(&[37, 4001], 2.0).reversed_axes();
+    assert_dql(
+        "DynamicQuantizeLinear transposed",
+        &dql_case(&x),
+        &dql_previous(&x),
+    );
+}
+
+/// MaxPool's rule for one output, as the general N-d MaxPool computes it: `maximum` over the
+/// window's in-bounds values from `-inf` (NaN wins as the canonical NaN, `-0 < +0`), and
+/// `f32::MIN` for a window with none.
+fn maxpool_previous(
+    x: &ArrayD<f32>,
+    out_shape: &[usize],
+    (k, s, d): ([usize; 2], [usize; 2], [usize; 2]),
+    pad_head: [usize; 2],
+) -> ArrayD<f32> {
+    let (h, w) = (x.shape()[2], x.shape()[3]);
+    // Undilated: IEEE `maximum` (NaN sticks, -0 < +0). Dilated: ORT's first-wins scan, where
+    // a later value wins only if it is greater, so a NaN counts only when it comes first.
+    let dilated = d.iter().any(|&d| d > 1);
+    let maximum = |a: Option<f32>, b: f32| match a {
+        None => b,
+        Some(a) if dilated => {
+            if b > a {
+                b
+            } else {
+                a
+            }
+        }
+        Some(a) if a.is_nan() || b.is_nan() => f32::NAN,
+        Some(a) if b > a || (b == a && a == 0.0 && a.is_sign_negative()) => b,
+        Some(a) => a,
+    };
+    ArrayD::from_shape_fn(IxDyn(out_shape), |i| {
+        let (n, c, oy, ox) = (i[0], i[1], i[2], i[3]);
+        let mut acc = None;
+        for ky in 0..k[0] {
+            let iy = (oy * s[0] + ky * d[0]) as isize - pad_head[0] as isize;
+            for kx in 0..k[1] {
+                let ix = (ox * s[1] + kx * d[1]) as isize - pad_head[1] as isize;
+                if (0..h as isize).contains(&iy) && (0..w as isize).contains(&ix) {
+                    acc = Some(maximum(acc, x[[n, c, iy as usize, ix as usize]]));
+                }
+            }
+        }
+        acc.unwrap_or(f32::MIN)
+    })
+}
+
+/// MaxPool with no leading pad reads its input in place (no padded copy): bit for bit against
+/// the general rule, on 1, 8 and 3 threads, over widths that end on and off a vector,
+/// trailing pads, strides, dilations, ceil mode and inputs with NaN, infinities and signed
+/// zeros. Leading pads (the padded copy) stay covered alongside.
+#[test]
+fn maxpool_in_place_matches_previous() {
+    let mut rng = Rng(12);
+    // (x shape, kernel, strides, dilations, pads [top, left, bottom, right], ceil_mode)
+    type Case = (
+        [usize; 4],
+        [usize; 2],
+        [usize; 2],
+        [usize; 2],
+        [usize; 4],
+        i64,
+    );
+    let mut cases: Vec<Case> = vec![
+        ([1, 8, 33, 37], [2, 2], [1, 1], [1, 1], [0, 0, 1, 1], 0),
+        ([1, 4, 20, 21], [2, 2], [2, 2], [1, 1], [0, 0, 0, 0], 0),
+        ([1, 3, 19, 23], [2, 2], [2, 2], [1, 1], [0, 0, 1, 1], 0),
+        ([1, 2, 5, 5], [2, 2], [2, 2], [1, 1], [0, 0, 0, 0], 1),
+        ([1, 2, 7, 9], [3, 3], [2, 2], [1, 1], [0, 0, 0, 0], 1),
+        ([2, 3, 17, 29], [3, 3], [1, 1], [1, 1], [0, 0, 2, 2], 0),
+        ([1, 3, 18, 31], [2, 3], [1, 2], [1, 2], [0, 0, 1, 2], 0),
+        ([1, 3, 18, 31], [1, 2], [1, 1], [1, 1], [0, 0, 0, 1], 0),
+        ([1, 3, 18, 40], [2, 2], [3, 3], [1, 1], [0, 0, 1, 1], 0),
+        ([1, 3, 18, 31], [2, 2], [1, 1], [1, 1], [1, 1, 0, 0], 0),
+        ([1, 3, 18, 31], [3, 3], [2, 2], [1, 1], [1, 1, 1, 1], 0),
+        // A leading pad on one axis only: the padded copy.
+        ([1, 3, 18, 31], [2, 2], [1, 1], [1, 1], [0, 1, 1, 0], 0),
+        ([1, 3, 18, 31], [2, 2], [2, 2], [1, 1], [1, 0, 0, 1], 0),
+        // Threaded by planes, then by bands of rows (at stride 1 and 2).
+        ([2, 64, 40, 44], [2, 2], [1, 1], [1, 1], [0, 0, 1, 1], 0),
+        ([1, 2, 300, 301], [2, 2], [1, 1], [1, 1], [0, 0, 1, 1], 0),
+        ([1, 2, 301, 300], [2, 2], [2, 2], [1, 1], [0, 0, 1, 1], 0),
+        ([1, 2, 601, 600], [2, 2], [2, 2], [1, 1], [0, 0, 1, 1], 0),
+    ];
+    for w in 1..14 {
+        for h in 1..5 {
+            cases.push(([1, 2, h, w], [2, 2], [1, 1], [1, 1], [0, 0, 1, 1], 0));
+            cases.push(([1, 2, h, w], [2, 2], [2, 2], [1, 1], [0, 0, 1, 1], 0));
+        }
+    }
+    let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0];
+    for (shape, k, s, d, pads, ceil) in cases {
+        let mut x = rng.tensor(&shape, 4.0);
+        for (i, v) in x.iter_mut().enumerate() {
+            if rng.next().is_multiple_of(23) {
+                *v = specials[i % specials.len()];
+            }
+        }
+        let attrs = || {
+            vec![
+                attr_ints("kernel_shape", &[k[0] as i64, k[1] as i64]),
+                attr_ints("strides", &[s[0] as i64, s[1] as i64]),
+                attr_ints("dilations", &[d[0] as i64, d[1] as i64]),
+                attr_ints("pads", &pads.map(|p| p as i64)),
+                attr_i("ceil_mode", ceil),
+            ]
+        };
+        let label = format!("MaxPool {shape:?} k{k:?} s{s:?} d{d:?} pads{pads:?} ceil {ceil}");
+        let case = || run("MaxPool", 12, attrs(), &[Some(&f32t(&x))], false);
+        let got = case();
+        let want = maxpool_previous(&x, got.shape(), (k, s, d), [pads[0], pads[1]]);
+        assert_bits(&label, &got, &want);
+        same_bits_on_any_pool(&label, case);
+    }
+}

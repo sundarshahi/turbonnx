@@ -320,13 +320,16 @@ const BATCH_PAR_MIN_MACS: usize = 1 << 22;
 /// runs as rayon tasks even when there are fewer entries than threads.
 const SMALL_GEMM_MACS: usize = 1 << 23;
 
-/// Whether a batched F32 MatMul runs its entries as rayon tasks: when the
-/// whole product is worth threading and either every thread gets an entry
-/// or each entry is too small for gemm's own threading.
+/// Whether a batched F32 MatMul runs its entries as rayon tasks: with more
+/// than one thread, when the whole product is worth threading and either
+/// every thread gets an entry or each entry is too small for gemm's own
+/// threading.
 fn batch_tasks(batch: usize, m: usize, n: usize, k: usize) -> bool {
     let per = m.saturating_mul(n).saturating_mul(k);
-    batch.saturating_mul(per) >= BATCH_PAR_MIN_MACS
-        && (batch >= rayon::current_num_threads() || per < SMALL_GEMM_MACS)
+    let threads = rayon::current_num_threads();
+    threads > 1
+        && batch.saturating_mul(per) >= BATCH_PAR_MIN_MACS
+        && (batch >= threads || per < SMALL_GEMM_MACS)
 }
 
 /// MatMul (`matmul_helper.h`): a 1-D `A` gets a 1 prepended (removed from the

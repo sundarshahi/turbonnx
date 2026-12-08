@@ -125,8 +125,9 @@ thread_local! {
 
 /// Conv and pool nodes this thread has run on the direct 2-D kernels
 /// (`turbonnx_cpu::depthwise_conv2d_f32` and the 2-D pools): the probe
-/// tests use to prove the fast path ran. Per thread, as a session runs its
-/// ops on the calling thread, so concurrent tests do not mix counts.
+/// tests use to prove the fast path ran. Per calling thread, so concurrent
+/// tests do not mix counts: a session that runs its nodes on a pool worker
+/// adds that run's count to its caller's (`counting_direct`).
 #[doc(hidden)]
 pub fn direct_window_runs() -> u64 {
     DIRECT.get()
@@ -134,6 +135,19 @@ pub fn direct_window_runs() -> u64 {
 
 pub(crate) fn count_direct() {
     DIRECT.set(DIRECT.get() + 1);
+}
+
+pub(crate) fn add_direct(n: u64) {
+    DIRECT.set(DIRECT.get() + n);
+}
+
+/// `f`'s result and the direct-kernel runs it counted on this thread,
+/// leaving this thread's own count as it was: a run nested inside another
+/// on one pool worker counts for its own caller only.
+pub(crate) fn counting_direct<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    let saved = DIRECT.replace(0);
+    let r = f();
+    (r, DIRECT.replace(saved))
 }
 
 /// The tensor itself when this node owns it, else a counted copy.
