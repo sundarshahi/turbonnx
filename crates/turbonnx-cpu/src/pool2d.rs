@@ -21,6 +21,8 @@
 //! the copy: the outputs whose windows lie inside the input read it in
 //! place, the edge outputs fold their in-bounds taps one by one.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::conv2d::{Conv2dGeom, for_tiles, taps};
 
 /// Max of each window's in-bounds values (`maximum`, seeded at `-inf`, NaN
@@ -77,6 +79,9 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
     // position in the input itself, so a max that does not take the
     // separable way reads the input in place: no padded copy.
     let in_place = MAX && g.pad_top == 0 && g.pad_left == 0 && !separable(g);
+    if in_place {
+        IN_PLACE.fetch_add(1, Ordering::Relaxed);
+    }
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let plane = &x[p * x_plane..(p + 1) * x_plane];
         let ky = &ky[oy0..oy0 + gb.oh];
@@ -106,6 +111,16 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
             }
         }
     });
+}
+
+/// Max pools that read their input in place, in this process.
+static IN_PLACE: AtomicU64 = AtomicU64::new(0);
+
+/// Max pools so far that read their input in place (no padded copy), by
+/// any thread: the probe tests use to prove that path ran.
+#[doc(hidden)]
+pub fn in_place_max_pools() -> u64 {
+    IN_PLACE.load(Ordering::Relaxed)
 }
 
 /// In-bounds taps `[lo, hi)` along one axis of one output row or column.

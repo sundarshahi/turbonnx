@@ -134,7 +134,7 @@ pub fn direct_window_runs() -> u64 {
 }
 
 pub(crate) fn count_direct() {
-    DIRECT.set(DIRECT.get() + 1);
+    add_direct(1);
 }
 
 pub(crate) fn add_direct(n: u64) {
@@ -634,6 +634,25 @@ mod tests {
         MAX_TENSOR_BYTES_ENV, check_alloc, odometer_step, parse_max_tensor_bytes, try_filled_vec,
         try_reserved_vec,
     };
+
+    /// A run nested inside another on one thread (a pool worker that picks
+    /// up a handed-off run while it waits) reports only its own count, and
+    /// the outer run's count so far survives it.
+    #[test]
+    fn counting_direct_nests() {
+        let start = super::direct_window_runs();
+        super::count_direct();
+        let ((), outer) = super::counting_direct(|| {
+            super::count_direct();
+            let ((), inner) = super::counting_direct(|| {
+                super::add_direct(3);
+            });
+            assert_eq!(inner, 3);
+            super::count_direct();
+        });
+        assert_eq!(outer, 2);
+        assert_eq!(super::direct_window_runs(), start + 1);
+    }
 
     #[test]
     fn odometer_step_walks_row_major_and_wraps() {

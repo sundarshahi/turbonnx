@@ -1329,12 +1329,18 @@ fn dql_matches_previous() {
         }
     }
     // A transposed view: not standard layout, read in logical order.
+    // A transposed view (read in place, in logical order), also with a NaN first in the
+    // lanes part and last, in the tail (148,037 values: a tail of one).
     let x = rng.tensor(&[37, 4001], 2.0).reversed_axes();
-    assert_dql(
-        "DynamicQuantizeLinear transposed",
-        &dql_case(&x),
-        &dql_previous(&x),
-    );
+    for at in [None, Some(0), Some(x.len() - 1)] {
+        let mut x = x.clone();
+        if let Some(v) = at.and_then(|at| x.iter_mut().nth(at)) {
+            *v = f32::NAN;
+        }
+        assert!(!x.is_standard_layout());
+        let label = format!("DynamicQuantizeLinear transposed, NaN at {at:?}");
+        assert_dql(&label, &dql_case(&x), &dql_previous(&x));
+    }
 }
 
 /// MaxPool's rule for one output, as the general N-d MaxPool computes it: `maximum` over the
@@ -1441,7 +1447,17 @@ fn maxpool_in_place_matches_previous() {
         };
         let label = format!("MaxPool {shape:?} k{k:?} s{s:?} d{d:?} pads{pads:?} ceil {ceil}");
         let case = || run("MaxPool", 12, attrs(), &[Some(&f32t(&x))], false);
+        let in_place = turbonnx_cpu::in_place_max_pools();
         let got = case();
+        // The direct 2-D kernel (no dilation, no ceil mode), no leading pad, and not the
+        // separable way (NEON: stride <= 2 and more taps than kh + kw): read in place.
+        let separable = cfg!(target_arch = "aarch64") && s[1] <= 2 && k[0] * k[1] > k[0] + k[1];
+        if pads[0] == 0 && pads[1] == 0 && d == [1, 1] && ceil == 0 && !separable {
+            assert!(
+                turbonnx_cpu::in_place_max_pools() > in_place,
+                "{label}: not read in place"
+            );
+        }
         let want = maxpool_previous(&x, got.shape(), (k, s, d), [pads[0], pads[1]]);
         assert_bits(&label, &got, &want);
         same_bits_on_any_pool(&label, case);

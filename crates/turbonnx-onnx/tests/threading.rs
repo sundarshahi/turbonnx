@@ -4,17 +4,33 @@
 //! The model touches every path Task 8b threads or moved: Conv (the threaded im2col and
 //! gemm), MaxPool read in place, a batched MatMul (rayon tasks) and DynamicQuantizeLinear (the
 //! threaded range and quantise passes).
+//!
+//! The tests take `SERIAL` so the process-wide counters they read (`handed_off_runs`,
+//! `copied_elements`, the in-flight run count behind the hand-off) see only their own runs.
+#![cfg(unix)]
 
 use std::process::Command;
+use std::sync::Mutex;
 
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_onnx::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
 };
+use turbonnx_onnx::ops::{copied_elements, direct_window_runs};
+use turbonnx_onnx::session::handed_off_runs;
 use turbonnx_onnx::{Session, Tensor};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Set by the parent test in the child it spawns: the child's own `RAYON_NUM_THREADS`.
 const CHILD_ENV: &str = "TURBONNX_THREADING_CHILD";
+
+/// CPU microseconds the child's calling thread spends in its runs.
+const CPU_TARGET_US: i64 = 50_000;
 
 fn ints(name: &str, v: &[i64]) -> AttributeProto {
     AttributeProto {
@@ -55,8 +71,8 @@ fn f32s(shape: &[usize], seed: u64) -> Tensor {
 
 /// x `[1, 16, 64, 64]` -> Conv 3x3 (32 filters, pad 1) -> MaxPool 2x2 stride 1 with only
 /// trailing pads -> `[32, 64, 64]` -> MatMul with itself (32 batched 64x64x64) -> mm, and
-/// DynamicQuantizeLinear(mm) -> q, q_scale, q_zero.
-fn session() -> Session {
+/// DynamicQuantizeLinear(mm) -> q, q_scale, q_zero. `seed` picks the weights.
+fn session_seeded(seed: u64) -> Session {
     let vi = |name: &str| ValueInfoProto {
         name: name.to_string(),
         ..Default::default()
@@ -88,8 +104,8 @@ fn session() -> Session {
         input: vec![vi("x")],
         output: ["mm", "q", "q_scale", "q_zero"].map(vi).to_vec(),
         initializer: vec![
-            f32s(&[32, 16, 3, 3], 2).to_proto("w"),
-            f32s(&[32], 3).to_proto("b"),
+            f32s(&[32, 16, 3, 3], seed).to_proto("w"),
+            f32s(&[32], seed + 1).to_proto("b"),
             shape.to_proto("shape"),
         ],
         ..Default::default()
@@ -104,6 +120,10 @@ fn session() -> Session {
         ..Default::default()
     };
     Session::new(model).expect("valid model")
+}
+
+fn session() -> Session {
+    session_seeded(2)
 }
 
 /// Every output's bytes, in graph-output order.
@@ -125,15 +145,29 @@ fn pool(threads: usize) -> rayon::ThreadPool {
 /// inside pools of 1, 8 and 3 threads (the run stays on the calling worker).
 #[test]
 fn threads_do_not_change_bits() {
+    let _serial = serial();
     let session = session();
+    let handed = handed_off_runs();
     let want = run_bytes(&session);
+    // A lone run from a plain thread goes to a pool worker when the pool has more than one.
+    let lone = u64::from(rayon::current_num_threads() > 1);
+    assert_eq!(handed_off_runs() - handed, lone, "lone run hand-off");
     for threads in [1, 8, 3] {
+        let handed = handed_off_runs();
         let got = pool(threads).install(|| run_bytes(&session));
         assert!(got == want, "outputs differ at {threads} threads");
+        assert_eq!(handed_off_runs(), handed, "a run on a worker stays there");
     }
+    // Every run before has ended, so this one is lone again and goes to a worker too.
+    let handed = handed_off_runs();
     let from_thread =
         std::thread::scope(|s| s.spawn(|| run_bytes(&session)).join()).expect("thread");
     assert!(from_thread == want, "outputs differ from a fresh thread");
+    assert_eq!(
+        handed_off_runs() - handed,
+        lone,
+        "a later lone run hand-off"
+    );
 }
 
 /// Microseconds of CPU: the whole process's (every thread) and the calling thread's.
@@ -172,11 +206,16 @@ fn thread_cpu_child() {
     run_bytes(&session);
     // Let the pool's workers park after the warm-up.
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let (proc0, own0) = cpu_us();
-    for _ in 0..10 {
+    let (handed0, (proc0, own0)) = (handed_off_runs(), cpu_us());
+    // Enough runs for the calling thread to spend `CPU_TARGET_US`, on any machine.
+    let mut runs = 0;
+    while runs < 10 || (cpu_us().1 - own0 < CPU_TARGET_US && runs < 10_000) {
         run_bytes(&session);
+        runs += 1;
     }
     let (proc1, own1) = cpu_us();
+    println!("RUNS={runs}");
+    println!("HANDED={}", handed_off_runs() - handed0);
     std::thread::sleep(std::time::Duration::from_millis(200));
     let (proc2, own2) = cpu_us();
     println!("OWN_US={}", own1 - own0);
@@ -184,9 +223,17 @@ fn thread_cpu_child() {
     println!("AFTER_US={}", (proc2 - proc1) - (own2 - own1).max(0));
 }
 
-/// CPU microseconds the child reported: (own, other threads during the runs, every other
-/// thread after them).
-fn child_cpu(threads: &str) -> (i64, i64, i64) {
+/// What the child reported: CPU microseconds (own, other threads during the runs, every
+/// other thread after them), and its runs and how many of them went to a pool worker.
+struct Child {
+    own: i64,
+    other: i64,
+    after: i64,
+    runs: i64,
+    handed: i64,
+}
+
+fn child(threads: &str) -> Child {
     let exe = std::env::current_exe().expect("test binary path");
     let out = Command::new(exe)
         .args(["--exact", "thread_cpu_child", "--ignored", "--nocapture"])
@@ -205,35 +252,118 @@ fn child_cpu(threads: &str) -> (i64, i64, i64) {
             .parse()
             .expect("integer")
     };
-    (field("OWN_US="), field("OTHER_US="), field("AFTER_US="))
+    Child {
+        own: field("OWN_US="),
+        other: field("OTHER_US="),
+        after: field("AFTER_US="),
+        runs: field("RUNS="),
+        handed: field("HANDED="),
+    }
 }
 
-/// `RAYON_NUM_THREADS=1`: every op runs on the calling thread, none on the pool's one worker,
-/// so the other threads' CPU time during ten runs is noise next to the runs'. The same probe
-/// at 4 threads must see the workers' time, so it can see a leak. After a run returns, no
-/// thread keeps working: at 4 threads, the 200 ms after the last run cost under 20 ms of CPU
-/// (rayon's own idle workers spin briefly before they sleep; nothing in turbonnx spins).
+/// `RAYON_NUM_THREADS=1`: every op runs on the calling thread and no run is handed to the
+/// pool's one worker; while the caller spends `CPU_TARGET_US` in its runs, every other thread
+/// together spends under 1 ms (measured: single-digit us). The same probe at 4 threads must
+/// see the workers' time, so it can see a leak, and every lone run goes to a worker. After a
+/// run returns, no thread keeps working: at 4 threads, the 200 ms after the last run cost
+/// under 20 ms of CPU (rayon's own idle workers spin briefly before they sleep; nothing in
+/// turbonnx spins).
 #[test]
 fn one_thread_means_one_thread() {
-    let (own, other, _) = child_cpu("1");
-    println!("1 thread: own {own} us, other threads {other} us");
-    assert!(
-        own > 20_000,
-        "the runs took too little CPU to judge: {own} us"
+    let c = child("1");
+    println!(
+        "1 thread: {} runs, own {} us, other threads {} us",
+        c.runs, c.own, c.other
     );
     assert!(
-        other * 50 < own,
-        "with one thread, other threads spent {other} us beside the runs' {own} us"
+        c.own >= CPU_TARGET_US,
+        "the runs took too little CPU to judge: {} us",
+        c.own
     );
+    assert!(
+        c.other < 1_000,
+        "with one thread, other threads spent {} us beside the runs' {} us",
+        c.other,
+        c.own
+    );
+    assert_eq!(c.handed, 0, "with one thread no run goes to a worker");
 
-    let (own, other, after) = child_cpu("4");
-    println!("4 threads: own {own} us, other threads {other} us, after the runs {after} us");
-    assert!(
-        other > own,
-        "at 4 threads the workers should do most of the work: own {own} us, other {other} us"
+    let c = child("4");
+    println!(
+        "4 threads: {} runs, own {} us, other threads {} us, after the runs {} us",
+        c.runs, c.own, c.other, c.after
     );
     assert!(
-        after < 20_000,
-        "threads kept working after the run returned: {after} us in 200 ms"
+        c.other > c.own,
+        "at 4 threads the workers should do most of the work: own {} us, other {} us",
+        c.own,
+        c.other
     );
+    assert_eq!(
+        c.handed, c.runs,
+        "at 4 threads every lone run goes to a worker"
+    );
+    assert!(
+        c.after < 20_000,
+        "threads kept working after the run returned: {} us in 200 ms",
+        c.after
+    );
+}
+
+/// Several callers at once: one session shared by two threads and a second session shared by
+/// two more, all running together. Every caller gets the serial run's bytes, and its own
+/// `direct_window_runs` count (per calling thread, even when its nodes ran on a pool worker),
+/// and the copies all of them make add up to the serial runs' copies. Runs that overlap
+/// another stay on their callers' threads.
+#[test]
+fn concurrent_runs_match_serial() {
+    let _serial = serial();
+    let sessions = [session_seeded(2), session_seeded(7)];
+    // Serial: bytes, direct-kernel runs and copied elements per run of each session.
+    let serial: Vec<(Vec<Vec<u8>>, u64, u64)> = sessions
+        .iter()
+        .map(|s| {
+            let (direct, copied) = (direct_window_runs(), copied_elements());
+            let bytes = run_bytes(s);
+            (
+                bytes,
+                direct_window_runs() - direct,
+                copied_elements() - copied,
+            )
+        })
+        .collect();
+    assert!(serial[0].0 != serial[1].0, "the two sessions must differ");
+    assert!(
+        serial.iter().all(|s| s.1 > 0),
+        "the model must count a direct kernel"
+    );
+    const RUNS: u64 = 6;
+    let (copied, handed) = (copied_elements(), handed_off_runs());
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let callers: Vec<_> = [0, 0, 1, 1]
+            .into_iter()
+            .map(|k| {
+                let (session, want, start) = (&sessions[k], &serial[k], &start);
+                scope.spawn(move || {
+                    start.wait();
+                    let direct = direct_window_runs();
+                    for i in 0..RUNS {
+                        assert!(run_bytes(session) == want.0, "session {k} run {i} differs");
+                    }
+                    assert_eq!(direct_window_runs() - direct, RUNS * want.1, "session {k}");
+                })
+            })
+            .collect();
+        for c in callers {
+            c.join().expect("caller");
+        }
+    });
+    let want_copied = 2 * RUNS * (serial[0].2 + serial[1].2);
+    assert_eq!(copied_elements() - copied, want_copied, "copied elements");
+    // A run that overlaps another stays on its caller's thread, so four callers started
+    // together cannot all have handed every run to a worker.
+    let handed = handed_off_runs() - handed;
+    println!("{handed} of {} concurrent runs handed off", 4 * RUNS);
+    assert!(handed < 4 * RUNS, "every overlapping run was handed off");
 }

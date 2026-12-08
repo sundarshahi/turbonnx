@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use ndarray::{ArrayD, IxDyn};
@@ -284,6 +285,29 @@ pub fn unsupported_nodes(model: &ModelProto) -> Vec<TurbonnxError> {
         .collect()
 }
 
+/// `Session::run` calls in progress, of every session in this process.
+static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one run in `RUNS` until it is dropped, however the run ends.
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Runs handed to a pool worker so far.
+static HANDED_OFF: AtomicU64 = AtomicU64::new(0);
+
+/// Runs so far, of every session in this process, whose nodes ran on a
+/// pool worker rather than the caller's thread: the probe tests use to
+/// prove the hand-off happened, or did not.
+#[doc(hidden)]
+pub fn handed_off_runs() -> u64 {
+    HANDED_OFF.load(Ordering::Relaxed)
+}
+
 impl Session {
     /// Validates `model` and builds a ready-to-run `Session`.
     ///
@@ -484,9 +508,20 @@ impl Session {
     /// in ORT); every graph input without an initializer must be fed.
     ///
     /// The kernels use rayon's current pool (`RAYON_NUM_THREADS` sizes the
-    /// global one). With more than one thread the nodes run on one of its
-    /// workers while the caller waits; with one, on the caller's thread
-    /// alone. The outputs are the same bits either way.
+    /// global one); with one thread every node runs on the caller's thread
+    /// alone. With more than one, a run started from outside the pool while
+    /// no other run (of any session) is in progress runs its nodes on one of
+    /// the pool's workers while the caller waits: each kernel's parallel
+    /// region then starts inside the pool, which saves its hand-off from
+    /// the caller. Runs that overlap another run, and runs called from a
+    /// pool worker, run their nodes on the calling thread, so concurrent
+    /// callers share the pool kernel by kernel: a caller waits at most for
+    /// another's kernel, not its whole run (one narrow race aside: a run
+    /// that starts in the instant between a lone run's hand-off and a
+    /// worker taking it). The outputs are the same bits either way.
+    ///
+    /// `Session` is `Sync`: any number of threads may call `run` on one
+    /// session, or on several, at once.
     pub fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<(String, Tensor)>> {
         self.run_inner(inputs, None)
     }
@@ -526,17 +561,21 @@ impl Session {
                 return Err(TurbonnxError::Model(format!("missing input: {name}")));
             }
         }
-        // With several threads the nodes run on a pool worker, so each
-        // kernel's parallel region starts and ends inside the pool: no
-        // hand-off from this thread and back per region, which cost each
-        // region 10-30 us. One thread, or a caller already on a pool
-        // worker, runs them right here. Where the nodes run never changes
-        // how a kernel splits its work, so it never changes a bit.
-        // ponytail: two runs started at once from different threads can
-        // nest, one inside the other's wait on the same worker, so the
-        // outer finishes no sooner than the inner. Give each session its
-        // own scheduling if concurrent sessions ever matter for latency.
-        if rayon::current_num_threads() > 1 && rayon::current_thread_index().is_none() {
+        // A lone run from outside the pool runs its nodes on a pool worker,
+        // so each kernel's parallel region starts and ends inside the pool:
+        // no hand-off from this thread and back per region, which cost each
+        // region 10-30 us. Not when another run is in progress: a worker
+        // waiting inside one run may pick up a handed-off run whole, and the
+        // first run would then wait for all of the second (measured: p95 up
+        // to 3x with 4 callers). Overlapping runs, one thread, or a caller
+        // already on a worker run the nodes right here. Where the nodes run
+        // never changes how a kernel splits its work, so never a bit.
+        // ponytail: a run that starts just after a handed-off run is queued
+        // but before a worker takes it can still be overtaken by it once.
+        let lone = RUNS.fetch_add(1, Ordering::AcqRel) == 0;
+        let _running = Running;
+        if lone && rayon::current_num_threads() > 1 && rayon::current_thread_index().is_none() {
+            HANDED_OFF.fetch_add(1, Ordering::Relaxed);
             let (outputs, direct) =
                 rayon::scope(|_| ops::counting_direct(|| self.run_nodes(values, timings)));
             ops::add_direct(direct);

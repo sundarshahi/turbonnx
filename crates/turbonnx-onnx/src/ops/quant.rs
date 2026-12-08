@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use turbonnx_cpu::{PackedB, QA, best_isa, pack_b, qgemm};
 
 use super::matmul::matmul_core;
-use super::{Node, checked_product, count_copy, try_filled_vec};
+use super::{Node, checked_product, count_copy, try_filled_vec, try_reserved_vec};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::{DType, Tensor};
 
@@ -138,7 +138,7 @@ fn cpp_max(a: f32, b: f32) -> f32 {
 /// a NaN.
 fn quantization_parameter(x: &[f32]) -> (f32, u8) {
     let (lanes, tail) = x.split_at(x.len() - x.len() % 4);
-    let (mut min, mut max) = if lanes.len() >= 2 * DQL_PAR_MIN && rayon::current_num_threads() > 1 {
+    let (min, max) = if lanes.len() >= 2 * DQL_PAR_MIN && rayon::current_num_threads() > 1 {
         lanes
             .par_chunks(DQL_PAR_MIN)
             .map(lanes_min_max)
@@ -146,7 +146,17 @@ fn quantization_parameter(x: &[f32]) -> (f32, u8) {
     } else {
         lanes_min_max(lanes)
     };
-    for &v in tail {
+    scale_and_zero_point((min, max), tail.iter().copied())
+}
+
+/// `quantization_parameter` from the lanes part's `(min, max)`: folds in
+/// the tail (`std::min`/`std::max`, skipping a NaN), widens to include 0
+/// and maps onto `[0, 255]`.
+fn scale_and_zero_point(
+    (mut min, mut max): (f32, f32),
+    tail: impl Iterator<Item = f32>,
+) -> (f32, u8) {
+    for v in tail {
         (min, max) = (cpp_min(min, v), cpp_max(max, v));
     }
     let min = cpp_min(min, 0.0);
@@ -232,11 +242,19 @@ pub(crate) fn dynamic_quantize_linear(
             x.dtype()
         )));
     };
-    if !xa.is_standard_layout() {
-        count_copy(xa.len());
-    }
-    let x_std = xa.as_standard_layout();
-    let x = x_std.as_slice().expect("standard layout is contiguous");
+    let Some(x) = xa.as_slice() else {
+        // A strided view: the same rule in one pass in logical order, with
+        // no copy of the input.
+        let lanes_end = xa.len() - xa.len() % 4;
+        let lanes = xa
+            .iter()
+            .take(lanes_end)
+            .fold((f32::MAX, f32::MIN), |r, &v| merge_min_max(r, (v, v)));
+        let (scale, zero_point) = scale_and_zero_point(lanes, xa.iter().skip(lanes_end).copied());
+        let mut y = try_reserved_vec(op, xa.len())?;
+        y.extend(xa.iter().map(|&v| quantize(v, scale, zero_point)));
+        return Ok(dql_outputs(xa.shape(), y, scale, zero_point));
+    };
     let (scale, zero_point) = quantization_parameter(x);
     let mut y = try_filled_vec(op, x.len(), 0u8)?;
     // One output per element: any split gives the same bytes.
@@ -252,11 +270,16 @@ pub(crate) fn dynamic_quantize_linear(
     } else {
         run(&mut y, x);
     }
-    Ok(vec![
-        Tensor::U8(ArrayD::from_shape_vec(IxDyn(xa.shape()), y).expect("length matches shape")),
+    Ok(dql_outputs(xa.shape(), y, scale, zero_point))
+}
+
+/// DynamicQuantizeLinear's three outputs: `y` (`shape`), scale, zero point.
+fn dql_outputs(shape: &[usize], y: Vec<u8>, scale: f32, zero_point: u8) -> Vec<Tensor> {
+    vec![
+        Tensor::U8(ArrayD::from_shape_vec(IxDyn(shape), y).expect("length matches shape")),
         Tensor::F32(ArrayD::from_elem(IxDyn(&[]), scale)),
         Tensor::U8(ArrayD::from_elem(IxDyn(&[]), zero_point)),
-    ])
+    ]
 }
 
 // ---------------------------------------------------------------------------
