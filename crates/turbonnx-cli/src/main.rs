@@ -62,7 +62,10 @@ enum Command {
         out: PathBuf,
     },
     /// Time a model against seeded uniform-[0,1) inputs (or a fixture's
-    /// `input_*.pb` with `--inputs`).
+    /// `input_*.pb` with `--inputs`). The peak RSS it reports is the
+    /// process's `ru_maxrss`; on Linux a process started straight from a
+    /// large parent (fork, then exec) starts from that parent's high-water
+    /// mark, so start bench from a small shell there to measure its own.
     Bench {
         model: PathBuf,
         /// `dim_param=value,...`, required for every dynamic dim the

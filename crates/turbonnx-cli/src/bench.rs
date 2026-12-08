@@ -60,14 +60,12 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
             samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
         }
     }
-    // ponytail: no CPU pinning. In M1 the f32 matrix products of MatMul,
-    // Gemm, Conv and ConvTranspose run in parallel (the gemm crate's Rayon
-    // pool, one thread per core unless RAYON_NUM_THREADS says otherwise;
-    // RAYON_NUM_THREADS=1 makes everything single-threaded); every other op
-    // runs on the calling thread. Nothing pins this process to cores, so a
-    // noisy neighbour can still skew a sample. Pin the process or report a
-    // trimmed mean if bench variance on a loaded machine becomes a real
-    // problem.
+    // ponytail: no CPU pinning. Every op that splits its work runs on
+    // Rayon's global pool (one thread per core unless RAYON_NUM_THREADS says
+    // otherwise; RAYON_NUM_THREADS=1 makes everything single-threaded).
+    // Nothing pins this process to cores, so a noisy neighbour can still
+    // skew a sample. Pin the process or report a trimmed mean if bench
+    // variance on a loaded machine becomes a real problem.
     samples_ms.sort_by(f64::total_cmp);
 
     let median_ms = median(&samples_ms);
@@ -79,6 +77,7 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
         let mut out = serde_json::json!({
             "median_ms": median_ms,
             "p90_ms": p90_ms,
+            "samples_ms": samples_ms,
             "iters": iters,
             "warmup": warmup,
             "inputs": inputs_kind,

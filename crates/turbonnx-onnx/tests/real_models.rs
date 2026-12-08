@@ -591,7 +591,7 @@ fn check_session(
 }
 
 #[test]
-#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn real_models_match_ort() {
     let root = fixtures_root();
 
@@ -637,6 +637,31 @@ fn real_models_match_ort() {
         "{} failure(s):\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// `real_models_match_ort` again with the optimiser off (`TURBONNX_DISABLE_OPT=all`), in a
+/// child process: the unfused graphs must meet the same bars.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn real_models_match_ort_optimiser_off() {
+    let out = Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "real_models_match_ort",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TURBONNX_FIXTURES", fixtures_root())
+        .env("TURBONNX_DISABLE_OPT", "all")
+        .output()
+        .expect("spawn child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("{stdout}");
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "real_models_match_ort with the optimiser off failed:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -695,7 +720,7 @@ fn thread_invariant_child() {
 /// `RAYON_NUM_THREADS=1` and `=8`, each run in its own child process so the global pool
 /// really has that many threads.
 #[test]
-#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn real_models_thread_invariant() {
     let root = fixtures_root();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -929,7 +954,7 @@ fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
 /// gone, and that same session matches ORT.
 #[test]
 #[cfg(target_arch = "aarch64")]
-#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn f32_weights_are_held_once() {
     let root = fixtures_root();
     for name in ["auraface", "ppocr_v5_rec_deva", "rfdetr_nano", "rtmpose"] {
@@ -959,7 +984,7 @@ fn f32_weights_are_held_once() {
 /// hold no constant MatMul or Gemm, so their calls are Conv's.
 #[test]
 #[cfg(target_arch = "aarch64")]
-#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn conv_models_run_on_own_sgemm() {
     let root = fixtures_root();
     for name in ["yunet", "minifasnet", "rtmpose"] {
@@ -979,7 +1004,7 @@ fn conv_models_run_on_own_sgemm() {
 /// initializer is gone after load, the MatMuls holding them are the fused
 /// dynamic-int8 ones, and that same session matches ORT.
 #[test]
-#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn int8_weights_are_held_once() {
     let root = fixtures_root();
     for name in ["stt_int8", "rfdetr_nano_int8"] {
