@@ -285,6 +285,65 @@ fn qgemm_gops_on_stt_shapes() {
     }
 }
 
+/// The MLAS-style split (columns in 16-wide blocks when C is wider than tall, else rows, up
+/// to 8 parts per thread): every shape class gives the reference's exact values at 1, 3, 8 and
+/// 10 threads, both output layouts, ragged edges included.
+#[test]
+fn qgemm_partition_threads_do_not_change_bits() {
+    let pools: Vec<_> = [1, 3, 8, 10]
+        .into_iter()
+        .map(|t| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(t)
+                .build()
+                .unwrap()
+        })
+        .collect();
+    let mut rng = Rng(0x8e);
+    // Column split with a ragged last block; row split; fewer blocks than threads; a call
+    // under the threshold; a split far finer than the threads.
+    for (m, k, n) in [
+        (37, 300, 1001),
+        (517, 72, 40),
+        (300, 513, 24),
+        (9, 33, 17),
+        (149, 64, 4096),
+    ] {
+        let a = Data::random(false, m * k, &mut rng);
+        let b = Data::random(true, k * n, &mut rng);
+        let bz: Vec<i32> = (0..n).map(|j| (j % 5) as i32 - 2).collect();
+        let want = reference(m, k, n, &a, 7, &b, &bz);
+        let want_t: Vec<i32> = (0..n * m)
+            .map(|idx| want[(idx % m) * n + idx / m])
+            .collect();
+        let packed = pack_b(b.qa(), k, n).unwrap();
+        let a_t = a.transposed(m, k);
+        let packed_t = pack_b_transposed(b.transposed(k, n).qa(), k, n).unwrap();
+        for isa in host_isas() {
+            for pool in &pools {
+                let threads = pool.current_num_threads();
+                let (out, out_t) = pool.install(|| {
+                    let mut out = vec![i32::MIN; m * n];
+                    qgemm(isa, m, a.qa(), 7, &packed, &bz, &mut out).unwrap();
+                    let mut out_t = vec![i32::MIN; n * m];
+                    qgemm_transposed(isa, m, a_t.qa(), 7, &packed_t, &bz, &mut out_t).unwrap();
+                    (out, out_t)
+                });
+                assert!(
+                    out == want,
+                    "{isa:?} [{m},{k}]x[{k},{n}] {threads} threads: {:?}",
+                    first_mismatch(&out, &want)
+                );
+                assert!(
+                    out_t == want_t,
+                    "{isa:?} transposed [{m},{k}]x[{k},{n}] {threads} threads: {:?}",
+                    first_mismatch(&out_t, &want_t)
+                );
+            }
+        }
+    }
+}
+
 /// Mismatched lengths are an error, never a panic or a read past the end.
 #[test]
 fn qgemm_rejects_mismatched_lengths() {

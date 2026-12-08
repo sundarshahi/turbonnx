@@ -32,6 +32,14 @@ const TILE: usize = MR * NR;
 
 /// Below this many multiply-adds a call runs on the calling thread only.
 const PAR_MIN_MACS: usize = 1 << 18;
+/// Multiply-adds per thread a call is split for (`MLAS_QGEMM_THREAD_COMPLEXITY`).
+const THREAD_MACS: usize = 64 * 1024;
+/// Column panels per block a thread takes (`MLAS_QGEMM_STRIDEN_THREAD_ALIGN`, 16 columns).
+const COL_ALIGN: usize = 16 / NR;
+/// Parts per pool thread at most. On Apple M2 Pro (6 performance, 4 efficiency cores) at 10
+/// threads, MLAS's one part per thread ran STT's and RF-DETR int8's shapes 1.0-1.4x slower than
+/// a split per tile; 8 parts per thread ran them 0.59-1.02x of it (Task 8e report).
+const PARTS_PER_THREAD: usize = 8;
 
 /// An 8-bit operand, row-major unless a function says otherwise.
 #[derive(Clone, Copy, Debug)]
@@ -412,11 +420,30 @@ fn gemm(
             }
         }
     };
-    let tiles = mp * np;
-    if m.saturating_mul(n).saturating_mul(k) < PAR_MIN_MACS || rayon::current_num_threads() == 1 {
-        (0..tiles).for_each(tile);
+    let macs = m.saturating_mul(n).saturating_mul(k);
+    let threads = rayon::current_num_threads();
+    if macs < PAR_MIN_MACS || threads == 1 {
+        (0..mp * np).for_each(tile);
     } else {
-        (0..tiles).into_par_iter().for_each(tile);
+        // `MlasGemmBatch`'s 1-D split: about one part per 64 K multiply-adds, over 16-column
+        // blocks when C is wider than tall, else over its rows. Each part runs its tiles column
+        // panel by column panel, so a B panel stays in cache across the part's rows. Up to
+        // `PARTS_PER_THREAD` parts per thread rather than MLAS's one, so rayon can even out
+        // cores of unequal speed. The split never changes a value: every output is one tile's
+        // exact integer sum.
+        let target = (macs / THREAD_MACS + 1).min(threads.saturating_mul(PARTS_PER_THREAD));
+        let (row_parts, col_parts) = if n > m {
+            (1, target.min(np.div_ceil(COL_ALIGN)))
+        } else {
+            (target.min(mp), 1)
+        };
+        (0..row_parts * col_parts).into_par_iter().for_each(|part| {
+            let rows = crate::sgemm::part(mp, row_parts, part / col_parts);
+            let blocks = crate::sgemm::part(np.div_ceil(COL_ALIGN), col_parts, part % col_parts);
+            for q in blocks.start * COL_ALIGN..(blocks.end * COL_ALIGN).min(np) {
+                rows.clone().for_each(|p| tile(q * mp + p));
+            }
+        });
     }
     Ok(())
 }
