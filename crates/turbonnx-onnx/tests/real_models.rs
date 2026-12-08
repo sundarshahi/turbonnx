@@ -800,6 +800,31 @@ fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
     );
 }
 
+/// The f32 models' constant MatMul and Gemm weights are held once on aarch64,
+/// where `Sgemm` runs: each is packed at load and its decoded initializer is
+/// gone, and that same session matches ORT.
+#[test]
+#[cfg(target_arch = "aarch64")]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+fn f32_weights_are_held_once() {
+    let root =
+        PathBuf::from(std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES is unset"));
+    for name in ["auraface", "ppocr_v5_rec_deva", "rfdetr_nano", "rtmpose"] {
+        let dir = root.join(name);
+        let session = Session::from_path(&dir.join("model.onnx")).expect("load");
+        let (packed, held) = session.prepacked_f32_weights();
+        assert!(packed > 0, "{name}: no f32 weight was prepacked");
+        assert_eq!(
+            held, 0,
+            "{name}: {held} of {packed} prepacked f32 weights are held twice"
+        );
+        let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
+        let (row, failures) = check_session(name, &dir, &meta, &session);
+        assert!(failures.is_empty(), "{row}\n{}", failures.join("\n"));
+        println!("{name}: {packed} prepacked f32 weights, none held twice; {row}");
+    }
+}
+
 /// The int8 models' weights are held once: every prepacked weight's decoded
 /// initializer is gone after load, the MatMuls holding them are the fused
 /// dynamic-int8 ones, and that same session matches ORT.

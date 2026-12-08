@@ -39,6 +39,21 @@ impl Epilogue {
         unary_f32_in_place(op, x);
     }
 
+    /// `act(seg + bias + z)` per element of `seg`: the bias, then `z`'s element (`z` as long as
+    /// `seg`), then the activation. `apply_rows` and the SGEMM's fused epilogue both run it, so
+    /// the two give the same bits.
+    pub(crate) fn finish(&self, seg: &mut [f32], bias: Option<f32>, z: Option<&[f32]>) {
+        if let Some(bv) = bias {
+            seg.iter_mut().for_each(|v| *v += bv);
+        }
+        if let Some(z) = z {
+            for (v, &zv) in seg.iter_mut().zip(z) {
+                *v += zv;
+            }
+        }
+        self.apply(seg);
+    }
+
     /// `act(y + bias[r] + z)` for every element of `y`, read as rows of `row_len`
     /// (`r` is the element's row): the bias, then `z`'s element, then the
     /// activation, the order of separate Add, Add and activation ops. A large `y`
@@ -72,16 +87,11 @@ impl Epilogue {
             while !rest.is_empty() {
                 let n = (row_len - pos % row_len).min(rest.len());
                 let (seg, tail) = std::mem::take(&mut rest).split_at_mut(n);
-                if let Some(b) = bias {
-                    let bv = b[pos / row_len];
-                    seg.iter_mut().for_each(|v| *v += bv);
-                }
-                if let Some(z) = z {
-                    for (v, &zv) in seg.iter_mut().zip(&z[pos..pos + n]) {
-                        *v += zv;
-                    }
-                }
-                self.apply(seg);
+                self.finish(
+                    seg,
+                    bias.map(|b| b[pos / row_len]),
+                    z.map(|z| &z[pos..pos + n]),
+                );
                 (pos, rest) = (pos + n, tail);
             }
         });

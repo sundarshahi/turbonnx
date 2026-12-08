@@ -1133,8 +1133,9 @@ fn threads_do_not_change_bits() {
 /// A Gemm with one row of A and a constant B (`transB`, AuraFace's head) takes the gemv
 /// branch, reading B and C in the initializers' own buffers.
 ///
-/// The output must be the gemv branch's bits: sgemm, the path it replaced, sums in another
-/// order and differs at k = 4096, so this fails if the branch is skipped. The copy count
+/// The output must be the gemv branch's bits (on aarch64, `Sgemm`'s over the B packed at
+/// load): sgemm, the path it replaced, sums in another order and differs at k = 4096, so this
+/// fails if the branch is skipped. The copy count
 /// guards that the session's hand-off of A, B and C to this path stays copy-free (no
 /// `into_owned` or `standard()` copy). It is a regression guard only: the old sgemm path made
 /// no counted copy here either, as every operand is already in standard layout.
@@ -1186,11 +1187,34 @@ fn gemm_m1_has_no_operand_copy() {
     else {
         panic!("F32 tensors")
     };
-    assert_bits(
-        "Gemm m=1 through the session",
-        y,
-        &gemv_branch(a, b, Some(c), 1.0, 1.0),
-    );
+    // On aarch64 the constant B is packed at load and the product runs on `Sgemm`, measured
+    // faster than the gemv branch (Task 8e).
+    let want = if cfg!(target_arch = "aarch64") {
+        let mut want = c.as_slice().expect("standard").to_vec();
+        let packed = turbonnx_cpu::PackedF32::new(b.as_slice().expect("standard"), k, n, true)
+            .expect("pack");
+        turbonnx_cpu::Sgemm {
+            m: 1,
+            n,
+            k,
+            alpha: 1.0,
+            a: turbonnx_cpu::MatA {
+                data: a.as_slice().expect("standard"),
+                ld: k,
+                trans: false,
+            },
+            b: turbonnx_cpu::MatB::Packed(&packed),
+            beta: 1.0,
+            epilogue: None,
+            parallel: true,
+        }
+        .run(&mut want, n)
+        .expect("sgemm");
+        ArrayD::from_shape_vec(IxDyn(&[1, n]), want).expect("shape")
+    } else {
+        gemv_branch(a, b, Some(c), 1.0, 1.0)
+    };
+    assert_bits("Gemm m=1 through the session", y, &want);
 }
 
 // ---------------------------------------------------------------------------

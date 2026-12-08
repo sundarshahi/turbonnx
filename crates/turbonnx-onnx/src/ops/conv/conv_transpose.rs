@@ -12,7 +12,7 @@ use super::geometry::{
 };
 use super::im2col::col2im_into;
 use crate::error::{Result, TurbonnxError};
-use crate::ops::matmul::sgemm;
+use crate::ops::matmul::{own_sgemm, sgemm};
 use crate::ops::{Node, checked_product, shape_overflow, try_filled_vec};
 use crate::tensor::Tensor;
 
@@ -175,7 +175,9 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
                 &mut col_buffer,
                 1.0,
                 0.0,
-            );
+                true,
+                own_sgemm(node, kernel_dim, in_spatial),
+            )?;
 
             let y_off = (ni * m + g * m_per_group) * out_spatial;
             let y_group = &mut y[y_off..y_off + m_per_group * out_spatial];

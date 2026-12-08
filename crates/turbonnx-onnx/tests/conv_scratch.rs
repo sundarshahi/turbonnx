@@ -2,7 +2,8 @@
 //! whole column matrices together fit 8 MiB fills them whole (one buffer per pair); otherwise
 //! one buffer holds at most 1 MiB (or 130 columns of a kernel deeper than 2016). The 1x1
 //! stride-1 path takes none, and a conv allocates at most one buffer per thread.
-//! Its own test binary, so the process-wide probe sees only these runs.
+//! On aarch64 each runs on `turbonnx_cpu::Sgemm`, im2col writing its B panels.
+//! Its own test binary, so the process-wide probes see only these runs.
 
 use std::borrow::Cow;
 
@@ -36,12 +37,13 @@ fn f32s(shape: &[usize], seed: u32) -> Tensor {
     Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), v).expect("shape"))
 }
 
-/// What one conv used: the largest buffer, the most bytes in use at once, and the buffers
-/// allocated.
+/// What one conv used: the largest buffer, the most bytes in use at once, the buffers
+/// allocated, and whether it ran on `Sgemm` wherever that runs (aarch64).
 struct Peak {
     one: usize,
     live: usize,
     allocs: usize,
+    own: bool,
 }
 
 /// Runs one Conv on a pool of `threads`.
@@ -60,6 +62,7 @@ fn conv_peak(x: &[usize], w: &[usize], attrs: Vec<AttributeProto>, threads: usiz
         .build()
         .expect("pool");
     reset_conv_scratch_peak();
+    let calls = turbonnx_cpu::sgemm_calls();
     pool.install(|| {
         run_op(
             &node,
@@ -72,6 +75,7 @@ fn conv_peak(x: &[usize], w: &[usize], attrs: Vec<AttributeProto>, threads: usiz
         one,
         live,
         allocs: conv_scratch_allocs(),
+        own: turbonnx_cpu::sgemm_calls() > calls || !cfg!(target_arch = "aarch64"),
     }
 }
 
@@ -82,6 +86,7 @@ fn check(label: &str, p: &Peak, limit: usize, threads: usize) {
         "{label} at {threads} threads: largest {} B, in use {} B, {} allocations",
         p.one, p.live, p.allocs
     );
+    assert!(p.own, "{label}, {threads} threads: Sgemm never ran");
     assert!(
         p.one > 0 && p.one <= limit,
         "{label}, {threads} threads: one buffer {} B",
@@ -141,6 +146,6 @@ fn conv_scratch_is_bounded() {
 
         // 1x1, stride 1, no pad: the gemm reads X itself, no scratch at all.
         let p = conv_peak(&[1, 64, 128, 128], &[32, 64, 1, 1], vec![], threads);
-        assert_eq!((p.one, p.live, p.allocs), (0, 0, 0), "1x1");
+        assert_eq!((p.one, p.live, p.allocs, p.own), (0, 0, 0, true), "1x1");
     }
 }

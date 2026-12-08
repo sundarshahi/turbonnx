@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use ndarray::{ArrayD, IxDyn};
 use rayon::prelude::*;
-use turbonnx_cpu::{Epilogue, depthwise_conv2d_f32};
+use turbonnx_cpu::{Epilogue, GemmEpilogue, MatA, MatB, Sgemm, depthwise_conv2d_f32};
 
 use super::geometry::{
     check_bias_shape, check_conv_channels, conv_pads_and_output_shape, conv_prelude, parse_group,
@@ -17,7 +17,8 @@ use super::geometry::{
 };
 use super::im2col::im2col_cols;
 use crate::error::{Result, TurbonnxError};
-use crate::ops::matmul::sgemm_cols;
+use crate::ops::matmul::{own_sgemm, sgemm_cols};
+use crate::ops::quant::cpu_err;
 use crate::ops::{Node, checked_product, try_filled_vec, try_reserved_vec};
 use crate::tensor::Tensor;
 
@@ -263,6 +264,11 @@ fn conv_with_budget(
     } else {
         ColTiles::new(kernel_dim, out_spatial, budget)
     };
+    // `turbonnx_cpu::Sgemm` reads im2col's row-major tile (or x itself) in
+    // place and fuses the epilogue per block; on the gemm crate the epilogue
+    // runs after. (im2col writing straight into Sgemm's 16-column panels
+    // measured 8-15% slower at 1 thread and up to 2.5x at 10: Task 8e.)
+    let own = own_sgemm(node, m_per_group, tiles.max_width());
     let col_len = checked_product("Conv", &[kernel_dim, tiles.max_width()])?;
     let y_group_len = m_per_group * out_spatial;
     let pairs = n * group;
@@ -281,15 +287,26 @@ fn conv_with_budget(
     }
     let y_ptr = SyncPtr(y.as_mut_ptr());
 
+    // The epilogue's operands for a pair's rows from column `start`.
+    let epilogue = |pair: usize, start: usize| {
+        let g = pair % group;
+        let y_off = pair * y_group_len;
+        (act != Epilogue::None || b_data.is_some() || z_data.is_some()).then(|| GemmEpilogue {
+            act,
+            bias: b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
+            z: z_data.map(|z| &z[y_off + start..y_off + y_group_len]),
+            ldz: out_spatial,
+        })
+    };
     // One unit, `(batch, group)` pair by column tile: im2col of the tile
-    // (unless the fast path reads x directly), then `sgemm_cols` into that
+    // (unless the fast path reads x directly), then one GEMM into that
     // pair's rows of `y`, those columns. Every output element is written by
-    // exactly one unit, whose one gemm call computes its whole sum.
+    // exactly one unit, whose one GEMM call computes its whole sum.
     // Bounded: each offset below ends at most at the full length of its
     // buffer -- `x` (`pairs * c_per_group * in_spatial`, checked above), `W`
     // (`group * w_group_size`, checked above) or `y` (`y_len`, checked
     // above: a pair's rows end at `(pair + 1) * y_group_len`).
-    let unit = |u: usize, col: &mut [MaybeUninit<f32>]| {
+    let unit = |u: usize, col: &mut [MaybeUninit<f32>]| -> Result<()> {
         let (pair, t) = (u / tiles.count, u % tiles.count);
         let g = pair % group;
         let cols = tiles.range(t);
@@ -324,6 +341,34 @@ fn conv_with_budget(
         // differ in their pair (disjoint rows) or their tile (disjoint
         // columns). `y` is not otherwise touched until every unit is done.
         let dst = unsafe { y_ptr.at(pair * y_group_len + cols.start) };
+        if own {
+            let gemm = Sgemm {
+                m: m_per_group,
+                n: width,
+                k: kernel_dim,
+                alpha: 1.0,
+                a: MatA {
+                    data: w_group,
+                    ld: kernel_dim,
+                    trans: false,
+                },
+                b: MatB::Plain {
+                    data: b,
+                    ld: ldb,
+                    trans: false,
+                },
+                beta: 0.0,
+                epilogue: epilogue(pair, cols.start),
+                // Threads inside a unit only while units alone leave
+                // threads idle: a split of one tile's columns re-reads
+                // all of W per part (1.3x slower on PP-OCRv6's
+                // 64 x 2304 x 130 tiles at 10 threads, Task 8e).
+                parallel: units < rayon::current_num_threads(),
+            };
+            // SAFETY: as above: this unit's block of `y`, row stride
+            // `out_spatial`.
+            return unsafe { gemm.run_raw(dst, out_spatial) }.map_err(cpu_err);
+        }
         // SAFETY: as above.
         unsafe {
             sgemm_cols(
@@ -339,6 +384,7 @@ fn conv_with_budget(
                 gemm::Parallelism::Rayon(0),
             );
         }
+        Ok(())
     };
     // Units run as rayon tasks when there are at least two and the conv is
     // big enough, otherwise one by one; either way each unit's im2col and
@@ -365,7 +411,7 @@ fn conv_with_budget(
                 crate::ops::arena::give_back(col);
                 return Ok(());
             }
-            unit(u, &mut col.spare_capacity_mut()[..col_len]);
+            unit(u, &mut col.spare_capacity_mut()[..col_len])?;
         }
     };
     let threads = rayon::current_num_threads();
@@ -375,8 +421,14 @@ fn conv_with_budget(
     } else {
         run_units(0)?;
     }
-    // The epilogue, pair by pair, over the finished rows.
-    for (pair, y_group) in y.chunks_mut(y_group_len.max(1)).enumerate().take(pairs) {
+    // The epilogue, pair by pair, over the finished rows (fused into the
+    // GEMM blocks on `turbonnx_cpu::Sgemm`).
+    let fused_rows = if own { 0 } else { pairs };
+    for (pair, y_group) in y
+        .chunks_mut(y_group_len.max(1))
+        .enumerate()
+        .take(fused_rows)
+    {
         let g = pair % group;
         let y_off = pair * y_group_len;
         act.apply_rows(

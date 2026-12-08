@@ -507,17 +507,27 @@ impl Session {
         &self.graph.input
     }
 
-    /// How many nodes hold a prepacked weight, and for how many of them the
-    /// session still holds the decoded initializer too: the probe tests use
-    /// to prove each weight is held once.
+    /// How many nodes hold a prepacked int8 weight, and for how many of them
+    /// the session still holds the decoded initializer too: the probe tests
+    /// use to prove each weight is held once.
     #[doc(hidden)]
     pub fn prepacked_weights(&self) -> (usize, usize) {
+        self.held_packed(|c| c.packed_b.is_some())
+    }
+
+    /// `prepacked_weights` for the f32 weights packed for MatMul and Gemm.
+    #[doc(hidden)]
+    pub fn prepacked_f32_weights(&self) -> (usize, usize) {
+        self.held_packed(|c| c.packed_f32.is_some())
+    }
+
+    fn held_packed(&self, which: impl Fn(&NodeCache) -> bool) -> (usize, usize) {
         let packed = self
             .graph
             .node
             .iter()
             .zip(&self.caches)
-            .filter(|(_, c)| c.packed_b.is_some());
+            .filter(|(_, c)| which(c));
         packed.fold((0, 0), |(n, held), (node, _)| {
             let kept = node
                 .input
@@ -791,8 +801,9 @@ fn prepare_nodes(
             readers.entry(name).or_insert((0, true)).0 += 1;
         }
     }
+    let feeds_dql = feeds_dynamic_quantize(graph);
     let mut caches = Vec::with_capacity(graph.node.len());
-    for node in &graph.node {
+    for (node, &gemm_crate) in graph.node.iter().zip(&feeds_dql) {
         // A value fed by name replaces its initializer, so only an
         // initializer that is not also a graph input is fixed enough to
         // prepare for.
@@ -800,10 +811,10 @@ fn prepare_nodes(
             let fed = graph.input.iter().any(|vi| vi.name == name);
             (!fed).then(|| initializers.get(name)).flatten()
         };
-        let cache = ops::node_cache(node, fixed);
+        let cache = ops::node_cache(node, fixed, gemm_crate);
         // Only an op that never reads a weight it holds packed may let the
         // weight go.
-        if cache.packed_b.is_some() && !ops::reads_weight_only_packed(node) {
+        if cache.holds_packed() && !ops::reads_weight_only_packed(node) {
             return Err(TurbonnxError::Model(format!(
                 "node '{}' ({}) holds a packed weight but is not listed as running from it alone",
                 node.name, node.op_type
@@ -814,7 +825,7 @@ fn prepare_nodes(
                 continue;
             };
             *left -= 1;
-            *packed &= i == 1 && cache.packed_b.is_some();
+            *packed &= i == 1 && cache.holds_packed();
             if *left == 0 && *packed && !in_graph_io(name) {
                 initializers.remove(name);
             }
@@ -822,6 +833,43 @@ fn prepare_nodes(
         caches.push(cache);
     }
     Ok(caches)
+}
+
+/// Per node, whether a dynamic quantize (`DynamicQuantizeLinear`, or the
+/// optimiser's `DynamicQuantizeMatMul` built from one) reads what it
+/// computes, directly or through other nodes (`NodeCache::gemm_crate`).
+fn feeds_dynamic_quantize(graph: &GraphProto) -> Vec<bool> {
+    let producer: HashMap<&str, usize> = graph
+        .node
+        .iter()
+        .enumerate()
+        .flat_map(|(i, node)| node.output.iter().map(move |o| (o.as_str(), i)))
+        .collect();
+    let mut upstream = vec![false; graph.node.len()];
+    let mut stack: Vec<usize> = graph
+        .node
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            matches!(
+                (n.domain.as_str(), n.op_type.as_str()),
+                ("" | "ai.onnx", "DynamicQuantizeLinear")
+                    | (ops::INTERNAL_DOMAIN, "DynamicQuantizeMatMul")
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    while let Some(i) = stack.pop() {
+        for input in &graph.node[i].input {
+            if let Some(&p) = producer.get(input.as_str())
+                && !upstream[p]
+            {
+                upstream[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+    upstream
 }
 
 /// Precomputes, for each position in `order`, the non-output,

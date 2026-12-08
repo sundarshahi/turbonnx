@@ -4,7 +4,8 @@
 
 //! f32 CPU kernels for the LLM decoder: matmul, norms, activations, RoPE and attention.
 //! Each mirrors the transformers op it replaces, so the decoder matches it numerically.
-//! `elementwise` holds the ONNX runtime's broadcast and unary kernels, `qgemm` its int8 GEMM.
+//! `elementwise` holds the ONNX runtime's broadcast and unary kernels, `qgemm` its int8 GEMM,
+//! `sgemm` its f32 GEMM.
 
 mod attention;
 mod conv2d;
@@ -14,6 +15,7 @@ mod mlas_math;
 mod pool2d;
 mod qgemm;
 mod rope;
+mod sgemm;
 
 pub use attention::{AttnOpts, attention};
 pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32};
@@ -27,6 +29,7 @@ pub use pool2d::{avg_pool2d_f32, in_place_max_pools, max_pool2d_f32};
 pub use qgemm::{Isa, PackedB, QA, best_isa, pack_b, pack_b_transposed, qgemm, qgemm_transposed};
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
+pub use sgemm::{GemmEpilogue, MatA, MatB, PackedF32, Sgemm, sgemm_calls};
 use turbonnx_core::{Result, TurbonnxError};
 
 fn len_of(what: &str, a: usize, b: usize) -> Result<usize> {
