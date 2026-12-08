@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 
 use crate::error::{Result, TurbonnxError};
+use crate::ops::quant::cpu_err;
 use crate::ops::{Node, arena, check_out, checked_alloc, take_input, try_filled_vec};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
@@ -81,7 +82,8 @@ pub(crate) fn binary(
             sb.expect("standard"),
             &bc,
             &mut out,
-        );
+        )
+        .map_err(cpu_err)?;
         let out = ArrayD::from_shape_vec(IxDyn(&shape), out)
             .map_err(|e| TurbonnxError::Shape(format!("broadcast collect failed: {e}")))?;
         arena::recycle_owned([Some(a), Some(b)]);
@@ -95,7 +97,7 @@ pub(crate) fn binary(
     // Mirrors the (a, b) classification, which succeeded.
     let bc = classify_broadcast(&shape, o.shape(), &shape).expect("classified above");
     let d = dst.as_slice_mut().expect("standard");
-    binary_f32_in_place(op, d, o.as_slice().expect("standard"), &bc, a_is_lhs);
+    binary_f32_in_place(op, d, o.as_slice().expect("standard"), &bc, a_is_lhs).map_err(cpu_err)?;
     arena::recycle_owned([Some(other)]);
     Ok(vec![Tensor::F32(dst)])
 }
@@ -566,14 +568,20 @@ unary_op!(erf, "Erf", turbonnx_cpu::erf_f32, |v: f64| f64::from(
     turbonnx_cpu::erf_f32(v as f32)
 ));
 
-/// Relu: F32/F64 throughout; ORT also registers int8 and int32 from opset
+/// Relu: F32/F64 throughout, a NaN staying NaN as in ORT (as
+/// `turbonnx_cpu`'s kernel); ORT also registers int8 and int32 from opset
 /// 14, the version that added them to the type constraint.
 pub(crate) fn relu(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     Ok(vec![match x {
         Tensor::I8(a) if node.opset >= 14 => Tensor::I8(a.mapv(|v| v.max(0))),
         Tensor::I32(a) if node.opset >= 14 => Tensor::I32(a.mapv(|v| v.max(0))),
-        _ => unary_float("Relu", x, |v: f32| v.max(0.0), |v: f64| v.max(0.0))?,
+        _ => unary_float(
+            "Relu",
+            x,
+            |v: f32| if v.is_nan() { v } else { v.max(0.0) },
+            |v: f64| if v.is_nan() { v } else { v.max(0.0) },
+        )?,
     }])
 }
 unary_op!(sigmoid, "Sigmoid", turbonnx_cpu::sigmoid_f32, |v: f64| 1.0

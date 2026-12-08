@@ -1,5 +1,7 @@
 //! The activation a fused producer applies to its own output, in place.
 
+use turbonnx_core::{Result, TurbonnxError};
+
 use crate::elementwise::{PAR_MIN, PAR_MIN_CHEAP, UnaryOp, for_chunks, unary_f32_in_place};
 
 /// An activation fused into the op that produces its input. Each variant
@@ -60,23 +62,25 @@ impl Epilogue {
     /// is split across rayon threads in chunks that own their elements, at the
     /// size the standalone ops split at, so the thread count never changes a bit.
     ///
-    /// `bias` holds a value per row and `z` is as long as `y`; the caller checks
-    /// both, so the asserts guard an internal invariant.
+    /// `Err` unless `bias` holds a value per row and `z` is as long as `y`.
     pub fn apply_rows(
         &self,
         y: &mut [f32],
         row_len: usize,
         bias: Option<&[f32]>,
         z: Option<&[f32]>,
-    ) {
+    ) -> Result<()> {
         if y.is_empty() || row_len == 0 {
-            return;
+            return Ok(());
         }
-        assert!(
-            bias.is_none_or(|b| b.len() * row_len >= y.len())
-                && z.is_none_or(|z| z.len() == y.len()),
-            "apply_rows: bias or z does not match y"
-        );
+        if bias.is_some_and(|b| b.len() < y.len().div_ceil(row_len))
+            || z.is_some_and(|z| z.len() != y.len())
+        {
+            return Err(TurbonnxError::Shape(format!(
+                "apply_rows: bias or z does not match {} values in rows of {row_len}",
+                y.len()
+            )));
+        }
         let par_min = if *self == Epilogue::Sigmoid {
             PAR_MIN
         } else {
@@ -95,5 +99,6 @@ impl Epilogue {
                 (pos, rest) = (pos + n, tail);
             }
         });
+        Ok(())
     }
 }

@@ -72,7 +72,8 @@ fn clamp(v: f32, lo: Option<f32>, hi: Option<f32>) -> f32 {
 /// turbonnx-onnx's `tests/kernels_fast.rs`.
 fn reference(op: UnaryOp) -> Box<dyn Fn(f32) -> f32> {
     match op {
-        UnaryOp::Relu => Box::new(|v: f32| v.max(0.0)),
+        // ORT keeps NaN; `f32::max` alone would give 0.
+        UnaryOp::Relu => Box::new(|v: f32| if v.is_nan() { v } else { v.max(0.0) }),
         UnaryOp::Sigmoid => Box::new(turbonnx_cpu::sigmoid_f32),
         UnaryOp::HardSigmoid { alpha, beta } => {
             Box::new(move |v: f32| (alpha * v + beta).clamp(0.0, 1.0))
@@ -201,11 +202,11 @@ fn threads_do_not_change_bits() {
     let run = |threads: usize| {
         pool(threads).install(|| {
             let mut out = vec![0.0f32; c * hw];
-            binary_f32(BinOp::Mul, &x, &scale, &bc, &mut out);
+            binary_f32(BinOp::Mul, &x, &scale, &bc, &mut out).unwrap();
             let mut in_place = x.clone();
-            binary_f32_in_place(BinOp::Mul, &mut in_place, &scale, &bc, true);
+            binary_f32_in_place(BinOp::Mul, &mut in_place, &scale, &bc, true).unwrap();
             let mut pow = vec![0.0f32; c * hw];
-            binary_f32(BinOp::Pow, &x, &scale, &bc, &mut pow);
+            binary_f32(BinOp::Pow, &x, &scale, &bc, &mut pow).unwrap();
             let mut sig = x.clone();
             unary_f32_in_place(UnaryOp::Sigmoid, &mut sig);
             [out, in_place, pow, sig]
@@ -281,9 +282,9 @@ fn threads_split_mid_row() {
             let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             let (out, rhs) = pool(threads).install(|| {
                 let mut out = vec![0.0f32; n];
-                binary_f32(op, &a, &b, &bc, &mut out);
+                binary_f32(op, &a, &b, &bc, &mut out).unwrap();
                 let mut rhs = b_full.clone();
-                binary_f32_in_place(op, &mut rhs, &a, &a_bc, false);
+                binary_f32_in_place(op, &mut rhs, &a, &a_bc, false).unwrap();
                 (out, rhs)
             });
             assert!(
@@ -298,7 +299,8 @@ fn threads_split_mid_row() {
     }
 
     let x = values(1 << 20 | 5);
-    let want: Vec<u32> = x.iter().map(|v| v.max(0.0).to_bits()).collect();
+    let relu = |v: f32| if v.is_nan() { v } else { v.max(0.0) };
+    let want: Vec<u32> = x.iter().map(|&v| relu(v).to_bits()).collect();
     for threads in [1, 8] {
         let mut got = x.clone();
         pool(threads).install(|| unary_f32_in_place(UnaryOp::Relu, &mut got));
@@ -438,7 +440,7 @@ fn apply_rows_matches_separate_adds_at_any_thread_count() {
             epi.apply(&mut want);
             for threads in [1, 4] {
                 let mut got = y.clone();
-                pool(threads).install(|| epi.apply_rows(&mut got, row_len, b, zz));
+                pool(threads).install(|| epi.apply_rows(&mut got, row_len, b, zz).unwrap());
                 assert_eq!(bits(&got), bits(&want), "{epi:?} at {threads} threads");
             }
         }

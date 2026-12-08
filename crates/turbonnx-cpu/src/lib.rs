@@ -255,11 +255,12 @@ pub fn layer_norm(
 /// sits on its carried chain), so waking the pool costs less than the split saves.
 const WELFORD_PAR_MIN: usize = 16 * 1024;
 
-/// ONNX LayerNormalization over rows of `scale.len()`, as ORT's arm64 `ComputeJob`
+/// ONNX LayerNormalization over rows of `scale.len()`, as ORT's `ComputeJob`
 /// (`layer_norm_impl.cc`): Welford's single pass, `std_dev = sqrt(M2 / n + eps)`, then
-/// `(x - mean) / std_dev * scale + bias`, with the multiply-adds fused as ORT's arm64 build
-/// contracts them. Writes each row's mean and `1 / std_dev`. Rows run on rayon threads, each
-/// whole on one, so the split never changes a value.
+/// `(x - mean) / std_dev * scale + bias`, with the multiply-adds fused where ORT's build
+/// contracts them: on aarch64 and with `+fma`, but not on baseline x86_64, which has no FMA
+/// instruction (`mlas_math::fmadd`). Writes each row's mean and `1 / std_dev`. Rows run on
+/// rayon threads, each whole on one, so the split never changes a value.
 pub fn layer_norm_welford(
     x: &[f32],
     scale: &[f32],
@@ -287,7 +288,7 @@ pub fn layer_norm_welford(
                 for (k, v) in [a, b, c, d].into_iter().enumerate() {
                     let delta = v - mu[k];
                     mu[k] += delta / (h + 1) as f32;
-                    m2[k] = delta.mul_add(v - mu[k], m2[k]);
+                    m2[k] = mlas_math::fmadd(delta, v - mu[k], m2[k]);
                 }
             }
             for k in 0..4 {
@@ -298,7 +299,7 @@ pub fn layer_norm_welford(
                 for (h, &v) in xr.iter().enumerate() {
                     let delta = v - st.0;
                     st.0 += delta / (h + 1) as f32;
-                    st.1 = delta.mul_add(v - st.0, st.1);
+                    st.1 = mlas_math::fmadd(delta, v - st.0, st.1);
                 }
             }
         }
@@ -313,7 +314,7 @@ pub fn layer_norm_welford(
             match bias {
                 Some(b) => {
                     for (((o, &v), &s), &b) in or.iter_mut().zip(xr).zip(scale).zip(b) {
-                        *o = ((v - mu) / std_dev).mul_add(s, b);
+                        *o = mlas_math::fmadd((v - mu) / std_dev, s, b);
                     }
                 }
                 None => {

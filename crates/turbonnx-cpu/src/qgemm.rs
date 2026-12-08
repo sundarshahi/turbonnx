@@ -1,5 +1,4 @@
-// Work partition ported from onnxruntime v1.32.0 onnxruntime/core/mlas/lib/qgemm.cpp,
-// onnxruntime/core/mlas/lib/qgemm.h. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+// Ported from onnxruntime v1.32.0 onnxruntime/core/mlas/lib/qgemm.cpp and onnxruntime/core/mlas/lib/qgemm.h (the work partition). Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
 //! Packed int8 GEMM for MatMulInteger and ConvInteger:
 //! `out[i][j] = Σ_k (a[i][k] − a_zero)·(b[k][j] − b_zero[j])` in wrapping i32.

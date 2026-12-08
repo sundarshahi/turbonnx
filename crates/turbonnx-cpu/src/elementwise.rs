@@ -5,11 +5,10 @@
 //! results are bit-identical to it. Large outputs (`PAR_MIN`, `PAR_MIN_CHEAP`) are split into
 //! chunks of independent elements for rayon, so the thread count never changes a bit.
 //!
-//! Unlike the rest of the crate, these kernels panic (rather than return `Err`) when a slice
-//! length does not match its `Broadcast`: that is a caller bug, never a model's input, since the
-//! caller derives the slices and the `Broadcast` from the same shapes.
+//! A slice length that does not match its `Broadcast` is an `Err`, as elsewhere in the crate.
 
 use rayon::prelude::*;
+use turbonnx_core::{Result, TurbonnxError};
 
 use crate::mlas_math::{erf_in_place, exp_f32, sigmoid_f32, tanh_f32};
 
@@ -182,7 +181,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(bc: &Broadcast, n: usize) -> Plan {
+    fn new(bc: &Broadcast, n: usize) -> Result<Plan> {
         let (outer, mid, inner, a_on, b_on) = match *bc {
             Broadcast::Same => (1, 1, n, [true; 3], [true; 3]),
             Broadcast::ScalarA => (1, 1, n, [false; 3], [true; 3]),
@@ -196,17 +195,17 @@ impl Plan {
             } => (outer, mid, inner, a_on, b_on),
         };
         let total = outer.checked_mul(mid).and_then(|v| v.checked_mul(inner));
-        assert_eq!(
-            total,
-            Some(n),
-            "broadcast {bc:?} does not describe {n} outputs"
-        );
-        Plan {
+        if total != Some(n) {
+            return Err(TurbonnxError::Shape(format!(
+                "broadcast {bc:?} does not describe {n} outputs"
+            )));
+        }
+        Ok(Plan {
             mid,
             inner,
             a: Side::new(a_on, outer, mid, inner),
             b: Side::new(b_on, outer, mid, inner),
-        }
+        })
     }
 
     /// Calls `run(o, m, c, range)` for each piece of a row inside `start..start + len`.
@@ -291,13 +290,18 @@ fn is_two(exp: &[f32]) -> bool {
 
 /// `out = op(a, b)` with `bc = classify_broadcast(a_shape, b_shape, out_shape)`.
 ///
-/// Panics when a slice length does not match `bc`.
-pub fn binary_f32(op: BinOp, a: &[f32], b: &[f32], bc: &Broadcast, out: &mut [f32]) {
-    let p = Plan::new(bc, out.len());
-    assert_eq!(a.len(), p.a.len, "operand a does not match {bc:?}");
-    assert_eq!(b.len(), p.b.len, "operand b does not match {bc:?}");
+/// `Err` when a slice length does not match `bc`.
+pub fn binary_f32(op: BinOp, a: &[f32], b: &[f32], bc: &Broadcast, out: &mut [f32]) -> Result<()> {
+    let p = Plan::new(bc, out.len())?;
+    if a.len() != p.a.len || b.len() != p.b.len {
+        return Err(TurbonnxError::Shape(format!(
+            "binary_f32: operands of {} and {} values do not match {bc:?}",
+            a.len(),
+            b.len()
+        )));
+    }
     if out.is_empty() {
-        return;
+        return Ok(());
     }
     let square = is_two(b);
     let par_min = binary_par_min(op, square);
@@ -323,25 +327,31 @@ pub fn binary_f32(op: BinOp, a: &[f32], b: &[f32], bc: &Broadcast, out: &mut [f3
                 (Src::Scalar(x), Src::Scalar(y)) => dst.fill(f(x, y)),
             }
         })
-    }))
+    }));
+    Ok(())
 }
 
 /// `a_out = op(a_out, b)`, or `op(b, a_out)` when `a_is_lhs` is false. `a_out` already has
 /// the output's shape, and `bc = classify_broadcast(a_out_shape, b_shape, out_shape)`.
 ///
-/// Panics when `a_out` does not span the whole output or `b` does not match `bc`.
+/// `Err` when `a_out` does not span the whole output or `b` does not match `bc`.
 pub fn binary_f32_in_place(
     op: BinOp,
     a_out: &mut [f32],
     b: &[f32],
     bc: &Broadcast,
     a_is_lhs: bool,
-) {
-    let p = Plan::new(bc, a_out.len());
-    assert_eq!(p.a.len, a_out.len(), "a_out must have the output's shape");
-    assert_eq!(b.len(), p.b.len, "operand b does not match {bc:?}");
+) -> Result<()> {
+    let p = Plan::new(bc, a_out.len())?;
+    if p.a.len != a_out.len() || b.len() != p.b.len {
+        return Err(TurbonnxError::Shape(format!(
+            "binary_f32_in_place: a_out of {} and b of {} values do not match {bc:?}",
+            a_out.len(),
+            b.len()
+        )));
+    }
     if a_out.is_empty() {
-        return;
+        return Ok(());
     }
     let square = a_is_lhs && is_two(b);
     let par_min = binary_par_min(op, square);
@@ -351,7 +361,8 @@ pub fn binary_f32_in_place(
         } else {
             in_place(move |x, y| f(y, x), &p, a_out, b, par_min);
         }
-    })
+    });
+    Ok(())
 }
 
 fn binary_par_min(op: BinOp, square: bool) -> usize {
@@ -388,10 +399,17 @@ fn in_place(
     })
 }
 
+/// ONNX Relu: a NaN stays NaN, as in ORT (`f32::max` alone gives 0); every other value
+/// is `v.max(0.0)`.
+#[inline(always)]
+pub(crate) fn relu(v: f32) -> f32 {
+    if v.is_nan() { v } else { v.max(0.0) }
+}
+
 /// Applies `op` to every element of `x`.
 pub fn unary_f32_in_place(op: UnaryOp, x: &mut [f32]) {
     match op {
-        UnaryOp::Relu => map(x, |v| v.max(0.0)),
+        UnaryOp::Relu => map(x, relu),
         UnaryOp::Sigmoid => map_costly(x, sigmoid_f32),
         UnaryOp::HardSigmoid { alpha, beta } => map(x, |v| (alpha * v + beta).clamp(0.0, 1.0)),
         UnaryOp::HardSwish => map(x, |v| v * (v / 6.0 + 0.5).clamp(0.0, 1.0)),

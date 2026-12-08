@@ -177,7 +177,7 @@ fn run_kernel(op: BinOp, a: &ArrayD<f32>, b: &ArrayD<f32>) -> Option<ArrayD<f32>
         a.as_slice().expect("standard"),
         b.as_slice().expect("standard"),
     );
-    binary_f32(op, sa, sb, &bc, &mut out);
+    binary_f32(op, sa, sb, &bc, &mut out).unwrap();
     Some(ArrayD::from_shape_vec(IxDyn(want.shape()), out).expect("shape matches"))
 }
 
@@ -327,7 +327,10 @@ fn unary_ops_match_general_through_run_op() {
         fn(f32) -> f32,
     );
     let cases: Vec<Case> = vec![
-        ("Relu", 14, vec![], vec![], |v| v.max(0.0)),
+        // NaN stays NaN, as in ORT.
+        ("Relu", 14, vec![], vec![], |v| {
+            if v.is_nan() { v } else { v.max(0.0) }
+        }),
         ("Sigmoid", 13, vec![], vec![], turbonnx_cpu::sigmoid_f32),
         ("HardSigmoid", 6, vec![], vec![], |v| {
             (0.2 * v + 0.5).clamp(0.0, 1.0)

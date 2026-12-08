@@ -1,5 +1,3 @@
-// Ported from onnxruntime v1.32.0 onnxruntime/core/providers/cpu/nn/pool_functors.h. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
-
 //! 2-D MaxPool and AveragePool over NCHW f32: the rules of turbonnx-onnx's
 //! general N-d pool, bit for bit, on four output columns per NEON vector.
 //!
@@ -21,6 +19,10 @@
 //! the copy: the outputs whose windows lie inside the input read it in
 //! place, the edge outputs fold their in-bounds taps one by one.
 
+use turbonnx_core::Result;
+
+#[cfg(target_arch = "aarch64")]
+use crate::conv2d::grow;
 use crate::conv2d::{Conv2dGeom, for_tiles, taps};
 
 /// Max of each window's in-bounds values (`maximum`, seeded at `-inf`, NaN
@@ -28,9 +30,9 @@ use crate::conv2d::{Conv2dGeom, for_tiles, taps};
 /// single-output rule. A window with no in-bounds value gives `f32::MIN`,
 /// the general MaxPool's fill.
 ///
-/// Panics when a length does not match `g` (see `Conv2dGeom`).
-pub fn max_pool2d_f32(x: &[f32], g: &Conv2dGeom, out: &mut [f32]) {
-    pool2d::<true>(x, g, false, out);
+/// `Err` when a length does not match `g` (see `Conv2dGeom`).
+pub fn max_pool2d_f32(x: &[f32], g: &Conv2dGeom, out: &mut [f32]) -> Result<()> {
+    pool2d::<true>(x, g, false, out)
 }
 
 /// Average of each window: the in-bounds sum divided by the in-bounds count,
@@ -39,9 +41,14 @@ pub fn max_pool2d_f32(x: &[f32], g: &Conv2dGeom, out: &mut [f32]) {
 /// window ends inside the padded input). A window with no in-bounds value
 /// gives 0.
 ///
-/// Panics when a length does not match `g` (see `Conv2dGeom`).
-pub fn avg_pool2d_f32(x: &[f32], g: &Conv2dGeom, count_include_pad: bool, out: &mut [f32]) {
-    pool2d::<false>(x, g, count_include_pad, out);
+/// `Err` when a length does not match `g` (see `Conv2dGeom`).
+pub fn avg_pool2d_f32(
+    x: &[f32],
+    g: &Conv2dGeom,
+    count_include_pad: bool,
+    out: &mut [f32],
+) -> Result<()> {
+    pool2d::<false>(x, g, count_include_pad, out)
 }
 
 /// `maximum(a, b)`, as the general MaxPool's `nan_propagating_max`.
@@ -56,8 +63,13 @@ fn maximum(a: f32, b: f32) -> f32 {
     }
 }
 
-fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &mut [f32]) {
-    let (x_plane, _) = g.planes(x.len(), out.len());
+fn pool2d<const MAX: bool>(
+    x: &[f32],
+    g: &Conv2dGeom,
+    include_pad: bool,
+    out: &mut [f32],
+) -> Result<()> {
+    let (x_plane, _) = g.planes(x.len(), out.len())?;
     // The in-bounds taps `[lo, hi)` of each output row and column.
     let range = |o: usize, s: usize, d: usize, k: usize, len: usize, pad: isize| {
         taps((o * s) as isize - pad, d, k, len)
@@ -89,13 +101,13 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
             let gi = Conv2dGeom { pad_top: 0, ..*gb };
             max_in_place(&plane[start..], &gi, (ky, &kx), o);
         } else {
-            let pw = gb.pad_plane(plane, fill, buf);
-            if !(MAX && max_separable(buf, pw, gb, o)) {
+            let pw = gb.pad_plane(plane, fill, buf)?;
+            if !(MAX && max_separable(buf, pw, gb, o)?) {
                 pool_plane::<MAX>(buf, pw, gb, (ky, &kx), o);
             }
         }
         if !finish {
-            return;
+            return Ok(());
         }
         for (row, &(y0, y1)) in o.chunks_exact_mut(g.ow).zip(ky) {
             for (v, &(x0, x1)) in row.iter_mut().zip(&kx) {
@@ -108,7 +120,8 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
                 };
             }
         }
-    });
+        Ok(())
+    })
 }
 
 thread_local! {
@@ -131,25 +144,27 @@ type Taps = (usize, usize);
 /// maxima then column maxima, with the row maxima appended to `buf`; false,
 /// having done nothing, where that is not the faster way.
 #[cfg(target_arch = "aarch64")]
-fn max_separable(buf: &mut Vec<f32>, pw: usize, g: &Conv2dGeom, out: &mut [f32]) -> bool {
+fn max_separable(buf: &mut Vec<f32>, pw: usize, g: &Conv2dGeom, out: &mut [f32]) -> Result<bool> {
     if !separable(g) {
-        return false;
+        return Ok(false);
     }
     // At most the padded plane again (`sw <= 2`), which `planes` allows for.
     let n = buf.len();
-    buf.resize(n + n / pw * g.ow.next_multiple_of(4), 0.0);
+    let len = n + n / pw * g.ow.next_multiple_of(4);
+    grow(buf, len)?;
+    buf.resize(len, 0.0);
     let (pad, rows) = buf.split_at_mut(n);
     // SAFETY: `pad` is `g`'s padded plane (rows of `pw`), `rows` holds one
     // row of maxima per padded row, `out` is one `oh * ow` plane and
     // `g.sw <= 2`.
     unsafe { neon::max_separable(pad, pw, g, rows, out) };
-    true
+    Ok(true)
 }
 
 /// Off NEON the separable max is never the faster way.
 #[cfg(not(target_arch = "aarch64"))]
-fn max_separable(_: &mut [f32], _: usize, _: &Conv2dGeom, _: &mut [f32]) -> bool {
-    false
+fn max_separable(_: &mut [f32], _: usize, _: &Conv2dGeom, _: &mut [f32]) -> Result<bool> {
+    Ok(false)
 }
 
 /// Whether the max takes the separable way (on NEON): more taps than `kh +
@@ -231,7 +246,15 @@ fn scalar_rows<const MAX: bool>(
         let row = &mut out[oy * g.ow..(oy + 1) * g.ow];
         for (ox, v) in row.iter_mut().enumerate().skip(from) {
             let mut acc = if MAX { f32::NEG_INFINITY } else { 0.0 };
-            for ky in ky[oy].0..ky[oy].1 {
+            // A window with no in-bounds column can start past the end of an
+            // input read in place, so its taps are never sliced; `pool2d`
+            // fills it.
+            let taps_y = if kx[ox].0 < kx[ox].1 {
+                ky[oy].0..ky[oy].1
+            } else {
+                0..0
+            };
+            for ky in taps_y {
                 let pr = &pad[(oy * g.sh + ky * g.dh) * pw + ox * g.sw..];
                 for kx in kx[ox].0..kx[ox].1 {
                     let xv = pr[kx * g.dw];

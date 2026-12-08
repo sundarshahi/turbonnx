@@ -116,6 +116,12 @@ pub struct PackedF32 {
     data: Vec<f32>,
 }
 
+/// The values of a `[k, n]` packing: `ceil(n / 16)` panels of `k` rows of 16; 0 whenever
+/// `k` is 0, whatever `n`.
+fn packed_values(k: usize, n: usize) -> Option<usize> {
+    n.div_ceil(NR).checked_mul(k)?.checked_mul(NR)
+}
+
 impl PackedF32 {
     /// Packs `b`: `[k, n]` row-major, or with `trans` its transpose `[n, k]` (a weight in
     /// `[out, in]` layout).
@@ -129,10 +135,8 @@ impl PackedF32 {
                 b.len()
             )));
         }
-        let packed_len = n
-            .div_ceil(NR)
-            .checked_mul(NR * k)
-            .ok_or_else(|| shape_err(format!("{k} x {n} overflows")))?;
+        let packed_len =
+            packed_values(k, n).ok_or_else(|| shape_err(format!("{k} x {n} overflows")))?;
         let mut data = scratch(packed_len)?;
         let (ld, src) = (if trans { k } else { n }, PlainB { data: b, trans });
         pack_b(
@@ -159,11 +163,7 @@ impl PackedF32 {
         k: usize,
         n: usize,
     ) -> std::result::Result<PackedF32, Vec<f32>> {
-        let Some(packed_len) = n
-            .div_ceil(NR)
-            .checked_mul(NR)
-            .and_then(|x| x.checked_mul(k))
-        else {
+        let Some(packed_len) = packed_values(k, n) else {
             return Err(b);
         };
         if k.checked_mul(n) != Some(b.len()) || b.try_reserve_exact(packed_len - b.len()).is_err() {
@@ -649,6 +649,11 @@ unsafe fn tile(
 
 /// `tile` in plain Rust, one fused multiply-add chain per output in the NEON kernel's order:
 /// the same bits on every target.
+///
+/// ponytail: off aarch64 each `mul_add` here is a libm `fmaf` call on a baseline build (no FMA
+/// instruction to lower it to), orders of magnitude slower than a vector kernel. Harmless
+/// while turbonnx-onnx sends x86 f32 GEMMs to the gemm crate (`matmul.rs`); routing them here
+/// needs an AVX2/FMA kernel first (milestone X1).
 ///
 /// # Safety
 /// As `tile`.

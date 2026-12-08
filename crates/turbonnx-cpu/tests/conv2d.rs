@@ -94,7 +94,7 @@ fn reference(
     for (p, plane) in y.chunks_mut(rows.max(1)).enumerate() {
         let bias = b.map(|b| std::slice::from_ref(&b[p % g.c]));
         let zp = z.map(|z| &z[p * rows..(p + 1) * rows]);
-        ep.apply_rows(plane, rows, bias, zp);
+        ep.apply_rows(plane, rows, bias, zp).unwrap();
     }
     y
 }
@@ -130,7 +130,7 @@ fn run_dw(
     ep: Epilogue,
 ) -> Vec<f32> {
     let mut y = vec![f32::NAN; g.n * g.c * g.oh * g.ow];
-    depthwise_conv2d_f32(x, w, b, z, g, ep, &mut y);
+    depthwise_conv2d_f32(x, w, b, z, g, ep, &mut y).unwrap();
     y
 }
 
@@ -207,6 +207,7 @@ fn awkward(n: usize, seed: u32) -> Vec<f32> {
 
 #[test]
 fn simd_and_scalar_columns_agree() {
+    let mut nans = 0;
     for &(k, s, d, p) in &[
         (3, 1, 1, 1),
         (5, 1, 1, 2),
@@ -226,24 +227,27 @@ fn simd_and_scalar_columns_agree() {
             let xa = awkward(x.len(), 8);
             let w = noise(g.c * k * k, 9);
             let b = noise(g.c, 10);
-            let dw = run_dw(&x, &w, Some(&b), None, &g, Epilogue::Relu);
+            // NaN reaches the Relu (which keeps it) on both paths.
+            let dw = run_dw(&xa, &w, Some(&b), None, &g, Epilogue::Relu);
+            nans += dw.iter().filter(|v| v.is_nan()).count();
             let mut mp = vec![0.0; dw.len()];
-            max_pool2d_f32(&xa, &g, &mut mp);
+            max_pool2d_f32(&xa, &g, &mut mp).unwrap();
             let mut ap = vec![0.0; dw.len()];
-            avg_pool2d_f32(&x, &g, false, &mut ap);
+            avg_pool2d_f32(&x, &g, false, &mut ap).unwrap();
             for r in 0..3.min(g.ow) {
                 let g3 = every_third(&g, r);
                 let label = format!("k{k} s{s} d{d} p{p} w{wd} columns {r}+3i");
-                let one = run_dw(&x, &w, Some(&b), None, &g3, Epilogue::Relu);
+                let one = run_dw(&xa, &w, Some(&b), None, &g3, Epilogue::Relu);
                 assert_eq!(bits(&one), bits(&columns(&dw, &g, r)), "depthwise {label}");
                 let mut one = vec![0.0; g3.n * g3.c * g3.oh * g3.ow];
-                max_pool2d_f32(&xa, &g3, &mut one);
+                max_pool2d_f32(&xa, &g3, &mut one).unwrap();
                 assert_eq!(bits(&one), bits(&columns(&mp, &g, r)), "max {label}");
-                avg_pool2d_f32(&x, &g3, false, &mut one);
+                avg_pool2d_f32(&x, &g3, false, &mut one).unwrap();
                 assert_eq!(bits(&one), bits(&columns(&ap, &g, r)), "avg {label}");
             }
         }
     }
+    assert!(nans > 100, "only {nans} NaN outputs reached the Relu");
 }
 
 /// Split by whole planes (many planes) and by bands of rows whose size
@@ -272,9 +276,9 @@ fn threads_case(g: &Conv2dGeom) {
         pool.install(|| {
             let dw = run_dw(&x, &w, Some(&b), Some(&z), &g, Epilogue::Sigmoid);
             let mut mp = vec![0.0; dw.len()];
-            max_pool2d_f32(&x, &g, &mut mp);
+            max_pool2d_f32(&x, &g, &mut mp).unwrap();
             let mut ap = vec![0.0; dw.len()];
-            avg_pool2d_f32(&x, &g, true, &mut ap);
+            avg_pool2d_f32(&x, &g, true, &mut ap).unwrap();
             [bits(&dw), bits(&mp), bits(&ap)]
         })
     };
@@ -300,10 +304,10 @@ fn pools_match_reference() {
             let g = geom(1, 3, h, wd, k, s, d, p);
             let x = awkward(g.n * g.c * h * wd, (k * 100 + h) as u32);
             let mut mp = vec![-7.0; g.n * g.c * g.oh * g.ow];
-            max_pool2d_f32(&x, &g, &mut mp);
+            max_pool2d_f32(&x, &g, &mut mp).unwrap();
             for include_pad in [false, true] {
                 let mut ap = vec![0.0; mp.len()];
-                avg_pool2d_f32(&x, &g, include_pad, &mut ap);
+                avg_pool2d_f32(&x, &g, include_pad, &mut ap).unwrap();
                 let mut i = 0;
                 for pl in 0..g.n * g.c {
                     for oy in 0..g.oh {
@@ -356,9 +360,9 @@ fn empty_batch_is_a_no_op() {
         ..geom(1, 4, 5, 5, 3, 1, 1, 1)
     };
     let mut y: Vec<f32> = Vec::new();
-    depthwise_conv2d_f32(&[], &noise(36, 1), None, None, &g, Epilogue::Relu, &mut y);
-    max_pool2d_f32(&[], &g, &mut y);
-    avg_pool2d_f32(&[], &g, true, &mut y);
+    depthwise_conv2d_f32(&[], &noise(36, 1), None, None, &g, Epilogue::Relu, &mut y).unwrap();
+    max_pool2d_f32(&[], &g, &mut y).unwrap();
+    avg_pool2d_f32(&[], &g, true, &mut y).unwrap();
     assert!(y.is_empty());
 }
 
@@ -388,24 +392,24 @@ fn huge_stride_runs_in_input_sized_memory() {
             })
             .collect();
         let mut y = vec![0.0; 3 * plane];
-        depthwise_conv2d_f32(&x, &wt, None, None, &g, Epilogue::None, &mut y);
+        depthwise_conv2d_f32(&x, &wt, None, None, &g, Epilogue::None, &mut y).unwrap();
         let want: Vec<f32> = picked
             .iter()
             .zip(0..)
             .map(|(v, i)| v * wt[i / plane])
             .collect();
         assert_eq!(y, want, "depthwise {g:?}");
-        max_pool2d_f32(&x, &g, &mut y);
+        max_pool2d_f32(&x, &g, &mut y).unwrap();
         assert_eq!(y, picked, "max {g:?}");
-        avg_pool2d_f32(&x, &g, true, &mut y);
+        avg_pool2d_f32(&x, &g, true, &mut y).unwrap();
         assert_eq!(y, picked, "avg {g:?}");
     }
 }
 
-/// A geometry whose padded plane overflows `usize` is refused with a panic
-/// before any kernel reads, never undefined behaviour.
+/// A geometry whose padded plane overflows `usize`, or lengths that do not
+/// match it, are refused with `Err` before any kernel reads.
 #[test]
-fn overflowing_geometry_panics() {
+fn overflowing_geometry_or_wrong_lengths_are_err() {
     let g = Conv2dGeom {
         kh: 2,
         kw: 2,
@@ -414,11 +418,41 @@ fn overflowing_geometry_panics() {
         ..geom(1, 1, 1, 1, 1, 1, 1, 0)
     };
     assert_eq!(g.padded_plane(), None);
-    let refused = |f: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
-    assert!(refused(&|| {
-        let mut y = [0.0];
-        depthwise_conv2d_f32(&[1.0], &[1.0; 4], None, None, &g, Epilogue::None, &mut y);
-    }));
-    assert!(refused(&|| max_pool2d_f32(&[1.0], &g, &mut [0.0])));
-    assert!(refused(&|| avg_pool2d_f32(&[1.0], &g, false, &mut [0.0])));
+    let mut y = [0.0];
+    assert!(
+        depthwise_conv2d_f32(&[1.0], &[1.0; 4], None, None, &g, Epilogue::None, &mut y).is_err()
+    );
+    assert!(max_pool2d_f32(&[1.0], &g, &mut y).is_err());
+    assert!(avg_pool2d_f32(&[1.0], &g, false, &mut y).is_err());
+    // A sound geometry with a short x, a short w, a bias or z of the wrong length.
+    let g = geom(1, 2, 3, 3, 3, 1, 1, 1);
+    let (x, w, mut y) = (noise(18, 1), noise(18, 2), vec![0.0; 18]);
+    assert!(max_pool2d_f32(&x[1..], &g, &mut y).is_err());
+    assert!(avg_pool2d_f32(&x, &g, true, &mut y[1..]).is_err());
+    let dw = |w: &[f32], b: Option<&[f32]>, z: Option<&[f32]>, y: &mut [f32]| {
+        depthwise_conv2d_f32(&x, w, b, z, &g, Epilogue::None, y)
+    };
+    assert!(dw(&w[1..], None, None, &mut y).is_err());
+    assert!(dw(&w, Some(&[1.0]), None, &mut y).is_err());
+    assert!(dw(&w, None, Some(&x[1..]), &mut y).is_err());
+    assert!(dw(&w, Some(&[1.0, 2.0]), Some(&x), &mut y).is_ok());
+}
+
+/// Windows wholly right of the input (stride 4 over one column): the max
+/// read in place never slices past the input, and every kernel gives the
+/// empty window's fill.
+#[test]
+fn windows_past_the_input_give_the_fill() {
+    let g = Conv2dGeom {
+        sw: 4,
+        ow: 2,
+        ..geom(1, 1, 1, 1, 1, 1, 1, 0)
+    };
+    let mut y = [7.0; 2];
+    max_pool2d_f32(&[1.0], &g, &mut y).unwrap();
+    assert_eq!(y, [1.0, f32::MIN]);
+    avg_pool2d_f32(&[1.0], &g, false, &mut y).unwrap();
+    assert_eq!(y, [1.0, 0.0]);
+    depthwise_conv2d_f32(&[1.0], &[2.0], None, None, &g, Epilogue::None, &mut y).unwrap();
+    assert_eq!(y, [2.0, 0.0]);
 }

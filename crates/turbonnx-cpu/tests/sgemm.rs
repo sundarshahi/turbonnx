@@ -371,6 +371,11 @@ fn packed_zero_size_b() {
     }
     let p = PackedF32::from_transposed(Vec::new(), 0, 5).unwrap();
     assert_eq!((p.k(), p.n(), p.bytes()), (0, 5, 0));
+    // k = 0 holds nothing whatever n is, so both constructors take n = usize::MAX alike.
+    let p = PackedF32::new(&[], 0, usize::MAX, true).unwrap();
+    assert_eq!((p.k(), p.n(), p.bytes()), (0, usize::MAX, 0));
+    let p = PackedF32::from_transposed(Vec::new(), 0, usize::MAX).unwrap();
+    assert_eq!((p.k(), p.n(), p.bytes()), (0, usize::MAX, 0));
     let packed = PackedF32::new(&[], 0, 3, false).unwrap();
     let mut c = vec![2.0; 6];
     Sgemm {
@@ -498,7 +503,7 @@ fn epilogue_fused_matches_separate() {
                 .run(&mut separate, n)
                 .unwrap();
             assert!(sgemm_calls() >= start + 2, "the probe counts calls");
-            act.apply_rows(&mut separate, n, bias, z);
+            act.apply_rows(&mut separate, n, bias, z).unwrap();
             assert_eq!(
                 bits(&fused),
                 bits(&separate),

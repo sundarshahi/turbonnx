@@ -1,4 +1,4 @@
-// Ported from onnxruntime v1.32.0 onnxruntime/core/mlas/lib/{erf.cpp,logistic.cpp,tanh.cpp,compute.cpp}. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+// Ported from onnxruntime v1.32.0 onnxruntime/core/mlas/lib/erf.cpp, onnxruntime/core/mlas/lib/logistic.cpp, onnxruntime/core/mlas/lib/tanh.cpp and onnxruntime/core/mlas/lib/compute.cpp. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
 //! MLAS's f32 polynomials for Erf, Sigmoid (logistic), Tanh and Exp, one lane at a time.
 //!

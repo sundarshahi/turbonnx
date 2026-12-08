@@ -242,7 +242,7 @@ fn conv_with_budget(
         })
         .flatten()
     {
-        depthwise_conv2d_f32(x_data, w_data, b_data, z_data, &g, act, &mut y);
+        depthwise_conv2d_f32(x_data, w_data, b_data, z_data, &g, act, &mut y).map_err(cpu_err)?;
         crate::ops::count_direct();
         let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
         return Ok((Tensor::F32(y), fused));
@@ -436,7 +436,8 @@ fn conv_with_budget(
             out_spatial,
             b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
             z_data.map(|z| &z[y_off..y_off + y_group_len]),
-        );
+        )
+        .map_err(cpu_err)?;
     }
 
     let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");

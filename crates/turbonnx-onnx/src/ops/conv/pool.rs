@@ -49,9 +49,13 @@ impl PoolElement for f32 {
         self == 0.0 && self.is_sign_negative()
     }
     fn max_pool_2d(x: &[f32], g: &Conv2dGeom, y: &mut [f32]) -> bool {
-        max_pool2d_f32(x, g, y);
-        crate::ops::count_direct();
-        true
+        // On `Err` (a scratch plane it could not allocate) the general path
+        // runs instead and writes every output again.
+        let ran = max_pool2d_f32(x, g, y).is_ok();
+        if ran {
+            crate::ops::count_direct();
+        }
+        ran
     }
 }
 
@@ -564,7 +568,8 @@ pub(crate) fn average_pool(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Ve
     // Without `ceil_mode` (and with no negative pad) every window's
     // include-pad divisor is the whole kernel, the 2-D kernel's rule.
     if let Some(g) = pool_window_2d(&geom, n, c, &in_dims).filter(|_| !ceil_mode) {
-        avg_pool2d_f32(x_data, &g, count_include_pad, &mut y);
+        avg_pool2d_f32(x_data, &g, count_include_pad, &mut y)
+            .map_err(crate::ops::quant::cpu_err)?;
         crate::ops::count_direct();
     } else {
         average_pool_core(

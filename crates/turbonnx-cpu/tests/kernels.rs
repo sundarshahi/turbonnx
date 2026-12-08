@@ -699,21 +699,74 @@ fn threads_do_not_change_bits() {
     }
 }
 
-/// ORT's arm64 `ComputeJob` (`layer_norm_impl.cc`), one row at a time: the order
-/// `layer_norm_welford` must keep for every row.
-fn welford_row(x: &[f32], s: &[f32], b: Option<&[f32]>, eps: f32, out: &mut [f32]) -> (f32, f32) {
+/// `a * b + c` as ORT's build of `layer_norm_impl.cc` rounds it: once (contracted to an FMA)
+/// on aarch64 and with `+fma`, twice on baseline x86_64, which has no FMA instruction.
+fn ort_fma(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// ORT's `ComputeJob` (`layer_norm_impl.cc`), one row at a time, with its multiply-adds as
+/// `fma` rounds them: the order `layer_norm_welford` must keep for every row.
+fn welford_row(
+    x: &[f32],
+    s: &[f32],
+    b: Option<&[f32]>,
+    eps: f32,
+    out: &mut [f32],
+    fma: fn(f32, f32, f32) -> f32,
+) -> (f32, f32) {
     let (mut mean, mut m2) = (0.0f32, 0.0f32);
     for (h, &v) in x.iter().enumerate() {
         let delta = v - mean;
         mean += delta / (h + 1) as f32;
-        m2 = delta.mul_add(v - mean, m2);
+        m2 = fma(delta, v - mean, m2);
     }
     let std_dev = (m2 / x.len() as f32 + eps).sqrt();
     for (i, o) in out.iter_mut().enumerate() {
         let q = (x[i] - mean) / std_dev;
-        *o = b.map_or(q * s[i], |b| q.mul_add(s[i], b[i]));
+        *o = b.map_or(q * s[i], |b| fma(q, s[i], b[i]));
     }
     (mean, 1.0 / std_dev)
+}
+
+/// On baseline x86_64 ORT's LayerNorm rounds each multiply-add twice. A fused rounding there
+/// (`f32::mul_add`, a libm call per element) differs in the last bits of about 29% of
+/// outputs, and with the optimiser's fused LayerNorm it moved stt_int8's x86 argmax.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "fma")))]
+#[test]
+fn layer_norm_welford_is_unfused_on_baseline_x86() {
+    let (rows, n) = (64, 256);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32 * 6.0 - 2.0
+    };
+    let x: Vec<f32> = (0..rows * n).map(|_| rand()).collect();
+    let s: Vec<f32> = (0..n).map(|_| rand()).collect();
+    let b: Vec<f32> = (0..n).map(|_| rand()).collect();
+    let (mut unfused, mut fused) = (vec![0.0; rows * n], vec![0.0; rows * n]);
+    for ((xr, u), f) in x
+        .chunks_exact(n)
+        .zip(unfused.chunks_exact_mut(n))
+        .zip(fused.chunks_exact_mut(n))
+    {
+        welford_row(xr, &s, Some(&b), 1e-5, u, |a, b, c| a * b + c);
+        welford_row(xr, &s, Some(&b), 1e-5, f, f32::mul_add);
+    }
+    assert_ne!(
+        bits(&unfused),
+        bits(&fused),
+        "the case cannot tell the two apart"
+    );
+    let (mut out, mut mean, mut inv) = (vec![0.0; rows * n], vec![0.0; rows], vec![0.0; rows]);
+    layer_norm_welford(&x, &s, Some(&b), 1e-5, &mut out, &mut mean, &mut inv).unwrap();
+    assert_eq!(bits(&out), bits(&unfused));
 }
 
 /// Rows run four at a time and, past 32 Ki values, on rayon threads: every row still gives
@@ -748,7 +801,7 @@ fn layer_norm_welford_is_ort_row_by_row() {
             let mut want = vec![0.0; rows * n];
             let mut want_stats = Vec::new();
             for (xr, or) in x.chunks_exact(n).zip(want.chunks_exact_mut(n)) {
-                want_stats.push(welford_row(xr, &s, bias, 1e-5, or));
+                want_stats.push(welford_row(xr, &s, bias, 1e-5, or, ort_fma));
             }
             for pool in [&one, &many] {
                 let (mut out, mut mean, mut inv) = (

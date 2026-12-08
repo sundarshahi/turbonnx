@@ -16,6 +16,8 @@
 
 use rayon::prelude::*;
 
+use turbonnx_core::{Result, TurbonnxError};
+
 use crate::Epilogue;
 
 /// The geometry of a 2-D sliding window over an NCHW tensor, shared by the
@@ -42,41 +44,49 @@ pub struct Conv2dGeom {
 
 impl Conv2dGeom {
     /// Checks the geometry against `x` and `out` and returns the input and
-    /// output plane sizes. Panics on a zero kernel, stride or dilation, on
+    /// output plane sizes. `Err` on a zero kernel, stride or dilation, on
     /// lengths that are not `n * c` planes, on window coordinates that do
     /// not fit `isize`, or on a padded plane `padded_plane` refuses.
-    pub(crate) fn planes(&self, x_len: usize, out_len: usize) -> (usize, usize) {
+    pub(crate) fn planes(&self, x_len: usize, out_len: usize) -> Result<(usize, usize)> {
         let g = self;
-        assert!(
-            g.kh > 0 && g.kw > 0 && g.sh > 0 && g.sw > 0 && g.dh > 0 && g.dw > 0,
-            "Conv2dGeom: zero kernel, stride or dilation in {g:?}"
-        );
-        let mul = |a: usize, b: usize| a.checked_mul(b).expect("Conv2dGeom: size overflows");
-        let (x_plane, out_plane, planes) = (mul(g.h, g.w), mul(g.oh, g.ow), mul(g.n, g.c));
-        assert_eq!(x_len, mul(planes, x_plane), "Conv2dGeom: x length");
-        assert_eq!(out_len, mul(planes, out_plane), "Conv2dGeom: out length");
+        let bad = |what: &str| Err(TurbonnxError::Shape(format!("Conv2dGeom: {what} in {g:?}")));
+        if !(g.kh > 0 && g.kw > 0 && g.sh > 0 && g.sw > 0 && g.dh > 0 && g.dw > 0) {
+            return bad("zero kernel, stride or dilation");
+        }
+        let mul = |a: usize, b: usize| a.checked_mul(b);
+        let (Some(x_plane), Some(out_plane), Some(planes)) =
+            (mul(g.h, g.w), mul(g.oh, g.ow), mul(g.n, g.c))
+        else {
+            return bad("size overflows");
+        };
+        if Some(x_len) != mul(planes, x_plane) {
+            return bad(&format!("x has {x_len} values"));
+        }
+        if Some(out_len) != mul(planes, out_plane) {
+            return bad(&format!("out has {out_len} values"));
+        }
         // Every coordinate the kernels form is at most this far from 0.
         let reach = |o: usize, s: usize, k: usize, d: usize, len: usize, pad: isize| {
             mul(o, s)
-                .checked_add(mul(k, d))
+                .zip(mul(k, d))
+                .and_then(|(a, b)| a.checked_add(b))
                 .and_then(|v| v.checked_add(len))
                 .and_then(|v| isize::try_from(v).ok())
                 .and_then(|v| v.checked_add(pad.checked_abs()?))
                 .is_some()
         };
-        let ow4 =
-            g.ow.checked_next_multiple_of(4)
-                .expect("Conv2dGeom: size overflows");
-        assert!(
-            reach(g.oh, g.sh, g.kh, g.dh, g.h, g.pad_top)
-                && reach(ow4, g.sw, g.kw, g.dw, g.w, g.pad_left),
-            "Conv2dGeom: window coordinates overflow isize in {g:?}"
-        );
-        assert!(
-            g.padded_plane().is_some(),
-            "Conv2dGeom: padded plane too large in {g:?}"
-        );
-        (x_plane, out_plane)
+        let Some(ow4) = g.ow.checked_next_multiple_of(4) else {
+            return bad("size overflows");
+        };
+        if !(reach(g.oh, g.sh, g.kh, g.dh, g.h, g.pad_top)
+            && reach(ow4, g.sw, g.kw, g.dw, g.w, g.pad_left))
+        {
+            return bad("window coordinates overflow isize");
+        }
+        if g.padded_plane().is_none() {
+            return bad("padded plane too large");
+        }
+        Ok((x_plane, out_plane))
     }
 
     /// The rows and row length of the padded plane the kernels copy each
@@ -120,9 +130,11 @@ impl Conv2dGeom {
     }
 
     /// Copies one input plane into `buf` as the padded plane, `fill`
-    /// outside the input, and returns its row length.
-    pub(crate) fn pad_plane(&self, x_ch: &[f32], fill: f32, buf: &mut Vec<f32>) -> usize {
+    /// outside the input, and returns its row length; `Err` when `buf`
+    /// cannot grow to it.
+    pub(crate) fn pad_plane(&self, x_ch: &[f32], fill: f32, buf: &mut Vec<f32>) -> Result<usize> {
         let (rows, cols) = self.padded_plane().expect("checked by `planes`");
+        grow(buf, rows * cols)?;
         // Every element is written below, once.
         buf.resize(rows * cols, fill);
         let (top, left, w) = (self.pad_top, self.pad_left, self.w as isize);
@@ -140,8 +152,15 @@ impl Conv2dGeom {
                 dst.fill(fill);
             }
         }
-        cols
+        Ok(cols)
     }
+}
+
+/// Makes room in `buf` for `len` values in all, or `Err` when the allocator
+/// refuses, so a huge plane is an error and not an abort.
+pub(crate) fn grow(buf: &mut Vec<f32>, len: usize) -> Result<()> {
+    buf.try_reserve(len.saturating_sub(buf.len()))
+        .map_err(|_| TurbonnxError::Shape(format!("cannot allocate a {len}-value scratch plane")))
 }
 
 /// The taps `k < kn` whose coordinate `base + k * d` lies in `0..len`; they
@@ -173,42 +192,46 @@ const PAR_WORK: usize = 64 * 1024;
 /// The job goes to rayon threads when it is worth it: by whole planes when
 /// there are plenty, else by bands of rows, about four tasks per thread.
 /// One scratch buffer per worker. Each output is computed by one call, so
-/// the split never changes a value.
+/// the split never changes a value. The first `Err` of `f` is returned.
 pub(crate) fn for_tiles(
     out: &mut [f32],
     g: &Conv2dGeom,
     work_per_row: usize,
-    f: impl Fn(&mut Vec<f32>, usize, usize, &Conv2dGeom, &mut [f32]) + Sync,
-) {
+    f: impl Fn(&mut Vec<f32>, usize, usize, &Conv2dGeom, &mut [f32]) -> Result<()> + Sync,
+) -> Result<()> {
     let plane = g.oh * g.ow;
     if plane == 0 || out.is_empty() {
-        return;
+        return Ok(());
     }
     let (planes, row) = (out.len() / plane, work_per_row.max(1));
     let threads = rayon::current_num_threads();
     if threads == 1 || row.saturating_mul(g.oh).saturating_mul(planes) < 4 * PAR_WORK {
         let mut buf = Vec::new();
         for (p, o) in out.chunks_mut(plane).enumerate() {
-            f(&mut buf, p, 0, g, o);
+            f(&mut buf, p, 0, g, o)?;
         }
+        Ok(())
     } else if planes >= 4 * threads || g.oh == 1 {
         out.par_chunks_mut(plane)
             .with_min_len(PAR_WORK.div_ceil(row.saturating_mul(g.oh)))
             .enumerate()
-            .for_each_init(Vec::new, |buf, (p, o)| f(buf, p, 0, g, o));
+            .try_for_each_init(Vec::new, |buf, (p, o)| f(buf, p, 0, g, o))
     } else {
         let band = (g.oh * planes)
             .div_ceil(4 * threads)
             .max(PAR_WORK.div_ceil(row))
             .min(g.oh);
-        out.par_chunks_mut(plane).enumerate().for_each(|(p, o)| {
-            o.par_chunks_mut(band * g.ow)
-                .enumerate()
-                .for_each_init(Vec::new, |buf, (i, t)| {
-                    let oy0 = i * band;
-                    f(buf, p, oy0, &g.band(oy0, t.len() / g.ow), t);
-                });
-        });
+        out.par_chunks_mut(plane)
+            .enumerate()
+            .try_for_each(|(p, o)| {
+                o.par_chunks_mut(band * g.ow).enumerate().try_for_each_init(
+                    Vec::new,
+                    |buf, (i, t)| {
+                        let oy0 = i * band;
+                        f(buf, p, oy0, &g.band(oy0, t.len() / g.ow), t)
+                    },
+                )
+            })
     }
 }
 
@@ -231,7 +254,7 @@ fn madd(x: f32, w: f32, acc: f32) -> f32 {
 /// `z`'s element (`z` has `out`'s shape), then `ep`, the order of separate
 /// Conv, Add and activation ops (`Epilogue::apply_rows`).
 ///
-/// Panics when a length does not match `g` (see `Conv2dGeom`).
+/// `Err` when a length does not match `g` (see `Conv2dGeom`).
 pub fn depthwise_conv2d_f32(
     x: &[f32],
     w: &[f32],
@@ -240,22 +263,19 @@ pub fn depthwise_conv2d_f32(
     g: &Conv2dGeom,
     ep: Epilogue,
     out: &mut [f32],
-) {
-    let (x_plane, out_plane) = g.planes(x.len(), out.len());
-    let taps_per_channel = g.kh.checked_mul(g.kw).expect("depthwise: kernel overflows");
-    assert_eq!(
-        Some(w.len()),
-        g.c.checked_mul(taps_per_channel),
-        "depthwise: w length"
-    );
-    assert!(
-        bias.is_none_or(|b| b.len() == g.c),
-        "depthwise: bias length"
-    );
-    assert!(
-        z.is_none_or(|z| z.len() == out.len()),
-        "depthwise: z length"
-    );
+) -> Result<()> {
+    let (x_plane, out_plane) = g.planes(x.len(), out.len())?;
+    // Fits: `planes` checked the padded plane, at least `kh` by `kw`.
+    let taps_per_channel = g.kh * g.kw;
+    if Some(w.len()) != g.c.checked_mul(taps_per_channel)
+        || bias.is_some_and(|b| b.len() != g.c)
+        || z.is_some_and(|z| z.len() != out.len())
+    {
+        return Err(TurbonnxError::Shape(format!(
+            "depthwise: w ({}), bias or z does not match {g:?}",
+            w.len()
+        )));
+    }
     // Rows go through the kernel and then the epilogue a few at a time, so
     // the epilogue finds them in L1: about 2 Ki outputs, a multiple of the
     // kernel's four-row groups.
@@ -265,7 +285,7 @@ pub fn depthwise_conv2d_f32(
     let work = g.ow.saturating_mul(taps_per_channel);
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let ch = p % g.c;
-        let pw = gb.pad_plane(&x[p * x_plane..(p + 1) * x_plane], 0.0, buf);
+        let pw = gb.pad_plane(&x[p * x_plane..(p + 1) * x_plane], 0.0, buf)?;
         let w_ch = &w[ch * taps_per_channel..(ch + 1) * taps_per_channel];
         let z_ch = z.map(|z| &z[p * out_plane + oy0 * g.ow..][..o.len()]);
         for (i, rows) in o.chunks_mut(chunk * g.ow).enumerate() {
@@ -288,12 +308,13 @@ pub fn depthwise_conv2d_f32(
                 ep.apply(rows);
             }
         }
-    });
+        Ok(())
+    })
 }
 
 /// What the kernel does to a tap sum before storing it: `+ bias` when
-/// there is one, then Relu (`max(v, 0)`, as `Epilogue::Relu`: `FMAXNM`, NaN
-/// to 0) when `relu`.
+/// there is one, then Relu (as `Epilogue::Relu`: NaN kept, else `max(v,
+/// 0)`) when `relu`.
 #[derive(Clone, Copy)]
 pub(crate) struct Post {
     bias: Option<f32>,
@@ -304,7 +325,11 @@ impl Post {
     #[inline(always)]
     fn apply(self, acc: f32) -> f32 {
         let v = self.bias.map_or(acc, |b| acc + b);
-        if self.relu { v.max(0.0) } else { v }
+        if self.relu {
+            crate::elementwise::relu(v)
+        } else {
+            v
+        }
     }
 }
 
@@ -405,7 +430,8 @@ pub(crate) mod neon {
                         None => *a,
                     };
                     if post.relu {
-                        v = vmaxnmq_f32(v, vdupq_n_f32(0.0));
+                        // `relu`: NaN kept, else `FMAXNM` with 0.
+                        v = vbslq_f32(vceqq_f32(v, v), vmaxnmq_f32(v, vdupq_n_f32(0.0)), v);
                     }
                     vst1q_f32(out.add(r * os + 4 * b), v);
                 }
