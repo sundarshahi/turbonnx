@@ -355,6 +355,101 @@ macro_rules! batch_norm_fn {
 batch_norm_fn!(batch_norm_f32, f32);
 batch_norm_fn!(batch_norm_f64, f64);
 
+/// Elements per rayon task in the inference fast path: a multiply-add per
+/// element runs at memory speed, so smaller tasks cost more to start than
+/// they save.
+const BN_TASK_MIN: usize = 256 * 1024;
+
+/// BatchNormalization, in inference mode on a contiguous F32 `X` of rank >= 2:
+/// one pass `y = x * s[c] + t[c]` with the general kernel's own per-channel
+/// `s = (1 / sqrt(var + epsilon)) * scale` and `t = B - mean * s`, so every
+/// bit matches it. It writes into `X` when the node owns it, and splits whole
+/// channel planes across rayon tasks, so the thread count never changes a
+/// value. Everything else (training mode, F64, strided or rank-1 `X`, a bad
+/// parameter shape) goes to `batch_normalization`.
+pub(crate) fn batch_normalization_owned(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let training = node.opset >= 14 && node.attr_i("training_mode").unwrap_or(0) != 0;
+    let epsilon = node.attr_f("epsilon").unwrap_or(1e-5);
+    let params = bn_inference_params(&super::elementwise::lend(&inputs), training, epsilon);
+    let Some((s, t, c)) = params else {
+        return batch_normalization(node, &super::elementwise::lend(&inputs));
+    };
+    let mut x = match super::take_input(&mut inputs, 0)? {
+        Cow::Owned(Tensor::F32(a)) => a,
+        Cow::Borrowed(Tensor::F32(a)) => a.clone(),
+        _ => unreachable!("F32 checked by bn_inference_params"),
+    };
+    let plane = x.shape()[2..].iter().product::<usize>();
+    let xs = x
+        .as_slice_mut()
+        .expect("standard layout, checked by bn_inference_params");
+    if plane == 0 || xs.is_empty() {
+        return Ok(vec![Tensor::F32(x)]);
+    }
+    let run = |first_plane: usize, chunk: &mut [f32]| {
+        for (i, p) in chunk.chunks_mut(plane).enumerate() {
+            let k = (first_plane + i) % c;
+            let (sk, tk) = (s[k], t[k]);
+            for v in p.iter_mut() {
+                *v = *v * sk + tk;
+            }
+        }
+    };
+    let planes_per_task = BN_TASK_MIN.div_ceil(plane);
+    if xs.len() >= 2 * BN_TASK_MIN && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        xs.par_chunks_mut(planes_per_task * plane)
+            .enumerate()
+            .for_each(|(i, chunk)| run(i * planes_per_task, chunk));
+    } else {
+        run(0, xs);
+    }
+    Ok(vec![Tensor::F32(x)])
+}
+
+/// The fast path's per-channel scale and shift and the channel count, or
+/// `None` for the general path.
+fn bn_inference_params(
+    inputs: &[Option<&Tensor>],
+    training: bool,
+    epsilon: f32,
+) -> Option<(Vec<f32>, Vec<f32>, usize)> {
+    let f32_of = |i: usize| match inputs.get(i).copied().flatten() {
+        Some(Tensor::F32(a)) => Some(a),
+        _ => None,
+    };
+    let x = f32_of(0)?;
+    if training || x.ndim() < 2 || !x.is_standard_layout() {
+        return None;
+    }
+    let c = x.shape()[1];
+    let [scale, bias, mean, var] = [1, 2, 3, 4].map(f32_of);
+    let p: Vec<&ArrayD<f32>> = [scale?, bias?, mean?, var?]
+        .into_iter()
+        .filter(|t| t.shape() == [c])
+        .collect();
+    let [scale, bias, mean, var] = p.as_slice() else {
+        return None;
+    };
+    let (mut s, mut t) = (Vec::with_capacity(c), Vec::with_capacity(c));
+    for (((&sc, &b), &m), &v) in scale
+        .iter()
+        .zip(bias.iter())
+        .zip(mean.iter())
+        .zip(var.iter())
+    {
+        // The general kernel's arithmetic, step for step.
+        let inv_std = 1.0f32 / (v + epsilon).sqrt();
+        let new_scale = inv_std * sc;
+        s.push(new_scale);
+        t.push(b - m * new_scale);
+    }
+    Some((s, t, c))
+}
+
 pub(crate) fn batch_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     let scale = Node::input(inputs, 1)?;

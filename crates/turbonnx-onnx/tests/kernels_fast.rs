@@ -14,6 +14,10 @@ use turbonnx_onnx::onnx::{GraphProto, ModelProto, ValueInfoProto};
 use turbonnx_onnx::ops::{self, Node, run_op};
 use turbonnx_onnx::{Session, Tensor};
 
+/// Held by the tests that copy whole inputs (`strided_binary_matches_previous`) or read the
+/// process-wide copy counter (`gemm_m1_has_no_operand_copy`), so neither sees the other.
+static COPIES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Rng(u64);
 
 impl Rng {
@@ -1136,6 +1140,7 @@ fn threads_do_not_change_bits() {
 /// no counted copy here either, as every operand is already in standard layout.
 #[test]
 fn gemm_m1_has_no_operand_copy() {
+    let _copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let mut rng = Rng(5);
     let (k, n) = (4096, 128);
     let b = Tensor::F32(rng.tensor(&[n, k], 1.0));
@@ -1461,5 +1466,560 @@ fn maxpool_in_place_matches_previous() {
         let want = maxpool_previous(&x, got.shape(), (k, s, d), [pads[0], pads[1]]);
         assert_bits(&label, &got, &want);
         same_bits_on_any_pool(&label, case);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 8c: BatchNormalization, Transpose, Slice and a k-bound Conv.
+
+/// One node through `ops::run_op`, any output type.
+fn run_any(
+    op: &str,
+    opset: i64,
+    attrs: Vec<AttributeProto>,
+    inputs: &[Option<&Tensor>],
+    owned: bool,
+) -> Tensor {
+    let proto = NodeProto {
+        input: (0..inputs.len())
+            .map(|i| {
+                if inputs[i].is_some() {
+                    format!("in{i}")
+                } else {
+                    String::new()
+                }
+            })
+            .collect(),
+        output: vec!["out".to_string()],
+        op_type: op.to_string(),
+        attribute: attrs,
+        ..Default::default()
+    };
+    let node = Node::new(op, opset, &proto);
+    let inputs = inputs
+        .iter()
+        .map(|t| {
+            t.map(|t| {
+                if owned {
+                    Cow::Owned(t.clone())
+                } else {
+                    Cow::Borrowed(t)
+                }
+            })
+        })
+        .collect();
+    let mut out = run_op(&node, inputs).unwrap_or_else(|e| panic!("{op}: {e}"));
+    out.remove(0)
+}
+
+fn tensor_bytes(t: &Tensor) -> Vec<u8> {
+    t.to_pb_bytes("t")
+}
+
+/// The general inference-mode BatchNormalization arithmetic (`batch_norm_f32` at 29fbf53).
+fn batch_norm_previous(x: &ArrayD<f32>, p: [&[f32]; 4], eps: f32) -> ArrayD<f32> {
+    let [scale, bias, mean, var] = p;
+    let (n, c) = (x.shape()[0], x.shape()[1]);
+    let ss: usize = x.shape()[2..].iter().product();
+    let xf: Vec<f32> = x.iter().copied().collect();
+    let mut y = vec![0.0f32; xf.len()];
+    for nn in 0..n {
+        for cc in 0..c {
+            let base = (nn * c + cc) * ss;
+            let inv_std = 1.0f32 / (var[cc] + eps).sqrt();
+            let new_scale = inv_std * scale[cc];
+            let new_bias = bias[cc] - mean[cc] * new_scale;
+            for s in 0..ss {
+                y[base + s] = xf[base + s] * new_scale + new_bias;
+            }
+        }
+    }
+    ArrayD::from_shape_vec(IxDyn(x.shape()), y).unwrap()
+}
+
+/// The fast inference path, owned (in place) and lent, gives the general formula's bits:
+/// rank 2 to 5, sizes above and below the threading threshold, NaN/inf/-0 in X, a zero
+/// variance, an explicit epsilon, opset 9 and 15; on pools of 1, 8 and 3 threads. A
+/// transposed X, an F64 X and training mode go to the general kernel unchanged.
+#[test]
+fn bn_fast_matches_previous() {
+    let mut rng = Rng(31);
+    let shapes: [&[usize]; 6] = [
+        &[4, 7],
+        &[1, 3, 5],
+        &[2, 16, 33, 35],
+        &[1, 64, 128, 80],
+        &[1, 5, 2, 3, 4],
+        &[3, 1, 1, 1],
+    ];
+    for (si, shape) in shapes.iter().enumerate() {
+        let c = shape[1];
+        let mut x = rng.tensor(shape, 3.0);
+        if let Some(v) = x.as_slice_mut() {
+            for (i, s) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0]
+                .into_iter()
+                .enumerate()
+            {
+                if i < v.len() {
+                    v[i * 7 % v.len()] = s;
+                }
+            }
+        }
+        let scale = rng.tensor(&[c], 2.0);
+        let bias = rng.tensor(&[c], 1.0);
+        let mean = rng.tensor(&[c], 1.0);
+        let mut var = rng.tensor(&[c], 1.0).mapv(f32::abs);
+        var[[0]] = 0.0;
+        for (opset, eps) in [(9, None), (15, Some(1e-3f32))] {
+            let attrs: Vec<AttributeProto> =
+                eps.map(|e| attr_f("epsilon", e)).into_iter().collect();
+            let want = batch_norm_previous(
+                &x,
+                [
+                    scale.as_slice().unwrap(),
+                    bias.as_slice().unwrap(),
+                    mean.as_slice().unwrap(),
+                    var.as_slice().unwrap(),
+                ],
+                eps.unwrap_or(1e-5),
+            );
+            let inputs = [
+                Some(f32t(&x)),
+                Some(f32t(&scale)),
+                Some(f32t(&bias)),
+                Some(f32t(&mean)),
+                Some(f32t(&var)),
+            ];
+            let refs: Vec<Option<&Tensor>> = inputs.iter().map(Option::as_ref).collect();
+            for owned in [false, true] {
+                same_bits_on_any_pool(&format!("bn {si} opset {opset} owned {owned}"), || {
+                    let got = run("BatchNormalization", opset, attrs.clone(), &refs, owned);
+                    assert_bits(&format!("bn {si} opset {opset} owned {owned}"), &got, &want);
+                    got
+                });
+            }
+        }
+    }
+    // A transposed X (not standard layout) takes the general kernel: same formula.
+    let x = rng.tensor(&[2, 3, 4, 5], 1.0);
+    let xt = x.view().permuted_axes(IxDyn(&[0, 1, 3, 2])).to_owned();
+    let xt = xt.view().permuted_axes(IxDyn(&[0, 1, 3, 2])).to_owned();
+    assert!(
+        !xt.view()
+            .permuted_axes(IxDyn(&[0, 1, 3, 2]))
+            .is_standard_layout()
+    );
+    let p: Vec<ArrayD<f32>> = (0..4)
+        .map(|_| rng.tensor(&[3], 1.0).mapv(f32::abs))
+        .collect();
+    let strided = Tensor::F32(xt.view().permuted_axes(IxDyn(&[0, 1, 3, 2])).to_owned());
+    let refs = [
+        Some(&strided),
+        Some(&f32t(&p[0])),
+        Some(&f32t(&p[1])),
+        Some(&f32t(&p[2])),
+        Some(&f32t(&p[3])),
+    ];
+    let refs: Vec<Option<&Tensor>> = refs.into_iter().collect();
+    let Tensor::F32(sx) = &strided else {
+        unreachable!()
+    };
+    let want = batch_norm_previous(
+        &sx.as_standard_layout().into_owned(),
+        [
+            p[0].as_slice().unwrap(),
+            p[1].as_slice().unwrap(),
+            p[2].as_slice().unwrap(),
+            p[3].as_slice().unwrap(),
+        ],
+        1e-5,
+    );
+    assert_bits(
+        "bn strided",
+        &run("BatchNormalization", 15, vec![], &refs, false),
+        &want,
+    );
+}
+
+/// The ndarray copy Transpose used at 29fbf53.
+fn transpose_previous(t: &Tensor, perm: &[usize]) -> Tensor {
+    macro_rules! tp {
+        ($a:expr, $v:ident) => {
+            Tensor::$v(
+                $a.view()
+                    .permuted_axes(IxDyn(perm))
+                    .as_standard_layout()
+                    .into_owned(),
+            )
+        };
+    }
+    match t {
+        Tensor::F32(a) => tp!(a, F32),
+        Tensor::I64(a) => tp!(a, I64),
+        Tensor::U8(a) => tp!(a, U8),
+        Tensor::Bool(a) => tp!(a, Bool),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every permutation of rank 1 to 4 (and some of rank 5 and 6) on shapes with size-1, size-0
+/// and odd sizes, plus large shapes past the threading threshold (the tiled and the row-copy
+/// layouts), in F32, I64, U8 and Bool, on pools of 1, 8 and 3 threads: the same bytes as the
+/// ndarray copy. A non-standard-layout input takes the ndarray path.
+#[test]
+fn transpose_matches_previous() {
+    fn perms(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![vec![]];
+        }
+        let mut out = Vec::new();
+        for p in perms(n - 1) {
+            for i in 0..=p.len() {
+                let mut q = p.clone();
+                q.insert(i, n - 1);
+                out.push(q);
+            }
+        }
+        out
+    }
+    let mut rng = Rng(41);
+    let shapes: Vec<Vec<usize>> = vec![
+        vec![7],
+        vec![3, 5],
+        vec![1, 9],
+        vec![0, 4],
+        vec![2, 3, 4],
+        vec![5, 1, 17],
+        vec![2, 3, 1, 5],
+        vec![3, 17, 19, 2],
+        vec![1, 33, 29, 31],
+        vec![1, 64, 96, 96],
+        vec![8, 512, 64],
+        vec![2, 3, 2, 3, 2],
+        vec![1, 2, 3, 1, 4, 5],
+    ];
+    for shape in &shapes {
+        let n: usize = shape.iter().product();
+        let f = rng.tensor(shape, 1.0);
+        let i = ArrayD::from_shape_vec(IxDyn(shape), (0..n as i64).map(|v| v * 7 - 3).collect())
+            .unwrap();
+        let u =
+            ArrayD::from_shape_vec(IxDyn(shape), (0..n).map(|v| (v * 13 % 251) as u8).collect())
+                .unwrap();
+        let b = ArrayD::from_shape_vec(IxDyn(shape), (0..n).map(|v| v % 3 == 0).collect()).unwrap();
+        let mut ps = perms(shape.len());
+        if shape.len() > 4 {
+            ps.truncate(12);
+            ps.push((0..shape.len()).rev().collect());
+        }
+        if n > 100_000 {
+            ps.retain(|p| {
+                p.len() < 4
+                    || p == &[0, 2, 3, 1]
+                    || p == &[0, 3, 1, 2]
+                    || p == &[0, 2, 1, 3]
+                    || p == &[3, 2, 1, 0]
+            });
+        }
+        for p in ps {
+            let attrs = vec![attr_ints(
+                "perm",
+                &p.iter().map(|&a| a as i64).collect::<Vec<_>>(),
+            )];
+            for t in [
+                Tensor::F32(f.clone()),
+                Tensor::I64(i.clone()),
+                Tensor::U8(u.clone()),
+                Tensor::Bool(b.clone()),
+            ] {
+                let want = tensor_bytes(&transpose_previous(&t, &p));
+                for threads in [1, 8, 3] {
+                    let got = pool(threads)
+                        .install(|| run_any("Transpose", 13, attrs.clone(), &[Some(&t)], false));
+                    assert!(
+                        tensor_bytes(&got) == want,
+                        "{shape:?} perm {p:?} {:?} at {threads} threads",
+                        t.dtype()
+                    );
+                }
+            }
+        }
+    }
+    // A non-standard-layout input.
+    let a = rng.tensor(&[4, 6, 5], 1.0);
+    let strided = Tensor::F32(a.view().permuted_axes(IxDyn(&[2, 0, 1])).to_owned());
+    let got = run_any(
+        "Transpose",
+        13,
+        vec![attr_ints("perm", &[1, 2, 0])],
+        &[Some(&strided)],
+        false,
+    );
+    assert!(tensor_bytes(&got) == tensor_bytes(&transpose_previous(&strided, &[1, 2, 0])));
+}
+
+/// The select-per-axis Slice used at 29fbf53, from the resolved `(start, end, step)`.
+fn slice_previous(a: &ArrayD<f32>, resolved: &[(i64, i64, i64)]) -> ArrayD<f32> {
+    let mut out = a.clone();
+    for (axis, &(start, end, step)) in resolved.iter().enumerate() {
+        let mut idx = Vec::new();
+        let mut cur = start;
+        while (step > 0 && cur < end) || (step < 0 && cur > end) {
+            idx.push(cur as usize);
+            cur += step;
+        }
+        out = out.select(ndarray::Axis(axis), &idx);
+    }
+    out
+}
+
+/// ONNX Slice's clamping, for the reference: `(start, end, step)` per axis.
+fn slice_resolve(
+    shape: &[usize],
+    starts: &[i64],
+    ends: &[i64],
+    axes: &[i64],
+    steps: &[i64],
+) -> Vec<(i64, i64, i64)> {
+    let mut r: Vec<(i64, i64, i64)> = shape.iter().map(|&d| (0, d as i64, 1)).collect();
+    for i in 0..starts.len() {
+        let axis = if axes[i] < 0 {
+            axes[i] + shape.len() as i64
+        } else {
+            axes[i]
+        } as usize;
+        let dim = shape[axis] as i64;
+        if dim == 0 {
+            r[axis] = (0, 0, 1);
+            continue;
+        }
+        let step = steps[i].clamp(-dim, dim);
+        let mut start = starts[i];
+        if start < 0 {
+            start = start.saturating_add(dim);
+        }
+        start = if step < 0 {
+            start.clamp(0, dim - 1)
+        } else {
+            start.clamp(0, dim)
+        };
+        let mut end = ends[i];
+        if end == i64::MAX || end == i64::from(i32::MAX) {
+            end = if step < 0 { -1 } else { dim };
+        } else {
+            if end < 0 {
+                end = end.saturating_add(dim);
+            }
+            end = if step < 0 {
+                end.clamp(-1, dim)
+            } else {
+                end.clamp(0, dim)
+            };
+        }
+        r[axis] = (start, end, step);
+    }
+    r
+}
+
+/// Positive and negative steps, negative and out-of-range starts/ends, the INT64_MAX end, an
+/// empty result, a size-0 axis, rank 1 to 4, sizes past the threading threshold: the same bits
+/// as the select-based slice, on pools of 1, 8 and 3 threads. A non-standard-layout input takes
+/// the select path.
+#[test]
+fn slice_matches_previous() {
+    let mut rng = Rng(51);
+    let i64t =
+        |v: &[i64]| Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[v.len()]), v.to_vec()).unwrap());
+    type Case = (Vec<usize>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>);
+    let cases: Vec<Case> = vec![
+        (vec![10], vec![2], vec![8], vec![0], vec![1]),
+        (vec![10], vec![-1], vec![i64::MIN], vec![0], vec![-3]),
+        (vec![10], vec![12], vec![-20], vec![0], vec![-1]),
+        (
+            vec![6, 7],
+            vec![1, -5],
+            vec![i64::MAX, 6],
+            vec![0, 1],
+            vec![2, 1],
+        ),
+        (vec![6, 7], vec![5, 0], vec![0, 7], vec![0, 1], vec![-2, 3]),
+        (vec![6, 0], vec![0], vec![3], vec![1], vec![1]),
+        (
+            vec![4, 5, 6],
+            vec![3, 3],
+            vec![3, 1],
+            vec![0, 2],
+            vec![1, 1],
+        ),
+        (
+            vec![2, 3, 17, 19],
+            vec![0, 1, 0],
+            vec![1, 3, 19],
+            vec![0, 1, 3],
+            vec![1, 1, 2],
+        ),
+        (
+            vec![1, 256, 64, 64],
+            vec![0, 128],
+            vec![1, 256],
+            vec![0, 1],
+            vec![1, 1],
+        ),
+        (
+            vec![1, 64, 128, 128],
+            vec![127, 0],
+            vec![i64::MIN, 128],
+            vec![-1, -2],
+            vec![-1, 1],
+        ),
+        (vec![1, 300, 2048], vec![1], vec![300], vec![1], vec![1]),
+        (
+            vec![1, 300, 2048],
+            vec![0, 7],
+            vec![i64::MAX, 2048],
+            vec![1, 2],
+            vec![3, 2],
+        ),
+    ];
+    for (ci, (shape, starts, ends, axes, steps)) in cases.iter().enumerate() {
+        let x = rng.tensor(shape, 1.0);
+        let want = slice_previous(&x, &slice_resolve(shape, starts, ends, axes, steps));
+        let ins = [f32t(&x), i64t(starts), i64t(ends), i64t(axes), i64t(steps)];
+        let refs: Vec<Option<&Tensor>> = ins.iter().map(Some).collect();
+        same_bits_on_any_pool(&format!("slice case {ci}"), || {
+            let got = run("Slice", 13, vec![], &refs, false);
+            assert_bits(&format!("slice case {ci}"), &got, &want);
+            got
+        });
+    }
+    // A non-standard-layout input.
+    let a = rng.tensor(&[5, 6, 7], 1.0);
+    let strided = a.view().permuted_axes(IxDyn(&[2, 0, 1])).to_owned();
+    let strided = Tensor::F32(strided.view().permuted_axes(IxDyn(&[1, 2, 0])).to_owned());
+    let Tensor::F32(sa) = &strided else {
+        unreachable!()
+    };
+    let want = slice_previous(sa, &slice_resolve(&[5, 6, 7], &[1], &[-1], &[2], &[2]));
+    let ins = [i64t(&[1]), i64t(&[-1]), i64t(&[2]), i64t(&[2])];
+    let got = run(
+        "Slice",
+        13,
+        vec![],
+        &[
+            Some(&strided),
+            Some(&ins[0]),
+            Some(&ins[1]),
+            Some(&ins[2]),
+            Some(&ins[3]),
+        ],
+        false,
+    );
+    assert_bits("slice strided", &got, &want);
+}
+
+/// A k-bound Conv (kernel_dim 1024 * 3 * 3 = 9216, 8 x 16 outputs: one tile, one gemm call
+/// over the whole sum; a fixed k-split was measured and dropped, see the 8c report): the same
+/// bits at 1, 8 and 3 threads, and within the node bar of an f64 reference.
+#[test]
+fn k_chunked_conv_is_thread_invariant() {
+    let mut rng = Rng(61);
+    let (c, m, h, w) = (1024usize, 8usize, 4usize, 4usize);
+    let x = rng.tensor(&[1, c, h, w], 1.0);
+    let wt = rng.tensor(&[m, c, 3, 3], 0.05);
+    let b = rng.tensor(&[m], 1.0);
+    let attrs = vec![attr_ints("pads", &[1, 1, 1, 1])];
+    let ins = [f32t(&x), f32t(&wt), f32t(&b)];
+    let refs: Vec<Option<&Tensor>> = ins.iter().map(Some).collect();
+    let got = pool(1).install(|| run("Conv", 11, attrs.clone(), &refs, false));
+    same_bits_on_any_pool("k-bound conv", || {
+        run("Conv", 11, attrs.clone(), &refs, false)
+    });
+    // f64 reference.
+    let (xs, ws) = (x.as_slice().unwrap(), wt.as_slice().unwrap());
+    for o in 0..m {
+        for oy in 0..h {
+            for ox in 0..w {
+                let mut s = f64::from(b[[o]]);
+                for ci in 0..c {
+                    for ky in 0..3 {
+                        for kx in 0..3 {
+                            let (iy, ix) = (oy as i64 + ky - 1, ox as i64 + kx - 1);
+                            if iy < 0 || ix < 0 || iy >= h as i64 || ix >= w as i64 {
+                                continue;
+                            }
+                            s += f64::from(xs[(ci * h + iy as usize) * w + ix as usize])
+                                * f64::from(ws[((o * c + ci) * 3 + ky as usize) * 3 + kx as usize]);
+                        }
+                    }
+                }
+                let g = got[[0, o, oy, ox]];
+                assert!(
+                    (f64::from(g) - s).abs() <= 1e-5 + 1e-3 * s.abs(),
+                    "({o}, {oy}, {ox}): {g} vs {s}"
+                );
+            }
+        }
+    }
+}
+
+/// A binary op with a strided F32 operand (the memory order a Concat or Transpose can leave)
+/// gives the values the per-element general path gives: Add, Sub, Mul, Div, Pow and PRelu, the
+/// strided operand on either side (PRelu: as X), lent or owned, against a full tensor, a row or a
+/// scalar, at 1, 8 and 3 threads. (`ownership.rs` checks it takes the one-copy fast path.)
+#[test]
+fn strided_binary_matches_previous() {
+    let _copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rng = Rng(71);
+    // [4, 145, 384] laid out as [145, 4, 384]: RF-DETR's layer.0/Add operand.
+    let base = rng.tensor(&[145, 4, 384], 2.0);
+    let strided = base.view().permuted_axes(IxDyn(&[1, 0, 2])).to_owned();
+    assert!(!strided.is_standard_layout());
+    let standard = strided.as_standard_layout().into_owned();
+    let others = [
+        rng.tensor(&[4, 145, 384], 2.0).mapv(|v| v + 0.25),
+        rng.tensor(&[384], 2.0),
+        ArrayD::from_elem(IxDyn(&[]), 1.5f32),
+    ];
+    type Case = (&'static str, fn(f32, f32) -> f32);
+    let cases: [Case; 6] = [
+        ("Add", |x, y| x + y),
+        ("Sub", |x, y| x - y),
+        ("Mul", |x, y| x * y),
+        ("Div", |x, y| x / y),
+        ("PRelu", |x, s| if x >= 0.0 { x } else { s * x }),
+        ("Pow", |x, y| f64::from(x).powf(f64::from(y)) as f32),
+    ];
+    for (op, f) in cases {
+        for (oi, other) in others.iter().enumerate() {
+            let other_b = other.broadcast(standard.shape()).unwrap();
+            for strided_lhs in [true, false] {
+                if op == "PRelu" && !strided_lhs {
+                    continue;
+                }
+                let want = if strided_lhs {
+                    ndarray::Zip::from(&standard)
+                        .and(&other_b)
+                        .map_collect(|&x, &y| f(x, y))
+                } else {
+                    ndarray::Zip::from(&other_b)
+                        .and(&standard)
+                        .map_collect(|&x, &y| f(x, y))
+                };
+                let (s, o) = (Tensor::F32(strided.clone()), f32t(other));
+                let ins = if strided_lhs {
+                    [Some(&s), Some(&o)]
+                } else {
+                    [Some(&o), Some(&s)]
+                };
+                for owned in [false, true] {
+                    let label = format!("{op} other {oi} strided lhs {strided_lhs} owned {owned}");
+                    same_bits_on_any_pool(&label, || {
+                        let got = run(op, 13, vec![], &ins, owned);
+                        assert_bits(&label, &got, &want);
+                        got
+                    });
+                }
+            }
+        }
     }
 }

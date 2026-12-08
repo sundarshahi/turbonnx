@@ -45,6 +45,18 @@ pub(crate) fn binary(
     op: BinOp,
     general: OpFn,
 ) -> Result<Vec<Tensor>> {
+    // A strided F32 operand (a Concat or Transpose result in another memory
+    // order) is copied to standard layout first: one copy costs far less
+    // than the general path's per-element broadcast walk, and an
+    // elementwise op gives the same values in any layout.
+    for t in inputs.iter_mut().take(2).flatten() {
+        if let Tensor::F32(a) = t.as_ref()
+            && !a.is_standard_layout()
+        {
+            crate::ops::count_copy(a.len());
+            *t = Cow::Owned(Tensor::F32(a.as_standard_layout().into_owned()));
+        }
+    }
     let (Some(a), Some(b)) = (f32_std(inputs.first()), f32_std(inputs.get(1))) else {
         return general(node, &lend(&inputs));
     };

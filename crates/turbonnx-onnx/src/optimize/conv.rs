@@ -195,7 +195,7 @@ fn bias_add(cx: &Ctx, conv: usize, add: usize) -> Option<Vec<f32>> {
 
 /// The activation node `a` as ORT's FusedConv names it, with its params,
 /// when ORT's CPU fusion takes it: Relu, Sigmoid, HardSigmoid, or Clip with
-/// constant bounds. (HardSwish and the rest stay separate nodes, as in ORT.)
+/// constant bounds.
 fn activation(cx: &Ctx, a: usize) -> Option<(&'static str, Vec<f32>)> {
     let clip_inputs = if cx.opset < 11 { 1 } else { 3 };
     let one_input = |op: &str| cx.is_op(a, op, 6) && cx.arity(a, 1, 1);
@@ -259,8 +259,21 @@ fn make_fused(cx: &mut Ctx, i: usize, act: Option<(&'static str, Vec<f32>)>) {
     }
 }
 
+/// HardSwish (opset 14 and 22), with one input and one output. ORT's CPU
+/// provider has no HardSwish kernel: it inlines the op as `Mul(x,
+/// HardSigmoid(x; 1/6, 1/2))`, and its NCHWc transformer fuses that diamond
+/// into the producing conv as a HardSwish activation when the conv's output
+/// feeds only those two nodes and neither writes a graph output. The
+/// selector's conditions here are the same: the conv's lone reader, not a
+/// graph output, a conv with no activation yet. `Epilogue::HardSwish` is
+/// the standalone op's own expression, so the fusion changes no bit.
+fn hard_swish(cx: &Ctx, a: usize) -> Option<(&'static str, Vec<f32>)> {
+    (cx.is_op(a, "HardSwish", 14) && cx.arity(a, 1, 1) && cx.sole_output(a).is_some())
+        .then(|| ("HardSwish", vec![]))
+}
+
 /// ORT's `ConvActivationFusion`: Conv -> activation, the Conv output read by
-/// the activation alone.
+/// the activation alone. HardSwish too (see `hard_swish`).
 pub(super) fn conv_activation(cx: &mut Ctx) -> Result<usize> {
     let mut fused = 0;
     for i in 0..cx.graph.node.len() {
@@ -270,7 +283,7 @@ pub(super) fn conv_activation(cx: &mut Ctx) -> Result<usize> {
         let Some(a) = conv_reader(cx, i) else {
             continue;
         };
-        let Some(act) = activation(cx, a) else {
+        let Some(act) = activation(cx, a).or_else(|| hard_swish(cx, a)) else {
             continue;
         };
         let Some(out) = cx.sole_output(a).map(str::to_string) else {

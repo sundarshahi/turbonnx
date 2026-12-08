@@ -710,3 +710,92 @@ fn const_fold_estimates_before_running() {
         peak >> 20
     );
 }
+
+/// `(conv_activation, conv_residual_add)` counts and exact outputs against the unfused graph.
+fn check_exact(label: &str, m: &ModelProto, fuses: (usize, usize)) {
+    let fused = session(m, None).expect(label);
+    let st = &fused.opt_stats().0;
+    let got_counts = (
+        st.get("conv_activation").copied().unwrap_or(0),
+        st.get("conv_residual_add").copied().unwrap_or(0),
+    );
+    assert_eq!(got_counts, fuses, "{label}");
+    let want = run(
+        &session(m, Some("all")).expect(label),
+        x_feed(&[1, C, 6, 6]),
+    );
+    let got = run(&fused, x_feed(&[1, C, 6, 6]));
+    assert_eq!(got.len(), want.len(), "{label}");
+    for ((gn, g), (_, w)) in got.iter().zip(&want) {
+        assert_close(&format!("{label} {gn}"), g, w, 0.0, 0.0);
+    }
+}
+
+/// Conv -> HardSwish fuses into the conv (as ORT's NCHWc pass fuses the inlined
+/// HardSigmoid-Mul diamond), with the separate nodes' bits. It stays a node when the conv
+/// output has another reader or is a graph output, before opset 14, after a conv that
+/// already took an activation, and after a residual Add (ORT's Conv+Add fusion takes no
+/// HardSwish).
+#[test]
+fn hardswish_fuses() {
+    let hs = |x: &str, y: &str| node("HardSwish", &[x], &[y], vec![]);
+    let conv_hs = |nodes: Vec<NodeProto>, outs: &[&str]| model(nodes, weights(), &["x"], outs);
+    check_exact(
+        "Conv -> HardSwish",
+        &conv_hs(vec![conv("x", "w2", Some("b2"), "c"), hs("c", "y")], &["y"]),
+        (1, 0),
+    );
+    check_exact(
+        "unbiased Conv -> HardSwish",
+        &conv_hs(vec![conv("x", "w1", None, "c"), hs("c", "y")], &["y"]),
+        (1, 0),
+    );
+    // Near misses.
+    check_exact(
+        "conv output has a second reader",
+        &conv_hs(
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                hs("c", "y"),
+                node("Sigmoid", &["c"], &["g"], vec![]),
+            ],
+            &["y", "g"],
+        ),
+        (0, 0),
+    );
+    check_exact(
+        "conv output is a graph output",
+        &conv_hs(
+            vec![conv("x", "w2", Some("b2"), "c"), hs("c", "y")],
+            &["c", "y"],
+        ),
+        (0, 0),
+    );
+    let mut old = conv_hs(vec![conv("x", "w2", Some("b2"), "c"), hs("c", "y")], &["y"]);
+    old.opset_import[0].version = 13;
+    check_exact("opset 13", &old, (0, 0));
+    check_exact(
+        "conv already has a Relu",
+        &conv_hs(
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Relu", &["c"], &["r"], vec![]),
+                hs("r", "y"),
+            ],
+            &["y"],
+        ),
+        (1, 0),
+    );
+    check_exact(
+        "Conv -> residual Add -> HardSwish",
+        &conv_hs(
+            vec![
+                conv("x", "w2", Some("b2"), "c"),
+                node("Add", &["c", "x"], &["s"], vec![]),
+                hs("s", "y"),
+            ],
+            &["y"],
+        ),
+        (0, 1),
+    );
+}

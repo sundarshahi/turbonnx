@@ -426,3 +426,31 @@ fn load_peak_rss_is_near_weight_size() {
     // Both models are measured before failing, so a revert shows both.
     assert!(over.is_empty(), "{over:?}");
 }
+
+/// A binary op copies a strided F32 operand to standard layout once and takes the run kernel,
+/// instead of the per-element general path: one copy of that operand's elements, lent or owned.
+#[test]
+fn strided_binary_operand_is_copied_once() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let base = ArrayD::from_shape_vec(IxDyn(&[5, 3, 8]), (0..120).map(|v| v as f32).collect())
+        .expect("shape");
+    let strided = Tensor::F32(base.view().permuted_axes(IxDyn(&[1, 0, 2])).to_owned());
+    let row = f32s(&[8], vec![0.5; 8]);
+    let proto = node("Add", &["a", "b"], &["y"]);
+    let add = ops::Node::new("Add", 13, &proto);
+    for owned in [false, true] {
+        let a = if owned {
+            std::borrow::Cow::Owned(strided.clone())
+        } else {
+            std::borrow::Cow::Borrowed(&strided)
+        };
+        let before = ops::copied_elements();
+        let y =
+            ops::run_op(&add, vec![Some(a), Some(std::borrow::Cow::Borrowed(&row))]).expect("add");
+        assert_eq!(ops::copied_elements() - before, 120, "owned {owned}");
+        let (shape, v) = values(&y[0]);
+        assert_eq!(shape, [3, 5, 8]);
+        assert_eq!(v[..3], [0.5, 1.5, 2.5]);
+        assert_eq!(v[8], 24.5, "owned {owned}: row 1 of the permuted operand");
+    }
+}

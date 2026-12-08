@@ -16,7 +16,7 @@ mod softmax;
 mod topk;
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
@@ -117,6 +117,39 @@ pub fn copied_elements() -> u64 {
 
 pub(crate) fn count_copy(elements: usize) {
     COPIED.fetch_add(elements as u64, Ordering::Relaxed);
+}
+
+/// Conv column-buffer bytes alive now, the most alive at once, and the
+/// largest one buffer, since the last `reset_conv_scratch_peak`.
+static SCRATCH_LIVE: AtomicUsize = AtomicUsize::new(0);
+static SCRATCH_PEAK: AtomicUsize = AtomicUsize::new(0);
+static SCRATCH_ONE: AtomicUsize = AtomicUsize::new(0);
+
+/// `(largest one, most alive at once)`, in bytes, of the im2col column
+/// buffers Conv has held since the last `reset_conv_scratch_peak`, process
+/// wide: the probe tests use to prove conv scratch is bounded.
+#[doc(hidden)]
+pub fn conv_scratch_peak() -> (usize, usize) {
+    (
+        SCRATCH_ONE.load(Ordering::Relaxed),
+        SCRATCH_PEAK.load(Ordering::Relaxed),
+    )
+}
+
+#[doc(hidden)]
+pub fn reset_conv_scratch_peak() {
+    SCRATCH_ONE.store(0, Ordering::Relaxed);
+    SCRATCH_PEAK.store(SCRATCH_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+pub(crate) fn scratch_taken(bytes: usize) {
+    let live = SCRATCH_LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    SCRATCH_PEAK.fetch_max(live, Ordering::Relaxed);
+    SCRATCH_ONE.fetch_max(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn scratch_given_back(bytes: usize) {
+    SCRATCH_LIVE.fetch_sub(bytes, Ordering::Relaxed);
 }
 
 thread_local! {
@@ -541,6 +574,7 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         "Sigmoid" => return elementwise::unary(node, inputs, elementwise::sigmoid),
         "HardSigmoid" => return elementwise::unary(node, inputs, elementwise::hard_sigmoid),
         "HardSwish" => return elementwise::unary(node, inputs, elementwise::hard_swish),
+        "BatchNormalization" => return layer_norm::batch_normalization_owned(node, inputs),
         "Softmax" => return softmax::softmax(node, inputs),
         _ => {}
     }
@@ -574,7 +608,6 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         "ReduceMean" => reduce::reduce_mean(node, inputs),
         "ReduceMax" => reduce::reduce_max(node, inputs),
         "LayerNormalization" => layer_norm::layer_normalization(node, inputs),
-        "BatchNormalization" => layer_norm::batch_normalization(node, inputs),
         "GlobalAveragePool" => reduce::global_average_pool(node, inputs),
         "TopK" => topk::top_k(node, inputs),
         "MatMul" => matmul::matmul(node, inputs),

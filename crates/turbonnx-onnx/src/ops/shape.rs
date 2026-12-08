@@ -347,12 +347,152 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
     // with ndarray elementwise ops, STT 548 vs 424 ms and RF-DETR 152 vs
     // 130 ms; with the turbonnx-cpu kernels, which copy strided operands
     // first, STT 131-138 vs 129-134 ms and RF-DETR 51 vs 52 ms.
-    let out = dispatch!(x, |a| a
-        .view()
-        .permuted_axes(IxDyn(&perm))
-        .as_standard_layout()
-        .into_owned());
+    // A standard-layout input goes through `transpose_copy`; any other
+    // through ndarray's element-by-element copy.
+    let out_shape: Vec<usize> = perm.iter().map(|&p| x.shape()[p]).collect();
+    let out = dispatch!(x, |a| match a.as_slice() {
+        Some(src) =>
+            ArrayD::from_shape_vec(IxDyn(&out_shape), transpose_copy(src, a.shape(), &perm))
+                .expect("transpose_copy fills the output shape"),
+        None => a
+            .view()
+            .permuted_axes(IxDyn(&perm))
+            .as_standard_layout()
+            .into_owned(),
+    });
     Ok(vec![out])
+}
+
+/// Output elements per rayon task in `strided_copy`: a copy runs at memory
+/// speed, so smaller tasks cost more to start than they save.
+const TRANSPOSE_TASK_MIN: usize = 256 * 1024;
+/// Rows (and columns) per cache tile when the output's last axis is strided
+/// in the input.
+const TRANSPOSE_TILE: usize = 16;
+
+/// `x` (row-major, `shape`) with its axes permuted by `perm`, as a new
+/// row-major buffer: `strided_copy` with the input's strides in `perm`
+/// order.
+pub(crate) fn transpose_copy<T: Copy + Send + Sync>(
+    x: &[T],
+    shape: &[usize],
+    perm: &[usize],
+) -> Vec<T> {
+    let strides = row_major_strides(shape);
+    let dims: Vec<(usize, isize)> = perm.iter().map(|&p| (shape[p], strides[p])).collect();
+    strided_copy(x, 0, &dims)
+}
+
+/// Row-major strides of `shape`, in elements. Every caller's `shape` is a
+/// real tensor's, so the products fit.
+fn row_major_strides(shape: &[usize]) -> Vec<isize> {
+    let mut strides = vec![1isize; shape.len()];
+    for k in (0..shape.len().saturating_sub(1)).rev() {
+        strides[k] = strides[k + 1] * shape[k + 1] as isize;
+    }
+    strides
+}
+
+/// The row-major array with `dims` (size, stride in `x`) per axis whose
+/// element at index `i` is `x[offset + sum(i[k] * stride[k])]`: a pure copy,
+/// so the bits are the input's. Transpose and Slice are this with their own
+/// strides; every index the caller describes must lie inside `x`.
+///
+/// Size-1 axes are dropped and axes whose strides chain are merged, which
+/// leaves output rows (the last axis) that are either a contiguous run of
+/// `x` (copied whole) or a strided one. In the strided case, when the axis
+/// before reads `x` at stride 1, rows go in groups of `TRANSPOSE_TILE`
+/// filled a tile of columns at a time, so each cache line of `x` is used
+/// whole. Output rows are split across rayon tasks, each writing its own.
+pub(crate) fn strided_copy<T: Copy + Send + Sync>(
+    x: &[T],
+    offset: usize,
+    dims: &[(usize, isize)],
+) -> Vec<T> {
+    let total: usize = dims.iter().map(|&(d, _)| d).product();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut merged: Vec<(usize, isize)> = Vec::new();
+    for &(d, s) in dims {
+        if d == 1 {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((ld, ls)) if *ls == s * d as isize => {
+                *ld *= d;
+                *ls = s;
+            }
+            _ => merged.push((d, s)),
+        }
+    }
+    let Some(&(row_len, col_stride)) = merged.last() else {
+        return vec![x[offset]];
+    };
+    let outer = &merged[..merged.len() - 1];
+    // The axis before the rows, when it reads `x` at stride 1.
+    let tiled = col_stride != 1 && outer.last().is_some_and(|&(_, s)| s == 1);
+    let base_of = |row: usize| {
+        let (mut r, mut base) = (row, offset as isize);
+        for &(d, s) in outer.iter().rev() {
+            base += (r % d) as isize * s;
+            r /= d;
+        }
+        base
+    };
+    let fill = |first_row: usize, dst: &mut [std::mem::MaybeUninit<T>]| {
+        let rows = dst.len() / row_len;
+        let mut r = 0;
+        while r < rows {
+            let base = base_of(first_row + r);
+            if col_stride == 1 {
+                let src = &x[base as usize..base as usize + row_len];
+                for (d, &v) in dst[r * row_len..(r + 1) * row_len].iter_mut().zip(src) {
+                    d.write(v);
+                }
+                r += 1;
+                continue;
+            }
+            // Rows `r..r + g` start at `base + k`: one run of the axis
+            // before the rows.
+            let g = if tiled {
+                let d_prev = outer[outer.len() - 1].0;
+                TRANSPOSE_TILE
+                    .min(d_prev - (first_row + r) % d_prev)
+                    .min(rows - r)
+            } else {
+                1
+            };
+            for c0 in (0..row_len).step_by(TRANSPOSE_TILE) {
+                let c1 = (c0 + TRANSPOSE_TILE).min(row_len);
+                for k in 0..g {
+                    let row = &mut dst[(r + k) * row_len..(r + k + 1) * row_len];
+                    for (c, d) in (c0..c1).zip(&mut row[c0..c1]) {
+                        d.write(x[(base + k as isize + c as isize * col_stride) as usize]);
+                    }
+                }
+            }
+            r += g;
+        }
+    };
+    let mut out = Vec::with_capacity(total);
+    let dst = &mut out.spare_capacity_mut()[..total];
+    let rows_per_task = TRANSPOSE_TASK_MIN
+        .div_ceil(row_len)
+        .next_multiple_of(TRANSPOSE_TILE);
+    if total >= 2 * TRANSPOSE_TASK_MIN && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        dst.par_chunks_mut(rows_per_task * row_len)
+            .enumerate()
+            .for_each(|(i, chunk)| fill(i * rows_per_task, chunk));
+    } else {
+        fill(0, dst);
+    }
+    // SAFETY: `fill` wrote every one of the `total` elements: each output
+    // row once, whole rows only (`total` is `row_len` times the product of
+    // the other axes, so every chunk holds whole rows).
+    unsafe { out.set_len(total) };
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -726,8 +866,43 @@ pub(crate) fn slice(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
         resolved[axis] = (start, end, step);
     }
 
-    let out = dispatch!(x, |a| slice_generic(a, &resolved));
+    // A standard-layout input is one `strided_copy`: each axis starts at its
+    // `start` and steps `step` input strides; any other through `select`.
+    let strides = row_major_strides(x.shape());
+    let offset: usize = resolved
+        .iter()
+        .zip(&strides)
+        .map(|(&(start, end, _), &s)| {
+            if start == end {
+                0
+            } else {
+                start as usize * s as usize
+            }
+        })
+        .sum();
+    let dims: Vec<(usize, isize)> = resolved
+        .iter()
+        .zip(&strides)
+        .map(|(&(start, end, step), &s)| (slice_len(start, end, step), step as isize * s))
+        .collect();
+    let out_shape: Vec<usize> = dims.iter().map(|&(d, _)| d).collect();
+    let out = dispatch!(x, |a| match a.as_slice() {
+        Some(src) => ArrayD::from_shape_vec(IxDyn(&out_shape), strided_copy(src, offset, &dims))
+            .expect("strided_copy fills the output shape"),
+        None => slice_generic(a, &resolved),
+    });
     Ok(vec![out])
+}
+
+/// The number of indices `start, start + step, ..` before `end` (exclusive,
+/// either direction): `slice_generic`'s own count.
+fn slice_len(start: i64, end: i64, step: i64) -> usize {
+    let span = if step > 0 { end - start } else { start - end };
+    if span <= 0 {
+        0
+    } else {
+        ((span - 1) / step.abs() + 1) as usize
+    }
 }
 
 /// Slices `a` per `(start, end, step)` on each axis, by repeated `select`:

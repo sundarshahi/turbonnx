@@ -33,6 +33,8 @@
 //! MLAS-style conv port is the next step up, if profiling ever calls
 //! for it.
 
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use crate::ops::odometer_step;
@@ -164,29 +166,78 @@ pub(super) fn im2col_into<T: Copy + Send + Sync>(
     out_dims: &[usize],
     pad_value: T,
 ) {
-    let rank = in_dims.len();
-    let last = rank - 1;
     // Bounded: every caller has already taken `checked_product` of
-    // `kernel`, `in_dims` and `out_dims` (so of every prefix too), and
-    // `channels * in_spatial` is at most the length of the `x` it slices.
+    // `kernel` and `out_dims`, and `channels * kernel_size * out_spatial`
+    // (the column matrix it sizes, or Conv's `col_len`).
     let kernel_size: usize = kernel.iter().product();
-    let in_spatial: usize = in_dims.iter().product();
-    let out_outer: usize = out_dims[..last].iter().product();
-    assert!(
-        x.len() >= channels * in_spatial,
-        "im2col_into: x is shorter than channels * product(in_dims)"
-    );
-
-    let out_last = out_dims[last];
-    let row_len = out_outer * out_last;
+    let row_len: usize = out_dims.iter().product();
     let total = channels * kernel_size * row_len;
     // A buffer already `total` long (Conv's, reused across groups) is
     // written in place; every element is overwritten below.
     dst.truncate(total);
     dst.resize(total, pad_value);
-    if total == 0 {
+    im2col_cols(
+        dst,
+        x,
+        channels,
+        in_dims,
+        kernel,
+        pad_head,
+        strides,
+        dilations,
+        out_dims,
+        pad_value,
+        0..row_len,
+        true,
+    );
+}
+
+/// The columns `cols` (output positions, row-major over `out_dims`) of
+/// `im2col_into`'s matrix, every row, into `dst`: row-major `[channels *
+/// kernel_size, cols.len()]`, the same values `im2col_into` puts in those
+/// columns. Conv fills one column tile at a time this way, so its scratch
+/// is bounded by the tile, not by the image. `threaded` lets a large matrix
+/// run its rows as rayon tasks (each row is written whole by one task, so
+/// the values never depend on it).
+///
+/// `dst` must be exactly `channels * kernel_size * cols.len()` long and
+/// `cols` inside `0..product(out_dims)`; `x` as for `im2col_into`. Callers
+/// size all three from the same checked products, so the asserts guard an
+/// internal invariant.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn im2col_cols<T: Copy + Send + Sync>(
+    dst: &mut [T],
+    x: &[T],
+    channels: usize,
+    in_dims: &[usize],
+    kernel: &[usize],
+    pad_head: &[i64],
+    strides: &[usize],
+    dilations: &[usize],
+    out_dims: &[usize],
+    pad_value: T,
+    cols: Range<usize>,
+    threaded: bool,
+) {
+    let rank = in_dims.len();
+    let last = rank - 1;
+    // Bounded: as in `im2col_into`.
+    let kernel_size: usize = kernel.iter().product();
+    let in_spatial: usize = in_dims.iter().product();
+    let out_spatial: usize = out_dims.iter().product();
+    let width = cols.len();
+    assert!(
+        x.len() >= channels * in_spatial,
+        "im2col_cols: x is shorter than channels * product(in_dims)"
+    );
+    assert!(
+        cols.end <= out_spatial && dst.len() == channels * kernel_size * width,
+        "im2col_cols: dst or cols do not match the column matrix"
+    );
+    if dst.is_empty() {
         return;
     }
+    let out_last = out_dims[last];
 
     // Row `r` is channel `r / kernel_size` at kernel position `r %
     // kernel_size` (row-major over `kernel`): one row per call, so the rows
@@ -200,11 +251,21 @@ pub(super) fn im2col_into<T: Copy + Send + Sync>(
         let x_c = &x[c * in_spatial..(c + 1) * in_spatial];
         let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
         let (lo, hi) = inner_dim_range(out_last, strides[last], base, in_dims[last]);
-        o_outer.fill(0);
-        for (outer, seg) in dst.chunks_exact_mut(out_last).enumerate() {
-            if outer > 0 {
+        // The outer-axes position of the first column.
+        let mut outer = cols.start / out_last;
+        for d in (0..last).rev() {
+            o_outer[d] = outer % out_dims[d];
+            outer /= out_dims[d];
+        }
+        // Walk the columns one output row (innermost axis) segment at a time.
+        let (mut j, mut rest) = (cols.start, dst);
+        while !rest.is_empty() {
+            if j != cols.start {
                 odometer_step(o_outer, &out_dims[..last]);
             }
+            let a = j % out_last;
+            let n = (out_last - a).min(rest.len());
+            let (seg, tail) = std::mem::take(&mut rest).split_at_mut(n);
             let outer_idx = window_step(
                 o_outer,
                 &k_pos[..last],
@@ -214,16 +275,19 @@ pub(super) fn im2col_into<T: Copy + Send + Sync>(
                 &in_dims[..last],
                 scratch,
             );
-            seg[..lo].fill(pad_value);
-            seg[hi..].fill(pad_value);
-            let mid = &mut seg[lo..hi];
+            // This segment is innermost positions `[a, a + n)`; the in-bounds
+            // ones are `[lo, hi)` clipped to it.
+            let (s_lo, s_hi) = (lo.clamp(a, a + n), hi.clamp(a, a + n));
+            seg[..s_lo - a].fill(pad_value);
+            seg[s_hi - a..].fill(pad_value);
+            let mid = &mut seg[s_lo - a..s_hi - a];
             match outer_idx {
                 // Bounded: `outer_base < product(in_dims[..last])`; every
                 // coordinate per `inner_dim_range`'s contract, the first
-                // `base + lo * stride`, each next `stride` further on.
-                Some(outer_base) if lo < hi => {
+                // `base + s_lo * stride`, each next `stride` further on.
+                Some(outer_base) if s_lo < s_hi => {
                     let row = &x_c[outer_base * in_dims[last]..];
-                    let first = (base + (lo * strides[last]) as i64) as usize;
+                    let first = (base + (s_lo * strides[last]) as i64) as usize;
                     if strides[last] == 1 {
                         mid.copy_from_slice(&row[first..first + mid.len()]);
                     } else {
@@ -235,17 +299,19 @@ pub(super) fn im2col_into<T: Copy + Send + Sync>(
                 }
                 _ => mid.fill(pad_value),
             }
+            j += n;
+            rest = tail;
         }
     };
     let scratch = || (vec![0usize; rank], vec![0usize; last], vec![0usize; last]);
-    if total >= 2 * IM2COL_PAR_MIN && rayon::current_num_threads() > 1 {
-        dst.par_chunks_mut(row_len)
-            .with_min_len(IM2COL_PAR_MIN.div_ceil(row_len))
+    if threaded && dst.len() >= 2 * IM2COL_PAR_MIN && rayon::current_num_threads() > 1 {
+        dst.par_chunks_mut(width)
+            .with_min_len(IM2COL_PAR_MIN.div_ceil(width))
             .enumerate()
             .for_each_init(scratch, |s, (r, row)| fill_row(r, row, s));
     } else {
         let mut s = scratch();
-        for (r, row) in dst.chunks_exact_mut(row_len).enumerate() {
+        for (r, row) in dst.chunks_exact_mut(width).enumerate() {
             fill_row(r, row, &mut s);
         }
     }

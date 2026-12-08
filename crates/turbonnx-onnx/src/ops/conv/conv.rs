@@ -4,28 +4,116 @@
 //! Conv: grouped im2col + `sgemm`, N-d, F32 only; 2-D depthwise runs a
 //! direct kernel.
 
+use std::ops::Range;
+
 use ndarray::{ArrayD, IxDyn};
 use rayon::prelude::*;
 use turbonnx_cpu::{Epilogue, depthwise_conv2d_f32};
 
 use super::geometry::{
-    check_bias_shape, check_conv_channels, check_sgemm_dims, conv_pads_and_output_shape,
-    conv_prelude, parse_group, window_2d,
+    check_bias_shape, check_conv_channels, conv_pads_and_output_shape, conv_prelude, parse_group,
+    window_2d,
 };
-use super::im2col::im2col_into;
-use crate::error::Result;
-use crate::ops::matmul::sgemm_with;
+use super::im2col::im2col_cols;
+use crate::error::{Result, TurbonnxError};
+use crate::ops::matmul::sgemm_cols;
 use crate::ops::{Node, checked_product, try_filled_vec};
 use crate::tensor::Tensor;
 
-/// A grouped conv runs its `(batch, group)` pairs as rayon tasks only with at
-/// least this many pairs (or one per thread, if fewer threads)...
-const GROUP_TASKS_MIN: usize = 4;
-/// ...when the column buffers of all threads together fit this many bytes
-/// (each task im2cols its own group)...
-const GROUP_COL_BUDGET: usize = 64 << 20;
-/// ...and the conv has at least this many multiply-adds (~0.5 ms on one core).
-const GROUP_PAR_MIN_MACS: usize = 1 << 24;
+/// Bytes of im2col column matrix one conv task fills at a time. A conv's
+/// output columns are cut into tiles of at most this much (ORT/MLAS likewise
+/// expand a fixed-size block per thread), so its scratch no longer grows
+/// with the image.
+pub(crate) const CONV_COL_BUDGET: usize = 1 << 20;
+/// Fewest output columns in a tile, unless the conv has fewer: a very deep
+/// `kernel_dim` takes a tile past the budget rather than below this, which
+/// keeps every tile past the 64 columns where the gemm crate changes its
+/// depth blocking (see `sgemm_cols`), and the gemm calls few.
+const MIN_TILE_COLS: usize = 256;
+/// Units run as rayon tasks only for a conv with at least this many
+/// multiply-adds (~0.5 ms on one core).
+const PAR_UNITS_MIN_MACS: usize = 1 << 24;
+
+/// The output columns `0..cols` cut into `count` tiles as even as can be:
+/// the first `cols % count` are one column wider. The cut depends on the
+/// shape alone, never on the thread count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ColTiles {
+    cols: usize,
+    count: usize,
+}
+
+impl ColTiles {
+    fn whole(cols: usize) -> Self {
+        ColTiles {
+            cols,
+            count: usize::from(cols > 0),
+        }
+    }
+
+    /// Tiles of at most `budget` bytes of a `kernel_dim`-row column matrix,
+    /// but at least `MIN_TILE_COLS / 2` columns each: `count` is
+    /// `ceil(cols / target)`, so every tile is wider than `target / 2`.
+    fn new(kernel_dim: usize, cols: usize, budget: usize) -> Self {
+        let target = (budget / 4 / kernel_dim.max(1)).max(MIN_TILE_COLS);
+        ColTiles {
+            cols,
+            count: cols.div_ceil(target),
+        }
+    }
+
+    fn range(&self, t: usize) -> Range<usize> {
+        let (base, extra) = (self.cols / self.count, self.cols % self.count);
+        let start = t * base + t.min(extra);
+        start..start + base + usize::from(t < extra)
+    }
+
+    fn max_width(&self) -> usize {
+        if self.count == 0 {
+            0
+        } else {
+            self.cols.div_ceil(self.count)
+        }
+    }
+}
+
+/// One task's im2col column buffer, counted by `ops::conv_scratch_peak`.
+struct ColBuffer(Vec<f32>);
+
+impl ColBuffer {
+    fn new(len: usize) -> Result<Self> {
+        let v = try_filled_vec("Conv", len, 0.0f32)?;
+        crate::ops::scratch_taken(len * 4);
+        Ok(ColBuffer(v))
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        &mut self.0
+    }
+}
+
+impl Drop for ColBuffer {
+    fn drop(&mut self) {
+        crate::ops::scratch_given_back(self.0.len() * 4);
+    }
+}
+
+/// `y`'s data, shared by the units that each write their own elements.
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut f32);
+// SAFETY: units write disjoint elements (see `unit`), and `y` outlives them.
+unsafe impl Send for SyncPtr {}
+unsafe impl Sync for SyncPtr {}
+
+impl SyncPtr {
+    /// # Safety
+    ///
+    /// `off` must be inside the allocation.
+    unsafe fn at(self, off: usize) -> *mut f32 {
+        // SAFETY: per the caller.
+        unsafe { self.0.add(off) }
+    }
+}
 
 pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let (y, _) = conv_epilogue(node, inputs, None, Epilogue::None)?;
@@ -33,14 +121,18 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
 }
 
 /// `Conv<float>::Compute` (`conv.cc`): grouped im2col + `sgemm`, N-d
-/// through the shared `im2col_into`. One scratch column buffer is
-/// allocated once and reused across every `(batch, group)` pair; when the
-/// kernel is all-1s with unit stride/dilation and no padding, `im2col` is
-/// skipped entirely and the input slice is handed to `sgemm` directly --
-/// ORT's own fast path (`conv.cc`'s `HasStridesOneAndNoPadding` check).
+/// through the shared `im2col_cols`. The work is cut into units, a
+/// `(batch, group)` pair by a tile of output columns (`ColTiles`): a unit
+/// im2cols only its tile into a buffer of at most `CONV_COL_BUDGET` bytes
+/// and runs one `sgemm_cols` for those columns, so the scratch stays
+/// bounded however large the image (MLAS's segmented expand-then-gemm does
+/// the same). When the kernel is all-1s with unit stride/dilation and no
+/// padding, `im2col` is skipped entirely and the input slice is handed to
+/// the gemm directly -- ORT's own fast path (`conv.cc`'s
+/// `HasStridesOneAndNoPadding` check).
 ///
-/// Each group's output rows get `act(y + bias + z)` right after its
-/// `sgemm` (`Epilogue::apply_rows`, threaded over independent chunks like
+/// Each group's output rows get `act(y + bias + z)` after its gemm calls
+/// (`Epilogue::apply_rows`, threaded over independent chunks like
 /// the standalone ops): the bias, then `z`'s element, then the activation,
 /// the same f32 operations in the same order as separate Conv, Add and
 /// activation nodes. `z` applies only when it has
@@ -57,6 +149,17 @@ pub(crate) fn conv_epilogue(
     inputs: &[Option<&Tensor>],
     z: Option<&ArrayD<f32>>,
     act: Epilogue,
+) -> Result<(Tensor, bool)> {
+    conv_with_budget(node, inputs, z, act, CONV_COL_BUDGET)
+}
+
+/// `conv_epilogue` with `budget` bytes of column matrix per tile.
+fn conv_with_budget(
+    node: &Node,
+    inputs: &[Option<&Tensor>],
+    z: Option<&ArrayD<f32>>,
+    act: Epilogue,
+    budget: usize,
 ) -> Result<(Tensor, bool)> {
     let p = conv_prelude("Conv", node, inputs)?;
 
@@ -135,28 +238,51 @@ pub(crate) fn conv_epilogue(
         && pad_head.iter().all(|&ph| ph == 0)
         && pad_tail.iter().all(|&pt| pt == 0)
         && p.dilations.iter().all(|&d| d == 1);
-    let col_len = checked_product("Conv", &[kernel_dim, out_spatial])?;
+    // The pointwise fast path reads x in place: no column buffer, one tile.
+    let tiles = if fast_path {
+        ColTiles::whole(out_spatial)
+    } else {
+        ColTiles::new(kernel_dim, out_spatial, budget)
+    };
+    let col_len = checked_product("Conv", &[kernel_dim, tiles.max_width()])?;
     let y_group_len = m_per_group * out_spatial;
+    let pairs = n * group;
+    let units = checked_product("Conv", &[pairs, tiles.count])?;
+    let w_len = checked_product("Conv", &[group, w_group_size])?;
+    if w_data.len() < w_len
+        || x_data.len() < checked_product("Conv", &[pairs, c_per_group, in_spatial])?
+    {
+        return Err(TurbonnxError::Shape(
+            "Conv: X or W is smaller than its shape says".to_string(),
+        ));
+    }
+    if y_len == 0 {
+        let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
+        return Ok((Tensor::F32(y), fused));
+    }
+    let y_ptr = SyncPtr(y.as_mut_ptr());
 
-    // One `(batch, group)` pair: im2col (unless the fast path reads x
-    // directly), `sgemm`, then the epilogue, into that pair's rows of `y`.
+    // One unit, `(batch, group)` pair by column tile: im2col of the tile
+    // (unless the fast path reads x directly), then `sgemm_cols` into that
+    // pair's rows of `y`, those columns. Every output element is written by
+    // exactly one unit, whose one gemm call computes its whole sum.
     // Bounded: each offset below ends at most at the full length of its
-    // buffer -- `x` (`n * c * in_spatial`, a real tensor), `W` (`group *
-    // w_group_size`, a real tensor), `y` (`y_len`, checked above) or `z`
-    // (`y`'s shape, checked above).
-    let pair = |pair: usize,
-                y_group: &mut [f32],
-                col_buffer: &mut Vec<f32>,
-                parallelism: gemm::Parallelism|
-     -> Result<()> {
-        let (ni, g) = (pair / group, pair % group);
-        let x_off = (ni * c + g * c_per_group) * in_spatial;
+    // buffer -- `x` (`pairs * c_per_group * in_spatial`, checked above), `W`
+    // (`group * w_group_size`, checked above) or `y` (`y_len`, checked
+    // above: a pair's rows end at `(pair + 1) * y_group_len`).
+    let unit = |u: usize, col: &mut [f32]| {
+        let (pair, t) = (u / tiles.count, u % tiles.count);
+        let g = pair % group;
+        let cols = tiles.range(t);
+        let width = cols.len();
+        let x_off = pair * c_per_group * in_spatial;
         let x_group = &x_data[x_off..x_off + c_per_group * in_spatial];
-        let col_slice: &[f32] = if fast_path {
-            x_group
+        let (b, ldb): (&[f32], usize) = if fast_path {
+            (&x_group[cols.start..], in_spatial)
         } else {
-            im2col_into(
-                col_buffer,
+            let col = &mut col[..kernel_dim * width];
+            im2col_cols(
+                col,
                 x_group,
                 c_per_group,
                 &p.in_dims,
@@ -166,78 +292,243 @@ pub(crate) fn conv_epilogue(
                 &p.dilations,
                 &out_dims,
                 0.0,
+                cols.clone(),
+                true,
             );
-            col_buffer
+            (col, width)
         };
         let w_group = &w_data[g * w_group_size..(g + 1) * w_group_size];
-        let y_off = pair * y_group_len;
-        check_sgemm_dims(
-            "Conv",
-            m_per_group,
-            out_spatial,
-            kernel_dim,
-            w_group,
-            col_slice,
-            y_group,
+        // SAFETY: rows `0..m_per_group` of this pair, columns `cols`, lie
+        // inside `y` (see above), and no other unit writes them: units
+        // differ in their pair (disjoint rows) or their tile (disjoint
+        // columns). `y` is not otherwise touched until every unit is done.
+        let dst = unsafe { y_ptr.at(pair * y_group_len + cols.start) };
+        // SAFETY: as above.
+        unsafe {
+            sgemm_cols(
+                m_per_group,
+                width,
+                kernel_dim,
+                w_group,
+                kernel_dim,
+                b,
+                ldb,
+                dst,
+                out_spatial,
+                gemm::Parallelism::Rayon(0),
+            );
+        }
+    };
+    // Units run as rayon tasks when there are at least two and the conv is
+    // big enough, otherwise one by one; either way each unit's im2col and
+    // gemm may thread inside too, so a few large units still use every
+    // thread. A running unit holds one column buffer (one tile: at most
+    // `CONV_COL_BUDGET` bytes but for very deep kernels). The tiles depend
+    // on the shape alone and each output is written by one gemm call, so
+    // the schedule never changes a bit.
+    let col_len = if fast_path { 0 } else { col_len };
+    if rayon::current_num_threads() > 1
+        && units >= 2
+        && y_len.saturating_mul(kernel_dim) >= PAR_UNITS_MIN_MACS
+    {
+        (0..units).into_par_iter().try_for_each_init(
+            || ColBuffer::new(col_len),
+            |col, u| match col {
+                Ok(col) => {
+                    unit(u, col.as_mut_slice());
+                    Ok(())
+                }
+                Err(e) => Err(TurbonnxError::Shape(e.to_string())),
+            },
         )?;
-        sgemm_with(
-            m_per_group,
-            out_spatial,
-            kernel_dim,
-            w_group,
-            false,
-            col_slice,
-            false,
-            y_group,
-            1.0,
-            0.0,
-            parallelism,
-        );
+    } else {
+        let mut col = ColBuffer::new(col_len)?;
+        for u in 0..units {
+            unit(u, col.as_mut_slice());
+        }
+    }
+    // The epilogue, pair by pair, over the finished rows.
+    for (pair, y_group) in y.chunks_mut(y_group_len.max(1)).enumerate().take(pairs) {
+        let g = pair % group;
+        let y_off = pair * y_group_len;
         act.apply_rows(
             y_group,
             out_spatial,
             b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
             z_data.map(|z| &z[y_off..y_off + y_group_len]),
         );
-        Ok(())
-    };
-    // Grouped (not depthwise): the pairs are independent outputs, so they run
-    // as rayon tasks, each with its own column buffer and an unthreaded
-    // sgemm, when there are enough of them and the buffers in flight stay
-    // small. Otherwise one buffer and gemm's own threading, pair by pair.
-    let pairs = n * group;
-    let threads = rayon::current_num_threads();
-    let col_bytes = if fast_path {
-        0
-    } else {
-        col_len.saturating_mul(4)
-    };
-    if group > 1
-        && y_group_len > 0
-        && pairs >= threads.min(GROUP_TASKS_MIN)
-        && threads > 1
-        && col_bytes.saturating_mul(threads) <= GROUP_COL_BUDGET
-        && y_len.saturating_mul(kernel_dim) >= GROUP_PAR_MIN_MACS
-    {
-        y.par_chunks_mut(y_group_len)
-            .enumerate()
-            // Each buffer is at most `GROUP_COL_BUDGET / threads` bytes (checked
-            // just above), so a plain allocation is safe here.
-            .try_for_each_init(
-                || vec![0.0f32; if fast_path { 0 } else { col_len }],
-                |col, (i, y_group)| pair(i, y_group, col, gemm::Parallelism::None),
-            )?;
-    } else {
-        let mut col_buffer = if fast_path {
-            Vec::new()
-        } else {
-            try_filled_vec("Conv", col_len, 0.0f32)?
-        };
-        for (i, y_group) in y.chunks_mut(y_group_len.max(1)).enumerate().take(pairs) {
-            pair(i, y_group, &mut col_buffer, gemm::Parallelism::Rayon(0))?;
-        }
     }
 
     let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
     Ok((Tensor::F32(y), fused))
+}
+
+#[cfg(test)]
+mod tests {
+    use ndarray::{ArrayD, IxDyn};
+    use turbonnx_cpu::Epilogue;
+
+    use super::{ColTiles, MIN_TILE_COLS, conv_with_budget};
+    use crate::onnx::{AttributeProto, NodeProto};
+    use crate::ops::Node;
+    use crate::tensor::Tensor;
+
+    fn ints(name: &str, v: &[i64]) -> AttributeProto {
+        AttributeProto {
+            name: name.to_string(),
+            ints: v.to_vec(),
+            r#type: 7,
+            ..Default::default()
+        }
+    }
+
+    fn values(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    fn tensor(shape: &[usize], seed: u64) -> Tensor {
+        let n = shape.iter().product();
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), values(n, seed)).unwrap())
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        match t {
+            Tensor::F32(a) => a.iter().map(|v| v.to_bits()).collect(),
+            _ => panic!("F32 expected"),
+        }
+    }
+
+    /// Every tile is wider than 64 columns (where the gemm crate's depth
+    /// blocking would change) unless the conv has 64 or fewer, the tiles
+    /// cover the columns once in order, and none exceeds its target.
+    #[test]
+    fn col_tiles_cover_and_stay_wide() {
+        for kernel_dim in [1, 9, 27, 144, 576, 4608, 1 << 20] {
+            for cols in [
+                0, 1, 63, 64, 65, 255, 256, 257, 1000, 4097, 65536, 1_000_003,
+            ] {
+                for budget in [1 << 12, 1 << 20, 1 << 24] {
+                    let t = ColTiles::new(kernel_dim, cols, budget);
+                    let target = (budget / 4 / kernel_dim).max(MIN_TILE_COLS);
+                    let mut next = 0;
+                    for i in 0..t.count {
+                        let r = t.range(i);
+                        assert_eq!(r.start, next, "{kernel_dim} {cols} {budget}");
+                        assert!(r.len() <= target && r.len() <= t.max_width());
+                        assert!(
+                            r.len() > 64 || t.count == 1,
+                            "{kernel_dim} {cols} {budget}: {r:?}"
+                        );
+                        next = r.end;
+                    }
+                    assert_eq!(next, cols, "{kernel_dim} {cols} {budget}");
+                }
+            }
+        }
+    }
+
+    /// Tiled convs (a small budget: many tiles, odd widths) give the bits of
+    /// the untiled one (a budget no column matrix here reaches), at 1, 8 and
+    /// 3 threads: 1-D to 3-D, strides, pads, dilations, groups, a batch, the
+    /// pointwise fast path, tiles that start inside a long trailing pad, and a
+    /// bias with a fused activation.
+    #[test]
+    fn tiled_conv_matches_untiled() {
+        struct Case {
+            x: Vec<usize>,
+            w: Vec<usize>,
+            attrs: Vec<AttributeProto>,
+        }
+        let case = |x: &[usize], w: &[usize], attrs: Vec<AttributeProto>| Case {
+            x: x.to_vec(),
+            w: w.to_vec(),
+            attrs,
+        };
+        let cases = [
+            case(
+                &[1, 3, 61, 67],
+                &[8, 3, 3, 3],
+                vec![ints("pads", &[1, 1, 1, 1])],
+            ),
+            case(
+                &[2, 8, 40, 37],
+                &[16, 8, 3, 3],
+                vec![ints("strides", &[2, 1]), ints("pads", &[0, 1, 2, 1])],
+            ),
+            case(
+                &[1, 4, 33, 47],
+                &[6, 2, 5, 3],
+                vec![
+                    ints("dilations", &[2, 1]),
+                    ints("pads", &[4, 1, 4, 1]),
+                    AttributeProto {
+                        name: "group".into(),
+                        i: 2,
+                        r#type: 2,
+                        ..Default::default()
+                    },
+                ],
+            ),
+            case(&[1, 5, 3001], &[7, 5, 3], vec![ints("pads", &[1, 1])]),
+            case(
+                &[1, 2, 9, 17, 19],
+                &[3, 2, 3, 3, 3],
+                vec![ints("pads", &[1, 1, 1, 1, 1, 1])],
+            ),
+            case(&[1, 32, 50, 50], &[24, 32, 1, 1], vec![]),
+            // Tiles that start inside a long trailing pad: all pad, no input.
+            case(&[1, 2, 50], &[3, 2, 3], vec![ints("pads", &[0, 400])]),
+            case(
+                &[1, 2, 7, 20],
+                &[3, 2, 3, 3],
+                vec![ints("pads", &[0, 0, 0, 300])],
+            ),
+            case(
+                &[1, 64, 30, 30],
+                &[70, 64, 3, 3],
+                vec![ints("pads", &[1, 1, 1, 1])],
+            ),
+        ];
+        let pool = |n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+        };
+        for (ci, c) in cases.iter().enumerate() {
+            let x = tensor(&c.x, ci as u64 + 1);
+            let w = tensor(&c.w, ci as u64 + 100);
+            let b = tensor(&[c.w[0]], ci as u64 + 200);
+            let proto = NodeProto {
+                op_type: "Conv".into(),
+                attribute: c.attrs.clone(),
+                ..Default::default()
+            };
+            let node = Node::new("Conv", 11, &proto);
+            let inputs = [Some(&x), Some(&w), Some(&b)];
+            let run = |budget: usize| {
+                conv_with_budget(&node, &inputs, None, Epilogue::Relu, budget)
+                    .unwrap()
+                    .0
+            };
+            let whole = pool(1).install(|| run(usize::MAX / 2));
+            for budget in [1 << 12, 1 << 16, 1 << 20] {
+                for threads in [1, 8, 3] {
+                    let got = pool(threads).install(|| run(budget));
+                    assert!(
+                        bits(&got) == bits(&whole),
+                        "case {ci}, budget {budget}, {threads} threads"
+                    );
+                }
+            }
+        }
+    }
 }

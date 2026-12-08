@@ -464,8 +464,9 @@ fn node(op: &str, inputs: &[&str], output: &str, attribute: Vec<AttributeProto>)
 /// Add (inputs with NaNs, infinities and both zeros: Relu then runs in the
 /// kernel's store), and Conv + Add alone, run with the optimiser on and off
 /// (separate nodes): the same bits. The optimiser folds Relu, Sigmoid,
-/// HardSigmoid, Clip and the Add into one FusedConv; HardSwish stays a
-/// separate node after it, as ORT leaves it. (No ONNX graph reaches
+/// HardSigmoid, Clip, HardSwish and the Add into one FusedConv, except a
+/// HardSwish after the Add, which stays a separate node, as ORT's Conv+Add
+/// fusion leaves it. (No ONNX graph reaches
 /// FusedConv's LeakyRelu: LeakyRelu is not a supported op; the kernel's
 /// every epilogue is checked in turbonnx-cpu's `depthwise_matches_reference`.)
 #[test]
@@ -575,9 +576,8 @@ fn fused_depthwise_matches_unfused() {
         let (plain_ops, plain_direct, plain) = run(Some("all"));
         let op = act.as_ref().map_or("Add", |a| a.op_type.as_str());
         let label = format!("{op} z={with_z}");
-        let conv = if with_z { "FusedConv" } else { "Conv" };
         let want: Vec<&str> = match op {
-            "HardSwish" => vec![conv, op],
+            "HardSwish" if with_z => vec!["FusedConv", op],
             _ => vec!["FusedConv"],
         };
         assert_eq!(fused_ops, want, "{label}");

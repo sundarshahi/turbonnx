@@ -367,3 +367,90 @@ fn concurrent_runs_match_serial() {
     println!("{handed} of {} concurrent runs handed off", 4 * RUNS);
     assert!(handed < 4 * RUNS, "every overlapping run was handed off");
 }
+
+/// The paths Task 8c threads or tiles, past their thresholds: x `[1, 16, 128, 128]` -> Conv
+/// 3x3 (32 filters, pad 1; several im2col tiles run in parallel) -> HardSwish (fused into the
+/// conv) -> BatchNormalization (the fast kernel) -> Transpose `[0, 2, 3, 1]` (tiled) -> Slice
+/// with step -1 on axis 1 -> y; and k `[1, 1024, 4, 4]` -> Conv 3x3 (8 filters, pad 1; a
+/// k-bound gemm) -> z. The same bytes on pools of 1, 8 and 3 threads and from a plain thread.
+#[test]
+fn tiled_paths_do_not_change_bits() {
+    let _serial = serial();
+    let vi = |name: &str| ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let i64s = |v: &[i64]| {
+        Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[v.len()]), v.to_vec()).expect("shape"))
+    };
+    let conv_attrs = || vec![ints("kernel_shape", &[3, 3]), ints("pads", &[1, 1, 1, 1])];
+    let positive = |shape: &[usize], seed| {
+        let Tensor::F32(a) = f32s(shape, seed) else {
+            unreachable!()
+        };
+        Tensor::F32(a.mapv(|v| v.abs() + 0.5))
+    };
+    let graph = GraphProto {
+        node: vec![
+            node("Conv", &["x", "w", "b"], &["c"], conv_attrs()),
+            node("HardSwish", &["c"], &["h"], vec![]),
+            node(
+                "BatchNormalization",
+                &["h", "s", "bb", "m", "v"],
+                &["n"],
+                vec![],
+            ),
+            node(
+                "Transpose",
+                &["n"],
+                &["t"],
+                vec![ints("perm", &[0, 2, 3, 1])],
+            ),
+            node("Slice", &["t", "st", "en", "ax", "sp"], &["y"], vec![]),
+            node("Conv", &["k", "wk"], &["z"], conv_attrs()),
+        ],
+        input: vec![vi("x"), vi("k")],
+        output: vec![vi("y"), vi("z")],
+        initializer: vec![
+            f32s(&[32, 16, 3, 3], 11).to_proto("w"),
+            f32s(&[32], 12).to_proto("b"),
+            f32s(&[32], 13).to_proto("s"),
+            f32s(&[32], 14).to_proto("bb"),
+            f32s(&[32], 15).to_proto("m"),
+            positive(&[32], 16).to_proto("v"),
+            i64s(&[-1]).to_proto("st"),
+            i64s(&[i64::MIN]).to_proto("en"),
+            i64s(&[1]).to_proto("ax"),
+            i64s(&[-1]).to_proto("sp"),
+            f32s(&[8, 1024, 3, 3], 17).to_proto("wk"),
+        ],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let session = Session::new(model).expect("valid model");
+    let run = || -> Vec<Vec<u8>> {
+        let feed = vec![
+            ("x".to_string(), f32s(&[1, 16, 128, 128], 18)),
+            ("k".to_string(), f32s(&[1, 1024, 4, 4], 19)),
+        ];
+        let out = session.run(feed).expect("run");
+        out.iter().map(|(name, t)| t.to_pb_bytes(name)).collect()
+    };
+    let want = run();
+    for threads in [1, 8, 3] {
+        assert!(
+            pool(threads).install(run) == want,
+            "outputs differ at {threads} threads"
+        );
+    }
+    let from_thread = std::thread::scope(|s| s.spawn(run).join()).expect("thread");
+    assert!(from_thread == want, "outputs differ from a fresh thread");
+}

@@ -139,6 +139,85 @@ pub(crate) fn sgemm_with(
     }
 }
 
+/// `C = A . B` for an `A [m, k]` with row stride `lda`, a `B [k, n]` with row
+/// stride `ldb` and a `C [m, n]` with row stride `ldc`, overwriting `C`: `sgemm_with`
+/// (`alpha` 1, `beta` 0, no transposes) on a block of columns of a wider `B`
+/// and `C`, Conv's column tiles. With the gemm crate a block of more than 64
+/// columns gets the bits the whole product gives those columns: its depth
+/// blocking depends on `k` alone above 64 rows or columns, and each output's
+/// sum over one depth block is one FMA chain.
+///
+/// # Safety
+///
+/// `c` must be valid for writes at `i * ldc + j` for every `i < m`, `j < n`,
+/// and no other thread may read or write those elements during the call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn sgemm_cols(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    c: *mut f32,
+    ldc: usize,
+    parallelism: gemm::Parallelism,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    assert!(
+        lda >= k
+            && ldb >= n
+            && ldc >= n
+            && (m - 1)
+                .checked_mul(lda)
+                .and_then(|x| x.checked_add(k))
+                .is_some_and(|mk| a.len() >= mk)
+            && (k == 0
+                || (k - 1)
+                    .checked_mul(ldb)
+                    .and_then(|x| x.checked_add(n))
+                    .is_some_and(|kn| b.len() >= kn)),
+        "sgemm_cols: buffer too small for m={m}, n={n}, k={k}"
+    );
+    if k == 0 {
+        for i in 0..m {
+            // SAFETY: row `i`, columns `0..n`, per the caller's contract.
+            unsafe { std::slice::from_raw_parts_mut(c.add(i * ldc), n) }.fill(0.0);
+        }
+        return;
+    }
+    // SAFETY: `a` and `b` hold every element read (asserted above), `c` per
+    // the caller's contract. gemm's alpha/beta are swapped against ONNX's
+    // (see `sgemm_with`): it scales `C` by 0 without reading it and `A . B`
+    // by 1.
+    unsafe {
+        gemm::gemm(
+            m,
+            n,
+            k,
+            c,
+            1,
+            ldc as isize,
+            false,
+            a.as_ptr(),
+            1,
+            lda as isize,
+            b.as_ptr(),
+            1,
+            ldb as isize,
+            0.0,
+            1.0,
+            false,
+            false,
+            false,
+            parallelism,
+        );
+    }
+}
+
 /// A 1-D operand gets a 1 prepended (`append = false`, for `A`) or appended
 /// (`append = true`, for `B`) before broadcasting. `ndarray`'s own
 /// `broadcast` only pads missing dims on the left (like numpy), so `B`'s
