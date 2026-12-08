@@ -8,6 +8,7 @@
 //! `layer_norm.rs`, TopK in `topk.rs`.
 
 use ndarray::{ArrayD, Axis, IxDyn, indices};
+use rayon::prelude::*;
 
 use super::{Node, checked_alloc, norm_axis};
 use crate::error::{Result, TurbonnxError};
@@ -173,6 +174,86 @@ fn reduce_groups<T, O>(
         }
     }
     acc
+}
+
+/// `reduce_core`'s sums for `N` outputs at once, each a block of `h * w`
+/// values: `reduce_core` folds the last axis first, so an output is
+/// `0 + s_0 + s_1 + ...` in order, where `s_i = 0 + x_i0 + x_i1 + ...` is row
+/// `i`'s own left-to-right sum (one reduced axis is `h = 1`). The `N` chains
+/// run side by side for the core's spare adders; each takes exactly its own
+/// steps, so every value is the general path's, bit for bit.
+fn block_sums<const N: usize>(blocks: [&[f32]; N], h: usize, w: usize) -> [f32; N] {
+    let mut out = [0.0f32; N];
+    for i in 0..h {
+        let mut row = [0.0f32; N];
+        for j in i * w..(i + 1) * w {
+            for (s, b) in row.iter_mut().zip(&blocks) {
+                *s += b[j];
+            }
+        }
+        for (o, s) in out.iter_mut().zip(row) {
+            *o += s;
+        }
+    }
+    out
+}
+
+/// Fewest input values per rayon task in `reduce_trailing_f32` (~0.3 ns a
+/// value with four chains in flight), so a task is worth waking a thread.
+const REDUCE_PAR_MIN: usize = 64 * 1024;
+
+/// F32 ReduceSum/ReduceMean (`mean`) over the last one or two axes of a
+/// standard-layout non-empty input: each output is one contiguous block of the
+/// input, summed by `block_sums` in `reduce_core`'s order, four outputs at a
+/// time, blocks threaded. `None` for any other axes (three or more trailing
+/// axes nest one more fold, left to the general path).
+fn reduce_trailing_f32(
+    x: &ArrayD<f32>,
+    axes: &[usize],
+    keepdims: bool,
+    mean: bool,
+) -> Option<ArrayD<f32>> {
+    let rank = x.ndim();
+    let first = rank.checked_sub(axes.len())?;
+    let trailing = axes.iter().enumerate().all(|(i, &a)| a == first + i);
+    let data = x.as_slice()?;
+    if !trailing || !(1..=2).contains(&axes.len()) || data.is_empty() {
+        return None;
+    }
+    let w = x.shape()[rank - 1];
+    let h = if axes.len() == 2 { x.shape()[first] } else { 1 };
+    let block = h * w;
+    let finish = |s: f32| if mean { s / block as f32 } else { s };
+    let mut out = vec![0.0f32; data.len() / block];
+    // Four outputs at a time; a last partial group one by one.
+    let group = |(o, xs): (&mut [f32], &[f32])| {
+        let b = |k: usize| &xs[k * block..(k + 1) * block];
+        if o.len() == 4 {
+            let sums = block_sums([b(0), b(1), b(2), b(3)], h, w);
+            for (o, s) in o.iter_mut().zip(sums) {
+                *o = finish(s);
+            }
+        } else {
+            for (k, o) in o.iter_mut().enumerate() {
+                *o = finish(block_sums([b(k)], h, w)[0]);
+            }
+        }
+    };
+    if data.len() >= 2 * REDUCE_PAR_MIN && rayon::current_num_threads() > 1 {
+        out.par_chunks_mut(4)
+            .zip(data.par_chunks(4 * block))
+            .with_min_len(REDUCE_PAR_MIN.div_ceil(4 * block))
+            .for_each(group);
+    } else {
+        out.chunks_mut(4)
+            .zip(data.chunks(4 * block))
+            .for_each(group);
+    }
+    let mut shape = x.shape()[..first].to_vec();
+    if keepdims {
+        shape.resize(rank, 1);
+    }
+    Some(ArrayD::from_shape_vec(IxDyn(&shape), out).expect("one value per row"))
 }
 
 /// A ReduceMax element: floats report NaN so it can propagate.
@@ -365,7 +446,13 @@ fn reduce_sum_or_mean(
     }
 
     let out = match x {
-        Tensor::F32(xa) => arm!(xa, F32, f32),
+        Tensor::F32(xa) => match axes_spec
+            .as_deref()
+            .and_then(|axes| reduce_trailing_f32(xa, axes, keepdims, is_mean))
+        {
+            Some(y) => Tensor::F32(y),
+            None => arm!(xa, F32, f32),
+        },
         Tensor::F64(xa) => arm!(xa, F64, f64),
         Tensor::I64(xa) => int_arm!(xa, I64, i64),
         Tensor::I32(xa) => int_arm!(xa, I32, i32),
@@ -472,7 +559,10 @@ pub(crate) fn global_average_pool(_node: &Node, inputs: &[Option<&Tensor>]) -> R
     }
 
     let out = match x {
-        Tensor::F32(xa) => arm!(xa, F32, f32),
+        Tensor::F32(xa) => match reduce_trailing_f32(xa, &axes, true, true) {
+            Some(y) => Tensor::F32(y),
+            None => arm!(xa, F32, f32),
+        },
         Tensor::F64(xa) => arm!(xa, F64, f64),
         other => {
             return Err(TurbonnxError::Type(format!(

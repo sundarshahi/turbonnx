@@ -66,92 +66,25 @@ fn clamp(v: f32, lo: Option<f32>, hi: Option<f32>) -> f32 {
     }
 }
 
-/// turbonnx-onnx's `erf_scalar` at c2cd3ca, verbatim.
-#[allow(clippy::excessive_precision, clippy::approx_constant)]
-fn erf_scalar(value: f32) -> f32 {
-    const SPLIT_BOUNDARY: f32 = 0.921875;
-    const UPPER_ABS_RANGE: f32 = 3.925;
-    const SMALL_P: [f32; 6] = [
-        -5.99104969e-4,
-        4.99339588e-3,
-        -2.67667342e-2,
-        1.12818025e-1,
-        -3.76124859e-1,
-        1.28379151e-1,
-    ];
-    const BIG_P: [f32; 7] = [
-        1.72948930e-5,
-        -3.83208680e-4,
-        3.88393435e-3,
-        -2.42545605e-2,
-        1.06777847e-1,
-        6.34846687e-1,
-        1.28717512e-1,
-    ];
-    const EXP_LOWER_RANGE: f32 = -88.3762626647949;
-    const EXP_LOG2_RECIPROCAL: f32 = 1.44269504088896341;
-    const EXP_C: f32 = 1.25829120e7;
-    const EXP_LOG2_HI: f32 = -6.93145752e-1;
-    const EXP_LOG2_LO: f32 = -1.42860677e-6;
-    const EXP_P: [f32; 7] = [
-        1.38319808e-3,
-        8.37550033e-3,
-        4.16689515e-2,
-        1.66664466e-1,
-        4.99999851e-1,
-        1.0,
-        1.0,
-    ];
-
-    let abs_value = value.abs();
-    if abs_value > SPLIT_BOUNDARY {
-        let abs_value = UPPER_ABS_RANGE.min(abs_value);
-        let mut r_big = BIG_P[0];
-        for &p in &BIG_P[1..] {
-            r_big = r_big * abs_value + p;
-        }
-        r_big = r_big * abs_value + abs_value;
-
-        let r_big = (-r_big).max(EXP_LOWER_RANGE);
-        let r = EXP_LOG2_RECIPROCAL * r_big + EXP_C;
-        let r = r - EXP_C;
-        let fx = r * EXP_LOG2_HI + r_big;
-        let fx = r * EXP_LOG2_LO + fx;
-
-        let mut y = EXP_P[0];
-        for &p in &EXP_P[1..] {
-            y = y * fx + p;
-        }
-
-        let result = 1.0 - y * 2f32.powi(r as i32);
-        if value <= -0.0 { -result } else { result }
-    } else {
-        let square = abs_value * abs_value;
-        let mut r = SMALL_P[0];
-        for &p in &SMALL_P[1..] {
-            r = r * square + p;
-        }
-        r * value + value
-    }
-}
-
-/// The per-element formula each op had at c2cd3ca (Neg, Abs and Tanh had no ONNX op: their
-/// plain Rust expression).
+/// The per-element formula of each op (Neg and Abs had no ONNX op: their plain Rust
+/// expression). Sigmoid, Exp, Erf and Tanh are the MLAS routines evaluated one lane at a
+/// time (`turbonnx_cpu::*_f32`); how they compare with the forms they replaced is checked in
+/// turbonnx-onnx's `tests/kernels_fast.rs`.
 fn reference(op: UnaryOp) -> Box<dyn Fn(f32) -> f32> {
     match op {
         UnaryOp::Relu => Box::new(|v: f32| v.max(0.0)),
-        UnaryOp::Sigmoid => Box::new(|v: f32| 1.0 / (1.0 + (-v).exp())),
+        UnaryOp::Sigmoid => Box::new(turbonnx_cpu::sigmoid_f32),
         UnaryOp::HardSigmoid { alpha, beta } => {
             Box::new(move |v: f32| (alpha * v + beta).clamp(0.0, 1.0))
         }
         UnaryOp::HardSwish => Box::new(|v: f32| v * (v / 6.0 + 0.5).clamp(0.0, 1.0)),
         UnaryOp::Clip { min, max } => Box::new(move |v| clamp(v, Some(min), Some(max))),
         UnaryOp::Sqrt => Box::new(f32::sqrt),
-        UnaryOp::Exp => Box::new(f32::exp),
+        UnaryOp::Exp => Box::new(turbonnx_cpu::exp_f32),
         UnaryOp::Neg => Box::new(|v: f32| -v),
         UnaryOp::Abs => Box::new(f32::abs),
-        UnaryOp::Erf => Box::new(erf_scalar),
-        UnaryOp::Tanh => Box::new(f32::tanh),
+        UnaryOp::Erf => Box::new(turbonnx_cpu::erf_f32),
+        UnaryOp::Tanh => Box::new(turbonnx_cpu::tanh_f32),
         // The decomposed graphs, one op at a time.
         UnaryOp::Gelu {
             c,
@@ -159,7 +92,7 @@ fn reference(op: UnaryOp) -> Box<dyn Fn(f32) -> f32> {
             half_first,
         } => Box::new(move |x: f32| {
             let d = if divide { x / c } else { x * c };
-            let t = erf_scalar(d) + 1.0;
+            let t = turbonnx_cpu::erf_f32(d) + 1.0;
             if half_first {
                 let h = x * 0.5;
                 h * t
@@ -168,10 +101,7 @@ fn reference(op: UnaryOp) -> Box<dyn Fn(f32) -> f32> {
                 p * 0.5
             }
         }),
-        UnaryOp::QuickGelu => Box::new(|x: f32| {
-            let s = 1.0 / (1.0 + (-x).exp());
-            x * s
-        }),
+        UnaryOp::QuickGelu => Box::new(|x: f32| x * turbonnx_cpu::sigmoid_f32(x)),
     }
 }
 

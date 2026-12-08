@@ -20,7 +20,7 @@ use crate::tensor::{DType, Tensor};
 
 /// The 8-bit element types ORT's integer kernels register (`uint8_t` and
 /// `int8_t`), with the `Tensor` variant each one lives in.
-pub(crate) trait QuantElem: Copy + Default + Into<i32> {
+pub(crate) trait QuantElem: Copy + Default + Into<i32> + Send + Sync {
     const DTYPE: DType;
     fn array(t: &Tensor) -> Option<&ArrayD<Self>>;
     fn qa(s: &[Self]) -> QA<'_>;
@@ -366,7 +366,8 @@ fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
         "MatMulInteger",
         a,
         b,
-        |m, n, k, a_mat, b_mat, (a_idx, b_idx), out_mat| {
+        |_, _, _, _| false,
+        |m, n, k, a_mat, b_mat, (a_idx, b_idx), out_mat, _| {
             let a_row = zero_point_run("a_zero_point", &a_zps, per_row, a_idx, m)?;
             let b_row = zero_point_run("b_zero_point", &b_zps, per_column, b_idx, n)?;
             if m == 0 || n == 0 || k == 0 {

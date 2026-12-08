@@ -10,6 +10,7 @@ mod attention;
 mod conv2d;
 mod elementwise;
 mod epilogue;
+mod mlas_math;
 mod pool2d;
 mod qgemm;
 mod rope;
@@ -17,10 +18,11 @@ mod rope;
 pub use attention::{AttnOpts, attention};
 pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32};
 pub use elementwise::{
-    BinOp, Broadcast, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast, erf_f32,
+    BinOp, Broadcast, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast,
     unary_f32_in_place,
 };
 pub use epilogue::Epilogue;
+pub use mlas_math::{erf_f32, exp_f32, sigmoid_f32, tanh_f32};
 pub use pool2d::{avg_pool2d_f32, max_pool2d_f32};
 pub use qgemm::{Isa, PackedB, QA, best_isa, pack_b, pack_b_transposed, qgemm, qgemm_transposed};
 use rayon::prelude::*;
@@ -91,6 +93,58 @@ pub fn matmul_f32(
     parts.into_par_iter().for_each(|(o, b)| {
         gemm_checked(a, b, 1, k, o, gemm::Parallelism::None);
     });
+    Ok(())
+}
+
+/// `a . b_t[j]` in sixteen fused multiply-add lanes, folded in halves (8, 4, 2, 1), then
+/// the tail in order: a fixed order the compiler vectorises.
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let (a16, a_tail) = a.as_chunks::<16>();
+    let (b16, b_tail) = b.as_chunks::<16>();
+    let mut acc = [0.0f32; 16];
+    for (x, y) in a16.iter().zip(b16) {
+        for ((s, &x), &y) in acc.iter_mut().zip(x).zip(y) {
+            *s = x.mul_add(y, *s);
+        }
+    }
+    let mut width = acc.len();
+    while width > 1 {
+        width /= 2;
+        for i in 0..width {
+            acc[i] += acc[i + width];
+        }
+    }
+    a_tail
+        .iter()
+        .zip(b_tail)
+        .fold(acc[0], |s, (&x, &y)| x.mul_add(y, s))
+}
+
+/// Fewest multiply-adds per rayon task in `gemv_f32`: about 0.13 ns each on one core, so a
+/// task is worth the 10-30 us a parallel region costs to start.
+const GEMV_PAR_MIN: usize = 256 * 1024;
+
+/// `out[n] = a[k] . b_t[n, k]^T`, a matrix-vector product with the weights in `[out, in]`
+/// layout: one dot product per output, threaded over blocks of outputs. Each output is
+/// summed whole on one thread in `dot_f32`'s order, so the split never changes a value.
+/// Unlike `matmul_f32`, it splits any `n`, so a few hundred long rows still use every core.
+pub fn gemv_f32(a: &[f32], b_t: &[f32], out: &mut [f32]) -> Result<()> {
+    let k = a.len();
+    expect_len("gemv b_t", b_t.len(), len_of("gemv b_t", out.len(), k)?)?;
+    if k == 0 {
+        out.fill(0.0);
+        return Ok(());
+    }
+    if b_t.len() >= 2 * GEMV_PAR_MIN && rayon::current_num_threads() > 1 {
+        out.par_iter_mut()
+            .zip(b_t.par_chunks(k))
+            .with_min_len(GEMV_PAR_MIN.div_ceil(k))
+            .for_each(|(o, row)| *o = dot_f32(a, row));
+    } else {
+        out.iter_mut()
+            .zip(b_t.chunks(k))
+            .for_each(|(o, row)| *o = dot_f32(a, row));
+    }
     Ok(())
 }
 

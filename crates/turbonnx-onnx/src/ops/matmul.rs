@@ -8,8 +8,11 @@
 //! im2col path reuses it).
 
 use ndarray::{ArrayD, ArrayViewD, Axis, CowArray, IxDyn};
+use rayon::prelude::*;
+use turbonnx_cpu::gemv_f32;
 
 use super::elementwise::broadcast_shape;
+use super::quant::cpu_err;
 use super::{Node, checked_product, count_copy, try_filled_vec};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
@@ -37,6 +40,39 @@ pub(crate) fn sgemm(
     c: &mut [f32],
     alpha: f32,
     beta: f32,
+) {
+    sgemm_with(
+        m,
+        n,
+        k,
+        a,
+        trans_a,
+        b,
+        trans_b,
+        c,
+        alpha,
+        beta,
+        gemm::Parallelism::Rayon(0),
+    );
+}
+
+/// `sgemm` with the gemm crate's own threading chosen by the caller: `None`
+/// inside a task that is already one of several on rayon threads. gemm
+/// splits only the output's rows and columns across threads, never one
+/// output's sum, so the choice never changes a value.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sgemm_with(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    trans_a: bool,
+    b: &[f32],
+    trans_b: bool,
+    c: &mut [f32],
+    alpha: f32,
+    beta: f32,
+    parallelism: gemm::Parallelism,
 ) {
     assert!(
         m.checked_mul(k).is_some_and(|mk| a.len() >= mk)
@@ -98,7 +134,7 @@ pub(crate) fn sgemm(
             false,
             false,
             false,
-            gemm::Parallelism::Rayon(0),
+            parallelism,
         );
     }
 }
@@ -185,12 +221,23 @@ fn broadcast_batch_strides(own_batch: &[usize], batch_rank: usize) -> Vec<usize>
 /// each operand's matrix within that operand's own (unbroadcast) batch,
 /// for per-matrix parameters (MatMulInteger's per-row and per-column zero
 /// points).
-pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
+///
+/// `batch_tasks(batch, m, n, k)` says whether the batch entries run as
+/// rayon tasks; `kernel` then gets `true` as its last argument and should
+/// not thread itself. Each entry is an independent output either way.
+pub(crate) fn matmul_core<TA, TB, TO>(
     op: &str,
     aa: &ArrayD<TA>,
     bb: &ArrayD<TB>,
-    kernel: impl Fn(usize, usize, usize, &[TA], &[TB], (usize, usize), &mut [TO]) -> Result<()>,
-) -> Result<(Vec<TO>, Vec<usize>)> {
+    batch_tasks: impl Fn(usize, usize, usize, usize) -> bool,
+    kernel: impl Fn(usize, usize, usize, &[TA], &[TB], (usize, usize), &mut [TO], bool) -> Result<()>
+    + Sync,
+) -> Result<(Vec<TO>, Vec<usize>)>
+where
+    TA: Copy + Sync,
+    TB: Copy + Sync,
+    TO: Clone + Default + Send,
+{
     if aa.ndim() == 0 || bb.ndim() == 0 {
         return Err(TurbonnxError::Shape(format!(
             "{op}: 'A' and 'B' must have rank >= 1"
@@ -236,14 +283,23 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
     // most `out_len`.
     let (a_mat_size, b_mat_size) = (m * k, k * n);
     let mut out = try_filled_vec(op, out_len, TO::default())?;
-    for i in 0..batch_total {
+    let tasks = out_mat_size > 0 && batch_total > 1 && batch_tasks(batch_total, m, n, k);
+    let entry = |i: usize, out_slice: &mut [TO]| {
         let coords = unravel(i, &batch_shape);
         let a_idx: usize = coords.iter().zip(&a_strides).map(|(&c, &s)| c * s).sum();
         let b_idx: usize = coords.iter().zip(&b_strides).map(|(&c, &s)| c * s).sum();
         let a_slice = &a_data[a_idx * a_mat_size..(a_idx + 1) * a_mat_size];
         let b_slice = &b_data[b_idx * b_mat_size..(b_idx + 1) * b_mat_size];
-        let out_slice = &mut out[i * out_mat_size..(i + 1) * out_mat_size];
-        kernel(m, n, k, a_slice, b_slice, (a_idx, b_idx), out_slice)?;
+        kernel(m, n, k, a_slice, b_slice, (a_idx, b_idx), out_slice, tasks)
+    };
+    if tasks {
+        out.par_chunks_mut(out_mat_size)
+            .enumerate()
+            .try_for_each(|(i, o)| entry(i, o))?;
+    } else {
+        for i in 0..batch_total {
+            entry(i, &mut out[i * out_mat_size..(i + 1) * out_mat_size])?;
+        }
     }
 
     let mut out_shape = batch_shape;
@@ -267,17 +323,44 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
 /// performance path (no real model or benchmark in this plan uses F64
 /// MatMul), needed only because the vendored node-test suite has one F64
 /// MatMul fixture (`test_flexattention_double_expanded_ver26`).
+/// Fewest multiply-adds a batched F32 MatMul needs before its entries run as
+/// rayon tasks: below it the whole product is ~100 us on one core.
+const BATCH_PAR_MIN_MACS: usize = 1 << 22;
+/// A matrix product with fewer multiply-adds than this is too small for gemm
+/// to thread well (its own threshold is 48 x 48 x 256), so a batch of them
+/// runs as rayon tasks even when there are fewer entries than threads.
+const SMALL_GEMM_MACS: usize = 1 << 23;
+
+/// Whether a batched F32 MatMul runs its entries as rayon tasks: when the
+/// whole product is worth threading and either every thread gets an entry
+/// or each entry is too small for gemm's own threading.
+fn batch_tasks(batch: usize, m: usize, n: usize, k: usize) -> bool {
+    let per = m.saturating_mul(n).saturating_mul(k);
+    batch.saturating_mul(per) >= BATCH_PAR_MIN_MACS
+        && (batch >= rayon::current_num_threads() || per < SMALL_GEMM_MACS)
+}
+
 pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let a = Node::input(inputs, 0)?;
     let b = Node::input(inputs, 1)?;
 
     match (a, b) {
         (Tensor::F32(aa), Tensor::F32(bb)) => {
-            let (out, out_shape) =
-                matmul_core("MatMul", aa, bb, |m, n, k, a_mat, b_mat, _, out_mat| {
-                    sgemm(m, n, k, a_mat, false, b_mat, false, out_mat, 1.0, 0.0);
+            let (out, out_shape) = matmul_core(
+                "MatMul",
+                aa,
+                bb,
+                batch_tasks,
+                |m, n, k, a_mat, b_mat, _, out_mat, task| {
+                    let par = if task {
+                        gemm::Parallelism::None
+                    } else {
+                        gemm::Parallelism::Rayon(0)
+                    };
+                    sgemm_with(m, n, k, a_mat, false, b_mat, false, out_mat, 1.0, 0.0, par);
                     Ok(())
-                })?;
+                },
+            )?;
             Ok(vec![Tensor::F32(
                 ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
             )])
@@ -287,7 +370,8 @@ pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
                 "MatMul",
                 aa,
                 bb,
-                |m, n, k, a_mat: &[f64], b_mat: &[f64], _, out_mat: &mut [f64]| {
+                |_, _, _, _| false,
+                |m, n, k, a_mat: &[f64], b_mat: &[f64], _, out_mat: &mut [f64], _| {
                     for row in 0..m {
                         for col in 0..n {
                             let mut acc = 0.0f64;
@@ -387,12 +471,43 @@ pub(crate) fn gemm(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
                     ca.shape()
                 ))
             })?;
-            for (dst, &v) in c_buf.iter_mut().zip(view.iter()) {
-                *dst = v;
+            let one_row = n > 0 && ca.len() == n && ca.shape().last() == Some(&n);
+            match ca.as_slice().filter(|_| one_row) {
+                // One row (`[n]` or `[1, n]`), the usual bias: copied per row.
+                Some(row) => c_buf
+                    .chunks_exact_mut(n)
+                    .for_each(|dst| dst.copy_from_slice(row)),
+                None => {
+                    for (dst, &v) in c_buf.iter_mut().zip(view.iter()) {
+                        *dst = v;
+                    }
+                }
             }
             beta
         }
     };
+
+    // One row of A against B stored `[n, k]` (`transB`): a dot product per
+    // output from B's own buffer (`gemv_f32`, threaded over outputs), then
+    // `alpha * AB + beta * C`. A `[1, k]` or `[k, 1]` A is k contiguous
+    // values either way.
+    if m == 1
+        && trans_b
+        && let (Some(a_flat), Some(b_flat)) = (aa.as_slice(), bb.as_slice())
+    {
+        let mut y = try_filled_vec("Gemm", n, 0.0f32)?;
+        gemv_f32(a_flat, b_flat, &mut y).map_err(cpu_err)?;
+        for (o, &c) in y.iter_mut().zip(&c_buf) {
+            *o = if effective_beta == 0.0 {
+                alpha * *o
+            } else {
+                alpha * *o + effective_beta * c
+            };
+        }
+        return Ok(vec![Tensor::F32(
+            ArrayD::from_shape_vec(IxDyn(&[m, n]), y).expect("length matches shape"),
+        )]);
+    }
 
     let (a_std, b_std) = (standard(aa.view()), standard(bb.view()));
     let a_flat = a_std

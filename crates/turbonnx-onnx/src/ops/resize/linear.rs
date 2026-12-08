@@ -7,9 +7,11 @@
 //! `NhwcUpsampleBilinearInteger`) and trilinear on 3-D and 5-D inputs
 //! (`UpsampleTrilinear`).
 
+use rayon::prelude::*;
+
 use super::{Elem, Geometry};
 use crate::error::Result;
-use crate::ops::{checked_product, try_reserved_vec};
+use crate::ops::{checked_product, try_filled_vec, try_reserved_vec};
 
 /// One output index's two input neighbours on an axis and their weights
 /// (`SetupUpsampleBilinear`): `d1` weighs `hi`, `d2` weighs `lo`.
@@ -109,40 +111,65 @@ fn layout(g: &Geometry) -> Result<Option<Layout>> {
     })
 }
 
+/// Fewest output values per rayon task in `bilinear` (~1 ns each).
+const PAR_MIN: usize = 64 * 1024;
+
+/// Images are independent outputs, so they run on rayon threads; each
+/// output keeps its blend.
 fn bilinear<T: Elem>(
     x: &[T],
     g: &Geometry,
     lay: &Layout,
-    blend: impl Fn([T; 4], &Tap, &Tap) -> T,
+    blend: impl Fn([T; 4], &Tap, &Tap) -> T + Sync,
 ) -> Result<Vec<T>> {
     let ys = taps(g, lay.h_axis)?;
     let xs = taps(g, lay.w_axis)?;
     let (in_w, ch) = (g.in_dims[lay.w_axis], lay.channels);
     let in_image = checked_product("Resize", &[g.in_dims[lay.h_axis], in_w, ch])?;
-    let out_len = checked_product("Resize", &[lay.images, ys.len(), xs.len(), ch])?;
+    let out_image = checked_product("Resize", &[ys.len(), xs.len(), ch])?;
+    let out_len = checked_product("Resize", &[lay.images, out_image])?;
     let extrapolated = T::from_f32(g.extrapolation_value);
-    let mut y = try_reserved_vec("Resize", out_len)?;
-    for image in x.chunks_exact(in_image).take(lay.images) {
+    let mut y = try_filled_vec("Resize", out_len, extrapolated)?;
+    if out_len == 0 {
+        return Ok(y);
+    }
+    let x_out: Vec<bool> = xs
+        .iter()
+        .map(|t| g.outside(lay.w_axis, t.original))
+        .collect();
+    let one = |image: &[T], dst: &mut [T]| {
+        let mut px = dst.chunks_exact_mut(ch);
         for ty in &ys {
-            for tx in &xs {
-                if g.outside(lay.h_axis, ty.original) || g.outside(lay.w_axis, tx.original) {
-                    y.extend(std::iter::repeat_n(extrapolated, ch));
+            let y_out = g.outside(lay.h_axis, ty.original);
+            for (tx, &x_out) in xs.iter().zip(&x_out) {
+                let px = px.next().expect("out_image holds every pixel");
+                if y_out || x_out {
                     continue;
                 }
                 // Bounded: `lo`/`hi` are inside their axes, so each offset
                 // plus `c < ch` indexes inside the image.
                 let at = |row: usize, col: usize, c: usize| image[(row * in_w + col) * ch + c];
-                for c in 0..ch {
+                for (c, v) in px.iter_mut().enumerate() {
                     let p = [
                         at(ty.lo, tx.lo, c),
                         at(ty.lo, tx.hi, c),
                         at(ty.hi, tx.lo, c),
                         at(ty.hi, tx.hi, c),
                     ];
-                    y.push(blend(p, tx, ty));
+                    *v = blend(p, tx, ty);
                 }
             }
         }
+    };
+    if out_len >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+        y.par_chunks_mut(out_image)
+            .zip(x.par_chunks_exact(in_image))
+            .with_min_len(PAR_MIN.div_ceil(out_image))
+            .for_each(|(dst, image)| one(image, dst));
+    } else {
+        y.chunks_mut(out_image)
+            .zip(x.chunks_exact(in_image))
+            .for_each(|(dst, image)| one(image, dst));
     }
     Ok(y)
 }

@@ -159,7 +159,7 @@ impl NearestMode {
 }
 
 /// Resize's element types (ORT registers f32, i32, i8 and u8).
-trait Elem: Copy {
+trait Elem: Copy + Send + Sync {
     fn to_f32(self) -> f32;
     /// ORT's `static_cast<T>(float)` as it behaves on the pinned build:
     /// f32 -> i32 saturates (NaN -> 0) and the 8-bit types keep the low

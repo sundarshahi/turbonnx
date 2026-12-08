@@ -540,7 +540,7 @@ macro_rules! unary_op {
 }
 
 unary_op!(sqrt, "Sqrt", f32::sqrt, f64::sqrt);
-unary_op!(exp, "Exp", f32::exp, f64::exp);
+unary_op!(exp, "Exp", turbonnx_cpu::exp_f32, f64::exp);
 unary_op!(sin, "Sin", f32::sin, f64::sin);
 unary_op!(cos, "Cos", f32::cos, f64::cos);
 // Erf is MLAS's f32 polynomial, also for F64 input.
@@ -558,12 +558,8 @@ pub(crate) fn relu(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
         _ => unary_float("Relu", x, |v: f32| v.max(0.0), |v: f64| v.max(0.0))?,
     }])
 }
-unary_op!(
-    sigmoid,
-    "Sigmoid",
-    |v: f32| 1.0 / (1.0 + (-v).exp()),
-    |v: f64| 1.0 / (1.0 + (-v).exp())
-);
+unary_op!(sigmoid, "Sigmoid", turbonnx_cpu::sigmoid_f32, |v: f64| 1.0
+    / (1.0 + (-v).exp()));
 
 /// HardSigmoid: `clamp(alpha * x + beta, 0, 1)`. `alpha`/`beta` default to
 /// the ONNX spec's 0.2/0.5.

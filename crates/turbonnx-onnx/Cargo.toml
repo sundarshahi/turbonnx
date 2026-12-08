@@ -10,6 +10,7 @@ libc = "0.2.191"
 memmap2 = { workspace = true }
 ndarray = "0.17.2"
 prost = "0.14.6"
+rayon = "1.12.0"
 thiserror = "2.0.21"
 turbonnx-cpu = { version = "0.2.0", path = "../turbonnx-cpu" }
 

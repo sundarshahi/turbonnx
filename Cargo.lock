@@ -1809,6 +1809,7 @@ dependencies = [
  "prost",
  "prost-build",
  "protox",
+ "rayon",
  "tempfile",
  "thiserror 2.0.21",
  "turbonnx-cpu",

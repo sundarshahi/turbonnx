@@ -328,7 +328,7 @@ fn unary_ops_match_general_through_run_op() {
     );
     let cases: Vec<Case> = vec![
         ("Relu", 14, vec![], vec![], |v| v.max(0.0)),
-        ("Sigmoid", 13, vec![], vec![], |v| 1.0 / (1.0 + (-v).exp())),
+        ("Sigmoid", 13, vec![], vec![], turbonnx_cpu::sigmoid_f32),
         ("HardSigmoid", 6, vec![], vec![], |v| {
             (0.2 * v + 0.5).clamp(0.0, 1.0)
         }),
@@ -343,7 +343,7 @@ fn unary_ops_match_general_through_run_op() {
             v * (v / 6.0 + 0.5).clamp(0.0, 1.0)
         }),
         ("Sqrt", 13, vec![], vec![], f32::sqrt),
-        ("Exp", 13, vec![], vec![], f32::exp),
+        ("Exp", 13, vec![], vec![], turbonnx_cpu::exp_f32),
         ("Erf", 13, vec![], vec![], turbonnx_cpu::erf_f32),
         (
             "Clip",

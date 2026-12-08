@@ -527,6 +527,7 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         "Sigmoid" => return elementwise::unary(node, inputs, elementwise::sigmoid),
         "HardSigmoid" => return elementwise::unary(node, inputs, elementwise::hard_sigmoid),
         "HardSwish" => return elementwise::unary(node, inputs, elementwise::hard_swish),
+        "Softmax" => return softmax::softmax(node, inputs),
         _ => {}
     }
     let refs: Vec<Option<&Tensor>> = inputs.iter().map(|t| t.as_deref()).collect();
@@ -558,7 +559,6 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         "ReduceSum" => reduce::reduce_sum(node, inputs),
         "ReduceMean" => reduce::reduce_mean(node, inputs),
         "ReduceMax" => reduce::reduce_max(node, inputs),
-        "Softmax" => softmax::softmax(node, inputs),
         "LayerNormalization" => layer_norm::layer_normalization(node, inputs),
         "BatchNormalization" => layer_norm::batch_normalization(node, inputs),
         "GlobalAveragePool" => reduce::global_average_pool(node, inputs),
