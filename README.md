@@ -5,8 +5,8 @@ linking, no BLAS, no system `protoc`.
 
 Milestone 1 (M1) is a CPU runtime that runs a fixed set of 61 ONNX
 operators and matches ONNX Runtime 1.32.0 (`CPUExecutionProvider`) on ten
-real models. See `docs/bench/m1.md` for a measured (not targeted)
-comparison against ORT on this op set.
+real models. O2 made it fast and lean on the CPU: see
+[Speed and memory](#speed-and-memory) and `docs/bench/o2.md`.
 
 ## Workspace layout
 
@@ -94,10 +94,43 @@ tensor can raise it: `TURBONNX_MAX_TENSOR_BYTES=8589934592 turbonnx run ...`.
 
 ### Threads
 
-The f32 matrix products of MatMul, Gemm, Conv and ConvTranspose run on the
-`gemm` crate's Rayon pool, one worker per logical CPU by default. Every other op
-runs on the calling thread. `RAYON_NUM_THREADS=1` makes all of turbonnx
-single-threaded; any other value sets the pool size.
+turbonnx runs on Rayon's global pool, one worker per logical CPU by default:
+the matrix products, convs and every op that splits over independent outputs
+(elementwise, Softmax, LayerNorm, Reduce, Resize, pooling, Transpose, Slice,
+DynamicQuantizeLinear) are threaded. No split ever divides one reduction, so
+the outputs are the same bits at any thread count. `RAYON_NUM_THREADS=1` makes
+all of turbonnx single-threaded; any other value sets the pool size.
+
+## Speed and memory
+
+Measured against ONNX Runtime 1.32 (`CPUExecutionProvider`) on the ten real models, on an Apple M2 Pro.
+Every figure below comes from [`docs/bench/o2.md`](docs/bench/o2.md), which has the method, the
+per-op tables and a second pass.
+
+| | 1 thread each | default threads |
+|---|---|---|
+| time, ×ORT (lower is faster) | 0.78 – 1.40 | 0.88 – 1.94 |
+| models within 1.10× ORT | 5 / 10 | 4 / 10 (2 / 10 in both passes) |
+| models faster than ORT | 5 / 10 | 1 / 10 |
+
+- **Faster than ORT at 1 thread:** PP-OCRv5 rec (0.78×), MiniFASNet (0.85×), PP-OCRv6 det (0.92×),
+  PP-OCRv5 det (0.94×) and YuNet (0.99×). PP-OCRv6 det is also faster at default threads (0.88×).
+- **Slowest:** RF-DETR nano int8 (1.40× / 1.94×) and RTMPose (1.18× / 1.88×). `o2.md` names the per-op
+  gaps and the kernel that would close each one.
+- **Memory:** peak RSS for load plus one run is at most 1.2× ORT's net on 9 of 10 models, and at or below
+  ORT's on 6. Those six run in 0.70–0.88× of ORT's memory, including AuraFace at 285 vs 371 MiB and STT
+  int8 at 503 vs 595 MiB. YuNet is the exception at 1.88× (45 vs 24 MiB); `o2.md` explains where the
+  bytes go.
+- **Load:** every model loads within 1.3× its weight bytes + 30 MiB.
+- **Correctness:** outputs match ORT at the M1 tolerances, and they are the same bits at any thread count.
+
+- **Default threads:** these figures were measured at load ≥ 2.5 and vary between runs. AuraFace read
+  1.09× in one run and 1.68× in the other; `o2.md` shows both.
+
+O2's bar was ≤ 1.10× ORT on every model in both modes. It is met on 5 of 10 models at 1 thread and on
+2 of 10 at default threads, so turbonnx is not yet at parity with ORT. The remaining gaps, and the kernel
+for each, are in `o2.md`. x86 is untuned (milestone X1), and it passes 9 of 10 models; STT int8's x86 gap
+is explained in `o2.md`.
 
 ## The M1 op set
 

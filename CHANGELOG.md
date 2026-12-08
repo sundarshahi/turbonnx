@@ -4,6 +4,73 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.3.0 — unreleased
+
+O2: CPU speed and memory for the ONNX runtime, measured against ONNX Runtime 1.32
+(`CPUExecutionProvider`) on the ten real models. The results, per model and per op, are in
+`docs/bench/o2.md`; the README's "Speed and memory" section summarises them.
+
+### Added
+
+- `turbonnx bench --profile`: per-op-type time per run, peak RSS after load and after the runs
+  (`--json`: `load_max_rss_bytes`, `max_rss_bytes`), and `--inputs <dir>` to time a fixture's
+  own `.pb` inputs. `tools/o2_compare.py` runs the same model through turbonnx and ORT and
+  writes the per-model and per-op comparison (`--gate` fails on a ratio over the bar).
+- `turbonnx-cpu` kernels:
+  - an own NEON f32 SGEMM (MLAS-style blocking, constant B packed at load, fused conv
+    epilogue), replacing the `gemm` crate for f32 Conv, MatMul and Gemm on aarch64;
+  - a packed int8 GEMM (SDOT / I8MM, with a scalar fallback that gives the same integers)
+    for MatMulInteger, ConvInteger and the fused dynamic-int8 MatMul;
+  - broadcast-pattern elementwise kernels, threaded and in place;
+  - direct depthwise conv and 2-D pooling kernels;
+  - MLAS's exp, logistic and tanh polynomials (vectorised), a vectorised
+    DynamicQuantizeLinear, and a single-row f32 GEMV.
+- A load-time graph optimiser (`TURBONNX_DISABLE_OPT=all` turns it off): constant folding,
+  BatchNormalization folding, Conv epilogues (bias, Relu, Clip, HardSigmoid, HardSwish,
+  Sigmoid, residual Add), GELU, QuickGelu, decomposed LayerNorm and the dynamic-int8 MatMul.
+  Fused ops live in the `turbonnx.internal` domain; a model that names that domain itself is
+  refused with `Unsupported`.
+- A session activation arena that reuses large freed activation buffers across nodes and runs
+  (`TURBONNX_ARENA_BYTES=0` disables it; `Session::trim()` returns them).
+- `Session::from_path`: loads a model through a read-only memory map that is released once
+  the session is built (the CLI and the tests use it). `load_model` still returns a
+  heap-owned model.
+- `real_models_thread_invariant`: every output of the ten real models is bit-identical at
+  `RAYON_NUM_THREADS=1` and `=8`.
+
+### Changed
+
+- Every op that can be split over independent outputs is threaded (Softmax, LayerNorm,
+  Reduce, Resize, GridSample, im2col, Transpose, Slice, the elementwise kernels); a run is
+  handed to a pool worker so small nodes do not pay a thread wake-up each. Results are the
+  same bits at any thread count.
+- Ops take ownership of a value on its last use and reuse its buffer; Reshape, Flatten,
+  Squeeze and Unsqueeze copy nothing. Constant int8 and f32 weights are packed at load and
+  held once.
+- Conv scratch is bounded (1 MiB tiles, freed per conv, never zero-filled).
+- Output bits changed against 0.2.0 where a kernel's arithmetic order changed: MLAS's
+  exp/tanh/sigmoid, the Gemm m = 1 GEMV, the direct depthwise conv and the own SGEMM. Every
+  model still meets the M1 correctness bars. With the optimiser off, every other O2 change is
+  byte-neutral, checked commit by commit (see `docs/bench/o2.md`).
+
+### Known gaps
+
+O2's bars are not loosened. These misses are measured, and each one's next kernel is named, in
+`docs/bench/o2.md`.
+
+- **Speed, over 1.10× ORT:**
+  - At 1 thread: AuraFace 1.14×, RTMPose 1.18×, RF-DETR nano 1.12×, RF-DETR nano int8 1.40× and STT
+    int8 1.14×.
+  - At default threads, measured at load ≥ 2.5: MiniFASNet 1.25×, RTMPose 1.88×, RF-DETR nano 1.35×,
+    RF-DETR nano int8 1.94×, PP-OCRv5 det 1.10× / 1.16× and PP-OCRv5 rec 1.51×. AuraFace (1.09× / 1.68×)
+    and STT int8 (1.10× / 1.25×) passed in one run and missed in the other.
+- **Memory:** YuNet peaks at 1.88× ORT's net RSS. Its freed 6.25 MiB activations stay resident in
+  libmalloc. The fix, a planned activation buffer, is for the next milestone.
+- **x86_64, STT int8:** per-frame argmax 0.9799 against the fixture, 0.9933 with the optimiser off (as
+  in 0.2.0). The LayerNorm fusion fires on 7 LayerNorms that ORT leaves unfused after its transpose
+  optimizer. aarch64 is unaffected. Porting that transpose optimizer is the next milestone's first task.
+- **x86 speed** is untuned (0.6–19× ORT on a Kaggle Broadwell Xeon); milestone X1.
+
 ## 0.2.0 — unreleased
 
 L1: decoder-only LLMs from Hugging Face safetensors checkpoints, on the CPU in f32, matching

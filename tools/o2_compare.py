@@ -14,11 +14,11 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
   first; the binary is the `executable` cargo reports for it, so cargo's own
   fingerprint decides it is current. Then
   `turbonnx bench --inputs <set> --profile --json`: 2 warm-ups + 7 timed runs
-  (1 + 5 for the big four). 1T is RAYON_NUM_THREADS=1; default leaves it unset.
+  (1 + 7 for the big four). 1T is RAYON_NUM_THREADS=1; default leaves it unset.
   Each op type's figure is the median over runs of its per-run sum;
   `_session_bookkeeping` is the run's wall time outside every kernel.
 - ORT: CPUExecutionProvider with enable_profiling. 3 warm-ups + 10 timed runs
-  (2 + 5 for the big four). 1T is intra_op_num_threads=1; default is ORT's
+  (2 + 7 for the big four). 1T is intra_op_num_threads=1; default is ORT's
   default. The total is the median wall time of `InferenceSession.run`; each
   `*_kernel_time` event is assigned to its `model_run` window, and the op
   figure is the median over timed runs.
@@ -26,10 +26,14 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
   original op they stand in for (ORT_OP_MAP below). A turbonnx op that ORT fused away has an ORT time of 0.
   gap = turbonnx ms - ORT ms.
 - RSS: turbonnx's peak RSS after load and after all runs comes from the bench
-  JSON (default threads). ORT's is `/usr/bin/time -l` max RSS of a cold Python
+  JSON (default threads). The bar's figure, load plus one run, is the median
+  of 3 separate `bench --warmup 0 --iters 1` processes (default threads). ORT's is `/usr/bin/time -l` max RSS of a cold Python
   child that loads the model and runs once, minus a baseline child that only
   does the imports and reads the input. macOS only (`time -l`).
-- Load average is recorded before each model.
+- Load average is recorded before and after each model. With --max-load, each
+  model first waits (up to --max-wait seconds in total over the whole run)
+  until the 1-minute load average is at or below it; a model measured above
+  it is flagged.
 
 Exit status: 1 when any model's median ratio (turbonnx / ORT) in any measured
 thread mode exceeds --gate; 0 otherwise or without --gate.
@@ -183,7 +187,7 @@ def read_inputs(set_dir: Path, names: list[str]) -> dict:
 
 
 def run_turbonnx(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
-    warmup, iters = (1, 5) if big else (2, 7)
+    warmup, iters = (1, 7) if big else (2, 7)
     env = dict(os.environ)
     env.pop("RAYON_NUM_THREADS", None)
     if mode == "1":
@@ -213,8 +217,34 @@ def run_turbonnx(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
     }
 
 
+def one_run_rss(binary: Path, model_dir: Path) -> tuple[int, int]:
+    """Median over 3 fresh processes of (peak RSS after load, after load plus
+    one run), default threads, no profiling."""
+    env = dict(os.environ)
+    env.pop("RAYON_NUM_THREADS", None)
+    loads, runs = [], []
+    for _ in range(3):
+        cmd = [
+            str(binary), "bench", str(model_dir / "model.onnx"),
+            "--inputs", str(model_dir / "test_data_set_0"),
+            "--json", "--warmup", "0", "--iters", "1",
+        ]
+        out = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if out.returncode != 0:
+            raise SystemExit(f"{' '.join(cmd)} failed ({out.returncode}): {out.stderr}")
+        j = json.loads(out.stdout)
+        loads.append(j["load_max_rss_bytes"])
+        runs.append(j["max_rss_bytes"])
+    return statistics.median(loads), statistics.median(runs)
+
+
+def wait_for_load(max_load: float, deadline: float) -> None:
+    while os.getloadavg()[0] > max_load and time.time() < deadline:
+        time.sleep(15)
+
+
 def run_ort(model_dir: Path, mode: str, big: bool) -> dict:
-    warmup, iters = (2, 5) if big else (3, 10)
+    warmup, iters = (2, 7) if big else (3, 10)
     with tempfile.TemporaryDirectory() as tmp:
         so = ort.SessionOptions()
         so.enable_profiling = True
@@ -343,6 +373,10 @@ def main() -> int:
     ap.add_argument("--threads", choices=["1", "default", "both"], default="both")
     ap.add_argument("--gate", type=float, default=None)
     ap.add_argument("--out", default="docs/bench/o2-compare.md")
+    ap.add_argument("--max-load", type=float, default=None,
+                    help="wait before each model until the 1-minute load average is at most this")
+    ap.add_argument("--max-wait", type=float, default=1800.0,
+                    help="seconds of --max-load waiting allowed over the whole run")
     ap.add_argument("--self-check", action="store_true", help="test this script's binary, op-bucket and run-window logic, then exit")
     args = ap.parse_args()
     if args.self_check:
@@ -361,8 +395,11 @@ def main() -> int:
     binary = build_turbonnx()
 
     results = {}
+    deadline = time.time() + args.max_wait
     for m in models:
         d, big = FIXTURES / m, m in BIG
+        if args.max_load is not None:
+            wait_for_load(args.max_load, deadline)
         r = {"tnx": {}, "ort": {}, "load": os.getloadavg()[0]}
         for mode in modes:
             print(f"{m}: turbonnx {mode} (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
@@ -370,6 +407,8 @@ def main() -> int:
             print(f"{m}: ORT {mode} (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
             r["ort"][mode] = run_ort(d, mode, big)
         r["load_end"] = os.getloadavg()[0]
+        print(f"{m}: turbonnx one-run RSS", file=sys.stderr)
+        r["rss1_load"], r["rss1_run"] = one_run_rss(binary, d)
         print(f"{m}: ORT RSS", file=sys.stderr)
         r["ort_rss"] = max_rss_child(d, True)
         r["py_rss"] = max_rss_child(d, False)
@@ -406,27 +445,54 @@ def main() -> int:
             ratio = t / o if o else float("inf")
             if args.gate is not None and ratio > args.gate:
                 gate_fail.append(f"{m} {label[mode]} x{ratio:.2f}")
-            row += [ms(t), ms(o), f"{ratio:.1f}"]
-        row.append(f"{r['load']:.1f} / {r['load_end']:.1f}")
+            row += [ms(t), ms(o), f"{ratio:.2f}"]
+        flag = args.max_load is not None and max(r["load"], r["load_end"]) > args.max_load
+        row.append(f"{r['load']:.1f} / {r['load_end']:.1f}" + (" (over)" if flag else ""))
+        lines.append("| " + " | ".join(row) + " |")
+
+    lines += [
+        "",
+        "## Against the 1.0x target (gap = turbonnx ms - ORT ms; negative is faster)",
+        "",
+    ]
+    head = ["model"]
+    for mode in modes:
+        head += [f"x {label[mode]}", f"gap {label[mode]} ms", f"<= 1.10 {label[mode]}", f"<= 1.0 {label[mode]}"]
+    lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for m, r in results.items():
+        row = [MODELS.get(m, m)]
+        for mode in modes:
+            t, o = r["tnx"][mode]["total"], r["ort"][mode]["total"]
+            ratio = t / o if o else float("inf")
+            row += [f"{ratio:.2f}", ms(t - o), "yes" if ratio <= 1.10 else "**no**",
+                    "yes" if ratio <= 1.0 else "no"]
         lines.append("| " + " | ".join(row) + " |")
 
     lines += [
         "",
         "## Peak RSS (MiB)",
         "",
-        "| model | model file | tnx after load | tnx after runs | ORT raw | Python baseline | ORT minus baseline |",
-        "|---|---|---|---|---|---|---|",
+        "| model | model file | tnx after load | tnx load + 1 run | tnx after all runs | ORT raw | Python baseline | ORT net | 1 run / ORT net | <= 1.2x | <= 1.0x | load bar (1.3x file + 30) | load ok |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     rss_mode = "default" if "default" in modes else modes[0]
     for m, r in results.items():
         t = r["tnx"][rss_mode]
+        net = r["ort_rss"] - r["py_rss"]
+        x = r["rss1_run"] / net if net > 0 else float("inf")
+        load_bar = 1.3 * r["model_bytes"] + 30 * 1048576
         lines.append(
-            f"| {MODELS.get(m, m)} | {r['model_bytes'] / 1048576:.1f} | {mib(t['rss_load'])}"
-            f" | {mib(t['rss_run'])} | {mib(r['ort_rss'])} | {mib(r['py_rss'])}"
-            f" | {mib(r['ort_rss'] - r['py_rss'])} |"
+            f"| {MODELS.get(m, m)} | {r['model_bytes'] / 1048576:.1f} | {mib(r['rss1_load'])}"
+            f" | {mib(r['rss1_run'])} | {mib(t['rss_run'])} | {mib(r['ort_rss'])} | {mib(r['py_rss'])}"
+            f" | {mib(net)} | {x:.2f} | {'yes' if x <= 1.2 else '**no**'} | {'yes' if x <= 1.0 else 'no'}"
+            f" | {mib(load_bar)} | {'yes' if r['rss1_load'] <= load_bar else '**no**'} |"
         )
     lines.append("")
-    lines.append(f"turbonnx RSS is from the {label[rss_mode]}-thread bench process.")
+    lines.append(
+        "turbonnx after load and load + 1 run: median of 3 fresh `bench --warmup 0 --iters 1` "
+        f"processes at default threads. After all runs: the {label[rss_mode]}-thread profiled "
+        "bench process (warm-ups plus timed runs). The model file stands in for the weight bytes."
+    )
 
     for m, r in results.items():
         lines += ["", f"### Per op type: {MODELS.get(m, m)}", ""]

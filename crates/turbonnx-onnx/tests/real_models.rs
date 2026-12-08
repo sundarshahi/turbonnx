@@ -11,6 +11,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 use common::{close, try_read_pb};
@@ -644,6 +645,123 @@ fn real_models_match_ort() {
         "{} failure(s):\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// Set by `real_models_thread_invariant` in the children it spawns: the directory the child
+/// writes every output's bytes into.
+const THREADS_CHILD_ENV: &str = "TURBONNX_THREAD_INVARIANT_OUT";
+
+fn fixtures_root() -> PathBuf {
+    std::env::var_os("TURBONNX_FIXTURES")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .expect("TURBONNX_FIXTURES is unset or empty")
+}
+
+/// The child half of `real_models_thread_invariant`: with the parent's `RAYON_NUM_THREADS`,
+/// runs every data set of every model and writes each output as
+/// `<out>/<model>/<set>_<output>.pb`. A no-op unless the parent set `THREADS_CHILD_ENV`.
+#[test]
+#[ignore = "spawned by real_models_thread_invariant"]
+fn thread_invariant_child() {
+    let Some(out) = std::env::var_os(THREADS_CHILD_ENV).map(PathBuf::from) else {
+        return;
+    };
+    for model_dir in subdirs(&fixtures_root(), |_| true) {
+        let name = model_dir.file_name().expect("model dir name");
+        let dest = out.join(name);
+        fs::create_dir_all(&dest).expect("create output dir");
+        let session = Session::from_path(&model_dir.join("model.onnx"))
+            .unwrap_or_else(|e| panic!("{name:?}: Session::from_path: {e}"));
+        let mut sets = subdirs(&model_dir, |n| n.starts_with("test_data_set_"));
+        sets.sort_by_key(|p| data_set_number(p));
+        for (k, set) in sets.iter().enumerate() {
+            let feed = session
+                .input_names()
+                .iter()
+                .enumerate()
+                .map(|(i, input)| {
+                    try_read_pb(set.join(format!("input_{i}.pb"))).map(|t| (input.clone(), t))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_else(|e| panic!("{name:?} set {k}: {e}"));
+            let got = session
+                .run(feed)
+                .unwrap_or_else(|e| panic!("{name:?} set {k}: run: {e}"));
+            for (i, (output, t)) in got.iter().enumerate() {
+                fs::write(dest.join(format!("{k}_{i}.pb")), t.to_pb_bytes(output))
+                    .expect("write output");
+            }
+        }
+    }
+}
+
+/// Every output of every data set of the 10 real models is the same bits at
+/// `RAYON_NUM_THREADS=1` and `=8`, each run in its own child process so the global pool
+/// really has that many threads.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+fn real_models_thread_invariant() {
+    let root = fixtures_root();
+    let dir = tempfile::tempdir().expect("tempdir");
+    for threads in ["1", "8"] {
+        let out = Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "--exact",
+                "thread_invariant_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(THREADS_CHILD_ENV, dir.path().join(threads))
+            .env("TURBONNX_FIXTURES", &root)
+            .env("RAYON_NUM_THREADS", threads)
+            .output()
+            .expect("spawn child");
+        assert!(
+            out.status.success(),
+            "child at {threads} threads failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let (one, eight) = (dir.path().join("1"), dir.path().join("8"));
+    let models = subdirs(&one, |_| true);
+    assert_eq!(models.len(), EXPECTED_MODELS, "models run: {models:?}");
+    let (mut files, mut differ) = (0, Vec::new());
+    for model in &models {
+        let name = model.file_name().expect("model dir name");
+        let mut outputs: Vec<PathBuf> = fs::read_dir(model)
+            .expect("read child output")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        outputs.sort();
+        assert_eq!(
+            outputs.len(),
+            fs::read_dir(eight.join(name))
+                .expect("read child output")
+                .count(),
+            "{name:?}: output count differs between 1 and 8 threads"
+        );
+        for path in outputs {
+            let file = path.file_name().expect("file name");
+            files += 1;
+            if fs::read(&path).expect("read")
+                != fs::read(eight.join(name).join(file)).expect("read")
+            {
+                differ.push(format!("{name:?} {file:?}"));
+            }
+        }
+    }
+    println!(
+        "{files} outputs of {} models compared at 1 and 8 threads",
+        models.len()
+    );
+    assert!(
+        differ.is_empty(),
+        "{} of {files} outputs differ between 1 and 8 threads:\n{}",
+        differ.len(),
+        differ.join("\n")
     );
 }
 
