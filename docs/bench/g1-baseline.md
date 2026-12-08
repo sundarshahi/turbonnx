@@ -1,10 +1,10 @@
 # turbonnx vs ORT (tools/o2_compare.py)
 
-- Date: 2026-12-09T00:57
-- turbonnx: HEAD fe11f16 (plus any uncommitted changes), release build
+- Date: 2026-12-09T00:57 (first 7 rows); 2026-12-09T02:08 (the 3 re-measured rows)
+- turbonnx: release build of the code the Measured code line names
 - turbonnx isa (TURBONNX_ISA=dotprod, turbonnx processes only): detected: i8mm (neon dotprod i8mm; unused: bf16 fp16); effective: dotprod
 - Measured code: the first 7 rows at 86c1fc6 (measured from that tree before it was
-  committed; the line above names the HEAD it sat on). PP-OCRv5 det, PP-OCRv5 rec deva and STT
+  committed, uncommitted on HEAD fe11f16). PP-OCRv5 det, PP-OCRv5 rec deva and STT
   int8 (rows, load lines and per-op tables) re-measured 2026-12-09T02:08 at 812bcc8, after a
   25.5 min wait for load <= 3: each started at 2.8-3.0 and ended at 3.1-4.0 (flagged over).
   812bcc8 differs from 86c1fc6 only in reading the ISA level once per Sgemm block (no

@@ -194,7 +194,17 @@ def self_check() -> None:
     assert not int8_pessimistic(m2 + "effective: i8mm\n")
     assert not int8_pessimistic("detected: dotprod (neon dotprod; unused: fp16)\neffective: dotprod\n")
     assert not int8_pessimistic("detected: scalar\neffective: scalar\n")
+    # The header names the measured code itself, so a regeneration keeps the line.
+    assert measured_code("abc1234", [], None) == "- Measured code: abc1234, clean tree"
+    assert measured_code("abc1234", ["a.rs", "b.py"], "rows 1-3 at def5678") == (
+        "- Measured code: abc1234 plus uncommitted changes to a.rs, b.py; rows 1-3 at def5678")
     print("o2_compare self-check: ok")
+
+
+def measured_code(commit: str, changed: list[str], note: str | None) -> str:
+    """The header's "Measured code" line: the commit, any uncommitted paths, and `--measured-note`."""
+    tree = f" plus uncommitted changes to {', '.join(changed)}" if changed else ", clean tree"
+    return f"- Measured code: {commit}{tree}" + (f"; {note}" if note else "")
 
 # Recon order and display names.
 MODELS = {
@@ -550,6 +560,8 @@ def main() -> int:
     ap.add_argument("--out", default="docs/bench/o2-compare.md")
     ap.add_argument("--max-load", type=float, default=None,
                     help="wait before each model until the 1-minute load average is at most this")
+    ap.add_argument("--measured-note", default=None,
+                    help="appended to the header's Measured code line (e.g. rows measured at another commit)")
     ap.add_argument("--max-wait", type=float, default=1800.0,
                     help="seconds of --max-load waiting allowed over the whole run")
     ap.add_argument("--self-check", action="store_true", help="test this script's binary, op-bucket and run-window logic, then exit")
@@ -612,6 +624,10 @@ def main() -> int:
         ["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
         capture_output=True, text=True,
     ).stdout.strip()
+    changed = subprocess.run(
+        ["git", "-C", str(REPO), "status", "--porcelain"],
+        capture_output=True, text=True,
+    ).stdout.splitlines()
     mode_desc = {
         m: "both runtimes' default threads" if m == "default"
         else f"RAYON_NUM_THREADS={m} / intra_op_num_threads={m}"
@@ -622,7 +638,8 @@ def main() -> int:
         "# turbonnx vs ORT (tools/o2_compare.py)",
         "",
         f"- Date: {datetime.datetime.now().isoformat(timespec='minutes')}",
-        f"- turbonnx: HEAD {commit} (plus any uncommitted changes), release build",
+        f"- turbonnx: HEAD {commit}, release build",
+        measured_code(commit, [line[3:] for line in changed], args.measured_note),
         f"- turbonnx isa ({isa_set}, turbonnx processes only): {isa_report}",
         f"- ORT: {ort.__version__}, CPUExecutionProvider",
         "- Modes: " + "; ".join(f"{label(m)} = {mode_desc[m]}" for m in modes),
