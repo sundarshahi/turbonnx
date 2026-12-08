@@ -27,16 +27,9 @@ pub(crate) fn lend<'a>(inputs: &'a [Option<Cow<'_, Tensor>>]) -> Vec<Option<&'a 
     inputs.iter().map(|t| t.as_deref()).collect()
 }
 
-/// A standard-layout F32 operand.
-fn f32_std<'a>(t: Option<&'a Option<Cow<'_, Tensor>>>) -> Option<&'a ArrayD<f32>> {
-    match t.and_then(|t| t.as_deref()) {
-        Some(Tensor::F32(a)) if a.is_standard_layout() => Some(a),
-        _ => None,
-    }
-}
-
-/// A binary F32 op through turbonnx-cpu when both operands are standard
-/// layout and their broadcast is a run pattern, else `general`. The result
+/// A binary F32 op through turbonnx-cpu when both operands are F32 and
+/// their broadcast is a run pattern (a strided operand is copied to standard
+/// layout first), else `general`. The result
 /// goes into an owned operand that already has the output's shape, when
 /// there is one.
 pub(crate) fn binary(
@@ -45,10 +38,21 @@ pub(crate) fn binary(
     op: BinOp,
     general: OpFn,
 ) -> Result<Vec<Tensor>> {
+    let f32_shape = |i: usize| match inputs.get(i).and_then(|t| t.as_deref()) {
+        Some(Tensor::F32(a)) => Some(a.shape().to_vec()),
+        _ => None,
+    };
+    let (Some(sa), Some(sb)) = (f32_shape(0), f32_shape(1)) else {
+        return general(node, &lend(&inputs));
+    };
+    let shape = match broadcast_shape(&sa, &sb) {
+        Ok(s) if classify_broadcast(&sa, &sb, &s).is_some() => s,
+        _ => return general(node, &lend(&inputs)),
+    };
     // A strided F32 operand (a Concat or Transpose result in another memory
-    // order) is copied to standard layout first: one copy costs far less
-    // than the general path's per-element broadcast walk, and an
-    // elementwise op gives the same values in any layout.
+    // order) is copied to standard layout: one copy costs far less than the
+    // general path's per-element broadcast walk, and an elementwise op gives
+    // the same values in any layout.
     for t in inputs.iter_mut().take(2).flatten() {
         if let Tensor::F32(a) = t.as_ref()
             && !a.is_standard_layout()
@@ -57,13 +61,6 @@ pub(crate) fn binary(
             *t = Cow::Owned(Tensor::F32(a.as_standard_layout().into_owned()));
         }
     }
-    let (Some(a), Some(b)) = (f32_std(inputs.first()), f32_std(inputs.get(1))) else {
-        return general(node, &lend(&inputs));
-    };
-    let shape = match broadcast_shape(a.shape(), b.shape()) {
-        Ok(s) if classify_broadcast(a.shape(), b.shape(), &s).is_some() => s,
-        _ => return general(node, &lend(&inputs)),
-    };
     // The general path's size check, also when the result reuses an input.
     let len = checked_alloc::<f32>("broadcast", &shape)?;
     let (a, b) = (take_input(&mut inputs, 0)?, take_input(&mut inputs, 1)?);

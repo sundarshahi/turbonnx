@@ -429,6 +429,7 @@ fn load_peak_rss_is_near_weight_size() {
 
 /// A binary op copies a strided F32 operand to standard layout once and takes the run kernel,
 /// instead of the per-element general path: one copy of that operand's elements, lent or owned.
+/// A broadcast the run kernel cannot take copies nothing.
 #[test]
 fn strided_binary_operand_is_copied_once() {
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,4 +454,21 @@ fn strided_binary_operand_is_copied_once() {
         assert_eq!(v[..3], [0.5, 1.5, 2.5]);
         assert_eq!(v[8], 24.5, "owned {owned}: row 1 of the permuted operand");
     }
+    // A broadcast with more than three runs takes the general path, which reads the strided
+    // operand as it is: no copy.
+    let base = ArrayD::from_shape_vec(IxDyn(&[8, 1, 3, 2]), (0..48).map(|v| v as f32).collect())
+        .expect("shape");
+    let strided = Tensor::F32(base.view().permuted_axes(IxDyn(&[2, 1, 0, 3])).to_owned());
+    let other = f32s(&[1, 5, 8, 1], vec![0.5; 40]);
+    let before = ops::copied_elements();
+    let y = ops::run_op(
+        &add,
+        vec![
+            Some(std::borrow::Cow::Borrowed(&strided)),
+            Some(std::borrow::Cow::Borrowed(&other)),
+        ],
+    )
+    .expect("add");
+    assert_eq!(ops::copied_elements() - before, 0, "general broadcast");
+    assert_eq!(values(&y[0]).0, [3, 5, 8, 2]);
 }

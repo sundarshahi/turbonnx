@@ -4,6 +4,7 @@
 //! Conv: grouped im2col + `sgemm`, N-d, F32 only; 2-D depthwise runs a
 //! direct kernel.
 
+use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use ndarray::{ArrayD, IxDyn};
@@ -17,7 +18,7 @@ use super::geometry::{
 use super::im2col::im2col_cols;
 use crate::error::{Result, TurbonnxError};
 use crate::ops::matmul::sgemm_cols;
-use crate::ops::{Node, checked_product, try_filled_vec};
+use crate::ops::{Node, checked_product, try_filled_vec, try_reserved_vec};
 use crate::tensor::Tensor;
 
 /// Bytes of im2col column matrix one conv task fills at a time. A conv's
@@ -25,11 +26,21 @@ use crate::tensor::Tensor;
 /// expand a fixed-size block per thread), so its scratch no longer grows
 /// with the image.
 pub(crate) const CONV_COL_BUDGET: usize = 1 << 20;
-/// Fewest output columns in a tile, unless the conv has fewer: a very deep
-/// `kernel_dim` takes a tile past the budget rather than below this, which
-/// keeps every tile past the 64 columns where the gemm crate changes its
-/// depth blocking (see `sgemm_cols`), and the gemm calls few.
-const MIN_TILE_COLS: usize = 256;
+/// A `(batch, group)` pair whose whole column matrix is at most this many
+/// bytes is not tiled: it fills one buffer and runs one gemm on every
+/// thread, as before tiling. A set of per-thread tiles would hold more at
+/// once than one matrix this small, and macOS keeps freed blocks below
+/// 8 MiB resident (RTMPose: 45 MiB run RSS tiled, 41 untiled, as at 29fbf53).
+pub(crate) const CONV_WHOLE_MAX: usize = 8 << 20;
+/// Fewest output columns a tile targets, unless the conv has fewer: a very
+/// deep `kernel_dim` takes a tile past the budget rather than below this
+/// (for a kernel deeper than 2016, 130 columns of it pass 1 MiB).
+/// Tiles of one conv are cut evenly, so each is wider than half its target,
+/// and 130 keeps every tile past the 64 columns where the gemm crate changes
+/// its depth blocking (see `sgemm_cols`): the bits stay those of one gemm
+/// over the whole conv. A floor of 256 measured no faster (inside the
+/// noise) and held ~25 MiB more run RSS on PP-OCRv6 det.
+const MIN_TILE_COLS: usize = 130;
 /// Units run as rayon tasks only for a conv with at least this many
 /// multiply-adds (~0.5 ms on one core).
 const PAR_UNITS_MIN_MACS: usize = 1 << 24;
@@ -52,7 +63,7 @@ impl ColTiles {
     }
 
     /// Tiles of at most `budget` bytes of a `kernel_dim`-row column matrix,
-    /// but at least `MIN_TILE_COLS / 2` columns each: `count` is
+    /// but more than `MIN_TILE_COLS / 2` columns each: `count` is
     /// `ceil(cols / target)`, so every tile is wider than `target / 2`.
     fn new(kernel_dim: usize, cols: usize, budget: usize) -> Self {
         let target = (budget / 4 / kernel_dim.max(1)).max(MIN_TILE_COLS);
@@ -77,24 +88,21 @@ impl ColTiles {
     }
 }
 
-/// One task's im2col column buffer, counted by `ops::conv_scratch_peak`.
-struct ColBuffer(Vec<f32>);
+/// The bytes a task's column buffer holds, counted by
+/// `ops::conv_scratch_peak` until dropped.
+struct InUse(usize);
 
-impl ColBuffer {
-    fn new(len: usize) -> Result<Self> {
-        let v = try_filled_vec("Conv", len, 0.0f32)?;
-        crate::ops::scratch_taken(len * 4);
-        Ok(ColBuffer(v))
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [f32] {
-        &mut self.0
+impl InUse {
+    fn new(bytes: usize) -> Self {
+        crate::ops::scratch_allocated();
+        crate::ops::scratch_taken(bytes);
+        InUse(bytes)
     }
 }
 
-impl Drop for ColBuffer {
+impl Drop for InUse {
     fn drop(&mut self) {
-        crate::ops::scratch_given_back(self.0.len() * 4);
+        crate::ops::scratch_given_back(self.0);
     }
 }
 
@@ -126,7 +134,7 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
 /// im2cols only its tile into a buffer of at most `CONV_COL_BUDGET` bytes
 /// and runs one `sgemm_cols` for those columns, so the scratch stays
 /// bounded however large the image (MLAS's segmented expand-then-gemm does
-/// the same). When the kernel is all-1s with unit stride/dilation and no
+/// the same). A pair whose whole matrix fits `CONV_WHOLE_MAX` is one tile. When the kernel is all-1s with unit stride/dilation and no
 /// padding, `im2col` is skipped entirely and the input slice is handed to
 /// the gemm directly -- ORT's own fast path (`conv.cc`'s
 /// `HasStridesOneAndNoPadding` check).
@@ -150,16 +158,18 @@ pub(crate) fn conv_epilogue(
     z: Option<&ArrayD<f32>>,
     act: Epilogue,
 ) -> Result<(Tensor, bool)> {
-    conv_with_budget(node, inputs, z, act, CONV_COL_BUDGET)
+    conv_with_budget(node, inputs, z, act, CONV_COL_BUDGET, CONV_WHOLE_MAX)
 }
 
-/// `conv_epilogue` with `budget` bytes of column matrix per tile.
+/// `conv_epilogue` with `budget` bytes of column matrix per tile, or one
+/// tile when the whole matrix is at most `whole_max` bytes.
 fn conv_with_budget(
     node: &Node,
     inputs: &[Option<&Tensor>],
     z: Option<&ArrayD<f32>>,
     act: Epilogue,
     budget: usize,
+    whole_max: usize,
 ) -> Result<(Tensor, bool)> {
     let p = conv_prelude("Conv", node, inputs)?;
 
@@ -239,7 +249,9 @@ fn conv_with_budget(
         && pad_tail.iter().all(|&pt| pt == 0)
         && p.dilations.iter().all(|&d| d == 1);
     // The pointwise fast path reads x in place: no column buffer, one tile.
-    let tiles = if fast_path {
+    // A small matrix is one tile too (see `CONV_WHOLE_MAX`).
+    let whole = kernel_dim.saturating_mul(out_spatial).saturating_mul(4) <= whole_max;
+    let tiles = if fast_path || whole {
         ColTiles::whole(out_spatial)
     } else {
         ColTiles::new(kernel_dim, out_spatial, budget)
@@ -270,7 +282,7 @@ fn conv_with_budget(
     // buffer -- `x` (`pairs * c_per_group * in_spatial`, checked above), `W`
     // (`group * w_group_size`, checked above) or `y` (`y_len`, checked
     // above: a pair's rows end at `(pair + 1) * y_group_len`).
-    let unit = |u: usize, col: &mut [f32]| {
+    let unit = |u: usize, col: &mut [MaybeUninit<f32>]| {
         let (pair, t) = (u / tiles.count, u % tiles.count);
         let g = pair % group;
         let cols = tiles.range(t);
@@ -295,6 +307,8 @@ fn conv_with_budget(
                 cols.clone(),
                 true,
             );
+            // SAFETY: `im2col_cols` has written every element of `col`.
+            let col = unsafe { std::slice::from_raw_parts(col.as_ptr().cast::<f32>(), col.len()) };
             (col, width)
         };
         let w_group = &w_data[g * w_group_size..(g + 1) * w_group_size];
@@ -322,30 +336,35 @@ fn conv_with_budget(
     // Units run as rayon tasks when there are at least two and the conv is
     // big enough, otherwise one by one; either way each unit's im2col and
     // gemm may thread inside too, so a few large units still use every
-    // thread. A running unit holds one column buffer (one tile: at most
-    // `CONV_COL_BUDGET` bytes but for very deep kernels). The tiles depend
-    // on the shape alone and each output is written by one gemm call, so
-    // the schedule never changes a bit.
+    // thread. At most one task per thread claims units one at a time and
+    // owns one column buffer (one tile) for all of them: a conv holds at
+    // most `threads` buffers, nested rayon steals included, and frees them
+    // all before it returns. Letting each rayon split take its own buffer
+    // instead measured 3-6% faster on the PP-OCR detectors (a thread blocked
+    // in the gemm's `join` steals a pending unit) at 10-25 MiB more run RSS.
+    // The buffer is
+    // never zero-filled; im2col writes each unit's columns whole before its
+    // gemm reads them. The tiles depend on the shape alone and each output
+    // is written by one gemm call, so the schedule never changes a bit.
     let col_len = if fast_path { 0 } else { col_len };
-    if rayon::current_num_threads() > 1
-        && units >= 2
-        && y_len.saturating_mul(kernel_dim) >= PAR_UNITS_MIN_MACS
-    {
-        (0..units).into_par_iter().try_for_each_init(
-            || ColBuffer::new(col_len),
-            |col, u| match col {
-                Ok(col) => {
-                    unit(u, col.as_mut_slice());
-                    Ok(())
-                }
-                Err(e) => Err(TurbonnxError::Shape(e.to_string())),
-            },
-        )?;
-    } else {
-        let mut col = ColBuffer::new(col_len)?;
-        for u in 0..units {
-            unit(u, col.as_mut_slice());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run_units = |_: usize| -> Result<()> {
+        let mut col: Vec<f32> = try_reserved_vec("Conv", col_len)?;
+        let _in_use = (col_len > 0).then(|| InUse::new(col_len * 4));
+        loop {
+            let u = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if u >= units {
+                return Ok(());
+            }
+            unit(u, &mut col.spare_capacity_mut()[..col_len]);
         }
+    };
+    let threads = rayon::current_num_threads();
+    if threads > 1 && units >= 2 && y_len.saturating_mul(kernel_dim) >= PAR_UNITS_MIN_MACS {
+        let tasks = units.min(threads);
+        (0..tasks).into_par_iter().try_for_each(run_units)?;
+    } else {
+        run_units(0)?;
     }
     // The epilogue, pair by pair, over the finished rows.
     for (pair, y_group) in y.chunks_mut(y_group_len.max(1)).enumerate().take(pairs) {
@@ -413,7 +432,7 @@ mod tests {
     fn col_tiles_cover_and_stay_wide() {
         for kernel_dim in [1, 9, 27, 144, 576, 4608, 1 << 20] {
             for cols in [
-                0, 1, 63, 64, 65, 255, 256, 257, 1000, 4097, 65536, 1_000_003,
+                0, 1, 63, 64, 65, 129, 131, 255, 256, 257, 1000, 4097, 65536, 1_000_003,
             ] {
                 for budget in [1 << 12, 1 << 20, 1 << 24] {
                     let t = ColTiles::new(kernel_dim, cols, budget);
@@ -438,8 +457,8 @@ mod tests {
     /// Tiled convs (a small budget: many tiles, odd widths) give the bits of
     /// the untiled one (a budget no column matrix here reaches), at 1, 8 and
     /// 3 threads: 1-D to 3-D, strides, pads, dilations, groups, a batch, the
-    /// pointwise fast path, tiles that start inside a long trailing pad, and a
-    /// bias with a fused activation.
+    /// pointwise fast path, tiles that start inside a long trailing pad, one
+    /// output channel per group, and a bias with a fused activation.
     #[test]
     fn tiled_conv_matches_untiled() {
         struct Case {
@@ -496,6 +515,25 @@ mod tests {
                 &[70, 64, 3, 3],
                 vec![ints("pads", &[1, 1, 1, 1])],
             ),
+            // One output channel per group: gemm's matrix-vector path.
+            case(
+                &[1, 4, 40, 37],
+                &[1, 4, 3, 3],
+                vec![ints("pads", &[1, 1, 1, 1])],
+            ),
+            case(
+                &[1, 6, 40, 37],
+                &[3, 2, 3, 3],
+                vec![
+                    ints("pads", &[1, 1, 1, 1]),
+                    AttributeProto {
+                        name: "group".into(),
+                        i: 3,
+                        r#type: 2,
+                        ..Default::default()
+                    },
+                ],
+            ),
         ];
         let pool = |n| {
             rayon::ThreadPoolBuilder::new()
@@ -515,7 +553,7 @@ mod tests {
             let node = Node::new("Conv", 11, &proto);
             let inputs = [Some(&x), Some(&w), Some(&b)];
             let run = |budget: usize| {
-                conv_with_budget(&node, &inputs, None, Epilogue::Relu, budget)
+                conv_with_budget(&node, &inputs, None, Epilogue::Relu, budget, 0)
                     .unwrap()
                     .0
             };

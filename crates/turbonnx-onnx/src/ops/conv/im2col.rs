@@ -33,6 +33,7 @@
 //! MLAS-style conv port is the next step up, if profiling ever calls
 //! for it.
 
+use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use rayon::prelude::*;
@@ -176,6 +177,11 @@ pub(super) fn im2col_into<T: Copy + Send + Sync>(
     // written in place; every element is overwritten below.
     dst.truncate(total);
     dst.resize(total, pad_value);
+    // SAFETY: `MaybeUninit<T>` has `T`'s layout, and `im2col_cols` only
+    // writes initialised values, so `dst` stays initialised.
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<T>>(), dst.len())
+    };
     im2col_cols(
         dst,
         x,
@@ -204,9 +210,15 @@ pub(super) fn im2col_into<T: Copy + Send + Sync>(
 /// `cols` inside `0..product(out_dims)`; `x` as for `im2col_into`. Callers
 /// size all three from the same checked products, so the asserts guard an
 /// internal invariant.
+///
+/// Every element of `dst` is written (or the call panics): each row is cut
+/// into segments that cover it, and each segment into a head pad, an
+/// in-bounds middle written element by element from `x` (indexing, so a
+/// short `x` panics rather than skipping one) and a tail pad. So `dst` may
+/// be uninitialised, and is initialised on return.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn im2col_cols<T: Copy + Send + Sync>(
-    dst: &mut [T],
+    dst: &mut [MaybeUninit<T>],
     x: &[T],
     channels: usize,
     in_dims: &[usize],
@@ -242,67 +254,72 @@ pub(super) fn im2col_cols<T: Copy + Send + Sync>(
     // Row `r` is channel `r / kernel_size` at kernel position `r %
     // kernel_size` (row-major over `kernel`): one row per call, so the rows
     // can be filled in any order, on any thread, with the same values.
-    let fill_row = |r: usize, dst: &mut [T], (k_pos, o_outer, scratch): &mut RowScratch| {
-        let (c, mut k) = (r / kernel_size, r % kernel_size);
-        for d in (0..rank).rev() {
-            k_pos[d] = k % kernel[d];
-            k /= kernel[d];
-        }
-        let x_c = &x[c * in_spatial..(c + 1) * in_spatial];
-        let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
-        let (lo, hi) = inner_dim_range(out_last, strides[last], base, in_dims[last]);
-        // The outer-axes position of the first column.
-        let mut outer = cols.start / out_last;
-        for d in (0..last).rev() {
-            o_outer[d] = outer % out_dims[d];
-            outer /= out_dims[d];
-        }
-        // Walk the columns one output row (innermost axis) segment at a time.
-        let (mut j, mut rest) = (cols.start, dst);
-        while !rest.is_empty() {
-            if j != cols.start {
-                odometer_step(o_outer, &out_dims[..last]);
+    let pad = MaybeUninit::new(pad_value);
+    let fill_row =
+        |r: usize, dst: &mut [MaybeUninit<T>], (k_pos, o_outer, scratch): &mut RowScratch| {
+            let (c, mut k) = (r / kernel_size, r % kernel_size);
+            for d in (0..rank).rev() {
+                k_pos[d] = k % kernel[d];
+                k /= kernel[d];
             }
-            let a = j % out_last;
-            let n = (out_last - a).min(rest.len());
-            let (seg, tail) = std::mem::take(&mut rest).split_at_mut(n);
-            let outer_idx = window_step(
-                o_outer,
-                &k_pos[..last],
-                &strides[..last],
-                &dilations[..last],
-                &pad_head[..last],
-                &in_dims[..last],
-                scratch,
-            );
-            // This segment is innermost positions `[a, a + n)`; the in-bounds
-            // ones are `[lo, hi)` clipped to it.
-            let (s_lo, s_hi) = (lo.clamp(a, a + n), hi.clamp(a, a + n));
-            seg[..s_lo - a].fill(pad_value);
-            seg[s_hi - a..].fill(pad_value);
-            let mid = &mut seg[s_lo - a..s_hi - a];
-            match outer_idx {
-                // Bounded: `outer_base < product(in_dims[..last])`; every
-                // coordinate per `inner_dim_range`'s contract, the first
-                // `base + s_lo * stride`, each next `stride` further on.
-                Some(outer_base) if s_lo < s_hi => {
-                    let row = &x_c[outer_base * in_dims[last]..];
-                    let first = (base + (s_lo * strides[last]) as i64) as usize;
-                    if strides[last] == 1 {
-                        mid.copy_from_slice(&row[first..first + mid.len()]);
-                    } else {
-                        let src = row[first..].iter().step_by(strides[last]);
-                        for (d, &v) in mid.iter_mut().zip(src) {
-                            *d = v;
+            let x_c = &x[c * in_spatial..(c + 1) * in_spatial];
+            let base = axis_coord(0, 0, k_pos[last], dilations[last], pad_head[last]);
+            let (lo, hi) = inner_dim_range(out_last, strides[last], base, in_dims[last]);
+            // The outer-axes position of the first column.
+            let mut outer = cols.start / out_last;
+            for d in (0..last).rev() {
+                o_outer[d] = outer % out_dims[d];
+                outer /= out_dims[d];
+            }
+            // Walk the columns one output row (innermost axis) segment at a time.
+            let (mut j, mut rest) = (cols.start, dst);
+            while !rest.is_empty() {
+                if j != cols.start {
+                    odometer_step(o_outer, &out_dims[..last]);
+                }
+                let a = j % out_last;
+                let n = (out_last - a).min(rest.len());
+                let (seg, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                let outer_idx = window_step(
+                    o_outer,
+                    &k_pos[..last],
+                    &strides[..last],
+                    &dilations[..last],
+                    &pad_head[..last],
+                    &in_dims[..last],
+                    scratch,
+                );
+                // This segment is innermost positions `[a, a + n)`; the in-bounds
+                // ones are `[lo, hi)` clipped to it.
+                let (s_lo, s_hi) = (lo.clamp(a, a + n), hi.clamp(a, a + n));
+                seg[..s_lo - a].fill(pad);
+                seg[s_hi - a..].fill(pad);
+                let mid = &mut seg[s_lo - a..s_hi - a];
+                match outer_idx {
+                    // Bounded: `outer_base < product(in_dims[..last])`; every
+                    // coordinate per `inner_dim_range`'s contract, the first
+                    // `base + s_lo * stride`, each next `stride` further on.
+                    Some(outer_base) if s_lo < s_hi => {
+                        let row = &x_c[outer_base * in_dims[last]..];
+                        let first = (base + (s_lo * strides[last]) as i64) as usize;
+                        if strides[last] == 1 {
+                            let src = &row[first..first + mid.len()];
+                            for (d, &v) in mid.iter_mut().zip(src) {
+                                d.write(v);
+                            }
+                        } else {
+                            let src = &row[first..];
+                            for (i, d) in mid.iter_mut().enumerate() {
+                                d.write(src[i * strides[last]]);
+                            }
                         }
                     }
+                    _ => mid.fill(pad),
                 }
-                _ => mid.fill(pad_value),
+                j += n;
+                rest = tail;
             }
-            j += n;
-            rest = tail;
-        }
-    };
+        };
     let scratch = || (vec![0usize; rank], vec![0usize; last], vec![0usize; last]);
     if threaded && dst.len() >= 2 * IM2COL_PAR_MIN && rayon::current_num_threads() > 1 {
         dst.par_chunks_mut(width)
@@ -408,7 +425,7 @@ pub(super) fn col2im_into(
 
 #[cfg(test)]
 mod tests {
-    use super::{axis_coord, im2col_into, inner_dim_range, window_step};
+    use super::{axis_coord, im2col_cols, im2col_into, inner_dim_range, window_step};
     use crate::error::{Result, TurbonnxError};
     use crate::ops::odometer_step;
     use crate::ops::{checked_product, shape_overflow, try_reserved_vec};
@@ -556,7 +573,8 @@ mod tests {
     /// element-at-a-time values, 1-D to 3-D, with strides, dilations and
     /// positive, zero and negative head pads, small and above the threading
     /// threshold, on 1 and 8 threads, into a fresh buffer and into a reused
-    /// longer one.
+    /// longer one; and `im2col_cols` by column tiles of 1, 3 and 7 (starting
+    /// mid-row), writing every element of a buffer that holds a sentinel.
     #[test]
     fn im2col_matches_previous() {
         type Case = (
@@ -666,6 +684,40 @@ mod tests {
                                 .all(|(a, b)| a.to_bits() == b.to_bits()),
                         "im2col {in_dims:?} k{kernel:?} pad{pad:?} s{strides:?} d{dil:?} at {threads} threads"
                     );
+                }
+            }
+            let cols: usize = out_dims.iter().product();
+            let rows = want.len() / cols.max(1);
+            for w in [1, 3, 7] {
+                for start in (0..cols).step_by(w) {
+                    let r = start..(start + w).min(cols);
+                    let mut got = vec![std::mem::MaybeUninit::new(9.0f32); rows * r.len()];
+                    pool(8).install(|| {
+                        im2col_cols(
+                            &mut got,
+                            &x,
+                            ch,
+                            args.0,
+                            args.1,
+                            args.2,
+                            args.3,
+                            args.4,
+                            &out_dims,
+                            -7.5,
+                            r.clone(),
+                            true,
+                        )
+                    });
+                    for (i, v) in got.iter().enumerate() {
+                        // SAFETY: initialised with the sentinel above.
+                        let v = unsafe { v.assume_init() };
+                        let want = want[(i / r.len()) * cols + r.start + i % r.len()];
+                        assert_eq!(
+                            v.to_bits(),
+                            want.to_bits(),
+                            "tile {r:?} of {in_dims:?} k{kernel:?}"
+                        );
+                    }
                 }
             }
         }

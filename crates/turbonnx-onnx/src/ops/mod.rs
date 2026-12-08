@@ -124,10 +124,11 @@ pub(crate) fn count_copy(elements: usize) {
 static SCRATCH_LIVE: AtomicUsize = AtomicUsize::new(0);
 static SCRATCH_PEAK: AtomicUsize = AtomicUsize::new(0);
 static SCRATCH_ONE: AtomicUsize = AtomicUsize::new(0);
+static SCRATCH_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
-/// `(largest one, most alive at once)`, in bytes, of the im2col column
-/// buffers Conv has held since the last `reset_conv_scratch_peak`, process
-/// wide: the probe tests use to prove conv scratch is bounded.
+/// `(largest one, most in use at once)`, in bytes, of the im2col column
+/// buffers Conv units have used since the last `reset_conv_scratch_peak`,
+/// process wide: the probe tests use to prove conv scratch is bounded.
 #[doc(hidden)]
 pub fn conv_scratch_peak() -> (usize, usize) {
     (
@@ -136,9 +137,17 @@ pub fn conv_scratch_peak() -> (usize, usize) {
     )
 }
 
+/// Column buffers Conv has allocated since the last
+/// `reset_conv_scratch_peak` (a thread reuses its own; see `conv.rs`).
+#[doc(hidden)]
+pub fn conv_scratch_allocs() -> usize {
+    SCRATCH_ALLOCS.load(Ordering::Relaxed)
+}
+
 #[doc(hidden)]
 pub fn reset_conv_scratch_peak() {
     SCRATCH_ONE.store(0, Ordering::Relaxed);
+    SCRATCH_ALLOCS.store(0, Ordering::Relaxed);
     SCRATCH_PEAK.store(SCRATCH_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
@@ -146,6 +155,10 @@ pub(crate) fn scratch_taken(bytes: usize) {
     let live = SCRATCH_LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
     SCRATCH_PEAK.fetch_max(live, Ordering::Relaxed);
     SCRATCH_ONE.fetch_max(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn scratch_allocated() {
+    SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn scratch_given_back(bytes: usize) {

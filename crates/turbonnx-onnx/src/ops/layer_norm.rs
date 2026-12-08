@@ -363,10 +363,16 @@ const BN_TASK_MIN: usize = 256 * 1024;
 /// BatchNormalization, in inference mode on a contiguous F32 `X` of rank >= 2:
 /// one pass `y = x * s[c] + t[c]` with the general kernel's own per-channel
 /// `s = (1 / sqrt(var + epsilon)) * scale` and `t = B - mean * s`, so every
-/// bit matches it. It writes into `X` when the node owns it, and splits whole
-/// channel planes across rayon tasks, so the thread count never changes a
-/// value. Everything else (training mode, F64, strided or rank-1 `X`, a bad
+/// bit matches it. It writes into `X` when the node owns it, and splits `X`
+/// into fixed element ranges (whole rows at rank 2), so the thread count never
+/// changes a value. Everything else (training mode, F64, strided or rank-1 `X`, a bad
 /// parameter shape) goes to `batch_normalization`.
+///
+/// The scale and shift are recomputed each run rather than held in the
+/// node's cache: the general path still needs the four parameter tensors
+/// (strided `X`, a bad shape and its error), so a cached copy would sit
+/// beside them, while recomputing costs one sqrt and one divide per channel
+/// per node, a few microseconds per run on the fixtures.
 pub(crate) fn batch_normalization_owned(
     node: &Node,
     mut inputs: Vec<Option<Cow<'_, Tensor>>>,
@@ -389,21 +395,42 @@ pub(crate) fn batch_normalization_owned(
     if plane == 0 || xs.is_empty() {
         return Ok(vec![Tensor::F32(x)]);
     }
-    let run = |first_plane: usize, chunk: &mut [f32]| {
-        for (i, p) in chunk.chunks_mut(plane).enumerate() {
-            let k = (first_plane + i) % c;
+    // `run(start, chunk)` for the elements `start..start + chunk.len()`.
+    // Rank 2 (one element per plane) goes row by row, channel against
+    // channel; otherwise each run inside one plane takes its channel's pair,
+    // so a task may start or end mid-plane and one huge plane still splits.
+    let run = |start: usize, chunk: &mut [f32]| {
+        if plane == 1 {
+            for row in chunk.chunks_mut(c) {
+                for ((v, &sk), &tk) in row.iter_mut().zip(&s).zip(&t) {
+                    *v = *v * sk + tk;
+                }
+            }
+            return;
+        }
+        let (mut pos, mut rest) = (start, chunk);
+        while !rest.is_empty() {
+            let k = (pos / plane) % c;
             let (sk, tk) = (s[k], t[k]);
-            for v in p.iter_mut() {
+            let (head, tail) = rest.split_at_mut((plane - pos % plane).min(rest.len()));
+            for v in head.iter_mut() {
                 *v = *v * sk + tk;
             }
+            pos += head.len();
+            rest = tail;
         }
     };
-    let planes_per_task = BN_TASK_MIN.div_ceil(plane);
+    // Rank 2 tasks hold whole rows.
+    let task = if plane == 1 {
+        BN_TASK_MIN.next_multiple_of(c)
+    } else {
+        BN_TASK_MIN
+    };
     if xs.len() >= 2 * BN_TASK_MIN && rayon::current_num_threads() > 1 {
         use rayon::prelude::*;
-        xs.par_chunks_mut(planes_per_task * plane)
+        xs.par_chunks_mut(task)
             .enumerate()
-            .for_each(|(i, chunk)| run(i * planes_per_task, chunk));
+            .for_each(|(i, chunk)| run(i * task, chunk));
     } else {
         run(0, xs);
     }

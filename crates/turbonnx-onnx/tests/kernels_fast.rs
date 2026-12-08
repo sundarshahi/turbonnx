@@ -1538,14 +1538,18 @@ fn batch_norm_previous(x: &ArrayD<f32>, p: [&[f32]; 4], eps: f32) -> ArrayD<f32>
 }
 
 /// The fast inference path, owned (in place) and lent, gives the general formula's bits:
-/// rank 2 to 5, sizes above and below the threading threshold, NaN/inf/-0 in X, a zero
-/// variance, an explicit epsilon, opset 9 and 15; on pools of 1, 8 and 3 threads. A
-/// transposed X, an F64 X and training mode go to the general kernel unchanged.
+/// rank 2 to 5, N = 0, sizes above and below the threading threshold (rank 2 in whole-row
+/// tasks, a plane longer than a task), NaN/inf/-0 in X, a zero variance, an explicit
+/// epsilon, opset 9 and 15; on pools of 1, 8 and 3 threads. A transposed X, an F64 X and
+/// training mode (three outputs, batch statistics) take the general kernel.
 #[test]
 fn bn_fast_matches_previous() {
     let mut rng = Rng(31);
-    let shapes: [&[usize]; 6] = [
+    let shapes: [&[usize]; 9] = [
         &[4, 7],
+        &[0, 3, 4, 4],
+        &[70001, 9],
+        &[1, 2, 700, 500],
         &[1, 3, 5],
         &[2, 16, 33, 35],
         &[1, 64, 128, 80],
@@ -1639,6 +1643,73 @@ fn bn_fast_matches_previous() {
         &run("BatchNormalization", 15, vec![], &refs, false),
         &want,
     );
+
+    // An F64 X: the same formula in f64, epsilon widened from the f32 attribute.
+    let x = rng.tensor(&[2, 3, 4, 5], 2.0).mapv(f64::from);
+    let p: Vec<ArrayD<f64>> = (0..4)
+        .map(|_| rng.tensor(&[3], 1.0).mapv(|v| f64::from(v.abs())))
+        .collect();
+    let ts: Vec<Tensor> = std::iter::once(&x)
+        .chain(&p)
+        .map(|a| Tensor::F64(a.clone()))
+        .collect();
+    let refs: Vec<Option<&Tensor>> = ts.iter().map(Some).collect();
+    let Tensor::F64(got) = run_any("BatchNormalization", 15, vec![], &refs, true) else {
+        panic!("bn f64: F64 in, F64 out")
+    };
+    for (i, (g, xv)) in got.iter().zip(x.iter()).enumerate() {
+        let k = i / 20 % 3;
+        let sk = 1.0f64 / (p[3][k] + f64::from(1e-5f32)).sqrt() * p[0][k];
+        let want = xv * sk + (p[1][k] - p[2][k] * sk);
+        assert_eq!(g.to_bits(), want.to_bits(), "bn f64 at {i}");
+    }
+
+    // Training mode: Y from the batch's own mean and (population) variance, then the
+    // momentum-blended running mean and variance.
+    let x = rng.tensor(&[2, 3, 4, 5], 2.0);
+    let p: Vec<ArrayD<f32>> = (0..4)
+        .map(|_| rng.tensor(&[3], 1.0).mapv(f32::abs))
+        .collect();
+    let (mut bm, mut bv) = (vec![0.0f32; 3], vec![0.0f32; 3]);
+    for (i, v) in x.iter().enumerate() {
+        bm[i / 20 % 3] += v;
+    }
+    bm.iter_mut().for_each(|m| *m /= 40.0);
+    for (i, v) in x.iter().enumerate() {
+        let d = v - bm[i / 20 % 3];
+        bv[i / 20 % 3] += d * d;
+    }
+    bv.iter_mut().for_each(|v| *v /= 40.0);
+    let want = batch_norm_previous(
+        &x,
+        [p[0].as_slice().unwrap(), p[1].as_slice().unwrap(), &bm, &bv],
+        1e-5,
+    );
+    let proto = NodeProto {
+        input: (0..5).map(|i| format!("in{i}")).collect(),
+        output: vec!["y".into(), "rm".into(), "rv".into()],
+        op_type: "BatchNormalization".into(),
+        attribute: vec![attr_i("training_mode", 1), attr_f("momentum", 0.9)],
+        ..Default::default()
+    };
+    let node = Node::new("BatchNormalization", 15, &proto);
+    let ts: Vec<Tensor> = std::iter::once(&x).chain(&p).map(f32t).collect();
+    let out =
+        run_op(&node, ts.into_iter().map(|t| Some(Cow::Owned(t))).collect()).expect("bn training");
+    let [Tensor::F32(y), Tensor::F32(rm), Tensor::F32(rv)] = out.as_slice() else {
+        panic!("bn training: three F32 outputs, got {}", out.len())
+    };
+    assert_bits("bn training y", y, &want);
+    for k in 0..3 {
+        assert_eq!(
+            rm[k].to_bits(),
+            (p[2][k] * 0.9 + bm[k] * (1.0 - 0.9)).to_bits()
+        );
+        assert_eq!(
+            rv[k].to_bits(),
+            (p[3][k] * 0.9 + bv[k] * (1.0 - 0.9)).to_bits()
+        );
+    }
 }
 
 /// The ndarray copy Transpose used at 29fbf53.
@@ -1921,7 +1992,7 @@ fn slice_matches_previous() {
 /// over the whole sum; a fixed k-split was measured and dropped, see the 8c report): the same
 /// bits at 1, 8 and 3 threads, and within the node bar of an f64 reference.
 #[test]
-fn k_chunked_conv_is_thread_invariant() {
+fn k_bound_conv_is_thread_invariant() {
     let mut rng = Rng(61);
     let (c, m, h, w) = (1024usize, 8usize, 4usize, 4usize);
     let x = rng.tensor(&[1, c, h, w], 1.0);

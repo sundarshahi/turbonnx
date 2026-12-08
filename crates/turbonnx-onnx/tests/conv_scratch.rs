@@ -1,14 +1,16 @@
 //! Conv's im2col scratch has a fixed size per task, whatever the image: one buffer holds at
-//! most 1 MiB (or 256 columns of a kernel deeper than 1024), the 1x1 stride-1 path takes none,
-//! and the buffers alive at once stay within a few per worker. Its own test binary, so the
-//! process-wide probe sees only these runs.
+//! most 1 MiB (or 130 columns of a kernel deeper than 2015), the 1x1 stride-1 path takes none,
+//! and a conv allocates at most one buffer per thread.
+//! Its own test binary, so the process-wide probe sees only these runs.
 
 use std::borrow::Cow;
 
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_onnx::Tensor;
 use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
-use turbonnx_onnx::ops::{Node, conv_scratch_peak, reset_conv_scratch_peak, run_op};
+use turbonnx_onnx::ops::{
+    Node, conv_scratch_allocs, conv_scratch_peak, reset_conv_scratch_peak, run_op,
+};
 
 const BUDGET: usize = 1 << 20;
 
@@ -33,13 +35,16 @@ fn f32s(shape: &[usize], seed: u32) -> Tensor {
     Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), v).expect("shape"))
 }
 
-/// Runs one Conv on a pool of `threads` and returns `(largest buffer, most alive)` in bytes.
-fn conv_peak(
-    x: &[usize],
-    w: &[usize],
-    attrs: Vec<AttributeProto>,
-    threads: usize,
-) -> (usize, usize) {
+/// What one conv used: the largest buffer, the most bytes in use at once, and the buffers
+/// allocated.
+struct Peak {
+    one: usize,
+    live: usize,
+    allocs: usize,
+}
+
+/// Runs one Conv on a pool of `threads`.
+fn conv_peak(x: &[usize], w: &[usize], attrs: Vec<AttributeProto>, threads: usize) -> Peak {
     let proto = NodeProto {
         input: vec!["x".into(), "w".into()],
         output: vec!["y".into()],
@@ -61,26 +66,47 @@ fn conv_peak(
         )
     })
     .expect("conv");
-    conv_scratch_peak()
+    let (one, live) = conv_scratch_peak();
+    Peak {
+        one,
+        live,
+        allocs: conv_scratch_allocs(),
+    }
+}
+
+/// At most `limit` bytes per buffer, and at most one buffer per thread, also when a unit
+/// blocked in the gemm's nested `join` runs another task.
+fn check(label: &str, p: &Peak, limit: usize, threads: usize) {
+    println!(
+        "{label} at {threads} threads: largest {} B, in use {} B, {} allocations",
+        p.one, p.live, p.allocs
+    );
+    assert!(
+        p.one > 0 && p.one <= limit,
+        "{label}, {threads} threads: one buffer {} B",
+        p.one
+    );
+    assert!(
+        (1..=threads).contains(&p.allocs) && p.live <= p.allocs * p.one,
+        "{label}, {threads} threads: {} allocations, {} B in use",
+        p.allocs,
+        p.live
+    );
 }
 
 #[test]
 fn conv_scratch_is_bounded() {
     let pad = || vec![ints("pads", &[1, 1, 1, 1])];
+    // At most 8 MiB of column matrix is filled whole, as before tiling.
+    let p = conv_peak(&[1, 16, 96, 96], &[32, 16, 3, 3], pad(), 8);
+    assert_eq!((p.one, p.allocs), (144 * 9216 * 4, 1), "small conv");
     for threads in [1, 8, 3] {
         // 144 x 65536 columns: a 37.7 MB im2col untiled.
-        let (one, live) = conv_peak(&[1, 16, 256, 256], &[32, 16, 3, 3], pad(), threads);
-        println!("3x3 at {threads} threads: largest {one} B, alive {live} B");
-        assert!(
-            one > 0 && one <= BUDGET,
-            "{threads} threads: one buffer {one} B"
-        );
-        assert!(
-            live <= 2 * threads * BUDGET,
-            "{threads} threads: {live} B alive"
-        );
+        let p = conv_peak(&[1, 16, 256, 256], &[32, 16, 3, 3], pad(), threads);
+        check("3x3", &p, BUDGET, threads);
 
-        // Grouped (4 groups of 8 channels), strided: the same rule.
+        // Grouped (4 groups of 8 channels), strided: the same rule (72 x 36864 columns per
+        // group, 10.6 MB untiled, past the 8 MiB a pair may fill whole).
         let mut attrs = pad();
         attrs.push(AttributeProto {
             name: "group".into(),
@@ -89,31 +115,16 @@ fn conv_scratch_is_bounded() {
             ..Default::default()
         });
         attrs.push(ints("strides", &[2, 2]));
-        let (one, live) = conv_peak(&[1, 32, 256, 256], &[32, 8, 3, 3], attrs, threads);
-        assert!(
-            one > 0 && one <= BUDGET,
-            "grouped, {threads} threads: one buffer {one} B"
-        );
-        assert!(
-            live <= 2 * threads * BUDGET,
-            "grouped, {threads} threads: {live} B alive"
-        );
+        let p = conv_peak(&[1, 32, 384, 384], &[32, 8, 3, 3], attrs, threads);
+        check("grouped", &p, BUDGET, threads);
 
-        // A kernel deeper than 1024 (2048 x 9): tiles stay 256 columns wide.
-        let (one, live) = conv_peak(&[1, 2048, 20, 20], &[4, 2048, 3, 3], pad(), threads);
-        assert!(
-            one > 0 && one <= 2048 * 9 * 256 * 4,
-            "deep, {threads} threads: one buffer {one} B"
-        );
-        assert!(
-            live <= 2 * threads * 2048 * 9 * 256 * 4,
-            "deep, {threads} threads: {live} B alive"
-        );
+        // A kernel deeper than 2015 (2048 x 9): tiles narrow to 130 columns, past the budget
+        // but no wider than the bits allow (more than 64 columns).
+        let p = conv_peak(&[1, 2048, 20, 20], &[4, 2048, 3, 3], pad(), threads);
+        check("deep", &p, 2048 * 9 * 130 * 4, threads);
 
         // 1x1, stride 1, no pad: the gemm reads X itself, no scratch at all.
-        assert_eq!(
-            conv_peak(&[1, 64, 128, 128], &[32, 64, 1, 1], vec![], threads),
-            (0, 0)
-        );
+        let p = conv_peak(&[1, 64, 128, 128], &[32, 64, 1, 1], vec![], threads);
+        assert_eq!((p.one, p.live, p.allocs), (0, 0, 0), "1x1");
     }
 }
