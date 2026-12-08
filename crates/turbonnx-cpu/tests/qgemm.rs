@@ -1,9 +1,50 @@
-//! The packed int8 GEMM against a naive wrapping triple loop: every ISA the host runs, every
-//! thread count and both operand layouts must give the same integers, compared with `==`.
+//! The packed int8 GEMM against a naive wrapping triple loop: every ISA the host runs on every
+//! packed-B layout, every thread count and both operand orders must give the same integers,
+//! compared with `==`.
 
-use turbonnx_cpu::{Isa, QA, best_isa, pack_b, pack_b_transposed, qgemm, qgemm_transposed};
+use std::sync::{Mutex, MutexGuard};
+
+use turbonnx_cpu::isa::{self, Level};
+use turbonnx_cpu::{
+    Isa, Layout, PackedB, QA, best_isa, pack_b, pack_b_transposed, pack_b_with, qgemm,
+    qgemm_transposed,
+};
 
 const ISAS: [Isa; 3] = [Isa::Scalar, Isa::Dotprod, Isa::I8mm];
+const LAYOUTS: [Layout; 2] = [Layout::Mmla8, Layout::Dot4];
+
+/// `isa::override_level` is process-wide, and `pack_b` follows it: every test here holds this,
+/// so none packs or runs under another test's forced level.
+static LEVEL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    LEVEL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A forced ISA level, lifted on drop, panic included.
+struct Forced;
+
+impl Forced {
+    fn new(level: Level) -> Forced {
+        isa::override_level(Some(level));
+        Forced
+    }
+}
+
+impl Drop for Forced {
+    fn drop(&mut self) {
+        isa::override_level(None);
+    }
+}
+
+/// Every (ISA, layout) pair this host runs; a pair whose ISA can't read the layout runs that
+/// layout's scalar reader.
+fn arms() -> Vec<(Isa, Layout)> {
+    host_isas()
+        .into_iter()
+        .flat_map(|isa| LAYOUTS.map(|layout| (isa, layout)))
+        .collect()
+}
 
 /// The ISAs this host runs at the effective level (`TURBONNX_ISA`); prints the ones it skips.
 fn host_isas() -> Vec<Isa> {
@@ -113,49 +154,131 @@ fn first_mismatch(got: &[i32], want: &[i32]) -> Option<(usize, i32, i32)> {
 
 const SIGN_PAIRS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
 
+/// Row tails 1-7 and 9 around the 8-row tile and the 24-row block, k around the 4- and 8-deep
+/// steps and the 256-deep block, n around the 8-column panel and the 128-column block.
 #[test]
-fn qgemm_matches_reference_on_every_isa() {
-    let isas = host_isas();
+fn qgemm_matches_reference_on_every_isa_and_layout() {
+    let _serial = serial();
+    let arms = arms();
     let mut rng = Rng(0x0005_eed0_1234_5678);
-    let mut case = 0usize;
-    for m in [1, 2, 7, 16, 149] {
-        for k in [1, 3, 17, 64, 384, 1023, 4096] {
-            for n in [1, 5, 16, 33, 1024] {
+    let mut cases = vec![0usize; arms.len()];
+    for m in [1, 2, 3, 4, 5, 7, 8, 9, 23, 24, 25, 149] {
+        for k in [0, 1, 3, 4, 5, 7, 8, 9, 255, 256, 257, 1023] {
+            for n in [1, 7, 8, 9, 127, 128, 129, 1024] {
                 for (a_signed, b_signed) in SIGN_PAIRS {
                     let a = Data::random(a_signed, m * k, &mut rng);
                     let b = Data::random(b_signed, k * n, &mut rng);
-                    let packed = pack_b(b.qa(), k, n).unwrap();
+                    let packs = LAYOUTS.map(|l| pack_b_with(b.qa(), k, n, l).unwrap());
                     for per_column in [false, true] {
-                        case += 1;
-                        let az = a.extremes()[case % 3];
-                        let bz: Vec<i32> = if per_column {
-                            (0..n).map(|j| b.extremes()[(case + j) % 3]).collect()
-                        } else {
-                            vec![b.extremes()[(case + 1) % 3]]
-                        };
-                        let want = reference(m, k, n, &a, az, &b, &bz);
-                        for &isa in &isas {
-                            let mut got = vec![i32::MIN; m * n];
-                            qgemm(isa, m, a.qa(), az, &packed, &bz, &mut got).unwrap();
-                            assert!(
-                                got == want,
-                                "{isa:?} m={m} k={k} n={n} a_signed={a_signed} \
-                                 b_signed={b_signed} per_column={per_column} az={az}: \
-                                 first mismatch (index, got, want) {:?}",
-                                first_mismatch(&got, &want)
-                            );
+                        // Each of the type's A zero point extremes: its min, max and midpoint.
+                        for (z, az) in a.extremes().into_iter().enumerate() {
+                            let bz: Vec<i32> = if per_column {
+                                (0..n).map(|j| b.extremes()[(z + j) % 3]).collect()
+                            } else {
+                                vec![b.extremes()[(z + 1) % 3]]
+                            };
+                            let want = reference(m, k, n, &a, az, &b, &bz);
+                            for (count, &(isa, layout)) in cases.iter_mut().zip(&arms) {
+                                let packed = &packs[usize::from(layout == Layout::Dot4)];
+                                assert_eq!(packed.layout(), layout);
+                                let mut got = vec![i32::MIN; m * n];
+                                qgemm(isa, m, a.qa(), az, packed, &bz, &mut got).unwrap();
+                                assert!(
+                                    got == want,
+                                    "{isa:?} {layout:?} m={m} k={k} n={n} a_signed={a_signed} \
+                                     b_signed={b_signed} per_column={per_column} az={az}: \
+                                     first mismatch (index, got, want) {:?}",
+                                    first_mismatch(&got, &want)
+                                );
+                                *count += 1;
+                            }
                         }
                     }
                 }
             }
         }
     }
+    for (count, arm) in cases.iter().zip(&arms) {
+        assert!(*count >= 10_000, "{arm:?}: {count} cases");
+    }
+}
+
+/// A layout the ISA can't read runs that layout's scalar reader: SDOT's layout under I8MM,
+/// SMMLA's under Dotprod, and a pack made at a forced level and run after it is lifted.
+#[test]
+fn foreign_layout_never_panics() {
+    let _serial = serial();
+    let mut rng = Rng(0xf0e1_9a70_0000_0001);
+    let (m, k, n) = (25, 257, 129);
+    let a = Data::random(false, m * k, &mut rng);
+    let b = Data::random(true, k * n, &mut rng);
+    let a_t = a.transposed(m, k);
+    let bz: Vec<i32> = (0..n).map(|j| b.extremes()[j % 3]).collect();
+    let az = 255;
+    let want = reference(m, k, n, &a, az, &b, &bz);
+    let want_t: Vec<i32> = (0..n * m)
+        .map(|idx| want[(idx % m) * n + idx / m])
+        .collect();
+    let run = |isa: Isa, packed: &PackedB| {
+        let mut out = vec![i32::MIN; m * n];
+        qgemm(isa, m, a.qa(), az, packed, &bz, &mut out).unwrap();
+        let mut out_t = vec![i32::MIN; n * m];
+        qgemm_transposed(isa, m, a_t.qa(), az, packed, &bz, &mut out_t).unwrap();
+        (out, out_t)
+    };
+    for (isa, layout) in [(Isa::I8mm, Layout::Dot4), (Isa::Dotprod, Layout::Mmla8)] {
+        let (out, out_t) = run(isa, &pack_b_with(b.qa(), k, n, layout).unwrap());
+        assert!(
+            out == want,
+            "{isa:?} on {layout:?}: {:?}",
+            first_mismatch(&out, &want)
+        );
+        assert!(
+            out_t == want_t,
+            "{isa:?} on {layout:?}, transposed: {:?}",
+            first_mismatch(&out_t, &want_t)
+        );
+    }
+    let packed = {
+        let _forced = Forced::new(Level::Dotprod);
+        pack_b(b.qa(), k, n).unwrap()
+    };
+    assert_eq!(packed.layout(), Layout::Dot4);
+    let (out, out_t) = run(best_isa(), &packed);
+    assert!(out == want, "{:?}", first_mismatch(&out, &want));
+    assert!(out_t == want_t, "{:?}", first_mismatch(&out_t, &want_t));
+}
+
+/// `pack_b` and `pack_b_transposed` pack the layout of the effective level: SMMLA's with I8MM,
+/// else SDOT's.
+#[test]
+fn pack_layout_follows_caps() {
+    let _serial = serial();
+    let b = Data::I8(vec![1; 12]);
+    let layouts = || {
+        [
+            pack_b(b.qa(), 3, 4).unwrap().layout(),
+            pack_b_transposed(b.qa(), 3, 4).unwrap().layout(),
+        ]
+    };
+    for level in [Level::Scalar, Level::Neon, Level::Dotprod] {
+        let _forced = Forced::new(level);
+        assert_eq!(layouts(), [Layout::Dot4; 2], "{level:?}");
+    }
+    let _forced = Forced::new(Level::I8mm);
+    let want = if isa::detected().i8mm {
+        Layout::Mmla8
+    } else {
+        Layout::Dot4
+    };
+    assert_eq!(layouts(), [want; 2]);
 }
 
 /// ConvInteger's form: A given as `[k, m]`, B as `[n, k]`, the result written as `[n, m]`.
 #[test]
-fn qgemm_transposed_matches_reference_on_every_isa() {
-    let isas = host_isas();
+fn qgemm_transposed_matches_reference_on_every_isa_and_layout() {
+    let _serial = serial();
+    let arms = arms();
     let mut rng = Rng(0x7a45_9053_d00d_0001);
     for (m, k, n) in [
         (1, 1, 1),
@@ -169,20 +292,28 @@ fn qgemm_transposed_matches_reference_on_every_isa() {
             let b = Data::random(b_signed, k * n, &mut rng);
             let (a_t, b_t) = (a.transposed(m, k), b.transposed(k, n));
             let bz: Vec<i32> = (0..n).map(|j| b.extremes()[j % 3]).collect();
-            let packed = pack_b_transposed(b_t.qa(), k, n).unwrap();
+            // B packed from `[n, k]` in the level's layout, and from `[k, n]` in each layout.
+            let from_t = pack_b_transposed(b_t.qa(), k, n).unwrap();
+            let packs = LAYOUTS.map(|l| pack_b_with(b.qa(), k, n, l).unwrap());
+            let runs: Vec<_> = arms
+                .iter()
+                .map(|&(isa, layout)| (isa, &packs[usize::from(layout == Layout::Dot4)]))
+                .chain([(best_isa(), &from_t)])
+                .collect();
             // Each of the type's A zero point extremes: its min, max and midpoint.
             for az in a.extremes() {
                 let want = reference(m, k, n, &a, az, &b, &bz);
-                for &isa in &isas {
+                for &(isa, packed) in &runs {
+                    let layout = packed.layout();
                     let mut got_t = vec![i32::MIN; n * m];
-                    qgemm_transposed(isa, m, a_t.qa(), az, &packed, &bz, &mut got_t).unwrap();
+                    qgemm_transposed(isa, m, a_t.qa(), az, packed, &bz, &mut got_t).unwrap();
                     let got: Vec<i32> = (0..m * n)
                         .map(|idx| got_t[(idx % n) * m + idx / n])
                         .collect();
                     assert!(
                         got == want,
-                        "{isa:?} m={m} k={k} n={n} a_signed={a_signed} b_signed={b_signed} \
-                         az={az}: first mismatch {:?}",
+                        "{isa:?} {layout:?} m={m} k={k} n={n} a_signed={a_signed} \
+                         b_signed={b_signed} az={az}: first mismatch {:?}",
                         first_mismatch(&got, &want)
                     );
                 }
@@ -193,6 +324,7 @@ fn qgemm_transposed_matches_reference_on_every_isa() {
 
 #[test]
 fn qgemm_threads_do_not_change_result() {
+    let _serial = serial();
     let pool = |threads| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -207,16 +339,15 @@ fn qgemm_threads_do_not_change_result() {
     let bz: Vec<i32> = (0..n).map(|j| (j % 7) as i32 - 3).collect();
     let az = 131;
     let want = reference(m, k, n, &a, az, &b, &bz);
-    let packed = pack_b(b.qa(), k, n).unwrap();
     let a_t = a.transposed(m, k);
-    let packed_t = pack_b_transposed(b.transposed(k, n).qa(), k, n).unwrap();
-    for isa in host_isas() {
+    for (isa, layout) in arms() {
+        let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
         let run = |pool: &rayon::ThreadPool| {
             pool.install(|| {
                 let mut out = vec![i32::MIN; m * n];
                 qgemm(isa, m, a.qa(), az, &packed, &bz, &mut out).unwrap();
                 let mut out_t = vec![i32::MIN; n * m];
-                qgemm_transposed(isa, m, a_t.qa(), az, &packed_t, &bz, &mut out_t).unwrap();
+                qgemm_transposed(isa, m, a_t.qa(), az, &packed, &bz, &mut out_t).unwrap();
                 (out, out_t)
             })
         };
@@ -224,17 +355,17 @@ fn qgemm_threads_do_not_change_result() {
         let (eight_out, eight_t) = run(&eight);
         assert!(
             one_out == want,
-            "{isa:?} 1 thread: {:?}",
+            "{isa:?} {layout:?} 1 thread: {:?}",
             first_mismatch(&one_out, &want)
         );
         assert!(
             eight_out == one_out,
-            "{isa:?} 8 threads vs 1: {:?}",
+            "{isa:?} {layout:?} 8 threads vs 1: {:?}",
             first_mismatch(&eight_out, &one_out)
         );
         assert!(
             eight_t == one_t,
-            "{isa:?} transposed, 8 threads vs 1: {:?}",
+            "{isa:?} {layout:?} transposed, 8 threads vs 1: {:?}",
             first_mismatch(&eight_t, &one_t)
         );
     }
@@ -244,49 +375,18 @@ fn qgemm_threads_do_not_change_result() {
 /// the reference does.
 #[test]
 fn qgemm_extreme_k_does_not_panic() {
+    let _serial = serial();
     let (m, k, n) = (2, 1 << 20, 3);
     let a = Data::U8(vec![255; m * k]);
     let b = Data::U8(vec![255; k * n]);
-    let packed = pack_b(b.qa(), k, n).unwrap();
+    let packs = LAYOUTS.map(|l| pack_b_with(b.qa(), k, n, l).unwrap());
     for (az, bz) in [(0, vec![0]), (0, vec![0, 255, 1])] {
         let want = reference(m, k, n, &a, az, &b, &bz);
-        for isa in host_isas() {
+        for (isa, layout) in arms() {
+            let packed = &packs[usize::from(layout == Layout::Dot4)];
             let mut got = vec![i32::MIN; m * n];
-            qgemm(isa, m, a.qa(), az, &packed, &bz, &mut got).unwrap();
-            assert_eq!(got, want, "{isa:?} az={az} bz={bz:?}");
-        }
-    }
-}
-
-/// GOP/s per ISA on STT's MatMulInteger shapes, on one thread (B prepacked, A packed per call,
-/// as in a session). `cargo test --release -p turbonnx-cpu --test qgemm -- --ignored --nocapture`
-#[test]
-#[ignore = "timing report, not a check"]
-fn qgemm_gops_on_stt_shapes() {
-    let one = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let mut rng = Rng(1);
-    for (m, k, n) in [(149, 1024, 4096), (149, 4096, 1024), (149, 1024, 1024)] {
-        let a = Data::random(false, m * k, &mut rng);
-        let b = Data::random(true, k * n, &mut rng);
-        let packed = pack_b(b.qa(), k, n).unwrap();
-        let mut out = vec![0; m * n];
-        for isa in host_isas() {
-            let iters = if isa == Isa::Scalar { 2 } else { 20 };
-            let best = (0..iters)
-                .map(|_| {
-                    let t = std::time::Instant::now();
-                    one.install(|| qgemm(isa, m, a.qa(), 3, &packed, &[0], &mut out).unwrap());
-                    t.elapsed().as_secs_f64()
-                })
-                .fold(f64::INFINITY, f64::min);
-            let gops = 2.0 * (m * k * n) as f64 / best / 1e9;
-            println!(
-                "[{m},{k}]x[{k},{n}] {isa:?}: {gops:.0} GOP/s ({:.2} ms)",
-                best * 1e3
-            );
+            qgemm(isa, m, a.qa(), az, packed, &bz, &mut got).unwrap();
+            assert_eq!(got, want, "{isa:?} {layout:?} az={az} bz={bz:?}");
         }
     }
 }
@@ -296,6 +396,7 @@ fn qgemm_gops_on_stt_shapes() {
 /// 10 threads, both output layouts, ragged edges included.
 #[test]
 fn qgemm_partition_threads_do_not_change_bits() {
+    let _serial = serial();
     let pools: Vec<_> = [1, 3, 8, 10]
         .into_iter()
         .map(|t| {
@@ -322,27 +423,26 @@ fn qgemm_partition_threads_do_not_change_bits() {
         let want_t: Vec<i32> = (0..n * m)
             .map(|idx| want[(idx % m) * n + idx / m])
             .collect();
-        let packed = pack_b(b.qa(), k, n).unwrap();
         let a_t = a.transposed(m, k);
-        let packed_t = pack_b_transposed(b.transposed(k, n).qa(), k, n).unwrap();
-        for isa in host_isas() {
+        for (isa, layout) in arms() {
+            let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
             for pool in &pools {
                 let threads = pool.current_num_threads();
                 let (out, out_t) = pool.install(|| {
                     let mut out = vec![i32::MIN; m * n];
                     qgemm(isa, m, a.qa(), 7, &packed, &bz, &mut out).unwrap();
                     let mut out_t = vec![i32::MIN; n * m];
-                    qgemm_transposed(isa, m, a_t.qa(), 7, &packed_t, &bz, &mut out_t).unwrap();
+                    qgemm_transposed(isa, m, a_t.qa(), 7, &packed, &bz, &mut out_t).unwrap();
                     (out, out_t)
                 });
                 assert!(
                     out == want,
-                    "{isa:?} [{m},{k}]x[{k},{n}] {threads} threads: {:?}",
+                    "{isa:?} {layout:?} [{m},{k}]x[{k},{n}] {threads} threads: {:?}",
                     first_mismatch(&out, &want)
                 );
                 assert!(
                     out_t == want_t,
-                    "{isa:?} transposed [{m},{k}]x[{k},{n}] {threads} threads: {:?}",
+                    "{isa:?} {layout:?} transposed [{m},{k}]x[{k},{n}] {threads} threads: {:?}",
                     first_mismatch(&out_t, &want_t)
                 );
             }
@@ -353,6 +453,7 @@ fn qgemm_partition_threads_do_not_change_bits() {
 /// Mismatched lengths are an error, never a panic or a read past the end.
 #[test]
 fn qgemm_rejects_mismatched_lengths() {
+    let _serial = serial();
     let b = Data::U8(vec![1; 12]);
     assert!(pack_b(b.qa(), 3, 5).is_err());
     let packed = pack_b(b.qa(), 3, 4).unwrap();
@@ -368,12 +469,14 @@ fn qgemm_rejects_mismatched_lengths() {
 /// allocation sized by n. With k = 0 every output is 0.
 #[test]
 fn pack_b_with_zero_k_and_huge_n_does_not_panic() {
+    let _serial = serial();
     let _ = pack_b(QA::U8(&[]), 0, 1 << 61);
     let _ = pack_b_transposed(QA::I8(&[]), 0, 1 << 61);
-    let packed = pack_b(QA::U8(&[]), 0, 5).unwrap();
-    for isa in host_isas() {
+    for (isa, layout) in arms() {
+        let _ = pack_b_with(QA::U8(&[]), 0, 1 << 61, layout);
+        let packed = pack_b_with(QA::U8(&[]), 0, 5, layout).unwrap();
         let mut out = vec![i32::MIN; 2 * 5];
         qgemm(isa, 2, QA::I8(&[]), 7, &packed, &[3], &mut out).unwrap();
-        assert_eq!(out, vec![0; 10], "{isa:?}");
+        assert_eq!(out, vec![0; 10], "{isa:?} {layout:?}");
     }
 }

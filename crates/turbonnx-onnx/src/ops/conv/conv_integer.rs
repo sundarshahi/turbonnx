@@ -28,7 +28,7 @@ pub(crate) fn pack_conv_w(w: &Tensor, group: i64) -> Option<PackedB> {
     let kernel_dim = shape[1..]
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
-    check_packing("ConvInteger", shape[0], kernel_dim, false).ok()?;
+    check_packing("ConvInteger", shape[0], kernel_dim).ok()?;
     pack_b_transposed(qa, kernel_dim, shape[0]).ok()
 }
 
@@ -128,9 +128,9 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
     };
     let isa = best_isa();
     // The column matrix (A) packs per GEMM, W's group (B) when not prepacked.
-    check_packing(op, out_spatial, kernel_dim, true)?;
+    check_packing(op, out_spatial, kernel_dim)?;
     if cached.is_none() {
-        check_packing(op, m_per_group, kernel_dim, false)?;
+        check_packing(op, m_per_group, kernel_dim)?;
     }
 
     // ORT's `HasStridesOneAndNoPadding` fast path: a 1x1 kernel with unit

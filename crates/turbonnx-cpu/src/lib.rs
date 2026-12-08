@@ -27,7 +27,8 @@ pub use epilogue::Epilogue;
 pub use mlas_math::{erf_f32, exp_f32, sigmoid_f32, tanh_f32};
 pub use pool2d::{avg_pool2d_f32, in_place_max_pools, max_pool2d_f32};
 pub use qgemm::{
-    Isa, PackedB, QA, best_isa, pack_b, pack_b_transposed, packed_bytes, qgemm, qgemm_transposed,
+    Isa, Layout, PackedB, QA, best_isa, pack_b, pack_b_transposed, pack_b_with, packed_bytes,
+    qgemm, qgemm_transposed,
 };
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};

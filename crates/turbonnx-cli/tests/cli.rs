@@ -639,8 +639,8 @@ fn max_tensor_bytes_env_overrides_the_cap() {
 }
 
 /// An int8 packing counts against the cap too: test_matmulinteger's A is
-/// 12 bytes, but packed (4 rows padded to 8, k = 3 to 8, written twice) it
-/// is 128, more than its 32-byte output.
+/// 12 bytes, but packed (4 rows padded to 8, k = 3 to 8) it is 64, more
+/// than its 32-byte output.
 #[test]
 fn max_tensor_bytes_caps_int8_packings() {
     let tmp = TempDir::new("max_tensor_bytes_packing");
@@ -663,14 +663,14 @@ fn max_tensor_bytes_caps_int8_packings() {
     for f in &feeds {
         args.extend(["--input", f.as_str()]);
     }
-    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "100")], None);
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "63")], None);
     assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
     assert!(
-        stderr(&output).contains("128 bytes exceeds the per-tensor limit of 100 bytes"),
+        stderr(&output).contains("64 bytes exceeds the per-tensor limit of 63 bytes"),
         "{}",
         stderr(&output)
     );
-    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "128")], None);
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "64")], None);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
 }
 

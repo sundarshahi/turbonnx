@@ -1028,9 +1028,9 @@ fn conv_integer_rejects_bad_inputs() {
 
 const PACKING_CHILD_ENV: &str = "TURBONNX_PACKING_CAP_CHILD";
 
-/// B's packing is the largest buffer here: one row (A packs to 8 x 8,
-/// written twice, 128 bytes) against 24 columns (B packs to 24 x 8, 192
-/// bytes), a 96-byte output. So a cap of 191 refuses only that packing, on
+/// B's packing is the largest buffer here: one row (A packs to 8 x 8, 64
+/// bytes) against 24 columns (B packs to 24 x 8, 192 bytes), a 96-byte
+/// output. So a cap of 191 refuses only that packing, on
 /// every path: MatMulInteger with B fed and as an initializer (prepacked),
 /// and ConvInteger with W fed and as an initializer.
 #[test]
