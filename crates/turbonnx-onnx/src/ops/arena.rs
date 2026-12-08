@@ -90,12 +90,16 @@ impl<T> Default for Pool<T> {
 
 impl<T> Pool<T> {
     /// A free block of exactly `cap` elements when `exact`, else the
-    /// smallest free block of at least `cap` and at most 1/8 larger
-    /// (`free_one`'s and `fit`'s slack). A far larger block is left for a
-    /// request of its own size: libmalloc would have handed the freed region
-    /// only to such a request, so serving a small one from it makes the next
-    /// large one allocate afresh beside it, every run, and raises the peak
-    /// over plain allocation (a 9 MiB value in a 64 MiB block, +55 MiB).
+    /// smallest free block of at least `cap` and at most twice it. A far
+    /// larger block is left for a request of its own size: serving a small
+    /// one from it makes the next large one allocate afresh beside it, every
+    /// run, over plain allocation's peak (a 9 MiB value in a 64 MiB block,
+    /// +55 MiB). Measured on the ten models (load + 1 run): a 1/8 bound
+    /// raised PP-OCRv5 det to 95 MiB against 85 without the arena, and gave
+    /// up PP-OCRv6 det's 15 MiB saving; 2x keeps both at or under plain.
+    ///
+    /// ponytail: a size heuristic. STT int8 still loses ~20 MiB of the
+    /// unbounded reuse; the planned activation buffer (G1) replaces it.
     fn take(&mut self, cap: usize, exact: bool) -> Option<Vec<T>> {
         let (i, _) = self
             .0
@@ -105,7 +109,7 @@ impl<T> Pool<T> {
                 if exact {
                     v.capacity() == cap
                 } else {
-                    (cap..=cap.saturating_add(cap / 8)).contains(&v.capacity())
+                    (cap..=cap.saturating_mul(2)).contains(&v.capacity())
                 }
             })
             .min_by_key(|(_, (v, _))| v.capacity())?;

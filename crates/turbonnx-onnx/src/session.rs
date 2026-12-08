@@ -881,6 +881,12 @@ fn prepare_nodes(
 /// optimiser's `DynamicQuantizeMatMul` built from one) reads what it
 /// computes, directly or through other nodes: with a constant weight, such
 /// a node is `NodeCache::gemm_crate`.
+///
+/// ponytail: every ancestor, not only the nearest weight layer on each path.
+/// O2 Task 8e kept 7 of stt_int8's 8 convs on the gemm crate and its argmax
+/// failed with the optimiser off; only the whole set passed both ways. An f32
+/// backbone under one int8 head loses own-SGEMM speed, not bits;
+/// `docs/bench/o2.md` "Scope choices" has the measurement.
 fn feeds_dynamic_quantize(graph: &GraphProto) -> Vec<bool> {
     let producer: HashMap<&str, usize> = graph
         .node
