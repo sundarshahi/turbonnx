@@ -59,6 +59,27 @@ fn cap_never_exceeds_detected() {
     let (got, detected) = (isa::caps(), isa::detected());
     isa::override_level(None);
     assert_eq!(got, detected);
+    // On a host below the forced level (Graviton2: no i8mm), the cap is the detected level.
+    let n1 = Caps {
+        neon: true,
+        dotprod: true,
+        i8mm: false,
+    };
+    assert_eq!(isa::effective(n1, Some(Level::I8mm)), n1);
+    assert_eq!(
+        isa::effective(n1, Some(Level::I8mm)).level(),
+        Level::Dotprod
+    );
+    assert_eq!(isa::effective(n1, Some(Level::Neon)).level(), Level::Neon);
+    assert_eq!(isa::effective(n1, None), n1);
+    let neon_only = Caps {
+        neon: true,
+        ..Caps::default()
+    };
+    assert_eq!(
+        isa::effective(neon_only, Some(Level::I8mm)).level(),
+        Level::Neon
+    );
     // The levels on offer stop at the detected one, in order.
     let levels = isa::levels_available();
     assert_eq!(levels.first(), Some(&Level::Scalar));

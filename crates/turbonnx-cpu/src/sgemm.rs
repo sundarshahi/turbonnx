@@ -399,6 +399,8 @@ impl Sgemm<'_> {
     ) -> Result<()> {
         let k = self.k;
         let (stride_n, stride_k) = self.strides();
+        // The ISA level, read once per block rather than per micro-tile.
+        let neon = crate::isa::caps().neon;
         // A plain, untransposed B is read in place, a whole panel at a time; only its last,
         // narrower panel is copied. Any other plain B is packed a slice at a time.
         let direct = matches!(self.b, MatB::Plain { trans: false, .. });
@@ -475,6 +477,7 @@ impl Sgemm<'_> {
                         // are this task's.
                         unsafe {
                             tile(
+                                neon,
                                 r,
                                 cw,
                                 kc,
@@ -614,15 +617,17 @@ fn finish_one(acc: f32, c: &mut f32, alpha: f32, beta: f32) {
 
 /// One kernel call: `r` (1, 2 or 4) rows of A from `a` (row stride `lda`) against 16 columns of
 /// B from `b` (row stride `ldb`: 16 for a panel), into the `r x cw` block of C at `c` (row
-/// stride `ldc`).
+/// stride `ldc`). The NEON kernel when `neon` (the caller's read of `isa::caps().neon`), else
+/// the portable one.
 ///
 /// # Safety
 /// `a.add(row * lda + kk)` for `row < r`, `kk < k`, and `b.add(kk * ldb + j)` for `kk < k`,
 /// `j < 16`, are initialised and readable; `c.add(row * ldc + j)` for `row < r`, `j < cw` is
-/// this thread's alone to read and write.
+/// this thread's alone to read and write. `neon` only when `isa::caps()` has it.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn tile(
+    neon: bool,
     r: usize,
     cw: usize,
     k: usize,
@@ -636,10 +641,12 @@ unsafe fn tile(
     beta: f32,
 ) {
     #[cfg(target_arch = "aarch64")]
-    if crate::isa::caps().neon {
+    if neon {
         // SAFETY: the caller's contract, which `neon::tile` shares; NEON is detected.
-        return unsafe { neon::tile(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta) };
+        return unsafe { self::neon::tile(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta) };
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = neon;
     // SAFETY: the caller's contract, which `tile_portable` shares.
     unsafe { tile_portable(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta) }
 }
@@ -689,7 +696,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use super::neon::tile;
     #[cfg(not(target_arch = "aarch64"))]
-    use super::tile;
+    use super::tile_portable as tile;
     use super::{NR, tile_portable};
 
     fn values(n: usize, seed: u64) -> Vec<f32> {

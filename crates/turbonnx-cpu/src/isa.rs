@@ -3,10 +3,12 @@
 //!
 //! The aarch64 chain is `scalar < neon < dotprod < i8mm`; `dotprod` is Graviton2's (Neoverse
 //! N1's) set. The effective level is the lower of the forced one and the detected one, so a
-//! forced level never runs an instruction the CPU lacks. Every kernel arm reads `caps()`: the
-//! int8 GEMM picks SDOT or SMMLA from it, and the NEON leaves (Sgemm tile, depthwise, pooling)
-//! run their portable versions below `neon`, which give the same bits. One binary serves every
-//! level, so a forced mode is the code that ships.
+//! forced level never runs an instruction the CPU lacks. Every turbonnx kernel arm reads
+//! `caps()`: the int8 GEMM picks SDOT or SMMLA from it, and the NEON leaves (Sgemm tile,
+//! depthwise, pooling) run their portable versions below `neon`, which give the same bits. One
+//! binary serves every level, so a forced mode is the code that ships. The third-party `gemm`
+//! crate is outside the cap: products routed to it (DQL-feeding weight layers, the largest f32
+//! products, the LLM's `matmul_f32`) keep its own detection and NEON even at `scalar`.
 //!
 //! `Caps` holds only the features a kernel uses; `unused_detected` lists the ones present that
 //! none does (`turbonnx isa` shows them), since masking those would prove nothing.
@@ -163,13 +165,20 @@ fn env_level() -> Option<Level> {
 static OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
 /// What the kernels may use: `detected()` capped at `override_level`'s level, else at
-/// `TURBONNX_ISA`'s. Cheap enough to read once per leaf call.
+/// `TURBONNX_ISA`'s. A few loads: read it once per kernel call or block, not per micro-tile.
 pub fn caps() -> Caps {
     let forced = match OVERRIDE.load(Ordering::Relaxed) {
         0 => env_level(),
         i => Some(ALL[usize::from(i) - 1]),
     };
-    forced.map_or(detected(), |l| detected().capped(l))
+    effective(detected(), forced)
+}
+
+/// What `caps()` composes: `detected` less every feature above `forced`, if any. Pure, so the
+/// cap by detection is testable on any host.
+#[doc(hidden)]
+pub fn effective(detected: Caps, forced: Option<Level>) -> Caps {
+    forced.map_or(detected, |l| detected.capped(l))
 }
 
 /// Forces `level` for the whole process (`None` returns to `TURBONNX_ISA`), still capped at
