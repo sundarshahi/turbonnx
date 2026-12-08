@@ -175,7 +175,11 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
                 _ => None,
             };
 
-            let mut y = super::try_filled_vec("LayerNormalization", x_flat.len(), 0.0 as $T)?;
+            let mut y = if super::arena::active() {
+                super::try_filled_vec("LayerNormalization", x_flat.len(), 0.0 as $T)?
+            } else {
+                vec![0.0 as $T; x_flat.len()]
+            };
             // ORT's `layer_norm.cc` registers `U` (Mean/InvStdDev's type) as
             // `float` for every registered `T` (float/double/float16/
             // bfloat16) -- these stay F32 regardless of X's own dtype.

@@ -464,6 +464,12 @@ impl Session {
     /// allocator, which reuses them itself. The kept buffers are freed when
     /// the session is dropped, or now by `trim`; the next run then allocates
     /// afresh. A run in progress keeps its own.
+    ///
+    /// This returns the buffers to the allocator, not to the OS: the process
+    /// RSS need not fall. macOS libmalloc keeps freed large regions resident
+    /// and gives them back later, if at all (PP-OCRv6 det: 297-302 MiB right
+    /// after `trim`, 217-297 MiB two seconds later). Other allocations reuse
+    /// them either way.
     pub fn trim(&self) {
         drop(self.lock_arena().take());
     }
@@ -626,11 +632,15 @@ impl Session {
         timings: Option<&mut Vec<NodeTiming>>,
     ) -> Result<Vec<(String, Tensor)>> {
         let cap = arena::arena_cap();
+        if cap == 0 {
+            // Off: no arena at all, so every allocation is plain.
+            return self.run_nodes_in(values, timings);
+        }
         let mine = self.lock_arena().take().unwrap_or_else(|| Arena::new(cap));
         let (outputs, mut mine) = arena::scoped(mine, || self.run_nodes_in(values, timings));
         mine.end_run();
         let mut parked = self.lock_arena();
-        if parked.is_none() && cap > 0 {
+        if parked.is_none() {
             *parked = Some(mine);
         }
         outputs
@@ -641,6 +651,7 @@ impl Session {
         mut values: HashMap<String, Tensor>,
         mut timings: Option<&mut Vec<NodeTiming>>,
     ) -> Result<Vec<(String, Tensor)>> {
+        arena::note_inputs(values.values());
         for (pos, &idx) in self.order.iter().enumerate() {
             let node_proto = &self.graph.node[idx];
             let node = Node {
@@ -668,6 +679,7 @@ impl Session {
                 })
                 .collect();
 
+            arena::before_node(pos);
             let outputs = match timings.as_deref_mut() {
                 None => ops::run_op(&node, ins)?,
                 Some(timings) => {
@@ -683,6 +695,7 @@ impl Session {
                 }
             };
 
+            arena::note_outputs(&outputs);
             for (name, tensor) in node_proto.output.iter().zip(outputs) {
                 if !name.is_empty() {
                     values.insert(name.clone(), tensor);

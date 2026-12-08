@@ -23,7 +23,7 @@ fn owned_f32(op: &str, x: Cow<'_, Tensor>) -> Result<ArrayD<f32>> {
         Cow::Owned(Tensor::F32(a)) if a.is_standard_layout() => Ok(a),
         x => match x.as_ref() {
             Tensor::F32(a) => {
-                let copy = arena::standard_copy(a);
+                let copy = arena::standard_copy(a.view());
                 arena::recycle_owned([Some(x)]);
                 Ok(copy)
             }

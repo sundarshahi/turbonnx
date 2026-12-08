@@ -80,7 +80,7 @@ pub(crate) fn softmax(
             let mut y = match x {
                 Cow::Owned(Tensor::F32(a)) if a.is_standard_layout() => a,
                 _ => {
-                    let y = arena::standard_copy(xa);
+                    let y = arena::standard_copy(xa.view());
                     arena::recycle_owned([Some(x)]);
                     y
                 }

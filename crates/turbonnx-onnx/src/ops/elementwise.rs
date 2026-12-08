@@ -58,7 +58,7 @@ pub(crate) fn binary(
             && !a.is_standard_layout()
         {
             crate::ops::count_copy(a.len());
-            let copy = Cow::Owned(Tensor::F32(arena::standard_copy(a)));
+            let copy = Cow::Owned(Tensor::F32(arena::standard_copy(a.view())));
             arena::recycle_owned([Some(std::mem::replace(t, copy))]);
         }
     }
@@ -529,7 +529,7 @@ pub(crate) fn unary_float(
     f64_op: impl Fn(f64) -> f64,
 ) -> Result<Tensor> {
     match x {
-        Tensor::F32(a) => Ok(Tensor::F32(a.mapv(f32_op))),
+        Tensor::F32(a) => Ok(Tensor::F32(arena::map_array(a, f32_op))),
         Tensor::F64(a) => Ok(Tensor::F64(a.mapv(f64_op))),
         other => Err(TurbonnxError::Type(format!(
             "{op_name} does not support {:?}",
@@ -647,7 +647,9 @@ fn clip_attrs(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let lo = node.attr_f("min").unwrap_or(f32::MIN);
     let hi = node.attr_f("max").unwrap_or(f32::MAX);
     match Node::input(inputs, 0)? {
-        Tensor::F32(xa) => Ok(vec![Tensor::F32(xa.mapv(|v| clamp(v, Some(lo), Some(hi))))]),
+        Tensor::F32(xa) => Ok(vec![Tensor::F32(arena::map_array(xa, |v| {
+            clamp(v, Some(lo), Some(hi))
+        }))]),
         other => Err(TurbonnxError::Type(format!(
             "Clip (opset < 11) only supports F32, got {:?}",
             other.dtype()
@@ -678,7 +680,7 @@ pub(crate) fn clip(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
             };
             let lo = clip_bound(min, of)?;
             let hi = clip_bound(max, of)?;
-            Tensor::$variant(xa.mapv(|v| clamp(v, lo, hi)))
+            Tensor::$variant(arena::map_array(xa, |v| clamp(v, lo, hi)))
         }};
     }
 

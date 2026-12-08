@@ -26,7 +26,10 @@ use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{BinOp, PackedB};
 
 #[doc(hidden)]
-pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP, set_arena_poison};
+pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use arena::{arena_calls, set_arena_poison};
 
 /// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
 #[derive(Debug, Default)]
@@ -206,7 +209,7 @@ pub(crate) fn into_owned(t: Cow<'_, Tensor>) -> Tensor {
         Cow::Owned(t) => t,
         Cow::Borrowed(t) => {
             count_copy(t.len());
-            t.clone()
+            arena::clone_tensor(t)
         }
     }
 }

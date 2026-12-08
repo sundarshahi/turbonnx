@@ -354,11 +354,7 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
         Some(src) =>
             ArrayD::from_shape_vec(IxDyn(&out_shape), transpose_copy(src, a.shape(), &perm))
                 .expect("transpose_copy fills the output shape"),
-        None => a
-            .view()
-            .permuted_axes(IxDyn(&perm))
-            .as_standard_layout()
-            .into_owned(),
+        None => super::arena::standard_copy(a.view().permuted_axes(IxDyn(&perm))),
     });
     Ok(vec![out])
 }
@@ -661,7 +657,7 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         for &t in &tensors[1..] {
             views.push(as_elem(t, "Concat")?.view());
         }
-        if out_shape[..axis].iter().all(|&d| d == 1) {
+        if super::arena::active() && out_shape[..axis].iter().all(|&d| d == 1) {
             // Every axis before `axis` is 1: the result is the inputs one
             // after another in memory (as `concatenate` lays it out too), so
             // it is built in a buffer that can come from the session's arena.
@@ -1070,14 +1066,19 @@ pub(crate) fn expand(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
     let out_shape = broadcast_shape(x.shape(), &shape_in)?;
     let out = dispatch!(x, |a| {
         check_out(a, "Expand", &out_shape)?;
-        a.broadcast(IxDyn(&out_shape))
-            .ok_or_else(|| {
-                TurbonnxError::Shape(format!(
-                    "Expand: cannot broadcast {:?} to {out_shape:?}",
-                    a.shape()
-                ))
-            })?
-            .to_owned()
+        let v = a.broadcast(IxDyn(&out_shape)).ok_or_else(|| {
+            TurbonnxError::Shape(format!(
+                "Expand: cannot broadcast {:?} to {out_shape:?}",
+                a.shape()
+            ))
+        })?;
+        // A broadcast that is not contiguous copies to standard layout
+        // either way; a contiguous one keeps its own layout.
+        if v.as_slice_memory_order().is_some() {
+            v.to_owned()
+        } else {
+            super::arena::standard_copy(v)
+        }
     });
     Ok(vec![out])
 }
