@@ -1,6 +1,5 @@
-// `layer_norm_welford` is ported from onnxruntime v1.32.0
-// onnxruntime/core/providers/cpu/nn/layer_norm_impl.cc. Copyright (c) Microsoft Corporation.
-// Licensed under the MIT License.
+// Ported from onnxruntime v1.32.0 onnxruntime/core/providers/cpu/nn/layer_norm_impl.cc. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+// (Only `layer_norm_welford` is ported; the rest of this file is turbonnx's own.)
 
 //! f32 CPU kernels for the LLM decoder: matmul, norms, activations, RoPE and attention.
 //! Each mirrors the transformers op it replaces, so the decoder matches it numerically.
@@ -26,7 +25,9 @@ pub use elementwise::{
 pub use epilogue::Epilogue;
 pub use mlas_math::{erf_f32, exp_f32, sigmoid_f32, tanh_f32};
 pub use pool2d::{avg_pool2d_f32, in_place_max_pools, max_pool2d_f32};
-pub use qgemm::{Isa, PackedB, QA, best_isa, pack_b, pack_b_transposed, qgemm, qgemm_transposed};
+pub use qgemm::{
+    Isa, PackedB, QA, best_isa, pack_b, pack_b_transposed, packed_bytes, qgemm, qgemm_transposed,
+};
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
 pub use sgemm::{GemmEpilogue, MatA, MatB, PackedF32, Sgemm, sgemm_calls};

@@ -63,10 +63,17 @@ fn proto(op: &str) -> NodeProto {
     }
 }
 
+/// The unfused graph's Add or Mul; any other op is an internal error.
 fn binary(node: &Node, op: BinOp, a: Cow<'_, Tensor>, b: Cow<'_, Tensor>) -> Result<Tensor> {
     let (p, general): (_, elementwise::OpFn) = match op {
         BinOp::Add => (proto("Add"), elementwise::add),
-        _ => (proto("Mul"), elementwise::mul),
+        BinOp::Mul => (proto("Mul"), elementwise::mul),
+        other => {
+            return Err(TurbonnxError::Model(format!(
+                "{}: no unfused {other:?} step",
+                node.op_type
+            )));
+        }
     };
     let n = Node::new(&p.op_type, node.opset, &p);
     let mut out = elementwise::binary(&n, vec![Some(a), Some(b)], op, general)?;
@@ -160,7 +167,10 @@ fn to_float(
     };
     let acc = quant::matmul_integer(&mmi, &[Some(a), b, a_zp, b_zp])?;
     let Some(Tensor::I32(acc)) = acc.into_iter().next() else {
-        unreachable!("MatMulInteger gives one I32 output")
+        return Err(TurbonnxError::Model(format!(
+            "{}: MatMulInteger gave no I32 output",
+            node.op_type
+        )));
     };
     if let Some(y) = scaled(&acc, a_scale, b_scale, bias) {
         return Ok(vec![Tensor::F32(y)]);
@@ -206,7 +216,10 @@ pub(crate) fn dynamic_quantize_matmul(
     let b_scale = Node::input(inputs, 2)?;
     let q = quant::dynamic_quantize_linear(node, &[Some(x)])?;
     let [a, a_scale, a_zp] = q.as_slice() else {
-        unreachable!("DynamicQuantizeLinear gives three outputs")
+        return Err(TurbonnxError::Model(format!(
+            "DynamicQuantizeMatMul: DynamicQuantizeLinear gave {} outputs, not 3",
+            q.len()
+        )));
     };
     to_float(
         node,
@@ -218,4 +231,34 @@ pub(crate) fn dynamic_quantize_matmul(
         get(3),
         get(4),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use ndarray::{ArrayD, IxDyn};
+    use turbonnx_cpu::BinOp;
+
+    use super::{Node, binary, proto};
+    use crate::tensor::Tensor;
+
+    /// Only Add and Mul have an unfused step; anything else is refused, not
+    /// run as one of them.
+    #[test]
+    fn binary_runs_add_and_mul_only() {
+        let p = proto("QuickGelu");
+        let node = Node::new("QuickGelu", 13, &p);
+        let t = |v: f32| Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1]), vec![v]).unwrap());
+        let run = |op| binary(&node, op, Cow::Owned(t(6.0)), Cow::Owned(t(2.0)));
+        let value = |r: crate::error::Result<Tensor>| match r.expect("Add and Mul run") {
+            Tensor::F32(a) => a[[0]],
+            other => panic!("F32 expected, got {other:?}"),
+        };
+        assert_eq!(value(run(BinOp::Add)), 8.0);
+        assert_eq!(value(run(BinOp::Mul)), 12.0);
+        for op in [BinOp::Sub, BinOp::Div, BinOp::Pow] {
+            assert!(run(op).is_err(), "{op:?} must be refused");
+        }
+    }
 }

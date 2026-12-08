@@ -239,3 +239,4 @@ O2 Task 1 baseline. Run with `tools/.venv/bin/python -I tools/o2_compare.py --th
   - "after runs" is the peak over 2–3 warm-ups plus 5–7 timed runs. The recon measured a single run.
   - So these differ from the recon's `/usr/bin/time` figures. Examples: YuNet 5 / 63 MiB here against 18 / 43 MiB in the recon;
     STT 740 / 759 MiB against 995 / 1145 MiB.
+  - For a single-run peak to set beside the recon's, run `turbonnx bench --warmup 0 --iters 1`.

@@ -280,6 +280,10 @@ fn one_thread_means_one_thread() {
         "the runs took too little CPU to judge: {} us",
         c.own
     );
+    // On Linux too, `getrusage`'s utime + stime sum to the scheduler's exact runtime
+    // (`cputime_adjust` rescales only the split between them), as precise as
+    // CLOCK_THREAD_CPUTIME_ID, so `other` carries microseconds of rounding there as well.
+    // Not yet run on Linux (no local Linux host; CI's ubuntu row runs it).
     assert!(
         c.other < 1_000,
         "with one thread, other threads spent {} us beside the runs' {} us",

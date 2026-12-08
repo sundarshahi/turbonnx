@@ -164,22 +164,24 @@ fn qgemm_transposed_matches_reference_on_every_isa() {
             let a = Data::random(a_signed, m * k, &mut rng);
             let b = Data::random(b_signed, k * n, &mut rng);
             let (a_t, b_t) = (a.transposed(m, k), b.transposed(k, n));
-            let az = a.extremes()[1];
             let bz: Vec<i32> = (0..n).map(|j| b.extremes()[j % 3]).collect();
-            let want = reference(m, k, n, &a, az, &b, &bz);
             let packed = pack_b_transposed(b_t.qa(), k, n).unwrap();
-            for &isa in &isas {
-                let mut got_t = vec![i32::MIN; n * m];
-                qgemm_transposed(isa, m, a_t.qa(), az, &packed, &bz, &mut got_t).unwrap();
-                let got: Vec<i32> = (0..m * n)
-                    .map(|idx| got_t[(idx % n) * m + idx / n])
-                    .collect();
-                assert!(
-                    got == want,
-                    "{isa:?} m={m} k={k} n={n} a_signed={a_signed} b_signed={b_signed}: \
-                     first mismatch {:?}",
-                    first_mismatch(&got, &want)
-                );
+            // Each of the type's A zero point extremes: its min, max and midpoint.
+            for az in a.extremes() {
+                let want = reference(m, k, n, &a, az, &b, &bz);
+                for &isa in &isas {
+                    let mut got_t = vec![i32::MIN; n * m];
+                    qgemm_transposed(isa, m, a_t.qa(), az, &packed, &bz, &mut got_t).unwrap();
+                    let got: Vec<i32> = (0..m * n)
+                        .map(|idx| got_t[(idx % n) * m + idx / n])
+                        .collect();
+                    assert!(
+                        got == want,
+                        "{isa:?} m={m} k={k} n={n} a_signed={a_signed} b_signed={b_signed} \
+                         az={az}: first mismatch {:?}",
+                        first_mismatch(&got, &want)
+                    );
+                }
             }
         }
     }

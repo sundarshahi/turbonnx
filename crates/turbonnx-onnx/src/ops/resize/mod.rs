@@ -634,6 +634,25 @@ pub(crate) fn static_unsupported(node: &Node) -> Option<TurbonnxError> {
     None
 }
 
+/// The element count `resize` would make, worked out as it does but
+/// without running it; `None` wherever `resize` would fail first.
+pub(crate) fn output_elems(node: &Node, inputs: &[Option<&Tensor>]) -> Option<usize> {
+    let in_dims = Node::input(inputs, 0).ok()?.shape();
+    if in_dims.is_empty() {
+        return None;
+    }
+    let attrs = parse_attrs(node).ok()?;
+    let axes = if attrs.axes.is_empty() {
+        None
+    } else {
+        Some(normalize_axes(&attrs.axes, in_dims.len()).ok()?)
+    };
+    let (out_dims, _) = resolve_output(node, &attrs, inputs, in_dims, axes.as_deref()).ok()?;
+    out_dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+}
+
 pub(crate) fn resize(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     if node.opset < 10 {
         return Err(TurbonnxError::Unsupported {

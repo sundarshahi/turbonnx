@@ -1,4 +1,9 @@
 //! The portable kernel: plain wrapping i32 arithmetic on the packed panels.
+//!
+//! ponytail: about 16 GOP/s on an M2 core, below the ~22 of the naive loop it replaced
+//! (Task 4): only hosts without SDOT/SMMLA run it, and x86 speed is a non-goal. If x86 int8
+//! speed starts to matter, loop `t` outermost over the whole `[i32; TILE]` so it
+//! auto-vectorizes, or add an AVX2/VNNI kernel beside the NEON ones.
 
 use super::{KB, MR, NR, TILE};
 

@@ -83,6 +83,9 @@ enum Command {
         #[arg(long, value_name = "DIR", conflicts_with = "dims")]
         inputs: Option<PathBuf>,
         /// Add a per-op-type table: nodes, median total ms, % of the run.
+        /// The run totals then include the profiler's own per-node cost (two
+        /// clock reads and two name copies, under 0.01% on the fixture
+        /// models); time a tiny model without `--profile` for an exact total.
         #[arg(long)]
         profile: bool,
     },

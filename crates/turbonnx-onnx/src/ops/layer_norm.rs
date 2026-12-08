@@ -197,13 +197,12 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
                     &mut inv_std,
                 )
                 .map_err(cpu_err)?;
-            }
-            for (r, (row, y_row)) in x_flat
-                .chunks_exact(norm_size)
-                .zip(y.chunks_exact_mut(norm_size))
-                .enumerate()
-            {
-                if generic {
+            } else {
+                for (r, (row, y_row)) in x_flat
+                    .chunks_exact(norm_size)
+                    .zip(y.chunks_exact_mut(norm_size))
+                    .enumerate()
+                {
                     let (mut mean, mut mean_sq) = (0.0f64, 0.0f64);
                     for &v in row {
                         let v = f64::from(v);

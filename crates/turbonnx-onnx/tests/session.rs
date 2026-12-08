@@ -1216,8 +1216,16 @@ fn only_weight_layers_feeding_a_dynamic_quantize_keep_the_gemm_crate() {
         op_node("MatMul", &["x", "xt"], "b", &[], &[]),
         dql("b", "2"),
         op_node("MatMul", &["x", "w2"], "y", &[], &[]),
+        // A weight read by a non-GEMM op feeding a quantize: no f32 product
+        // to place, so not counted.
+        op_node("Add", &["x", "w3"], "c", &[], &[]),
+        dql("c", "3"),
     ];
-    let s = f32_model(nodes, &[("w1", &w), ("w2", &w)], &["q1", "q2", "y"]);
+    let s = f32_model(
+        nodes,
+        &[("w1", &w), ("w2", &w), ("w3", &w)],
+        &["q1", "q2", "y", "q3"],
+    );
     assert_eq!(s.gemm_crate_nodes(), 1);
     if cfg!(target_arch = "aarch64") {
         assert_eq!(s.prepacked_f32_weights(), (1, 0), "only w2's reader packs");

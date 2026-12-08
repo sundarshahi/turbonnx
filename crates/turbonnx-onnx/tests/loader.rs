@@ -239,3 +239,68 @@ fn rejects_a_fifo_as_external_data_without_blocking() {
         "{err:?}"
     );
 }
+
+/// `Session::from_path` (the CLI's mapped load) reads external data too: two
+/// tensors from one external file, at their offsets, run through a node; and
+/// a range past the file's end is refused, not read.
+#[test]
+fn from_path_reads_external_data_through_the_mapping() {
+    use turbonnx_onnx::onnx::{NodeProto, OperatorSetIdProto, ValueInfoProto};
+    use turbonnx_onnx::{Session, Tensor};
+
+    let dir = tempfile::tempdir().unwrap();
+    let values = [1.5f32, -2.0, 0.25, 8.0];
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.path().join("weights.bin"), &bytes).unwrap();
+    let external = |name: &str, offset: &str, length: &str| TensorProto {
+        name: name.to_string(),
+        data_type: 1,
+        dims: vec![2],
+        data_location: 1,
+        external_data: vec![
+            external_data_entry("location", "weights.bin"),
+            external_data_entry("offset", offset),
+            external_data_entry("length", length),
+        ],
+        ..Default::default()
+    };
+    let model = |w2_length: &str| ModelProto {
+        ir_version: 8,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(GraphProto {
+            name: "g".to_string(),
+            node: vec![NodeProto {
+                op_type: "Add".to_string(),
+                input: vec!["w1".to_string(), "w2".to_string()],
+                output: vec!["y".to_string()],
+                ..Default::default()
+            }],
+            initializer: vec![external("w1", "0", "8"), external("w2", "8", w2_length)],
+            output: vec![ValueInfoProto {
+                name: "y".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model("8").encode_to_vec()).unwrap();
+    let session = Session::from_path(&model_path).expect("mapped external data should load");
+    let out = session.run(vec![]).expect("run");
+    let Tensor::F32(y) = &out[0].1 else {
+        panic!("F32 output expected");
+    };
+    let want = [values[0] + values[2], values[1] + values[3]];
+    assert_eq!(y.iter().copied().collect::<Vec<_>>(), want);
+
+    std::fs::write(&model_path, model("12").encode_to_vec()).unwrap();
+    let err = Session::from_path(&model_path).expect_err("a range past the file's end");
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("out of bounds")),
+        "{err}"
+    );
+}

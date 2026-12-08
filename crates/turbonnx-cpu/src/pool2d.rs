@@ -21,8 +21,6 @@
 //! the copy: the outputs whose windows lie inside the input read it in
 //! place, the edge outputs fold their in-bounds taps one by one.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::conv2d::{Conv2dGeom, for_tiles, taps};
 
 /// Max of each window's in-bounds values (`maximum`, seeded at `-inf`, NaN
@@ -80,7 +78,7 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
     // separable way reads the input in place: no padded copy.
     let in_place = MAX && g.pad_top == 0 && g.pad_left == 0 && !separable(g);
     if in_place {
-        IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        IN_PLACE.with(|n| n.set(n.get() + 1));
     }
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let plane = &x[p * x_plane..(p + 1) * x_plane];
@@ -113,14 +111,17 @@ fn pool2d<const MAX: bool>(x: &[f32], g: &Conv2dGeom, include_pad: bool, out: &m
     });
 }
 
-/// Max pools that read their input in place, in this process.
-static IN_PLACE: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Max pools called on this thread that read their input in place.
+    static IN_PLACE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
-/// Max pools so far that read their input in place (no padded copy), by
-/// any thread: the probe tests use to prove that path ran.
+/// Max pools called on this thread so far that read their input in place
+/// (no padded copy): the probe tests use to prove that path ran. Per
+/// thread, so another test's pools running meanwhile never move it.
 #[doc(hidden)]
 pub fn in_place_max_pools() -> u64 {
-    IN_PLACE.load(Ordering::Relaxed)
+    IN_PLACE.with(std::cell::Cell::get)
 }
 
 /// In-bounds taps `[lo, hi)` along one axis of one output row or column.

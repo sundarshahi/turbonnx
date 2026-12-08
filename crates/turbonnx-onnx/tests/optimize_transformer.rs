@@ -508,3 +508,131 @@ fn malformed_neighbours_are_left_alone() {
         assert_eq!(count(&s, pass), fires, "{label}");
     }
 }
+
+/// A copy of `m` with initializer `name` replaced by `t`.
+fn with_init(m: &ModelProto, name: &str, t: Tensor) -> ModelProto {
+    let mut m = m.clone();
+    let g = m.graph.as_mut().unwrap();
+    let i = g.initializer.iter().position(|t| t.name == name).unwrap();
+    g.initializer[i] = t.to_proto(name);
+    m
+}
+
+/// A copy of `m` where node `k`'s inputs are swapped.
+fn swapped(m: &ModelProto, k: usize) -> ModelProto {
+    let mut m = m.clone();
+    m.graph.as_mut().unwrap().node[k].input.reverse();
+    m
+}
+
+/// A copy of `m` where initializer `name` is computed from x instead, by a
+/// node of `op`: no longer a constant.
+fn computed(m: &ModelProto, name: &str, op: &str) -> ModelProto {
+    let mut m = m.clone();
+    let g = m.graph.as_mut().unwrap();
+    g.initializer.retain(|t| t.name != name);
+    g.node.insert(0, node(op, &["x"], &[name], vec![]));
+    m
+}
+
+/// Each LayerNorm condition refuses on its own; each operand order ORT
+/// accepts for GELU and for MatMulIntegerToFloat's Mul still fuses; zero
+/// points absent or per column go through the fused op; and QuickGelu off
+/// F32 takes the unfused path.
+#[test]
+fn near_misses_refuse_and_accepted_orders_fuse() {
+    let x = [2, 5, LN_C];
+    let ln = ln_model(17, &[-1]);
+    let near: Vec<(&str, ModelProto)> = vec![
+        ("pow 3", with_init(&ln, "two", t_f32(&[], vec![3.0]))),
+        ("eps not constant", computed(&ln, "eps", "Sigmoid")),
+        (
+            "beta another shape",
+            with_init(&ln, "beta", t_f32(&[1], vec![0.25])),
+        ),
+        ("gamma not constant", computed(&ln, "gamma", "Sigmoid")),
+    ];
+    for (label, m) in near {
+        check(label, &m, "layer_norm", 0, &x, 0.0);
+    }
+
+    let sqrt2 = std::f32::consts::SQRT_2;
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let p2 = gelu_model("Div", sqrt2, 1.0, 0.5, false);
+    for (label, m) in [
+        (
+            "gelu Mul(c, x)",
+            swapped(&gelu_model("Mul", half, 1.0, 0.5, true), 0),
+        ),
+        ("gelu Add(erf, 1)", swapped(&p2, 2)),
+        ("gelu Mul(0.5, p)", swapped(&p2, 4)),
+    ] {
+        check(label, &m, "gelu", 1, &[2, 50], 0.0);
+    }
+
+    let dq = dq_model(false, true, &["y"]);
+    let no_bzp = {
+        let mut m = dq.clone();
+        let g = m.graph.as_mut().unwrap();
+        g.node[1].input.truncate(3);
+        g.initializer.retain(|t| t.name != "bzp");
+        m
+    };
+    let per_column = with_init(
+        &dq,
+        "bzp",
+        t_u8(&[N], (0..N).map(|j| 120 + j as u8).collect()),
+    );
+    for (label, m) in [
+        ("mitf Mul(scale, cast)", swapped(&dq, 4)),
+        ("dq zp_B absent", no_bzp),
+        ("dq zp_B per column", per_column),
+    ] {
+        check(label, &m, "dq_matmul", 1, &[2, 3, K], 0.0);
+    }
+
+    // QuickGelu fuses whatever x's type; off F32 it runs the unfused ops.
+    let m = model(
+        13,
+        vec![
+            node("Sigmoid", &["x"], &["s"], vec![]),
+            node("Mul", &["x", "s"], &["y"], vec![]),
+        ],
+        vec![],
+        &["x"],
+        &["y"],
+    );
+    let (off, on) = (session(&m, Some("quick_gelu")), session(&m, None));
+    assert_eq!(count(&on, "quick_gelu"), 1);
+    let feed = || {
+        let v = noise(100, 9, 3.0).into_iter().map(f64::from).collect();
+        vec![("x".to_string(), common::t_f64(&[2, 50], v))]
+    };
+    let (got, want) = (on.run(feed()), off.run(feed()));
+    match (got, want) {
+        (Ok(g), Ok(w)) => assert_eq!(format!("{g:?}"), format!("{w:?}"), "F64 QuickGelu"),
+        (Err(g), Err(w)) => assert_eq!(g.to_string(), w.to_string(), "F64 QuickGelu"),
+        (g, w) => panic!("F64 QuickGelu: fused {g:?}, unfused {w:?}"),
+    }
+}
+
+/// x's last dim 1 with gamma `[48]`, and x's last dim 0 with gamma `[1]`:
+/// the decomposed graph runs (broadcasting, or giving an empty tensor), the
+/// fused LayerNormalization returns `Err`, never a panic. A known gap,
+/// named in `match_ln`'s doc.
+#[test]
+fn degenerate_layer_norm_shapes_err_once_fused() {
+    let ln = ln_model(17, &[-1]);
+    let one = with_init(
+        &with_init(&ln, "gamma", t_f32(&[1], vec![0.5])),
+        "beta",
+        t_f32(&[1], vec![0.25]),
+    );
+    for (label, m, x) in [("last dim 1", &ln, [2, 1]), ("last dim 0", &one, [2, 0])] {
+        let (off, on) = (session(m, Some("layer_norm")), session(m, None));
+        assert_eq!(count(&on, "layer_norm"), 1, "{label}");
+        off.run(feed(&x, 1.0))
+            .unwrap_or_else(|e| panic!("{label}: unfused must run: {e}"));
+        assert!(on.run(feed(&x, 1.0)).is_err(), "{label}: fused gives Err");
+    }
+}

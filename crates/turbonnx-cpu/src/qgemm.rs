@@ -146,6 +146,17 @@ fn zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
     Ok(v)
 }
 
+/// The bytes a packing of `rows` rows of `k` values takes, rows padded to panels of 8 and k to
+/// blocks of 8, or `None` on overflow. `a` gives A's worst case, each block written twice (as for
+/// Dotprod); B's packing never is. With k = 1 that is up to 16 bytes per input byte, so a caller
+/// that caps tensor sizes checks this first.
+pub fn packed_bytes(rows: usize, k: usize, a: bool) -> Option<usize> {
+    rows.div_ceil(MR)
+        .checked_mul(MR)?
+        .checked_mul(k.div_ceil(KB))?
+        .checked_mul(if a { 2 * KB } else { KB })
+}
+
 /// Packs B given row-major as `[k, n]`.
 pub fn pack_b(b: QA, k: usize, n: usize) -> Result<PackedB> {
     pack_b_from(b, k, n, true)

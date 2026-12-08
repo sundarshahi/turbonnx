@@ -12,10 +12,12 @@
 
 use ndarray::{ArrayD, IxDyn};
 use rayon::prelude::*;
-use turbonnx_cpu::{PackedB, QA, best_isa, pack_b, qgemm};
+use turbonnx_cpu::{PackedB, QA, best_isa, pack_b, packed_bytes, qgemm};
 
 use super::matmul::matmul_core;
-use super::{Node, checked_product, count_copy, try_filled_vec, try_reserved_vec};
+use super::{
+    Node, check_tensor_bytes, checked_product, count_copy, try_filled_vec, try_reserved_vec,
+};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::{DType, Tensor};
 
@@ -357,6 +359,15 @@ fn zero_point_run<'a>(
         })
 }
 
+/// The per-tensor byte cap on an int8 packing of `rows` rows of `k`
+/// values (A's when `a`, else B's), checked before packing: padding makes
+/// it up to 16 times its input (`packed_bytes`).
+pub(crate) fn check_packing(op: &str, rows: usize, k: usize, a: bool) -> Result<()> {
+    let bytes = packed_bytes(rows, k, a)
+        .ok_or_else(|| TurbonnxError::Shape(format!("{op}: packing {rows} x {k} overflows")))?;
+    check_tensor_bytes(op, bytes, 1)
+}
+
 /// B packed once at load: a 2-D U8/I8 tensor in standard layout, else
 /// `None` (B is then packed on every call).
 pub(crate) fn pack_matmul_b(b: &Tensor) -> Option<PackedB> {
@@ -366,7 +377,10 @@ pub(crate) fn pack_matmul_b(b: &Tensor) -> Option<PackedB> {
         _ => return None,
     };
     match shape {
-        &[k, n] => pack_b(qa, k, n).ok(),
+        &[k, n] => {
+            check_packing("MatMulInteger", n, k, false).ok()?;
+            pack_b(qa, k, n).ok()
+        }
         _ => None,
     }
 }
@@ -390,6 +404,7 @@ fn qgemm_rows<A: QuantElem>(
     }
     let isa = best_isa();
     if let &[z] = a_zeros {
+        check_packing("MatMulInteger", rows, k, true)?;
         return qgemm(isa, rows, A::qa(a), z, packed, b_zeros, out).map_err(cpu_err);
     }
     let fits = |len: usize, cols: usize| rows.checked_mul(cols) == Some(len);
@@ -399,6 +414,7 @@ fn qgemm_rows<A: QuantElem>(
             a_zeros.len()
         )));
     }
+    check_packing("MatMulInteger", 1, k, true)?;
     for ((a_row, out_row), &z) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)).zip(a_zeros) {
         qgemm(isa, 1, A::qa(a_row), z, packed, b_zeros, out_row).map_err(cpu_err)?;
     }
@@ -464,6 +480,7 @@ fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
                 // `out_mat` starts zeroed: an empty sum is 0.
                 return Ok(());
             }
+            check_packing("MatMulInteger", n, k, false)?;
             let packed = pack_b(B::qa(b_mat), k, n).map_err(cpu_err)?;
             qgemm_rows(m, a_mat, a_row, &packed, b_row, out_mat)
         },

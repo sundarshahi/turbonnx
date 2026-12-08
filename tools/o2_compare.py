@@ -113,6 +113,27 @@ def self_check() -> None:
                 raise AssertionError(f"must refuse {bad}")
             except SystemExit:
                 pass
+    # ORT's op buckets, and its kernel events assigned to their run windows.
+    assert ort_bucket("ReorderOutput") == "Conv"
+    assert ort_bucket("FusedConv") == "Conv"
+    assert ort_bucket("Relu") == "Relu"
+
+    def run(ts, dur):
+        return {"cat": "Session", "name": "model_run", "ts": ts, "dur": dur}
+
+    def kernel(ts, dur, op):
+        return {"cat": "Node", "name": f"n_{op}_kernel_time", "ts": ts, "dur": dur,
+                "args": {"op_name": op}}
+
+    events = [
+        run(0, 100), run(200, 100), run(400, 100),  # a warm-up, then two timed runs
+        kernel(10, 5000, "Conv"),  # in the warm-up: dropped
+        kernel(210, 1000, "FusedConv"), kernel(220, 500, "ReorderInput"),
+        kernel(250, 2000, "Relu"),
+        kernel(410, 3000, "Conv"),
+        kernel(350, 9000, "Relu"),  # between runs: no window
+    ]
+    assert ops_per_run(events, 1) == [{"Conv": 1.5, "Relu": 2.0}, {"Conv": 3.0}]
     print("o2_compare self-check: ok")
 
 # Recon order and display names.
@@ -132,7 +153,6 @@ BIG = {"rfdetr_nano", "rfdetr_nano_int8", "ppocr_v6_det", "stt_int8"}
 
 ORT_OP_MAP = {
     "FusedConv": "Conv",
-    "NchwcConv": "Conv",
     "FusedMatMul": "MatMul",
     "FusedGemm": "Gemm",
     "MatMulIntegerToFloat": "MatMulInteger",
@@ -216,6 +236,17 @@ def run_ort(model_dir: Path, mode: str, big: bool) -> dict:
         events = json.loads(Path(sess.end_profiling()).read_text())
         del sess
 
+    per_run = ops_per_run(events, warmup)
+    ops = {op for run in per_run for op in run}
+    return {
+        "total": statistics.median(walls),
+        "ops": {op: statistics.median(run.get(op, 0.0) for run in per_run) for op in ops},
+    }
+
+
+def ops_per_run(events: list[dict], warmup: int) -> list[dict]:
+    """Per timed `model_run` window (the first `warmup` dropped), the ms each
+    op bucket's `*_kernel_time` events spent inside it."""
     runs = sorted(
         (e["ts"], e["ts"] + e["dur"])
         for e in events
@@ -230,11 +261,7 @@ def run_ort(model_dir: Path, mode: str, big: bool) -> dict:
                 op = ort_bucket(e["args"]["op_name"])
                 per_run[r][op] = per_run[r].get(op, 0.0) + e["dur"] / 1000.0
                 break
-    ops = {op for run in per_run for op in run}
-    return {
-        "total": statistics.median(walls),
-        "ops": {op: statistics.median(run.get(op, 0.0) for run in per_run) for op in ops},
-    }
+    return per_run
 
 
 # The ORT RSS children: the baseline does the imports and reads the input;
@@ -316,7 +343,7 @@ def main() -> int:
     ap.add_argument("--threads", choices=["1", "default", "both"], default="both")
     ap.add_argument("--gate", type=float, default=None)
     ap.add_argument("--out", default="docs/bench/o2-compare.md")
-    ap.add_argument("--self-check", action="store_true", help="test this script's binary checks and exit")
+    ap.add_argument("--self-check", action="store_true", help="test this script's binary, op-bucket and run-window logic, then exit")
     args = ap.parse_args()
     if args.self_check:
         self_check()

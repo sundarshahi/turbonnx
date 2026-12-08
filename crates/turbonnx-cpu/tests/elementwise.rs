@@ -224,6 +224,89 @@ fn threads_do_not_change_bits() {
     }
 }
 
+/// Chunks that start mid-row: an inner run that divides neither chunk size (256 Ki for cheap
+/// ops, 16 Ki for Pow), out of place and in place with the owned operand on the right, plus a
+/// cheap unary op past its own split size. Each equals a plain index loop at 1, 3 and 8 threads.
+#[test]
+fn threads_split_mid_row() {
+    // (a shape, b shape, out shape): a per-row vector over > 1 Mi outputs, and a per-channel
+    // scale under non-square Pow over > 64 Ki.
+    type Case = (&'static [usize], &'static [usize], &'static [usize], BinOp);
+    let cases: [Case; 3] = [
+        (&[3, 1000, 383], &[383], &[3, 1000, 383], BinOp::Sub),
+        (&[3, 1000, 383], &[3, 1000, 1], &[3, 1000, 383], BinOp::Div),
+        (
+            &[1, 7, 100, 100],
+            &[1, 7, 1, 1],
+            &[1, 7, 100, 100],
+            BinOp::Pow,
+        ),
+    ];
+    let index = |shape: &[usize], out: &[usize], mut i: usize| {
+        // The flat index of `shape` (right-aligned, size-1 axes broadcast) for output `i`.
+        let (mut src, mut stride) = (0, 1);
+        for k in (0..out.len()).rev() {
+            let o = i % out[k];
+            i /= out[k];
+            let Some(j) = (k + shape.len()).checked_sub(out.len()) else {
+                continue;
+            };
+            if shape[j] != 1 {
+                src += o * stride;
+            }
+            stride *= shape[j];
+        }
+        src
+    };
+    let f = |op: BinOp, x: f32, y: f32| match op {
+        BinOp::Sub => x - y,
+        BinOp::Div => x / y,
+        BinOp::Pow => f64::from(x).powf(f64::from(y)) as f32,
+        _ => unreachable!(),
+    };
+    for (sa, sb, so, op) in cases {
+        let n: usize = so.iter().product();
+        let a = values(sa.iter().product());
+        let b: Vec<f32> = (0..sb.iter().product::<usize>())
+            .map(|i| 0.37 + i as f32 * 0.0113)
+            .collect();
+        let want: Vec<u32> = (0..n)
+            .map(|i| f(op, a[index(sa, so, i)], b[index(sb, so, i)]).to_bits())
+            .collect();
+        let bc = classify_broadcast(sa, sb, so).expect("run pattern");
+        // In place, the owned operand on the right: `b` broadcast to the output first.
+        let b_full: Vec<f32> = (0..n).map(|i| b[index(sb, so, i)]).collect();
+        let a_bc = classify_broadcast(so, sa, so).expect("run pattern");
+        for threads in [1, 3, 8] {
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let (out, rhs) = pool(threads).install(|| {
+                let mut out = vec![0.0f32; n];
+                binary_f32(op, &a, &b, &bc, &mut out);
+                let mut rhs = b_full.clone();
+                binary_f32_in_place(op, &mut rhs, &a, &a_bc, false);
+                (out, rhs)
+            });
+            assert!(
+                bits(&out) == want,
+                "{op:?} {sa:?} x {sb:?} at {threads} threads"
+            );
+            assert!(
+                bits(&rhs) == want,
+                "{op:?} in place rhs at {threads} threads"
+            );
+        }
+    }
+
+    let x = values(1 << 20 | 5);
+    let want: Vec<u32> = x.iter().map(|v| v.max(0.0).to_bits()).collect();
+    for threads in [1, 8] {
+        let mut got = x.clone();
+        pool(threads).install(|| unary_f32_in_place(UnaryOp::Relu, &mut got));
+        let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+        assert!(got == want, "Relu over 1 Mi at {threads} threads");
+    }
+}
+
 #[test]
 fn classify_finds_runs() {
     let t = true;

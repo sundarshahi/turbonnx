@@ -638,6 +638,42 @@ fn max_tensor_bytes_env_overrides_the_cap() {
     );
 }
 
+/// An int8 packing counts against the cap too: test_matmulinteger's A is
+/// 12 bytes, but packed (4 rows padded to 8, k = 3 to 8, written twice) it
+/// is 128, more than its 32-byte output.
+#[test]
+fn max_tensor_bytes_caps_int8_packings() {
+    let tmp = TempDir::new("max_tensor_bytes_packing");
+    let dir = Path::new(TEST_ADD_MODEL)
+        .parent()
+        .and_then(Path::parent)
+        .expect("node dir")
+        .join("test_matmulinteger");
+    let model = dir.join("model.onnx").display().to_string();
+    let feeds: Vec<String> = ["A", "B", "a_zero_point", "b_zero_point"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let pb = dir.join(format!("test_data_set_0/input_{i}.pb"));
+            format!("{name}={}", pb.display())
+        })
+        .collect();
+    let out_arg = tmp.path().display().to_string();
+    let mut args = vec!["run", model.as_str(), "--out", out_arg.as_str()];
+    for f in &feeds {
+        args.extend(["--input", f.as_str()]);
+    }
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "100")], None);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("128 bytes exceeds the per-tensor limit of 100 bytes"),
+        "{}",
+        stderr(&output)
+    );
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "128")], None);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+}
+
 #[test]
 fn fetch_bad_layer_ranges_are_usage_errors() {
     for layers in ["1..3", "0..0", "0..x", "3", "-1..2"] {

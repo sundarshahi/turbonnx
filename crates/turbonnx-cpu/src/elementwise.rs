@@ -4,6 +4,10 @@
 //! Every element is the same f32 expression turbonnx-onnx's ndarray path computes, so the
 //! results are bit-identical to it. Large outputs (`PAR_MIN`, `PAR_MIN_CHEAP`) are split into
 //! chunks of independent elements for rayon, so the thread count never changes a bit.
+//!
+//! Unlike the rest of the crate, these kernels panic (rather than return `Err`) when a slice
+//! length does not match its `Broadcast`: that is a caller bug, never a model's input, since the
+//! caller derives the slices and the `Broadcast` from the same shapes.
 
 use rayon::prelude::*;
 

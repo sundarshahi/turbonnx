@@ -143,8 +143,11 @@ struct OptimiserOff;
 
 impl OptimiserOff {
     fn new() -> Self {
-        // SAFETY: the variable is only written under `COUNTER`, and no test
-        // reads the environment on another thread while one holds it.
+        // SAFETY: the variable is only written under `COUNTER`, and every
+        // test here that builds or spawns a session holds `COUNTER` too. The
+        // one unlocked read is `load_rss_child`'s `var_os(CHILD_ENV)` (run in
+        // this binary only under `--ignored`): it goes through std's own
+        // environment lock and never reaches a session.
         unsafe { std::env::set_var(turbonnx_onnx::DISABLE_OPT_ENV, "all") };
         OptimiserOff
     }
@@ -287,6 +290,35 @@ fn unsqueeze_squeeze_flatten_reuse_the_buffer() {
     );
     let want: Vec<f32> = xs.iter().map(|v| v.max(0.0)).collect();
     assert_eq!(values(&out[0]), (vec![2, 12], want));
+}
+
+/// A unary op on a value a later node still reads copies it whole first,
+/// and that copy is counted; the last reader takes the value and copies
+/// nothing.
+#[test]
+fn unary_on_a_lent_input_counts_its_copy() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let s = session(
+        vec![node("Relu", &["x"], &["r"]), node("Sqrt", &["x"], &["q"])],
+        &["x"],
+        &["r", "q"],
+        vec![],
+    );
+    let x = ramp(&[2, 3, 4]);
+    let (_, xs) = values(&x);
+    let (out, copied) = run_counted(&s, vec![("x", x)]);
+    assert_eq!(copied, 24, "Relu copies the lent x once; Sqrt owns it");
+    let relu: Vec<f32> = xs.iter().map(|v| v.max(0.0)).collect();
+    let sqrt: Vec<f32> = xs.iter().map(|v| v.sqrt()).collect();
+    assert_eq!(values(&out[0]).1, relu);
+    assert_eq!(
+        values(&out[1])
+            .1
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        sqrt.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
 }
 
 #[test]

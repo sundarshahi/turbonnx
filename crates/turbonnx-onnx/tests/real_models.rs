@@ -494,9 +494,9 @@ fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
         Ok(m) => m,
         Err(e) => return failed(format!("read {meta_path:?}: {e}")),
     };
-    let session = match load_model(&model_dir.join("model.onnx"))
-        .map_err(|e| format!("load_model: {e}"))
-        .and_then(|m| Session::new(m).map_err(|e| format!("Session::new: {e}")))
+    // The CLI's path: the file mapped, not read onto the heap.
+    let session = match Session::from_path(&model_dir.join("model.onnx"))
+        .map_err(|e| format!("Session::from_path: {e}"))
     {
         Ok(s) => s,
         Err(e) => return failed(e),

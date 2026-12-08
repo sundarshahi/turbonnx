@@ -10,7 +10,7 @@ use turbonnx_cpu::{PackedB, QA, best_isa, pack_b_transposed, qgemm_transposed};
 use super::geometry::{check_conv_channels, conv_dims, conv_pads_and_output_shape, parse_group};
 use super::im2col::im2col_into;
 use crate::error::{Result, TurbonnxError};
-use crate::ops::quant::{QuantElem, cpu_err, scalar_zero_point, zero_point_array};
+use crate::ops::quant::{QuantElem, check_packing, cpu_err, scalar_zero_point, zero_point_array};
 use crate::ops::{Node, checked_product, try_filled_vec, try_reserved_vec};
 use crate::tensor::Tensor;
 
@@ -28,6 +28,7 @@ pub(crate) fn pack_conv_w(w: &Tensor, group: i64) -> Option<PackedB> {
     let kernel_dim = shape[1..]
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+    check_packing("ConvInteger", shape[0], kernel_dim, false).ok()?;
     pack_b_transposed(qa, kernel_dim, shape[0]).ok()
 }
 
@@ -116,25 +117,21 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
         .packed_b
         .as_deref()
         .filter(|p| group == 1 && p.k() == kernel_dim && p.n() == m);
-    let packed: Vec<PackedB> = if cached.is_some() {
-        Vec::new()
-    } else {
-        let Some(wa) = w else {
+    let w_cow = match (cached, w) {
+        (Some(_), _) => None,
+        (None, Some(wa)) => Some(wa.as_standard_layout()),
+        (None, None) => {
             return Err(TurbonnxError::Model(format!(
                 "{op}: W was prepacked for shape {w_shape:?} and no longer fits"
             )));
-        };
-        let w_cow = wa.as_standard_layout();
-        let w_data = w_cow.as_slice().expect("standard layout is contiguous");
-        // Bounded: `group * w_group_size` is W's own length.
-        (0..group)
-            .map(|g| {
-                let w_group = &w_data[g * w_group_size..(g + 1) * w_group_size];
-                pack_b_transposed(W::qa(w_group), kernel_dim, m_per_group).map_err(cpu_err)
-            })
-            .collect::<Result<_>>()?
+        }
     };
     let isa = best_isa();
+    // The column matrix (A) packs per GEMM, W's group (B) when not prepacked.
+    check_packing(op, out_spatial, kernel_dim, true)?;
+    if cached.is_none() {
+        check_packing(op, m_per_group, kernel_dim, false)?;
+    }
 
     // ORT's `HasStridesOneAndNoPadding` fast path: a 1x1 kernel with unit
     // strides and no padding needs no im2col; X itself is the column matrix.
@@ -147,11 +144,27 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
         try_reserved_vec(op, checked_product(op, &[kernel_dim, out_spatial])?)?
     };
 
+    // Group by group, each packing W's group only while its own GEMMs run,
+    // so a per-call packing never holds a second copy of all of W.
     // Bounded: each offset below ends at most at the full length of its
     // buffer -- `x` (`n * c * in_spatial`, a real tensor) or `y` (`y_len`,
     // checked above).
-    for ni in 0..n {
-        for g in 0..group {
+    for g in 0..group {
+        let own: PackedB;
+        let w_packed = match (cached, w_cow.as_ref().and_then(|w| w.as_slice())) {
+            (Some(p), _) => p,
+            (None, Some(w_data)) => {
+                // Bounded: `group * w_group_size` is W's own length.
+                let w_group = &w_data[g * w_group_size..(g + 1) * w_group_size];
+                own =
+                    pack_b_transposed(W::qa(w_group), kernel_dim, m_per_group).map_err(cpu_err)?;
+                &own
+            }
+            (None, None) => {
+                return Err(TurbonnxError::Model(format!("{op}: W is missing")));
+            }
+        };
+        for ni in 0..n {
             let x_off = (ni * c + g * c_per_group) * in_spatial;
             let x_group = &x_data[x_off..x_off + c_per_group * in_spatial];
             let col_slice: &[X] = if no_im2col {
@@ -179,7 +192,6 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
             };
             let y_off = (ni * m + g * m_per_group) * out_spatial;
             let y_group = &mut y[y_off..y_off + m_per_group * out_spatial];
-            let w_packed = cached.unwrap_or_else(|| &packed[g]);
             qgemm_transposed(
                 isa,
                 out_spatial,

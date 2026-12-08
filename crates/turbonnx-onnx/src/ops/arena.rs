@@ -27,8 +27,9 @@
 //! that way. Hence:
 //! - every node output of at least `MIN_BLOCK` bytes the arena did not hand
 //!   out is counted (`ArenaStats::foreign`) and makes the arena free its
-//!   smallest held block at least as large, so the process does not go on
-//!   holding both (`note_outputs`). The node and size are remembered, and in
+//!   smallest held block at least as large and at most 1/8 larger (the
+//!   sizes libmalloc would have reused for it), so the process does not go
+//!   on holding both (`note_outputs`). The node and size are remembered, and in
 //!   later runs that block is freed just before that node runs
 //!   (`before_node`), so its own allocation gets the freed region from
 //!   libmalloc, as without the arena. Only the first run of a shape can pay
@@ -191,6 +192,12 @@ pub(crate) struct Arena {
     /// outside buffer that comes back is adopted as the arena's; and a pool
     /// worker running a nested run while stealing another run's work gives
     /// that work's allocations and frees to its own installed arena.
+    ///
+    /// The same blind spot hides outputs from `note_output`: a block dropped
+    /// outside `give_back` keeps its range here until `end_run`, and a
+    /// kernel's own allocation that libmalloc places in it in the same run
+    /// is taken for the arena's, so it is not counted `foreign` and plans no
+    /// eviction. Only the probe and the eviction plan can miss it.
     out: BTreeMap<usize, usize>,
     /// Byte ranges of this run's feeds and `foreign` outputs, so an op
     /// that works in place on one is not counted again.
@@ -198,7 +205,10 @@ pub(crate) struct Arena {
     /// The position of the node running now (`before_node`).
     node: usize,
     /// How many of the running node's `foreign` outputs already had a block
-    /// freed for them before it ran.
+    /// freed for them before it ran. Known gap: a block the node itself
+    /// gives back after that (an op that recycles an input before
+    /// allocating) can sit beside such an output without being counted
+    /// `foreign_held`.
     freed_ahead: usize,
     /// This run's `foreign` outputs: (node position, bytes). At the end of
     /// the run it becomes `foreign_plan`.
@@ -331,7 +341,7 @@ impl Arena {
 
     /// A node output of `bytes` at `start`: when the arena did not hand it
     /// out (and it is not a feed or an output already counted), count it as
-    /// `foreign` and free the smallest held block of at least `bytes`, of
+    /// `foreign` and free a held block of about its size (`free_one`), of
     /// any type, for libmalloc to give the next such request.
     fn note_output(&mut self, start: usize, bytes: usize) {
         hooks::count_call();
@@ -349,7 +359,8 @@ impl Arena {
     }
 
     /// Node `pos` is about to run: for each `foreign` output it made last
-    /// run, free a held block at least as large now, for its own allocation.
+    /// run, free a held block of about its size now (`free_one`), for its
+    /// own allocation.
     fn before_node(&mut self, pos: usize) {
         self.node = pos;
         self.freed_ahead = 0;
@@ -365,8 +376,12 @@ impl Arena {
         }
     }
 
-    /// Frees the smallest held block of at least `bytes`, of any type;
-    /// whether there was one.
+    /// Frees the smallest held block of at least `bytes`, of any type, when
+    /// it is at most 1/8 larger (`fit`'s slack): libmalloc's large cache
+    /// hands a freed region only to a request of about its size, so freeing
+    /// a far larger block would not serve `bytes` and would only make the
+    /// next request that planned on it allocate afresh. Returns whether any
+    /// held block was at least `bytes`, freed or not.
     fn free_one(&mut self, bytes: usize) -> bool {
         let best = [
             self.f32.smallest_from(bytes),
@@ -382,6 +397,9 @@ impl Arena {
         let Some((k, i, b)) = best else {
             return false;
         };
+        if b > bytes.saturating_add(bytes / 8) {
+            return true;
+        }
         match k {
             0 => drop(self.f32.0.swap_remove(i)),
             1 => drop(self.i32.0.swap_remove(i)),
@@ -693,3 +711,37 @@ mod hooks {
 
 #[cfg(feature = "test-hooks")]
 pub use hooks::{arena_calls, set_arena_poison};
+
+#[cfg(test)]
+mod tests {
+    use super::{Arena, MIN_BLOCK};
+
+    /// An arena holding one free f32 block of `bytes`, made and given back.
+    fn holding(bytes: usize) -> Arena {
+        let mut a = Arena::new(1 << 30);
+        let v = a.alloc::<f32>(bytes / 4).expect("alloc");
+        a.put(v);
+        assert_eq!(a.stats().held, bytes);
+        a
+    }
+
+    /// A foreign output frees a held block of about its size, but not one
+    /// far larger: that one is counted as held beside it, and kept.
+    #[test]
+    fn foreign_output_frees_only_a_block_of_about_its_size() {
+        let out = 9 << 20;
+        assert!(out >= MIN_BLOCK);
+        let near = out + out / 8;
+        let mut a = holding(near);
+        a.note_output(1, out);
+        let s = a.stats();
+        assert_eq!((s.foreign, s.foreign_held, s.evicted, s.held), (1, 1, 1, 0));
+
+        let far = 4 * out;
+        let mut a = holding(far);
+        a.note_output(1, out);
+        let s = a.stats();
+        assert_eq!((s.foreign, s.foreign_held, s.evicted), (1, 1, 0));
+        assert_eq!(s.held, far, "a block 4x the output stays held");
+    }
+}

@@ -345,7 +345,8 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
     // copy it again to get a contiguous buffer. A stride-only relabel was
     // measured and is no faster overall (1T, Transpose plus its consumers):
     // with ndarray elementwise ops, STT 548 vs 424 ms and RF-DETR 152 vs
-    // 130 ms; with the turbonnx-cpu kernels, which copy strided operands
+    // 130 ms (the repeat run; Task 2's table shows the first, 550 vs 427
+    // and 152 vs 130); with the turbonnx-cpu kernels, which copy strided operands
     // first, STT 131-138 vs 129-134 ms and RF-DETR 51 vs 52 ms.
     // A standard-layout input goes through `transpose_copy`; any other
     // through ndarray's element-by-element copy.

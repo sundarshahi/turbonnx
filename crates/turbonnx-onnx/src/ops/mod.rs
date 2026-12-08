@@ -4,14 +4,14 @@
 pub(crate) mod arena;
 mod cast;
 mod conv;
-mod elementwise;
+pub(crate) mod elementwise;
 mod fused;
 mod fused_conv;
 mod layer_norm;
 mod matmul;
 mod quant;
 mod reduce;
-mod resize;
+pub(crate) mod resize;
 mod shape;
 mod softmax;
 mod topk;
@@ -101,7 +101,8 @@ fn shared<K: Eq + Hash, T>(
 /// What `Session::new` prepares for `proto`. `fixed(name)` is the value an
 /// input always has -- an initializer no feed can replace -- or `None`.
 /// `feeds_quantize`: a dynamic quantize reads what the node computes; with a
-/// constant weight that makes it `NodeCache::gemm_crate`. `owned` is input
+/// constant weight that makes a Conv, ConvTranspose, MatMul, Gemm or
+/// FusedConv `NodeCache::gemm_crate`. `owned` is input
 /// 1's initializer when this node is its last reader and the session may
 /// drop it: a packing may then take its buffer. Whatever is not taken comes
 /// back.
@@ -115,9 +116,15 @@ pub(crate) fn node_cache<'t>(
     let Some(name) = proto.input.get(1) else {
         return (NodeCache::default(), owned);
     };
-    let gemm_crate = feeds_quantize;
     let internal = proto.domain == INTERNAL_DOMAIN;
     let onnx = is_onnx_domain(&proto.domain);
+    // Only the ops whose f32 products `matmul::own_sgemm` places carry it.
+    let sgemm_op = match proto.op_type.as_str() {
+        "Conv" | "ConvTranspose" | "MatMul" | "Gemm" => onnx,
+        "FusedConv" => internal,
+        _ => false,
+    };
+    let gemm_crate = feeds_quantize && sgemm_op;
     let trans_b = proto
         .attribute
         .iter()

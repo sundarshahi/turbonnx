@@ -23,6 +23,9 @@ use crate::ops::{self, ArenaStats, Node, NodeCache};
 use crate::optimize::{OptStats, optimize};
 use crate::tensor::Tensor;
 
+/// Tensors by name: a run's feeds or its outputs.
+pub type NamedTensors = Vec<(String, Tensor)>;
+
 /// One executed node's kernel time, from `Session::run_profiled`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeTiming {
@@ -598,11 +601,7 @@ impl Session {
     /// `run`, plus one `NodeTiming` per executed node, in execution order.
     /// Each timing covers only that node's kernel (`ops::run_op`), not the
     /// value-map inserts and evictions around it.
-    #[allow(clippy::type_complexity)] // `run`'s outputs plus the timings, spelled out.
-    pub fn run_profiled(
-        &self,
-        inputs: Vec<(String, Tensor)>,
-    ) -> Result<(Vec<(String, Tensor)>, Vec<NodeTiming>)> {
+    pub fn run_profiled(&self, inputs: NamedTensors) -> Result<(NamedTensors, Vec<NodeTiming>)> {
         let mut timings = Vec::with_capacity(self.order.len());
         let outputs = self.run_inner(inputs, Some(&mut timings))?;
         Ok((outputs, timings))
@@ -690,16 +689,20 @@ impl Session {
                 proto: node_proto,
                 cache: &self.caches[idx],
             };
-            // This node is the last reader of these: move them in.
-            let mut moved: Vec<Option<Tensor>> = node_proto.input.iter().map(|_| None).collect();
-            for &i in &self.owned_at[pos] {
-                moved[i] = values.remove(&node_proto.input[i]);
+            // This node is the last reader of these: move them in. Most
+            // nodes take none, and then no `moved` is allocated.
+            let mut moved: Vec<Option<Tensor>> = Vec::new();
+            if !self.owned_at[pos].is_empty() {
+                moved.resize_with(node_proto.input.len(), || None);
+                for &i in &self.owned_at[pos] {
+                    moved[i] = values.remove(&node_proto.input[i]);
+                }
             }
             let ins: Vec<Option<Cow<'_, Tensor>>> = node_proto
                 .input
                 .iter()
-                .zip(moved)
-                .map(|(name, moved)| match moved {
+                .enumerate()
+                .map(|(i, name)| match moved.get_mut(i).and_then(Option::take) {
                     Some(t) => Some(Cow::Owned(t)),
                     None if name.is_empty() => None,
                     None => values

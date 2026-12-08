@@ -45,9 +45,11 @@ pub(crate) fn binary(
     let (Some(sa), Some(sb)) = (f32_shape(0), f32_shape(1)) else {
         return general(node, &lend(&inputs));
     };
-    let shape = match broadcast_shape(&sa, &sb) {
-        Ok(s) if classify_broadcast(&sa, &sb, &s).is_some() => s,
-        _ => return general(node, &lend(&inputs)),
+    let Some((shape, bc)) = broadcast_shape(&sa, &sb).ok().and_then(|s| {
+        let bc = classify_broadcast(&sa, &sb, &s)?;
+        Some((s, bc))
+    }) else {
+        return general(node, &lend(&inputs));
     };
     // A strided F32 operand (a Concat or Transpose result in another memory
     // order) is copied to standard layout: one copy costs far less than the
@@ -70,7 +72,7 @@ pub(crate) fn binary(
         unreachable!("both operands checked to be F32 above")
     };
     if !fits(&a) && !fits(&b) {
-        let bc = classify_broadcast(aa.shape(), bb.shape(), &shape).expect("classified above");
+        // The standard-layout copies above kept both shapes, so `bc` holds.
         let mut out = try_filled_vec("broadcast", len, 0.0f32)?;
         let (sa, sb) = (aa.as_slice(), bb.as_slice());
         binary_f32(
@@ -154,7 +156,11 @@ pub(crate) fn unary(
     };
     let mut x = match take_input(&mut inputs, 0)? {
         Cow::Owned(Tensor::F32(a)) => a,
-        Cow::Borrowed(Tensor::F32(a)) => arena::clone_array(a),
+        Cow::Borrowed(Tensor::F32(a)) => {
+            // A whole-input copy, before the in-place kernel.
+            crate::ops::count_copy(a.len());
+            arena::clone_array(a)
+        }
         _ => unreachable!("F32 checked by unary_kind"),
     };
     let xs = x

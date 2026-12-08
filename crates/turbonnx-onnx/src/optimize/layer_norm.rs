@@ -61,6 +61,12 @@ struct LnMatch {
 /// constant rank-1 F32s of one shape. Stricter than ORT, Sub and Div must
 /// take their operands in this order (ORT does not check), and ORT's
 /// duplicated-Sub and Cast variants are not matched.
+///
+/// x's shape is unknown here, so two degenerate shapes the decomposed graph
+/// runs give `Err` once fused (as ORT, which knows x's shape only sometimes,
+/// also may): x's last dim 1 with gamma `[C]`, C > 1 (the graph broadcasts
+/// to C), and x's last dim 0 with gamma `[1]` (the graph gives an empty
+/// tensor). Never a panic; `tests/optimize_transformer.rs` pins both.
 fn match_ln(cx: &Ctx, r1: usize) -> Option<LnMatch> {
     if !mean_of_last_axis(cx, r1) {
         return None;

@@ -1481,16 +1481,39 @@ fn maxpool_in_place_matches_previous() {
         // The direct 2-D kernel (no dilation, no ceil mode), no leading pad, and not the
         // separable way (NEON: stride <= 2 and more taps than kh + kw): read in place.
         let separable = cfg!(target_arch = "aarch64") && s[1] <= 2 && k[0] * k[1] > k[0] + k[1];
-        if pads[0] == 0 && pads[1] == 0 && d == [1, 1] && ceil == 0 && !separable {
-            assert!(
-                turbonnx_cpu::in_place_max_pools() > in_place,
-                "{label}: not read in place"
-            );
-        }
+        let want_in_place = pads[0] == 0 && pads[1] == 0 && d == [1, 1] && ceil == 0 && !separable;
+        assert_eq!(
+            turbonnx_cpu::in_place_max_pools() - in_place,
+            u64::from(want_in_place),
+            "{label}: read in place"
+        );
         let want = maxpool_previous(&x, got.shape(), (k, s, d), [pads[0], pads[1]]);
         assert_bits(&label, &got, &want);
         same_bits_on_any_pool(&label, case);
     }
+    // The probe counts this thread's pools only: an in-place pool on another thread meanwhile
+    // leaves it where it was.
+    let before = turbonnx_cpu::in_place_max_pools();
+    std::thread::spawn(|| {
+        let x = Rng(5).tensor(&[1, 2, 8, 8], 4.0);
+        let attrs = vec![
+            attr_ints("kernel_shape", &[2, 2]),
+            attr_ints("strides", &[2, 2]),
+            attr_ints("pads", &[0, 0, 1, 1]),
+        ];
+        run("MaxPool", 12, attrs, &[Some(&f32t(&x))], false);
+        assert!(
+            turbonnx_cpu::in_place_max_pools() > 0,
+            "the other thread's pool ran in place"
+        );
+    })
+    .join()
+    .expect("pool thread");
+    assert_eq!(
+        turbonnx_cpu::in_place_max_pools(),
+        before,
+        "another thread's pool counted here"
+    );
 }
 
 // ---------------------------------------------------------------------------

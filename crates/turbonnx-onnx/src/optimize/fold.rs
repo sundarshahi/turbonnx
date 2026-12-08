@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use super::Ctx;
 use crate::error::Result;
 use crate::onnx::NodeProto;
-use crate::ops::{self, Node};
+use crate::ops::{self, Node, elementwise::lend, resize};
 use crate::session::topological_order;
 use crate::tensor::{DType, Tensor};
 
@@ -72,8 +72,10 @@ fn broadcast(a: &[usize], b: &[usize]) -> Vec<usize> {
 /// The output size in bytes of an op that can make a large tensor from
 /// small constant inputs, worked out before running it, as ORT's
 /// `EstimateNodeOutputSizeInBytes`. `None` for any other op, or inputs it
-/// can't read, which the run then checks after the fact.
-fn estimate_bytes(node: &NodeProto, ins: &[Option<Cow<'_, Tensor>>]) -> Option<usize> {
+/// can't read, which the run then checks after the fact. (Pad, OneHot and
+/// Upsample, the other such ops, are not implemented: they fail to run
+/// before allocating.)
+fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>]) -> Option<usize> {
     let get = |k: usize| ins.get(k)?.as_deref();
     let (elems, dtype) = match node.op_type.as_str() {
         "ConstantOfShape" => {
@@ -99,6 +101,10 @@ fn estimate_bytes(node: &NodeProto, ins: &[Option<Cow<'_, Tensor>>]) -> Option<u
                 return None;
             }
             (n.max(0.0).min(usize::MAX as f64) as usize, start.dtype())
+        }
+        "Resize" => {
+            let n = Node::new(&node.op_type, opset, node);
+            (resize::output_elems(&n, &lend(ins))?, get(0)?.dtype())
         }
         "MatMul" => {
             let (a, b) = (get(0)?, get(1)?);
@@ -150,7 +156,7 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
             .iter()
             .map(|n| cx.constant(n).map(Cow::Borrowed))
             .collect();
-        if estimate_bytes(node, &ins).is_some_and(|b| b > FOLD_MAX_BYTES) {
+        if estimate_bytes(node, cx.opset, &ins).is_some_and(|b| b > FOLD_MAX_BYTES) {
             continue;
         }
         let Ok(outs) = ops::run_op(&Node::new(&node.op_type, cx.opset, node), ins) else {
@@ -235,6 +241,14 @@ mod tests {
         Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[v.len()]), v.to_vec()).unwrap())
     }
 
+    fn empty() -> Tensor {
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[0]), vec![]).unwrap())
+    }
+
+    fn scales(v: &[f32]) -> Tensor {
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[v.len()]), v.to_vec()).unwrap())
+    }
+
     fn scalar_i64(v: i64) -> Tensor {
         Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[]), vec![v]).unwrap())
     }
@@ -270,6 +284,17 @@ mod tests {
             ),
             ("MatMul", vec![], vec![f32s(&[4]), f32s(&[3, 4, 6])]),
             ("MatMul", vec![], vec![f32s(&[3, 4]), f32s(&[4])]),
+            // Resize by scales, then by sizes (an empty roi and scales).
+            (
+                "Resize",
+                vec![],
+                vec![f32s(&[1, 2, 3, 5]), empty(), scales(&[1.0, 1.0, 2.5, 1.6])],
+            ),
+            (
+                "Resize",
+                vec![],
+                vec![f32s(&[1, 2, 3, 5]), empty(), empty(), i64s(&[1, 2, 7, 4])],
+            ),
         ];
         for (op, attribute, ins) in cases {
             let node = NodeProto {
@@ -278,8 +303,8 @@ mod tests {
                 ..Default::default()
             };
             let ins: Vec<_> = ins.into_iter().map(|t| Some(Cow::Owned(t))).collect();
-            let est = estimate_bytes(&node, &ins);
-            let outs = ops::run_op(&Node::new(op, 17, &node), ins).expect(op);
+            let est = estimate_bytes(&node, 19, &ins);
+            let outs = ops::run_op(&Node::new(op, 19, &node), ins).expect(op);
             assert_eq!(est, Some(bytes(&outs[0])), "{op}");
         }
     }

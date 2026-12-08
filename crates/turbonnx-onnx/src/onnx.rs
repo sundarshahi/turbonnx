@@ -9,7 +9,10 @@ include!(concat!(env!("OUT_DIR"), "/onnx.rs"));
 use crate::error::{Result, TurbonnxError};
 use prost::Message;
 use prost::bytes::Bytes;
-use std::path::{Component, Path};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 /// Loads an ONNX model from `path` into memory the returned `ModelProto`
@@ -50,6 +53,9 @@ fn open(path: &Path, mapped: bool) -> Result<Bytes> {
 
 fn load(path: &Path, mapped: bool) -> Result<ModelProto> {
     let bytes = open(path, mapped)?;
+    // Mapped: one mapping per external file for the whole load, however
+    // many tensors it holds. Dropped on return; the tensors keep it alive.
+    let mut maps: Option<HashMap<PathBuf, Bytes>> = mapped.then(HashMap::new);
     let mut model = ModelProto::decode(bytes)
         .map_err(|e| TurbonnxError::Model(format!("invalid ONNX model: {e}")))?;
 
@@ -61,36 +67,65 @@ fn load(path: &Path, mapped: bool) -> Result<ModelProto> {
     let canonical_model_dir = model_dir.canonicalize()?;
 
     if let Some(graph) = model.graph.as_mut() {
-        inline_external_data_in_graph(graph, model_dir, &canonical_model_dir, mapped)?;
+        inline_external_data_in_graph(graph, model_dir, &canonical_model_dir, maps.as_mut())?;
     }
 
     Ok(model)
 }
 
+/// The mapped external files of one `load`, by canonical path; `None` on
+/// the heap path.
+type Maps<'m> = Option<&'m mut HashMap<PathBuf, Bytes>>;
+
 fn inline_external_data_in_graph(
     graph: &mut GraphProto,
     model_dir: &Path,
     canonical_model_dir: &Path,
-    mapped: bool,
+    mut maps: Maps<'_>,
 ) -> Result<()> {
     for tensor in &mut graph.initializer {
-        inline_external_data_in_tensor(tensor, model_dir, canonical_model_dir, mapped)?;
+        inline_external_data_in_tensor(
+            tensor,
+            model_dir,
+            canonical_model_dir,
+            maps.as_deref_mut(),
+        )?;
     }
     for sparse in &mut graph.sparse_initializer {
         if let Some(values) = sparse.values.as_mut() {
-            inline_external_data_in_tensor(values, model_dir, canonical_model_dir, mapped)?;
+            inline_external_data_in_tensor(
+                values,
+                model_dir,
+                canonical_model_dir,
+                maps.as_deref_mut(),
+            )?;
         }
         if let Some(indices) = sparse.indices.as_mut() {
-            inline_external_data_in_tensor(indices, model_dir, canonical_model_dir, mapped)?;
+            inline_external_data_in_tensor(
+                indices,
+                model_dir,
+                canonical_model_dir,
+                maps.as_deref_mut(),
+            )?;
         }
     }
     for node in &mut graph.node {
         for attr in &mut node.attribute {
             if let Some(subgraph) = attr.g.as_mut() {
-                inline_external_data_in_graph(subgraph, model_dir, canonical_model_dir, mapped)?;
+                inline_external_data_in_graph(
+                    subgraph,
+                    model_dir,
+                    canonical_model_dir,
+                    maps.as_deref_mut(),
+                )?;
             }
             for subgraph in &mut attr.graphs {
-                inline_external_data_in_graph(subgraph, model_dir, canonical_model_dir, mapped)?;
+                inline_external_data_in_graph(
+                    subgraph,
+                    model_dir,
+                    canonical_model_dir,
+                    maps.as_deref_mut(),
+                )?;
             }
         }
     }
@@ -101,7 +136,7 @@ fn inline_external_data_in_tensor(
     tensor: &mut TensorProto,
     model_dir: &Path,
     canonical_model_dir: &Path,
-    mapped: bool,
+    maps: Maps<'_>,
 ) -> Result<()> {
     if tensor.data_location() != tensor_proto::DataLocation::External {
         return Ok(());
@@ -136,25 +171,41 @@ fn inline_external_data_in_tensor(
     }
     let canonical_target = resolve_external_data_path(location, model_dir, canonical_model_dir)?;
 
-    let file_bytes = open(&canonical_target, mapped)?;
-    let start = offset as usize;
-    let end = match length {
-        Some(len) => start.saturating_add(len as usize),
-        None => file_bytes.len(),
+    let range = |file_len: usize| {
+        let start = offset as usize;
+        let end = match length {
+            Some(len) => start.saturating_add(len as usize),
+            None => file_len,
+        };
+        if start > end || end > file_len {
+            return Err(TurbonnxError::Model(format!(
+                "external_data range {start}..{end} out of bounds for '{location}' ({file_len} bytes)"
+            )));
+        }
+        Ok(start..end)
     };
-    if start > end || end > file_bytes.len() {
-        return Err(TurbonnxError::Model(format!(
-            "external_data range {start}..{end} out of bounds for '{location}' ({} bytes)",
-            file_bytes.len()
-        )));
-    }
 
-    // A heap read is copied down to the range, as in M1, so several tensors
-    // in one external file never each keep the whole file alive.
-    tensor.raw_data = if mapped {
-        file_bytes.slice(start..end)
-    } else {
-        Bytes::copy_from_slice(&file_bytes[start..end])
+    tensor.raw_data = match maps {
+        Some(maps) => {
+            let file_bytes = match maps.entry(canonical_target) {
+                Entry::Occupied(e) => e.get().clone(),
+                Entry::Vacant(e) => {
+                    let mapped = map_file(e.key())?;
+                    e.insert(mapped).clone()
+                }
+            };
+            file_bytes.slice(range(file_bytes.len())?)
+        }
+        // The heap path reads only the tensor's own range, so a file of many
+        // tensors is never read whole once per tensor.
+        None => {
+            let mut file = std::fs::File::open(&canonical_target)?;
+            let r = range(usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX))?;
+            file.seek(SeekFrom::Start(r.start as u64))?;
+            let mut buf = vec![0u8; r.len()];
+            file.read_exact(&mut buf)?;
+            Bytes::from(buf)
+        }
     };
     tensor.data_location = tensor_proto::DataLocation::Default as i32;
     tensor.external_data.clear();
@@ -224,7 +275,9 @@ fn mapped() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
 }
 
 /// How many model files are mapped right now: 0 whenever no
-/// `Session::from_path` call is in progress.
+/// `Session::from_path` call is in progress. Process-wide: a test that
+/// asserts it must hold whatever lock serialises its binary's
+/// `from_path` calls.
 #[doc(hidden)]
 pub fn live_mappings() -> usize {
     mapped().len()
@@ -463,5 +516,47 @@ Rss:               16384 kB
         assert!(listed());
         drop(bytes);
         assert!(!listed());
+    }
+
+    /// Every tensor of one external file is a slice of one mapping of it
+    /// (not one mapping per tensor), at its own offset.
+    #[test]
+    fn mapped_load_maps_each_external_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("w.bin"), (0..16u8).collect::<Vec<_>>()).unwrap();
+        let entry = |key: &str, value: &str| StringStringEntryProto {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+        let external = |name: &str, offset: &str| TensorProto {
+            name: name.to_string(),
+            data_type: 2, // UINT8
+            dims: vec![8],
+            data_location: 1,
+            external_data: vec![
+                entry("location", "w.bin"),
+                entry("offset", offset),
+                entry("length", "8"),
+            ],
+            ..Default::default()
+        };
+        let model = ModelProto {
+            ir_version: 10,
+            graph: Some(GraphProto {
+                initializer: vec![external("a", "0"), external("b", "8")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let path = dir.path().join("model.onnx");
+        std::fs::write(&path, model.encode_to_vec()).unwrap();
+        let loaded = load_model_mapped(&path).expect("load");
+        let init = &loaded.graph.as_ref().unwrap().initializer;
+        assert_eq!(&init[1].raw_data[..], &(8..16u8).collect::<Vec<_>>()[..]);
+        assert_eq!(
+            init[0].raw_data.as_ptr().wrapping_add(8),
+            init[1].raw_data.as_ptr(),
+            "both tensors read one mapping"
+        );
     }
 }
