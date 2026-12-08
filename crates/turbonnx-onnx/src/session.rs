@@ -4,15 +4,35 @@
 //! `Session`: validates a loaded `ModelProto`, computes an execution order,
 //! and runs it by dispatching each node to `crate::ops::run_op`.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ndarray::{ArrayD, IxDyn};
 
 use crate::error::{Result, TurbonnxError};
-use crate::onnx::{GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto};
-use crate::ops::{self, Node};
+use crate::onnx::{
+    self, GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto, ValueInfoProto,
+};
+use crate::ops::arena::{self, Arena};
+use crate::ops::{self, ArenaStats, Node, NodeCache};
+use crate::optimize::{OptStats, optimize};
 use crate::tensor::Tensor;
+
+/// Tensors by name: a run's feeds or its outputs.
+pub type NamedTensors = Vec<(String, Tensor)>;
+
+/// One executed node's kernel time, from `Session::run_profiled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeTiming {
+    pub op_type: String,
+    pub node_name: String,
+    pub nanos: u64,
+}
 
 /// A validated, ready-to-run graph: node domains/ops are all supported,
 /// every input resolves to an initializer/graph input/earlier node output,
@@ -26,6 +46,8 @@ pub struct Session {
     initializers: HashMap<String, Tensor>,
     /// Resolved opset version per node, parallel to `graph.node`.
     node_opset: Vec<i64>,
+    /// Per-node prepared data, parallel to `graph.node`.
+    caches: Vec<NodeCache>,
     /// Node indices (into `graph.node`) in execution order.
     order: Vec<usize>,
     /// `drop_at[pos]`: the non-output, non-initializer value names to evict
@@ -33,6 +55,15 @@ pub struct Session {
     /// Precomputed once here (see `compute_drop_plan`), not rebuilt by
     /// every `run` call.
     drop_at: Vec<Vec<String>>,
+    /// `owned_at[pos]`: the input indices the node at `order[pos]` takes by
+    /// value (see `compute_owned_plan`).
+    owned_at: Vec<Vec<usize>>,
+    opt_stats: OptStats,
+    /// Activation buffers kept free between runs (see `ops::arena`). A run
+    /// takes the arena out for itself and puts it back when it ends, so two
+    /// runs at once never share one: the second starts with an empty arena,
+    /// and whichever ends last frees its own.
+    arena: Mutex<Option<Arena>>,
 }
 
 /// The `opset_import` version for `domain`, treating an empty domain and
@@ -264,6 +295,29 @@ pub fn unsupported_nodes(model: &ModelProto) -> Vec<TurbonnxError> {
         .collect()
 }
 
+/// `Session::run` calls in progress, of every session in this process.
+static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one run in `RUNS` until it is dropped, however the run ends.
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Runs handed to a pool worker so far.
+static HANDED_OFF: AtomicU64 = AtomicU64::new(0);
+
+/// Runs so far, of every session in this process, whose nodes ran on a
+/// pool worker rather than the caller's thread: the probe tests use to
+/// prove the hand-off happened, or did not.
+#[doc(hidden)]
+pub fn handed_off_runs() -> u64 {
+    HANDED_OFF.load(Ordering::Relaxed)
+}
+
 impl Session {
     /// Validates `model` and builds a ready-to-run `Session`.
     ///
@@ -274,7 +328,11 @@ impl Session {
     /// initializer, or any node produces, when a node output reuses the
     /// name of another node's output, an initializer or a graph input (the
     /// graph must be SSA, as ORT requires), when the graph has a cycle, or
-    /// when an initializer's `TensorProto` itself fails to decode.
+    /// when an initializer's `TensorProto` itself fails to decode. A node in
+    /// the `turbonnx.internal` domain is refused as `Unsupported`: only the
+    /// load-time optimiser, which runs after these checks, may create one.
+    /// `TURBONNX_DISABLE_OPT` switches its passes off (see `OptStats`); a
+    /// value naming no pass is `Err(Model)`.
     pub fn new(mut model: ModelProto) -> Result<Session> {
         let mut graph = model
             .graph
@@ -332,34 +390,173 @@ impl Session {
             }
         }
 
-        let order = topological_order(&graph)?;
+        // A cycle in the file is an error before anything is decoded.
+        topological_order(&graph)?;
 
-        // Decode initializers once, here, instead of on every `run`.
+        // Decode initializers once, here, instead of on every `run`, one at
+        // a time: each raw TensorProto is dropped, and its pages of a
+        // mapped model file released, right after its own decode, so the
+        // encoded and decoded copies of the weights never coexist.
+        // `input_names` reads `initializers`' keys, not these protos.
         let mut initializers = HashMap::with_capacity(graph.initializer.len());
-        for t in &graph.initializer {
-            initializers.insert(t.name.clone(), Tensor::from_proto(t)?);
+        for t in std::mem::take(&mut graph.initializer) {
+            let tensor = Tensor::from_proto(&t)?;
+            onnx::release_pages(&t.raw_data);
+            initializers.insert(t.name, tensor);
         }
-        for sparse in &graph.sparse_initializer {
-            let (name, tensor) = densify_sparse_initializer(sparse)?;
+        for sparse in std::mem::take(&mut graph.sparse_initializer) {
+            let (name, tensor) = densify_sparse_initializer(&sparse)?;
+            for part in sparse.values.iter().chain(sparse.indices.iter()) {
+                onnx::release_pages(&part.raw_data);
+            }
             initializers.insert(name, tensor);
         }
+        onnx::detach_from_file(&mut graph);
+
+        // The optimiser gives every ONNX node one opset; a model that
+        // imports "" and "ai.onnx" at different versions is left as it is.
+        // ponytail: such a file is hypothetical; give the optimiser
+        // per-node opsets if one turns up.
+        let onnx_opsets: HashSet<i64> = graph
+            .node
+            .iter()
+            .zip(&node_opset)
+            .filter(|(n, _)| ops::is_onnx_domain(&n.domain))
+            .map(|(_, &v)| v)
+            .collect();
+        let opt_stats = match onnx_opsets.iter().collect::<Vec<_>>()[..] {
+            [&opset] => optimize(&mut graph, &mut initializers, opset)?,
+            _ => OptStats::default(),
+        };
+        // Internal nodes run at the model's ONNX opset, so any ONNX op
+        // they fall back on (FusedConv's Add) behaves as in the file.
+        let onnx_opset = onnx_opsets.iter().next().copied().unwrap_or(1);
+        let node_opset: Vec<i64> = graph
+            .node
+            .iter()
+            .map(|n| match n.domain.as_str() {
+                ops::INTERNAL_DOMAIN => Ok(onnx_opset),
+                d => resolve_opset(&model.opset_import, d),
+            })
+            .collect::<Result<_>>()?;
+        let order = topological_order(&graph)?;
 
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
-
-        // The raw TensorProtos are no longer needed: `initializers` above
-        // holds the decoded values, and `input_names` below reads
-        // `initializers`' keys instead of `graph.initializer`/
-        // `graph.sparse_initializer`. Dropping them here avoids holding
-        // both the encoded and decoded copies of a model's weights at once.
-        graph.initializer.clear();
-        graph.sparse_initializer.clear();
+        let owned_at = compute_owned_plan(&graph, &order, &drop_at);
+        let caches = prepare_nodes(&graph, &mut initializers)?;
 
         Ok(Session {
             graph,
             initializers,
             node_opset,
+            caches,
             order,
             drop_at,
+            owned_at,
+            opt_stats,
+            arena: Mutex::new(None),
+        })
+    }
+
+    /// Frees the activation buffers this session keeps between runs.
+    ///
+    /// Each run reuses the activation buffers over 8 MiB that it and earlier
+    /// runs freed, as ONNX Runtime's arena does, so a session holds about
+    /// one run's large buffers between runs (at most `TURBONNX_ARENA_BYTES`,
+    /// 1 GiB by default; `0` keeps none). Smaller buffers go back to the
+    /// allocator, which reuses them itself. The kept buffers are freed when
+    /// the session is dropped, or now by `trim`; the next run then allocates
+    /// afresh. A run in progress keeps its own.
+    ///
+    /// This returns the buffers to the allocator, not to the OS: the process
+    /// RSS need not fall. macOS libmalloc keeps freed large regions resident
+    /// and gives them back later, if at all (PP-OCRv6 det: 297-302 MiB right
+    /// after `trim`, 217-297 MiB two seconds later). Other allocations reuse
+    /// them either way.
+    pub fn trim(&self) {
+        drop(self.lock_arena().take());
+    }
+
+    /// What the arena parked in this session has done, `None` when no run
+    /// has parked one (none yet, or since `trim`).
+    #[doc(hidden)]
+    pub fn arena_stats(&self) -> Option<ArenaStats> {
+        self.lock_arena().as_ref().map(Arena::stats)
+    }
+
+    fn lock_arena(&self) -> std::sync::MutexGuard<'_, Option<Arena>> {
+        // The arena only holds free blocks: one a panicking run left is fine.
+        self.arena.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the load-time optimiser rewrote, per pass.
+    pub fn opt_stats(&self) -> &OptStats {
+        &self.opt_stats
+    }
+
+    /// Loads the model at `path` and builds its session, decoding the
+    /// weights straight from a read-only mapping of the file one tensor at a
+    /// time and releasing each one's pages as it goes, so the load peaks
+    /// near 1x the weight bytes (`onnx::load_model` + `Session::new` peaks
+    /// near 2x: the whole file stays in memory until the last weight is
+    /// decoded). The mapping is closed before this returns; the session
+    /// never reads the file again.
+    pub fn from_path(path: &Path) -> Result<Session> {
+        Session::new(onnx::load_model_mapped(path)?)
+    }
+
+    /// The graph's declared inputs, initializer-backed ones included.
+    pub fn graph_inputs(&self) -> &[ValueInfoProto] {
+        &self.graph.input
+    }
+
+    /// How many nodes hold a prepacked int8 weight, and for how many of them
+    /// the session still holds the decoded initializer too: the probe tests
+    /// use to prove each weight is held once.
+    #[doc(hidden)]
+    pub fn prepacked_weights(&self) -> (usize, usize) {
+        self.held_packed(|c| c.packed_b.is_some())
+    }
+
+    /// `prepacked_weights` for the f32 weights packed for MatMul and Gemm.
+    #[doc(hidden)]
+    pub fn prepacked_f32_weights(&self) -> (usize, usize) {
+        self.held_packed(|c| c.packed_f32.is_some())
+    }
+
+    /// How many nodes keep their f32 products on the gemm crate
+    /// (`NodeCache::gemm_crate`).
+    #[doc(hidden)]
+    pub fn gemm_crate_nodes(&self) -> usize {
+        self.caches.iter().filter(|c| c.gemm_crate).count()
+    }
+
+    /// How many distinct packings the nodes hold, int8 and f32: one per
+    /// weight and layout however many nodes read it.
+    #[doc(hidden)]
+    pub fn distinct_packings(&self) -> (usize, usize) {
+        let count = |ptrs: Vec<usize>| ptrs.into_iter().collect::<HashSet<_>>().len();
+        let int8 = self.caches.iter().filter_map(|c| c.packed_b.as_ref());
+        let f32 = self.caches.iter().filter_map(|c| c.packed_f32.as_ref());
+        (
+            count(int8.map(|p| Arc::as_ptr(p) as usize).collect()),
+            count(f32.map(|p| Arc::as_ptr(p) as usize).collect()),
+        )
+    }
+
+    fn held_packed(&self, which: impl Fn(&NodeCache) -> bool) -> (usize, usize) {
+        let packed = self
+            .graph
+            .node
+            .iter()
+            .zip(&self.caches)
+            .filter(|(_, c)| which(c));
+        packed.fold((0, 0), |(n, held), (node, _)| {
+            let kept = node
+                .input
+                .get(1)
+                .is_some_and(|w| self.initializers.contains_key(w));
+            (n + 1, held + usize::from(kept))
         })
     }
 
@@ -381,7 +578,40 @@ impl Session {
     /// Every feed must name a graph input, at most once (an initializer
     /// that is also listed as a graph input may be fed, overriding it, as
     /// in ORT); every graph input without an initializer must be fed.
-    pub fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<(String, Tensor)>> {
+    ///
+    /// The kernels use rayon's current pool (`RAYON_NUM_THREADS` sizes the
+    /// global one); with one thread every node runs on the caller's thread
+    /// alone. With more than one, a run started from outside the pool while
+    /// no other run (of any session) is in progress runs its nodes on one of
+    /// the pool's workers while the caller waits: each kernel's parallel
+    /// region then starts inside the pool, which saves its hand-off from
+    /// the caller. Runs that overlap another run, and runs called from a
+    /// pool worker, run their nodes on the calling thread, so concurrent
+    /// callers share the pool kernel by kernel: a caller waits at most for
+    /// another's kernel, not its whole run (one narrow race aside: a run
+    /// that starts in the instant between a lone run's hand-off and a
+    /// worker taking it). The outputs are the same bits either way.
+    ///
+    /// `Session` is `Sync`: any number of threads may call `run` on one
+    /// session, or on several, at once.
+    pub fn run(&self, inputs: NamedTensors) -> Result<NamedTensors> {
+        self.run_inner(inputs, None)
+    }
+
+    /// `run`, plus one `NodeTiming` per executed node, in execution order.
+    /// Each timing covers only that node's kernel (`ops::run_op`), not the
+    /// value-map inserts and evictions around it.
+    pub fn run_profiled(&self, inputs: NamedTensors) -> Result<(NamedTensors, Vec<NodeTiming>)> {
+        let mut timings = Vec::with_capacity(self.order.len());
+        let outputs = self.run_inner(inputs, Some(&mut timings))?;
+        Ok((outputs, timings))
+    }
+
+    fn run_inner(
+        &self,
+        inputs: NamedTensors,
+        timings: Option<&mut Vec<NodeTiming>>,
+    ) -> Result<NamedTensors> {
         let mut values: HashMap<String, Tensor> = HashMap::new();
         for (name, tensor) in inputs {
             if !self.graph.input.iter().any(|vi| vi.name == name) {
@@ -399,28 +629,106 @@ impl Session {
                 return Err(TurbonnxError::Model(format!("missing input: {name}")));
             }
         }
+        // A lone run from outside the pool runs its nodes on a pool worker,
+        // so each kernel's parallel region starts and ends inside the pool:
+        // no hand-off from this thread and back per region, which cost each
+        // region 10-30 us. Not when another run is in progress: a worker
+        // waiting inside one run may pick up a handed-off run whole, and the
+        // first run would then wait for all of the second (measured: p95 up
+        // to 3x with 4 callers). Overlapping runs, one thread, or a caller
+        // already on a worker run the nodes right here. Where the nodes run
+        // never changes how a kernel splits its work, so never a bit.
+        // ponytail: a run that starts just after a handed-off run is queued
+        // but before a worker takes it can still be overtaken by it once.
+        let lone = RUNS.fetch_add(1, Ordering::AcqRel) == 0;
+        let _running = Running;
+        if lone && rayon::current_num_threads() > 1 && rayon::current_thread_index().is_none() {
+            HANDED_OFF.fetch_add(1, Ordering::Relaxed);
+            let (outputs, direct) =
+                rayon::scope(|_| ops::counting_direct(|| self.run_nodes(values, timings)));
+            ops::add_direct(direct);
+            return outputs;
+        }
+        self.run_nodes(values, timings)
+    }
 
+    /// `run_inner` after the feeds are checked: every node in order, with
+    /// the session's arena (or a new one, while another run has it)
+    /// installed on this thread.
+    fn run_nodes(
+        &self,
+        values: HashMap<String, Tensor>,
+        timings: Option<&mut Vec<NodeTiming>>,
+    ) -> Result<NamedTensors> {
+        let cap = arena::arena_cap();
+        if cap == 0 {
+            // Off: no arena at all, so every allocation is plain.
+            return self.run_nodes_in(values, timings);
+        }
+        let mine = self.lock_arena().take().unwrap_or_else(|| Arena::new(cap));
+        let (outputs, mut mine) = arena::scoped(mine, || self.run_nodes_in(values, timings));
+        mine.end_run();
+        let mut parked = self.lock_arena();
+        if parked.is_none() {
+            *parked = Some(mine);
+        }
+        outputs
+    }
+
+    fn run_nodes_in(
+        &self,
+        mut values: HashMap<String, Tensor>,
+        mut timings: Option<&mut Vec<NodeTiming>>,
+    ) -> Result<NamedTensors> {
+        arena::note_inputs(values.values());
         for (pos, &idx) in self.order.iter().enumerate() {
             let node_proto = &self.graph.node[idx];
             let node = Node {
                 op_type: node_proto.op_type.as_str(),
                 opset: self.node_opset[idx],
                 proto: node_proto,
+                cache: &self.caches[idx],
             };
-            let in_refs: Vec<Option<&Tensor>> = node_proto
+            // This node is the last reader of these: move them in. Most
+            // nodes take none, and then no `moved` is allocated.
+            let mut moved: Vec<Option<Tensor>> = Vec::new();
+            if !self.owned_at[pos].is_empty() {
+                moved.resize_with(node_proto.input.len(), || None);
+                for &i in &self.owned_at[pos] {
+                    moved[i] = values.remove(&node_proto.input[i]);
+                }
+            }
+            let ins: Vec<Option<Cow<'_, Tensor>>> = node_proto
                 .input
                 .iter()
-                .map(|name| {
-                    if name.is_empty() {
-                        None
-                    } else {
-                        values.get(name).or_else(|| self.initializers.get(name))
-                    }
+                .enumerate()
+                .map(|(i, name)| match moved.get_mut(i).and_then(Option::take) {
+                    Some(t) => Some(Cow::Owned(t)),
+                    None if name.is_empty() => None,
+                    None => values
+                        .get(name)
+                        .or_else(|| self.initializers.get(name))
+                        .map(Cow::Borrowed),
                 })
                 .collect();
 
-            let outputs = ops::run_op(&node, &in_refs)?;
+            arena::before_node(pos);
+            let outputs = match timings.as_deref_mut() {
+                None => ops::run_op(&node, ins)?,
+                Some(timings) => {
+                    let start = Instant::now();
+                    let outputs = ops::run_op(&node, ins)?;
+                    let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    timings.push(NodeTiming {
+                        op_type: node_proto.op_type.clone(),
+                        node_name: node_proto.name.clone(),
+                        nanos,
+                    });
+                    outputs
+                }
+            };
 
+            arena::note_outputs(&outputs);
             for (name, tensor) in node_proto.output.iter().zip(outputs) {
                 if !name.is_empty() {
                     values.insert(name.clone(), tensor);
@@ -428,17 +736,27 @@ impl Session {
             }
 
             for name in &self.drop_at[pos] {
-                values.remove(name);
+                if let Some(t) = values.remove(name) {
+                    arena::recycle(t);
+                }
             }
         }
 
         let mut result = Vec::with_capacity(self.graph.output.len());
         for out in &self.graph.output {
+            // A graph output listed twice gets the first one's value again.
+            let earlier = || result.iter().find(|(n, _)| *n == out.name).map(|(_, t)| t);
             let tensor = match values.remove(&out.name) {
-                Some(t) => t,
-                None => self.initializers.get(&out.name).cloned().ok_or_else(|| {
-                    TurbonnxError::Model(format!("graph output '{}' was never produced", out.name))
-                })?,
+                Some(t) => arena::fit(t),
+                None => earlier()
+                    .or_else(|| self.initializers.get(&out.name))
+                    .cloned()
+                    .ok_or_else(|| {
+                        TurbonnxError::Model(format!(
+                            "graph output '{}' was never produced",
+                            out.name
+                        ))
+                    })?,
             };
             result.push((out.name.clone(), tensor));
         }
@@ -452,7 +770,7 @@ impl Session {
 /// Every input has already been checked against `known` and outputs are
 /// SSA, so failing to place every node here means a cycle, not a dangling
 /// reference.
-fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
+pub(crate) fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
     let n = graph.node.len();
     let mut producer: HashMap<&str, usize> = HashMap::new();
     for (i, node) in graph.node.iter().enumerate() {
@@ -491,6 +809,116 @@ fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
         ));
     }
     Ok(order)
+}
+
+/// Builds each node's cache, and drops each initializer every reader of
+/// which now holds it prepacked, so the weight is held once. One that is
+/// also a graph input or output, or that some reader takes as is, stays.
+/// Drops go one weight at a time, so the decoded and packed copies of all
+/// the weights never coexist.
+fn prepare_nodes(
+    graph: &GraphProto,
+    initializers: &mut HashMap<String, Tensor>,
+) -> Result<Vec<NodeCache>> {
+    let in_graph_io = |name: &str| {
+        graph.input.iter().any(|vi| vi.name == name)
+            || graph.output.iter().any(|vi| vi.name == name)
+    };
+    // Per initializer: readers not yet prepared, and whether every
+    // prepared one holds it packed.
+    let mut readers: HashMap<&str, (usize, bool)> = HashMap::new();
+    for name in graph.node.iter().flat_map(|node| &node.input) {
+        if initializers.contains_key(name) {
+            readers.entry(name).or_insert((0, true)).0 += 1;
+        }
+    }
+    let feeds_dql = feeds_dynamic_quantize(graph);
+    let mut packings = ops::Packings::default();
+    let mut caches = Vec::with_capacity(graph.node.len());
+    for (node, &feeds) in graph.node.iter().zip(&feeds_dql) {
+        // Input 1's initializer, when this node is its last reader, every
+        // earlier one held it packed, and the session may drop it: the
+        // node's packing may take its buffer.
+        let weight = node.input.get(1).map(String::as_str);
+        let owned = weight
+            .filter(|&w| readers.get(w) == Some(&(1, true)) && !in_graph_io(w))
+            .and_then(|w| initializers.remove(w));
+        // A value fed by name replaces its initializer, so only an
+        // initializer that is not also a graph input is fixed enough to
+        // prepare for.
+        let fixed = |name: &str| {
+            let fed = graph.input.iter().any(|vi| vi.name == name);
+            (!fed).then(|| initializers.get(name)).flatten()
+        };
+        let (cache, back) = ops::node_cache(node, fixed, feeds, &mut packings, owned);
+        if let (Some(w), Some(t)) = (weight, back) {
+            initializers.insert(w.to_string(), t);
+        }
+        // Only an op that never reads a weight it holds packed may let the
+        // weight go.
+        if cache.holds_packed() && !ops::reads_weight_only_packed(node) {
+            return Err(TurbonnxError::Model(format!(
+                "node '{}' ({}) holds a packed weight but is not listed as running from it alone",
+                node.name, node.op_type
+            )));
+        }
+        for (i, name) in node.input.iter().enumerate() {
+            let Some((left, packed)) = readers.get_mut(name.as_str()) else {
+                continue;
+            };
+            *left -= 1;
+            *packed &= i == 1 && cache.holds_packed();
+            if *left == 0 && *packed && !in_graph_io(name) {
+                initializers.remove(name);
+            }
+        }
+        caches.push(cache);
+    }
+    Ok(caches)
+}
+
+/// Per node, whether a dynamic quantize (`DynamicQuantizeLinear`, or the
+/// optimiser's `DynamicQuantizeMatMul` built from one) reads what it
+/// computes, directly or through other nodes: with a constant weight, such
+/// a node is `NodeCache::gemm_crate`.
+///
+/// ponytail: every ancestor, not only the nearest weight layer on each path.
+/// O2 Task 8e kept 7 of stt_int8's 8 convs on the gemm crate and its argmax
+/// failed with the optimiser off; only the whole set passed both ways. An f32
+/// backbone under one int8 head loses own-SGEMM speed, not bits;
+/// `docs/bench/o2.md` "Scope choices" has the measurement.
+fn feeds_dynamic_quantize(graph: &GraphProto) -> Vec<bool> {
+    let producer: HashMap<&str, usize> = graph
+        .node
+        .iter()
+        .enumerate()
+        .flat_map(|(i, node)| node.output.iter().map(move |o| (o.as_str(), i)))
+        .collect();
+    let mut upstream = vec![false; graph.node.len()];
+    let mut stack: Vec<usize> = graph
+        .node
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            matches!(
+                (n.domain.as_str(), n.op_type.as_str()),
+                ("" | "ai.onnx", "DynamicQuantizeLinear")
+                    | (ops::INTERNAL_DOMAIN, "DynamicQuantizeMatMul")
+            )
+        })
+        .map(|(i, _)| i)
+        .collect();
+    while let Some(i) = stack.pop() {
+        for input in &graph.node[i].input {
+            if let Some(&p) = producer.get(input.as_str())
+                && !upstream[p]
+            {
+                upstream[p] = true;
+                stack.push(p);
+            }
+        }
+    }
+    upstream
 }
 
 /// Precomputes, for each position in `order`, the non-output,
@@ -534,6 +962,30 @@ fn compute_drop_plan(
     }
 
     drop_at
+}
+
+/// For each position in `order`, the input indices its node may take by
+/// value: a value it is the last reader of (so it is in `drop_at[pos]`,
+/// which never holds an initializer or a graph output) and that it lists
+/// exactly once -- `Add(x, x)` must see `x` twice, so it borrows both.
+fn compute_owned_plan(
+    graph: &GraphProto,
+    order: &[usize],
+    drop_at: &[Vec<String>],
+) -> Vec<Vec<usize>> {
+    order
+        .iter()
+        .zip(drop_at)
+        .map(|(&idx, drops)| {
+            let inputs = &graph.node[idx].input;
+            (0..inputs.len())
+                .filter(|&i| {
+                    drops.contains(&inputs[i])
+                        && inputs.iter().filter(|n| **n == inputs[i]).count() == 1
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -633,9 +1085,16 @@ mod tests {
             float_data: vec![2.5],
             ..Default::default()
         };
+        // Add(w, x), not Identity(w): a node reading only constants folds
+        // away at load, taking the initializer with it.
         let graph = GraphProto {
-            node: vec![identity("w", "y")],
+            node: vec![NodeProto {
+                op_type: "Add".to_string(),
+                input: vec!["w".to_string(), "x".to_string()],
+                ..identity("w", "y")
+            }],
             initializer: vec![tensor_proto],
+            input: vec![value_info("x")],
             output: vec![value_info("y")],
             ..Default::default()
         };

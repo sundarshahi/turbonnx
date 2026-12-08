@@ -16,7 +16,7 @@ fn f32_from_raw_data() {
     let proto = TensorProto {
         dims: vec![2, 2],
         data_type: DType::F32.onnx_code(),
-        raw_data: le_bytes(&[1.0, 2.0, 3.0, 4.0]),
+        raw_data: le_bytes(&[1.0, 2.0, 3.0, 4.0]).into(),
         ..Default::default()
     };
 
@@ -77,7 +77,7 @@ fn raw_data_length_mismatch_is_error() {
     let proto = TensorProto {
         dims: vec![3],
         data_type: DType::F32.onnx_code(),
-        raw_data: le_bytes(&[1.0, 2.0]), // 8 bytes = 2 floats, dims wants 3
+        raw_data: le_bytes(&[1.0, 2.0]).into(), // 8 bytes = 2 floats, dims wants 3
         ..Default::default()
     };
 

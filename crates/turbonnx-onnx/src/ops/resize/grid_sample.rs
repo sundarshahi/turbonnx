@@ -7,14 +7,17 @@
 
 use std::ops::{Add, Div, Mul, Sub};
 
+use rayon::prelude::*;
+
 use super::{row_major, shaped};
 use crate::error::{Result, TurbonnxError};
-use crate::ops::{Node, checked_product, try_reserved_vec};
+use crate::ops::{Node, checked_product, try_filled_vec, try_reserved_vec};
 use crate::tensor::Tensor;
 
 /// The float types ORT's GridSample kernel is instantiated for.
 trait GsFloat:
-    Copy
+    'static
+    + Copy
     + PartialOrd
     + Add<Output = Self>
     + Sub<Output = Self>
@@ -160,7 +163,13 @@ struct Params {
     align_corners: bool,
 }
 
-fn sample<T: GsFloat>(
+/// Fewest output values per rayon task in `sample` (~5-10 ns each).
+const PAR_MIN: usize = 16 * 1024;
+
+/// Every `(n, c)` plane is an independent output, so planes run on rayon
+/// threads. An image's grid points are mapped to coordinates once and
+/// shared by its channels; each output keeps its arithmetic.
+fn sample<T: GsFloat + Send + Sync>(
     x: &[T],
     x_dims: &[usize],
     grid: &[T],
@@ -182,38 +191,53 @@ fn sample<T: GsFloat>(
     if out_len == 0 {
         return Ok(Vec::new());
     }
-    let mut y = try_reserved_vec("GridSample", out_len)?;
     // Bounded: the grid holds exactly `n * points * 2` values and the
     // input `n * c * h_in * w_in`, with every factor >= 1 here.
     let in_plane = h_in * w_in;
-    for (image, g) in x
-        .chunks_exact(c * in_plane)
-        .zip(grid.chunks_exact(points * 2))
-    {
-        for data in image.chunks_exact(in_plane) {
-            let plane = Plane {
-                data,
-                h,
-                w,
-                padding: p.padding,
-                border,
-            };
-            for &[nx, ny] in g.as_chunks::<2>().0 {
-                let mut gx = denormalize(nx, w, p.align_corners);
-                let mut gy = denormalize(ny, h, p.align_corners);
-                if !safe_for_i64(gx) {
-                    gx = border[0];
-                }
-                if !safe_for_i64(gy) {
-                    gy = border[1];
-                }
-                y.push(if p.linear {
-                    bilinear(&plane, gx, gy, p)
-                } else {
-                    plane.at(gy.round_ties_even().to_i64(), gx.round_ties_even().to_i64())
-                });
-            }
+    let mut coords = try_reserved_vec("GridSample", n * points)?;
+    coords.extend(grid.as_chunks::<2>().0.iter().map(|&[nx, ny]| {
+        let mut gx = denormalize(nx, w, p.align_corners);
+        let mut gy = denormalize(ny, h, p.align_corners);
+        if !safe_for_i64(gx) {
+            gx = border[0];
         }
+        if !safe_for_i64(gy) {
+            gy = border[1];
+        }
+        (gx, gy)
+    }));
+    let one = |i: usize, (dst, data): (&mut [T], &[T])| {
+        let plane = Plane {
+            data,
+            h,
+            w,
+            padding: p.padding,
+            border,
+        };
+        let image = i / c;
+        for (v, &(gx, gy)) in dst
+            .iter_mut()
+            .zip(&coords[image * points..(image + 1) * points])
+        {
+            *v = if p.linear {
+                bilinear(&plane, gx, gy, p)
+            } else {
+                plane.at(gy.round_ties_even().to_i64(), gx.round_ties_even().to_i64())
+            };
+        }
+    };
+    let mut y = try_filled_vec("GridSample", out_len, T::ZERO)?;
+    if out_len >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+        y.par_chunks_mut(points)
+            .zip(x.par_chunks_exact(in_plane))
+            .enumerate()
+            .with_min_len(PAR_MIN.div_ceil(points))
+            .for_each(|(i, pair)| one(i, pair));
+    } else {
+        y.chunks_mut(points)
+            .zip(x.chunks_exact(in_plane))
+            .enumerate()
+            .for_each(|(i, pair)| one(i, pair));
     }
     Ok(y)
 }
@@ -222,10 +246,25 @@ fn bilinear<T: GsFloat>(plane: &Plane<T>, x: T, y: T, p: &Params) -> T {
     // Bounded: `x` and `y` are within 2^62, so the floors and `+ 1` fit.
     let (x1, y1) = (x.floor().to_i64(), y.floor().to_i64());
     let (x2, y2) = (x1 + 1, y1 + 1);
-    let p11 = plane.at(y1, x1);
-    let p12 = plane.at(y1, x2);
-    let p21 = plane.at(y2, x1);
-    let p22 = plane.at(y2, x2);
+    let [p11, p12, p21, p22] = if x1 >= 0 && y1 >= 0 && x2 < plane.w && y2 < plane.h {
+        // All four inside: no padding rule applies. Bounded: the corners
+        // are within the plane, so the indices are below `h * w`.
+        let i = (y1 * plane.w + x1) as usize;
+        let w = plane.w as usize;
+        [
+            plane.data[i],
+            plane.data[i + 1],
+            plane.data[i + w],
+            plane.data[i + w + 1],
+        ]
+    } else {
+        [
+            plane.at(y1, x1),
+            plane.at(y1, x2),
+            plane.at(y2, x1),
+            plane.at(y2, x2),
+        ]
+    };
     let dx2 = T::from_i64(x2) - x;
     let dx1 = x - T::from_i64(x1);
     let dy2 = T::from_i64(y2) - y;

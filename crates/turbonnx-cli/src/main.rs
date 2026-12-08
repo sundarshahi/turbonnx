@@ -3,7 +3,8 @@
 //! ONNX subcommands: `info` (inspect a model, never errors on an
 //! unsupported op -- it's the one place to go look for them), `run` (feed
 //! `.pb` tensors through the model, write its outputs as `.pb` files) and
-//! `bench` (time the model against seeded random inputs). LLM subcommands:
+//! `bench` (time the model against seeded random inputs or a fixture's,
+//! with an optional per-op profile and peak RSS). LLM subcommands:
 //! `fetch` (download a safetensors model, or a slice of its first layers,
 //! from the Hugging Face hub), `generate`, `chat` and `verify` (compare every
 //! layer with a `tools/llm_oracle.py dump`). Every failure prints
@@ -60,7 +61,11 @@ enum Command {
         #[arg(long, default_value = ".")]
         out: PathBuf,
     },
-    /// Time a model against seeded uniform-[0,1) inputs.
+    /// Time a model against seeded uniform-[0,1) inputs (or a fixture's
+    /// `input_*.pb` with `--inputs`). The peak RSS it reports is the
+    /// process's `ru_maxrss`; on Linux a process started straight from a
+    /// large parent (fork, then exec) starts from that parent's high-water
+    /// mark, so start bench from a small shell there to measure its own.
     Bench {
         model: PathBuf,
         /// `dim_param=value,...`, required for every dynamic dim the
@@ -75,6 +80,17 @@ enum Command {
         seed: u64,
         #[arg(long)]
         json: bool,
+        /// A `test_data_set_*` dir: feed its `input_<i>.pb` to the i-th
+        /// graph input instead of noise. `--dims` only sizes noise, so the
+        /// two conflict.
+        #[arg(long, value_name = "DIR", conflicts_with = "dims")]
+        inputs: Option<PathBuf>,
+        /// Add a per-op-type table: nodes, median total ms, % of the run.
+        /// The run totals then include the profiler's own per-node cost (two
+        /// clock reads and two name copies, under 0.01% on the fixture
+        /// models); time a tiny model without `--profile` for an exact total.
+        #[arg(long)]
+        profile: bool,
     },
     /// Download a safetensors model from the Hugging Face hub into
     /// `$TURBONNX_HOME/models/<repo>`, or `<repo>-L<N>` with `--layers`.
@@ -196,7 +212,20 @@ fn main() {
             warmup,
             seed,
             json,
-        } => bench::bench_cmd(&model, dims.unwrap_or_default(), iters, warmup, seed, json),
+            inputs,
+            profile,
+        } => bench::bench_cmd(
+            &model,
+            bench::BenchArgs {
+                dims_map: dims.unwrap_or_default(),
+                iters,
+                warmup,
+                seed,
+                json,
+                inputs,
+                profile,
+            },
+        ),
         Command::Fetch {
             repo,
             revision,

@@ -1,23 +1,236 @@
 //! Op dispatch: `Node` pairs a `NodeProto` with its resolved opset, and
 //! `run_op` matches on `op_type` to call the implementation.
 
+pub(crate) mod arena;
 mod cast;
 mod conv;
-mod elementwise;
-mod erf;
+pub(crate) mod elementwise;
+mod fused;
+mod fused_conv;
 mod layer_norm;
 mod matmul;
 mod quant;
 mod reduce;
-mod resize;
+pub(crate) mod resize;
 mod shape;
 mod softmax;
 mod topk;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
+use turbonnx_cpu::{BinOp, PackedB, PackedF32};
+
+#[doc(hidden)]
+pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use arena::{arena_calls, set_arena_poison};
+
+/// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
+#[derive(Debug, Default)]
+pub(crate) struct NodeCache {
+    /// MatMulInteger's B or ConvInteger's W, packed for the int8 GEMM;
+    /// shared by every node that reads the weight the same way (`Packings`).
+    pub(crate) packed_b: Option<Arc<PackedB>>,
+    /// MatMul's or Gemm's constant f32 B, packed for `turbonnx_cpu::Sgemm`;
+    /// shared as `packed_b` is.
+    pub(crate) packed_f32: Option<Arc<PackedF32>>,
+    /// The shape of the weight `packed_b` holds, so the node can run once
+    /// the session has dropped the weight itself.
+    pub(crate) weight_shape: Vec<usize>,
+    /// The node's f32 products run on the gemm crate, never `Sgemm`: a layer
+    /// with a constant weight (input 1) whose output a dynamic quantize reads,
+    /// directly or through other nodes (`Session::new`). The quantize's
+    /// rounding turns last-bit differences into whole levels, so such a node
+    /// keeps the summation order it had before Task 8e. A measured choice,
+    /// not a derived one (Task 8e fix round 1): stt_int8's eight convs on
+    /// `Sgemm` flip one frame's argmax of 149 (ONNX Runtime's own 2-thread
+    /// run flips two), while its 48 attention products of two activations,
+    /// and rfdetr_nano_int8's 28, pass on `Sgemm`.
+    pub(crate) gemm_crate: bool,
+}
+
+impl NodeCache {
+    /// Whether the node holds its input 1 packed, int8 or f32.
+    pub(crate) fn holds_packed(&self) -> bool {
+        self.packed_b.is_some() || self.packed_f32.is_some()
+    }
+}
+
+/// The cache of a node run outside a `Session` (`Node::new`).
+static EMPTY_CACHE: NodeCache = NodeCache {
+    packed_b: None,
+    packed_f32: None,
+    weight_shape: Vec::new(),
+    gemm_crate: false,
+};
+
+/// The weights one `Session::new` has packed so far, by initializer name and
+/// the layout packed for, so a weight several nodes read is packed and held
+/// once.
+#[derive(Default)]
+pub(crate) struct Packings {
+    /// By (name, transposed).
+    f32: HashMap<(String, bool), Arc<PackedF32>>,
+    /// By (name, ConvInteger's group, or `None` for the MatMul family).
+    int8: HashMap<(String, Option<i64>), Arc<PackedB>>,
+}
+
+/// The packing under `key`, made by `pack` the first time it is asked for.
+fn shared<K: Eq + Hash, T>(
+    made: &mut HashMap<K, Arc<T>>,
+    key: K,
+    pack: impl FnOnce() -> Option<T>,
+) -> Option<Arc<T>> {
+    if let Some(p) = made.get(&key) {
+        return Some(Arc::clone(p));
+    }
+    let p = Arc::new(pack()?);
+    made.insert(key, Arc::clone(&p));
+    Some(p)
+}
+
+/// What `Session::new` prepares for `proto`. `fixed(name)` is the value an
+/// input always has -- an initializer no feed can replace -- or `None`.
+/// `feeds_quantize`: a dynamic quantize reads what the node computes; with a
+/// constant weight that makes a Conv, ConvTranspose, MatMul, Gemm or
+/// FusedConv `NodeCache::gemm_crate`. `owned` is input
+/// 1's initializer when this node is its last reader and the session may
+/// drop it: a packing may then take its buffer. Whatever is not taken comes
+/// back.
+pub(crate) fn node_cache<'t>(
+    proto: &NodeProto,
+    fixed: impl Fn(&str) -> Option<&'t Tensor>,
+    feeds_quantize: bool,
+    packings: &mut Packings,
+    mut owned: Option<Tensor>,
+) -> (NodeCache, Option<Tensor>) {
+    let Some(name) = proto.input.get(1) else {
+        return (NodeCache::default(), owned);
+    };
+    let internal = proto.domain == INTERNAL_DOMAIN;
+    let onnx = is_onnx_domain(&proto.domain);
+    // Only the ops whose f32 products `matmul::own_sgemm` places carry it.
+    let sgemm_op = match proto.op_type.as_str() {
+        "Conv" | "ConvTranspose" | "MatMul" | "Gemm" => onnx,
+        "FusedConv" => internal,
+        _ => false,
+    };
+    let gemm_crate = feeds_quantize && sgemm_op;
+    let trans_b = proto
+        .attribute
+        .iter()
+        .find(|a| a.name == "transB")
+        .is_some_and(|a| a.i != 0);
+    let f32_key = (name.clone(), trans_b && proto.op_type == "Gemm");
+    // A transposed Gemm weight this node alone reads is packed in its own
+    // buffer, so the decoded and packed copies never coexist.
+    if onnx
+        && !gemm_crate
+        && proto.op_type == "Gemm"
+        && trans_b
+        && matches!(owned, Some(Tensor::F32(_)))
+        && !packings.f32.contains_key(&f32_key)
+        && let Some(Tensor::F32(w)) = owned.take()
+    {
+        match matmul::pack_gemm_b_owned(w) {
+            Ok(p) => {
+                packings.f32.insert(f32_key.clone(), Arc::new(p));
+            }
+            Err(w) => owned = Some(Tensor::F32(w)),
+        }
+    }
+    let weight = match owned.as_ref() {
+        Some(w) => Some(w),
+        None => fixed(name),
+    };
+    let packed_f32 = match proto.op_type.as_str() {
+        _ if gemm_crate || !onnx => None,
+        "MatMul" => shared(&mut packings.f32, f32_key, || {
+            matmul::pack_matmul_b_f32(weight?)
+        }),
+        "Gemm" => shared(&mut packings.f32, f32_key, || {
+            matmul::pack_gemm_b(weight?, trans_b)
+        }),
+        _ => None,
+    };
+    if packed_f32.is_some() {
+        let cache = NodeCache {
+            packed_f32,
+            ..NodeCache::default()
+        };
+        return (cache, owned);
+    }
+    // No constant weight: never `gemm_crate` (a product of two activations).
+    let Some(weight) = weight else {
+        return (NodeCache::default(), owned);
+    };
+    let name = name.clone();
+    let packed_b = match proto.op_type.as_str() {
+        "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" if internal => {
+            shared(&mut packings.int8, (name, None), || {
+                quant::pack_matmul_b(weight)
+            })
+        }
+        _ if !onnx => None,
+        "MatMulInteger" => shared(&mut packings.int8, (name, None), || {
+            quant::pack_matmul_b(weight)
+        }),
+        "ConvInteger" => {
+            let group = proto
+                .attribute
+                .iter()
+                .find(|a| a.name == "group")
+                .map_or(1, |a| a.i);
+            shared(&mut packings.int8, (name, Some(group)), || {
+                conv::pack_conv_w(weight, group)
+            })
+        }
+        _ => None,
+    };
+    let weight_shape = match packed_b {
+        Some(_) => weight.shape().to_vec(),
+        None => Vec::new(),
+    };
+    let cache = NodeCache {
+        packed_b,
+        packed_f32: None,
+        weight_shape,
+        gemm_crate,
+    };
+    (cache, owned)
+}
+
+/// The ops that, holding their input 1 packed (`NodeCache::packed_b` or
+/// `packed_f32`), never read the input itself, so the session may drop it.
+/// `Session::new` refuses a node outside this list that holds a packed
+/// weight.
+const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
+    ("", "MatMul"),
+    ("", "Gemm"),
+    ("", "MatMulInteger"),
+    ("", "ConvInteger"),
+    (INTERNAL_DOMAIN, "MatMulIntegerToFloat"),
+    (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
+];
+
+/// Whether `proto` runs from its packed input 1 alone once it holds one.
+pub(crate) fn reads_weight_only_packed(proto: &NodeProto) -> bool {
+    let domain = if is_onnx_domain(&proto.domain) {
+        ""
+    } else {
+        proto.domain.as_str()
+    };
+    PACKED_WEIGHT_OPS.contains(&(domain, proto.op_type.as_str()))
+}
 
 /// A graph node paired with the opset version resolved for its domain (see
 /// `Session::new`'s per-domain lookup), for opset-gated or attribute-driven
@@ -26,9 +239,137 @@ pub struct Node<'a> {
     pub op_type: &'a str,
     pub opset: i64,
     pub proto: &'a NodeProto,
+    pub(crate) cache: &'a NodeCache,
+}
+
+/// Elements copied out of whole input tensors so far, by every op in this
+/// process: the probe tests use to prove a value was moved, not copied.
+static COPIED: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn copied_elements() -> u64 {
+    COPIED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn count_copy(elements: usize) {
+    COPIED.fetch_add(elements as u64, Ordering::Relaxed);
+}
+
+/// Conv column-buffer bytes alive now, the most alive at once, and the
+/// largest one buffer, since the last `reset_conv_scratch_peak`.
+static SCRATCH_LIVE: AtomicUsize = AtomicUsize::new(0);
+static SCRATCH_PEAK: AtomicUsize = AtomicUsize::new(0);
+static SCRATCH_ONE: AtomicUsize = AtomicUsize::new(0);
+static SCRATCH_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+/// `(largest one, most in use at once)`, in bytes, of the im2col column
+/// buffers Conv units have used since the last `reset_conv_scratch_peak`,
+/// process wide: the probe tests use to prove conv scratch is bounded.
+#[doc(hidden)]
+pub fn conv_scratch_peak() -> (usize, usize) {
+    (
+        SCRATCH_ONE.load(Ordering::Relaxed),
+        SCRATCH_PEAK.load(Ordering::Relaxed),
+    )
+}
+
+/// Column buffers Conv has allocated since the last
+/// `reset_conv_scratch_peak` (a thread reuses its own; see `conv.rs`).
+#[doc(hidden)]
+pub fn conv_scratch_allocs() -> usize {
+    SCRATCH_ALLOCS.load(Ordering::Relaxed)
+}
+
+#[doc(hidden)]
+pub fn reset_conv_scratch_peak() {
+    SCRATCH_ONE.store(0, Ordering::Relaxed);
+    SCRATCH_ALLOCS.store(0, Ordering::Relaxed);
+    SCRATCH_PEAK.store(SCRATCH_LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+pub(crate) fn scratch_taken(bytes: usize) {
+    let live = SCRATCH_LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    SCRATCH_PEAK.fetch_max(live, Ordering::Relaxed);
+    SCRATCH_ONE.fetch_max(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn scratch_allocated() {
+    SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn scratch_given_back(bytes: usize) {
+    SCRATCH_LIVE.fetch_sub(bytes, Ordering::Relaxed);
+}
+
+thread_local! {
+    static DIRECT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Conv and pool nodes this thread has run on the direct 2-D kernels
+/// (`turbonnx_cpu::depthwise_conv2d_f32` and the 2-D pools): the probe
+/// tests use to prove the fast path ran. Per calling thread, so concurrent
+/// tests do not mix counts: a session that runs its nodes on a pool worker
+/// adds that run's count to its caller's (`counting_direct`).
+#[doc(hidden)]
+pub fn direct_window_runs() -> u64 {
+    DIRECT.get()
+}
+
+pub(crate) fn count_direct() {
+    add_direct(1);
+}
+
+pub(crate) fn add_direct(n: u64) {
+    DIRECT.set(DIRECT.get() + n);
+}
+
+/// `f`'s result and the direct-kernel runs it counted on this thread,
+/// leaving this thread's own count as it was: a run nested inside another
+/// on one pool worker counts for its own caller only.
+pub(crate) fn counting_direct<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    let saved = DIRECT.replace(0);
+    let r = f();
+    (r, DIRECT.replace(saved))
+}
+
+/// The tensor itself when this node owns it, else a counted copy.
+pub(crate) fn into_owned(t: Cow<'_, Tensor>) -> Tensor {
+    match t {
+        Cow::Owned(t) => t,
+        Cow::Borrowed(t) => {
+            count_copy(t.len());
+            arena::clone_tensor(t)
+        }
+    }
+}
+
+/// Takes input `i` out of `inputs`, with `Node::input`'s error when it is
+/// missing.
+pub(crate) fn take_input<'t>(
+    inputs: &mut [Option<Cow<'t, Tensor>>],
+    i: usize,
+) -> Result<Cow<'t, Tensor>> {
+    inputs
+        .get_mut(i)
+        .and_then(Option::take)
+        .ok_or_else(|| missing_input(i))
+}
+
+fn missing_input(i: usize) -> TurbonnxError {
+    TurbonnxError::Model(format!("required input #{i} is missing"))
 }
 
 impl<'a> Node<'a> {
+    /// A node with an empty cache, for running one op outside a `Session`.
+    pub fn new(op_type: &'a str, opset: i64, proto: &'a NodeProto) -> Node<'a> {
+        Node {
+            op_type,
+            opset,
+            proto,
+            cache: &EMPTY_CACHE,
+        }
+    }
+
     fn attr(&self, name: &str) -> Option<&AttributeProto> {
         self.proto.attribute.iter().find(|a| a.name == name)
     }
@@ -69,9 +410,7 @@ impl<'a> Node<'a> {
     pub fn input<'b>(inputs: &[Option<&'b Tensor>], i: usize) -> Result<&'b Tensor> {
         match inputs.get(i) {
             Some(Some(t)) => Ok(*t),
-            _ => Err(TurbonnxError::Model(format!(
-                "required input #{i} is missing"
-            ))),
+            _ => Err(missing_input(i)),
         }
     }
 }
@@ -250,7 +589,7 @@ pub(crate) fn check_out<T>(_like: &ArrayD<T>, op: &str, dims: &[usize]) -> Resul
 /// Allocates a `Vec<T>` of `len` elements set to `val`, after the
 /// `check_alloc` byte cap. `Vec::try_reserve_exact` then turns genuine
 /// allocator failure into `Err` rather than a panic or abort.
-pub(crate) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<Vec<T>> {
+pub(crate) fn try_filled_vec<T: Clone + 'static>(op: &str, len: usize, val: T) -> Result<Vec<T>> {
     let mut v = try_reserved_vec(op, len)?;
     v.resize(len, val);
     Ok(v)
@@ -259,9 +598,14 @@ pub(crate) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<V
 /// Like `try_filled_vec`, but reserves capacity without writing any
 /// element: for a buffer the caller is about to fill itself (e.g. by
 /// `push`ing), where pre-filling would mean every element is written
-/// twice.
-pub(crate) fn try_reserved_vec<T>(op: &str, len: usize) -> Result<Vec<T>> {
+/// twice. A free block of the session's arena serves it when one fits
+/// (`arena::alloc`): still empty, so the caller writes every element it
+/// reads either way.
+pub(crate) fn try_reserved_vec<T: 'static>(op: &str, len: usize) -> Result<Vec<T>> {
     check_alloc::<T>(op, len)?;
+    if let Some(v) = arena::alloc(len) {
+        return Ok(v);
+    }
     let mut v = Vec::new();
     v.try_reserve_exact(len).map_err(|_| shape_overflow(op))?;
     Ok(v)
@@ -289,6 +633,10 @@ pub fn is_onnx_domain(domain: &str) -> bool {
     domain.is_empty() || domain == "ai.onnx"
 }
 
+/// The domain of the fused ops only the load-time optimiser creates. A
+/// model file may never name it: `check_node` refuses such a node.
+pub const INTERNAL_DOMAIN: &str = "turbonnx.internal";
+
 pub fn is_supported(domain: &str, op_type: &str) -> bool {
     is_onnx_domain(domain) && SUPPORTED.contains(&op_type)
 }
@@ -315,14 +663,16 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
         domain: proto.domain.clone(),
         opset,
     };
+    if proto.domain == INTERNAL_DOMAIN {
+        return Err(unsupported(&format!(
+            "{INTERNAL_DOMAIN}::{} is internal",
+            proto.op_type
+        )));
+    }
     if !is_supported(&proto.domain, &proto.op_type) {
         return Err(unsupported(&proto.op_type));
     }
-    let node = Node {
-        op_type: &proto.op_type,
-        opset,
-        proto,
-    };
+    let node = Node::new(&proto.op_type, opset, proto);
     let err = match node.op_type {
         "Resize" => resize::static_unsupported(&node),
         "GridSample" => resize::grid_sample_static_unsupported(&node),
@@ -338,27 +688,66 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
 /// Dispatches a single node to its implementation. `inputs[i]` is `None`
 /// when input `i` is absent (an empty name, or past the end of the node's
 /// own input list).
-pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+///
+/// `Cow::Owned` hands the node a value no one reads after it (`Session`
+/// moves a value into its last reader, never an initializer or a graph
+/// output), so an op may reuse that buffer; every other op just borrows.
+pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
+    if node.proto.domain == INTERNAL_DOMAIN {
+        let lend = elementwise::lend;
+        return match node.op_type {
+            "FusedConv" => fused_conv::fused_conv(node, inputs),
+            "Gelu" => fused::gelu(node, inputs),
+            "QuickGelu" => fused::quick_gelu(node, inputs),
+            "MatMulIntegerToFloat" => fused::matmul_integer_to_float(node, &lend(&inputs)),
+            "DynamicQuantizeMatMul" => fused::dynamic_quantize_matmul(node, &lend(&inputs)),
+            other => Err(TurbonnxError::Unsupported {
+                op: other.to_string(),
+                domain: INTERNAL_DOMAIN.to_string(),
+                opset: node.opset,
+            }),
+        };
+    }
     match node.op_type {
-        "Identity" => identity(node, inputs),
+        "Identity" => return Ok(vec![into_owned(take_input(&mut inputs, 0)?)]),
+        "Reshape" => return shape::reshape(node, inputs),
+        "Flatten" => return shape::flatten(node, inputs),
+        "Squeeze" => return shape::squeeze(node, inputs),
+        "Unsqueeze" => return shape::unsqueeze(node, inputs),
+        "Add" => return elementwise::binary(node, inputs, BinOp::Add, elementwise::add),
+        "Sub" => return elementwise::binary(node, inputs, BinOp::Sub, elementwise::sub),
+        "Mul" => return elementwise::binary(node, inputs, BinOp::Mul, elementwise::mul),
+        "Div" => return elementwise::binary(node, inputs, BinOp::Div, elementwise::div),
+        "Pow" => return elementwise::binary(node, inputs, BinOp::Pow, elementwise::pow),
+        "PRelu" => return elementwise::binary(node, inputs, BinOp::PRelu, elementwise::prelu),
+        "Clip" => return elementwise::unary(node, inputs, elementwise::clip),
+        "Sqrt" => return elementwise::unary(node, inputs, elementwise::sqrt),
+        "Exp" => return elementwise::unary(node, inputs, elementwise::exp),
+        "Erf" => return elementwise::unary(node, inputs, elementwise::erf),
+        "Relu" => return elementwise::unary(node, inputs, elementwise::relu),
+        "Sigmoid" => return elementwise::unary(node, inputs, elementwise::sigmoid),
+        "HardSigmoid" => return elementwise::unary(node, inputs, elementwise::hard_sigmoid),
+        "HardSwish" => return elementwise::unary(node, inputs, elementwise::hard_swish),
+        "BatchNormalization" => return layer_norm::batch_normalization_owned(node, inputs),
+        "Softmax" => return softmax::softmax(node, inputs),
+        _ => {}
+    }
+    let refs: Vec<Option<&Tensor>> = inputs.iter().map(|t| t.as_deref()).collect();
+    let out = run_lent(node, &refs);
+    drop(refs);
+    // The values this node was the last reader of: their buffers go to the
+    // session's arena rather than the allocator.
+    arena::recycle_owned(inputs);
+    out
+}
+
+/// `run_op` for the ops that only read their inputs.
+fn run_lent(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    match node.op_type {
         "Constant" => constant(node, inputs),
-        "Clip" => elementwise::clip(node, inputs),
-        "Add" => elementwise::add(node, inputs),
-        "Sub" => elementwise::sub(node, inputs),
-        "Mul" => elementwise::mul(node, inputs),
-        "Div" => elementwise::div(node, inputs),
-        "Pow" => elementwise::pow(node, inputs),
         "Mod" => elementwise::modulo(node, inputs),
-        "Sqrt" => elementwise::sqrt(node, inputs),
-        "Exp" => elementwise::exp(node, inputs),
-        "Erf" => erf::erf(node, inputs),
         "Sin" => elementwise::sin(node, inputs),
         "Cos" => elementwise::cos(node, inputs),
-        "Relu" => elementwise::relu(node, inputs),
-        "Sigmoid" => elementwise::sigmoid(node, inputs),
-        "HardSigmoid" => elementwise::hard_sigmoid(node, inputs),
-        "HardSwish" => elementwise::hard_swish(node, inputs),
-        "PRelu" => elementwise::prelu(node, inputs),
         "Not" => elementwise::not(node, inputs),
         "And" => elementwise::and(node, inputs),
         "Equal" => elementwise::equal(node, inputs),
@@ -367,11 +756,7 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "Where" => elementwise::where_op(node, inputs),
         "Cast" => cast::cast(node, inputs),
         "Shape" => shape::shape(node, inputs),
-        "Reshape" => shape::reshape(node, inputs),
-        "Flatten" => shape::flatten(node, inputs),
         "Transpose" => shape::transpose(node, inputs),
-        "Squeeze" => shape::squeeze(node, inputs),
-        "Unsqueeze" => shape::unsqueeze(node, inputs),
         "Concat" => shape::concat(node, inputs),
         "Split" => shape::split(node, inputs),
         "Slice" => shape::slice(node, inputs),
@@ -385,9 +770,7 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
         "ReduceSum" => reduce::reduce_sum(node, inputs),
         "ReduceMean" => reduce::reduce_mean(node, inputs),
         "ReduceMax" => reduce::reduce_max(node, inputs),
-        "Softmax" => softmax::softmax(node, inputs),
         "LayerNormalization" => layer_norm::layer_normalization(node, inputs),
-        "BatchNormalization" => layer_norm::batch_normalization(node, inputs),
         "GlobalAveragePool" => reduce::global_average_pool(node, inputs),
         "TopK" => topk::top_k(node, inputs),
         "MatMul" => matmul::matmul(node, inputs),
@@ -407,10 +790,6 @@ pub fn run_op(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
             opset: node.opset,
         }),
     }
-}
-
-fn identity(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    Ok(vec![Node::input(inputs, 0)?.clone()])
 }
 
 fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
@@ -451,6 +830,25 @@ mod tests {
         MAX_TENSOR_BYTES_ENV, check_alloc, odometer_step, parse_max_tensor_bytes, try_filled_vec,
         try_reserved_vec,
     };
+
+    /// A run nested inside another on one thread (a pool worker that picks
+    /// up a handed-off run while it waits) reports only its own count, and
+    /// the outer run's count so far survives it.
+    #[test]
+    fn counting_direct_nests() {
+        let start = super::direct_window_runs();
+        super::count_direct();
+        let ((), outer) = super::counting_direct(|| {
+            super::count_direct();
+            let ((), inner) = super::counting_direct(|| {
+                super::add_direct(3);
+            });
+            assert_eq!(inner, 3);
+            super::count_direct();
+        });
+        assert_eq!(outer, 2);
+        assert_eq!(super::direct_window_runs(), start + 1);
+    }
 
     #[test]
     fn odometer_step_walks_row_major_and_wraps() {

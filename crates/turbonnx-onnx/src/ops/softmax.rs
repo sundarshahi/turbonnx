@@ -4,11 +4,93 @@
 
 //! Softmax.
 
-use ndarray::{Axis, IxDyn};
+use std::borrow::Cow;
 
-use super::{Node, norm_axis};
+use ndarray::{Axis, IxDyn};
+use rayon::prelude::*;
+
+use super::{Node, arena, norm_axis, take_input};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
+
+/// Fewest values per rayon task in `softmax_rows_f32` (~3 ns each, libm's
+/// `expf`), so a task is worth the 10-30 us a parallel region costs to start.
+const PAR_MIN: usize = 16 * 1024;
+
+/// `softmax_lane_f32` on one contiguous row, value for value: the maximum in
+/// four lanes (a maximum is exact in any order, and both forms skip NaN; a
+/// zero's sign may differ, which no `x - max` can tell apart), `exp(x - max)`,
+/// their sum left to right, then the divides, which vectorise here.
+fn softmax_row_f32(row: &mut [f32]) {
+    let max_of = |a: f32, b: f32| if b > a { b } else { a };
+    let (body, tail) = row.as_chunks::<4>();
+    let mut lanes = [f32::NEG_INFINITY; 4];
+    for chunk in body {
+        for (m, &v) in lanes.iter_mut().zip(chunk) {
+            *m = max_of(*m, v);
+        }
+    }
+    let max = tail.iter().fold(
+        lanes.into_iter().fold(f32::NEG_INFINITY, max_of),
+        |a, &b| max_of(a, b),
+    );
+    row.iter_mut().for_each(|v| *v = (*v - max).exp());
+    let sum = row.iter().fold(0.0f32, |s, &v| s + v);
+    row.iter_mut().for_each(|v| *v /= sum);
+}
+
+/// `softmax_row_f32` over contiguous rows of `row_len`, in place, rows on
+/// rayon threads, each whole on one, so the split never changes a value.
+///
+/// MLAS's softmax (its exp polynomial, a four-lane sum) was ported and matched
+/// ORT 1.32 bit for bit, but with the optimiser off it moved stt_int8 below its
+/// argmax bar, so the arithmetic stays as it was.
+fn softmax_rows_f32(x: &mut [f32], row_len: usize) {
+    let row = softmax_row_f32;
+    if x.len() >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+        x.par_chunks_mut(row_len)
+            .with_min_len(PAR_MIN.div_ceil(row_len))
+            .for_each(row);
+    } else {
+        x.chunks_mut(row_len).for_each(row);
+    }
+}
+
+/// F32 Softmax whose rows are contiguous -- every opset < 13 axis, and the
+/// last axis from 13 -- runs `softmax_rows_f32` in place in an owned input; a
+/// lent input is copied into the output first. Anything else is the general
+/// path.
+pub(crate) fn softmax(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
+    if let Tensor::F32(xa) = x.as_ref() {
+        let rank = xa.ndim();
+        let default_axis = if node.opset < 13 { 1 } else { -1 };
+        let axis = norm_axis(node.attr_i("axis").unwrap_or(default_axis), rank)?;
+        let row_len = if node.opset < 13 {
+            xa.shape()[axis..].iter().product()
+        } else if axis + 1 == rank {
+            xa.shape()[axis]
+        } else {
+            0
+        };
+        if row_len > 0 && !xa.is_empty() {
+            let mut y = match x {
+                Cow::Owned(Tensor::F32(a)) if a.is_standard_layout() => a,
+                _ => {
+                    let y = arena::standard_copy(xa.view());
+                    arena::recycle_owned([Some(x)]);
+                    y
+                }
+            };
+            softmax_rows_f32(y.as_slice_mut().expect("standard layout"), row_len);
+            return Ok(vec![Tensor::F32(y)]);
+        }
+    }
+    softmax_general(node, &[Some(x.as_ref())])
+}
 
 // ---------------------------------------------------------------------------
 // Softmax: opset < 13 coerces the input to 2D (`[prod(dims[..axis]),
@@ -41,7 +123,7 @@ macro_rules! softmax_lane_fn {
 softmax_lane_fn!(softmax_lane_f32, f32);
 softmax_lane_fn!(softmax_lane_f64, f64);
 
-pub(crate) fn softmax(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+fn softmax_general(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     let rank = x.shape().len();
     let default_axis = if node.opset < 13 { 1 } else { -1 };

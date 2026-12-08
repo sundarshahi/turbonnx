@@ -917,12 +917,8 @@ fn maxpool_empty_second_output_name_skips_indices() {
         attribute: vec![attr_ints("kernel_shape", vec![2, 2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node {
-        op_type: "MaxPool",
-        opset: 12,
-        proto: &node_proto,
-    };
-    let outs = turbonnx_onnx::ops::run_op(&node, &[Some(&x)])
+    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
         .expect("MaxPool with an explicitly-skipped Indices output");
     // Only Y comes back: Indices was never requested, so `max_pool` must
     // not have computed it (a plain `output.len() > 1` check would wrongly
@@ -1449,12 +1445,8 @@ fn maxpool_nan_empty_named_second_output_takes_scan_path() {
         attribute: vec![attr_ints("kernel_shape", vec![2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node {
-        op_type: "MaxPool",
-        opset: 12,
-        proto: &node_proto,
-    };
-    let outs = turbonnx_onnx::ops::run_op(&node, &[Some(&x)])
+    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
         .expect("MaxPool with an empty-named 2nd output");
     let Tensor::F32(y) = &outs[0] else {
         panic!("Y must be F32");
@@ -1503,12 +1495,8 @@ fn maxpool_empty_named_second_output_drops_a_later_nan() {
         attribute: vec![attr_ints("kernel_shape", vec![2, 2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node {
-        op_type: "MaxPool",
-        opset: 12,
-        proto: &node_proto,
-    };
-    let outs = turbonnx_onnx::ops::run_op(&node, &[Some(&x)])
+    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
         .expect("MaxPool with an empty-named 2nd output");
     assert_close(
         "maxpool [Y, ''] later NaN",

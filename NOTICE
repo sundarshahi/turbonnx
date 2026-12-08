@@ -8,9 +8,14 @@ ONNX Runtime
 Copyright (c) Microsoft Corporation.
 Licensed under the MIT License.
 https://github.com/microsoft/onnxruntime
-Portions of turbonnx's operator implementations are ported from ONNX
-Runtime v1.32.0 source; each ported file carries its own attribution
-comment naming the original source path.
+Portions of turbonnx's operator implementations, of its CPU kernels
+(including the MLAS math routines for erf, logistic, tanh and exp in
+`crates/turbonnx-cpu/src/mlas_math.rs`, and MLAS's NEON SGEMM in
+`crates/turbonnx-cpu/src/sgemm.rs` and `crates/turbonnx-cpu/src/sgemm/neon.rs`,
+and MLAS's qgemm work partition in `crates/turbonnx-cpu/src/qgemm.rs`)
+and of its load-time graph
+optimiser are ported from ONNX Runtime v1.32.0 source; each ported file
+carries its own attribution comment naming the original source path.
 
 ONNX Runtime's licence, in full:
 

@@ -1,0 +1,466 @@
+// Ported from onnxruntime v1.32.0 onnxruntime/core/optimizer/constant_folding.cc and
+// onnxruntime/core/optimizer/identity_elimination.cc. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+
+//! Constant folding and Identity removal.
+
+use std::borrow::Cow;
+
+use super::Ctx;
+use crate::error::Result;
+use crate::onnx::{AttributeProto, NodeProto};
+use crate::ops::{self, Node, elementwise::lend, resize};
+use crate::session::topological_order;
+use crate::tensor::{DType, Tensor};
+
+/// The largest total output a node may fold to.
+const FOLD_MAX_BYTES: usize = 64 << 20;
+
+/// Ops whose result differs run to run (ORT's `IsOperationDeterministic`).
+const NON_DETERMINISTIC: &[&str] = &[
+    "RandomNormal",
+    "RandomNormalLike",
+    "RandomUniform",
+    "RandomUniformLike",
+    "Multinomial",
+    "Bernoulli",
+];
+
+fn elem_bytes(d: DType) -> usize {
+    match d {
+        DType::F64 | DType::I64 => 8,
+        DType::F32 | DType::I32 => 4,
+        DType::I8 | DType::U8 | DType::Bool => 1,
+    }
+}
+
+fn bytes(t: &Tensor) -> usize {
+    t.len().saturating_mul(elem_bytes(t.dtype()))
+}
+
+fn product(dims: impl IntoIterator<Item = usize>) -> usize {
+    dims.into_iter().fold(1, usize::saturating_mul)
+}
+
+fn dims(t: &Tensor) -> Option<Vec<usize>> {
+    Some(
+        t.as_i64_vec()
+            .ok()?
+            .into_iter()
+            .map(|d| d.max(0) as usize)
+            .collect(),
+    )
+}
+
+fn scalar(t: &Tensor) -> Option<f64> {
+    match t {
+        Tensor::F32(a) => a.iter().next().map(|&v| f64::from(v)),
+        Tensor::F64(a) => a.iter().next().copied(),
+        Tensor::I64(a) => a.iter().next().map(|&v| v as f64),
+        Tensor::I32(a) => a.iter().next().map(|&v| f64::from(v)),
+        _ => None,
+    }
+}
+
+/// Right-aligned broadcast of two shapes, each dim the larger: the output
+/// shape when they broadcast, an upper bound on it otherwise.
+fn broadcast(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let n = a.len().max(b.len());
+    let at = |s: &[usize], k: usize| (k + s.len()).checked_sub(n).map_or(1, |j| s[j]);
+    (0..n).map(|k| at(a, k).max(at(b, k))).collect()
+}
+
+fn attr<'n>(node: &'n NodeProto, name: &str) -> Option<&'n AttributeProto> {
+    node.attribute.iter().find(|a| a.name == name)
+}
+
+/// An ints attribute, negatives as 0; empty when absent.
+fn ints(node: &NodeProto, name: &str) -> Vec<usize> {
+    attr(node, name).map_or_else(Vec::new, |a| {
+        a.ints.iter().map(|&v| v.max(0) as usize).collect()
+    })
+}
+
+/// The output size in bytes (or an upper bound on it) of an op that can
+/// make a large tensor from small constant inputs, worked out before running
+/// it, as ORT's `EstimateNodeOutputSizeInBytes`. `None` for any other op, or
+/// inputs it can't read, which the run then checks after the fact. (Pad,
+/// OneHot and Upsample, the other such ops, are not implemented: they fail
+/// to run before allocating.)
+fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>]) -> Option<usize> {
+    let get = |k: usize| ins.get(k)?.as_deref();
+    let (elems, dtype) = match node.op_type.as_str() {
+        "ConstantOfShape" => {
+            let dtype = match node.attribute.iter().find(|a| a.name == "value") {
+                Some(a) => DType::from_onnx(a.t.as_ref()?.data_type).ok()?,
+                None => DType::F32,
+            };
+            (product(dims(get(0)?)?), dtype)
+        }
+        "Expand" => {
+            let x = get(0)?;
+            (product(broadcast(x.shape(), &dims(get(1)?)?)), x.dtype())
+        }
+        "Tile" => {
+            let x = get(0)?;
+            (x.len().saturating_mul(product(dims(get(1)?)?)), x.dtype())
+        }
+        "Range" => {
+            let start = get(0)?;
+            let (s, l, d) = (scalar(start)?, scalar(get(1)?)?, scalar(get(2)?)?);
+            let n = ((l - s) / d).ceil();
+            if !n.is_finite() {
+                return None;
+            }
+            (n.max(0.0).min(usize::MAX as f64) as usize, start.dtype())
+        }
+        "Resize" => {
+            let n = Node::new(&node.op_type, opset, node);
+            (resize::output_elems(&n, &lend(ins))?, get(0)?.dtype())
+        }
+        "MatMul" => {
+            let (a, b) = (get(0)?, get(1)?);
+            let (sa, sb) = (a.shape(), b.shape());
+            let (&m, &n) = match (sa.len(), sb.len()) {
+                (0, _) | (_, 0) => return None,
+                (1, 1) => (&1, &1),
+                (1, _) => (&1, sb.last()?),
+                (_, 1) => (sa.get(sa.len() - 2)?, &1),
+                _ => (sa.get(sa.len() - 2)?, sb.last()?),
+            };
+            let batch = broadcast(
+                &sa[..sa.len().saturating_sub(2)],
+                &sb[..sb.len().saturating_sub(2)],
+            );
+            (
+                product(batch).saturating_mul(m).saturating_mul(n),
+                a.dtype(),
+            )
+        }
+        "Gather" => {
+            let (data, indices) = (get(0)?, get(1)?);
+            let rank = data.shape().len() as i64;
+            let axis = attr(node, "axis").map_or(0, |a| a.i);
+            let axis = usize::try_from(if axis < 0 { axis + rank } else { axis }).ok()?;
+            let dim = *data.shape().get(axis)?;
+            let rows = data.len().checked_div(dim).unwrap_or(0);
+            (rows.saturating_mul(indices.len()), data.dtype())
+        }
+        // Upper bounds: each spatial output dim is at most the padded input's (Conv) or
+        // `stride * (in - 1) + output_padding + dilated kernel` before the pads are taken off
+        // (ConvTranspose), unless `output_shape` gives it.
+        "Conv" => {
+            let (x, w) = (get(0)?, get(1)?);
+            let spatial = x.shape().get(2..)?;
+            let pads = ints(node, "pads");
+            let pad = |d: usize, k: usize| pads.get(k * spatial.len() + d).copied().unwrap_or(0);
+            let out = spatial
+                .iter()
+                .enumerate()
+                .map(|(d, &i)| i.saturating_add(pad(d, 0)).saturating_add(pad(d, 1)));
+            let nm = x.shape()[0].saturating_mul(*w.shape().first()?);
+            (nm.saturating_mul(product(out)), x.dtype())
+        }
+        "ConvTranspose" => {
+            let (x, w) = (get(0)?, get(1)?);
+            let spatial = x.shape().get(2..)?;
+            let group = attr(node, "group").map_or(1, |a| a.i.max(1) as usize);
+            let m = w.shape().get(1)?.saturating_mul(group);
+            let given = ints(node, "output_shape");
+            let (kernel, strides) = (ints(node, "kernel_shape"), ints(node, "strides"));
+            let (dilations, out_pad) = (ints(node, "dilations"), ints(node, "output_padding"));
+            let at = |v: &[usize], d: usize, default: usize| v.get(d).copied().unwrap_or(default);
+            let out = if given.len() == spatial.len() {
+                given
+            } else {
+                let ks = w.shape().get(2..)?;
+                (0..spatial.len())
+                    .map(|d| {
+                        let k = at(&kernel, d, *ks.get(d).unwrap_or(&1)).saturating_sub(1);
+                        at(&strides, d, 1)
+                            .saturating_mul(spatial[d].saturating_sub(1))
+                            .saturating_add(at(&out_pad, d, 0))
+                            .saturating_add(k.saturating_mul(at(&dilations, d, 1)))
+                            .saturating_add(1)
+                    })
+                    .collect()
+            };
+            (
+                x.shape()[0].saturating_mul(m).saturating_mul(product(out)),
+                x.dtype(),
+            )
+        }
+        _ => return None,
+    };
+    Some(elems.saturating_mul(elem_bytes(dtype)))
+}
+
+/// Runs, once, each node every input of which is a constant (a Constant
+/// node, once folded, is one), in topological order so chains fold whole,
+/// and makes its outputs initializers. A node that fails to run, or whose
+/// outputs come to more than 64 MiB, is left to run as it is; for the ops
+/// that can make a large tensor from small inputs, the size is estimated
+/// first, so the node never runs at load.
+pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
+    let mut folded = 0;
+    for i in topological_order(cx.graph)? {
+        let node = cx.node(i);
+        if !ops::is_onnx_domain(&node.domain) || NON_DETERMINISTIC.contains(&node.op_type.as_str())
+        {
+            continue;
+        }
+        if !node
+            .input
+            .iter()
+            .all(|n| n.is_empty() || cx.constant(n).is_some())
+        {
+            continue;
+        }
+        let ins: Vec<_> = node
+            .input
+            .iter()
+            .map(|n| cx.constant(n).map(Cow::Borrowed))
+            .collect();
+        if estimate_bytes(node, cx.opset, &ins).is_some_and(|b| b > FOLD_MAX_BYTES) {
+            continue;
+        }
+        let Ok(outs) = ops::run_op(&Node::new(&node.op_type, cx.opset, node), ins) else {
+            continue;
+        };
+        let named = node
+            .output
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.is_empty());
+        if named.clone().any(|(k, _)| k >= outs.len())
+            || outs.iter().map(bytes).fold(0usize, usize::saturating_add) > FOLD_MAX_BYTES
+        {
+            continue;
+        }
+        let named: Vec<(usize, String)> = named.map(|(k, n)| (k, n.clone())).collect();
+        let mut outs: Vec<Option<Tensor>> = outs.into_iter().map(Some).collect();
+        for (k, name) in named {
+            cx.init
+                .insert(name, outs[k].take().expect("each output taken once"));
+        }
+        cx.remove(i);
+        folded += 1;
+    }
+    Ok(folded)
+}
+
+/// ORT's `EliminateIdentity`. An Identity whose output is not a graph
+/// output goes, its readers reading its input instead. One whose output is
+/// a graph output, read by no node, goes when its input comes from a node,
+/// is not itself a graph output and has no other reader: that node then
+/// writes the graph output directly.
+pub(super) fn identity(cx: &mut Ctx) -> Result<usize> {
+    let mut removed = 0;
+    for i in 0..cx.graph.node.len() {
+        if !cx.is_op(i, "Identity", 1) {
+            continue;
+        }
+        let node = cx.node(i);
+        let ([src], [dst]) = (node.input.as_slice(), node.output.as_slice()) else {
+            continue;
+        };
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let (src, dst) = (src.clone(), dst.clone());
+        if !cx.is_output(&dst) {
+            cx.remove(i);
+            for (r, s) in cx.readers(&dst).to_vec() {
+                cx.set_input(r, s, &src);
+            }
+        } else {
+            let Some(p) = cx.producer(&src) else { continue };
+            if !cx.readers(&dst).is_empty() || cx.is_output(&src) || cx.readers(&src).len() != 1 {
+                continue;
+            }
+            cx.remove(i);
+            cx.rename_output(p, &src, &dst);
+        }
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use ndarray::{ArrayD, IxDyn};
+
+    use super::{FOLD_MAX_BYTES, bytes, estimate_bytes};
+    use crate::onnx::{AttributeProto, NodeProto};
+    use crate::ops::{self, Node};
+    use crate::tensor::Tensor;
+
+    fn f32s(shape: &[usize]) -> Tensor {
+        let n = shape.iter().product();
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), vec![0.5; n]).unwrap())
+    }
+
+    fn i64s(v: &[i64]) -> Tensor {
+        Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[v.len()]), v.to_vec()).unwrap())
+    }
+
+    fn empty() -> Tensor {
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[0]), vec![]).unwrap())
+    }
+
+    fn scales(v: &[f32]) -> Tensor {
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[v.len()]), v.to_vec()).unwrap())
+    }
+
+    fn scalar_i64(v: i64) -> Tensor {
+        Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[]), vec![v]).unwrap())
+    }
+
+    /// Each estimate equals the bytes the op then makes.
+    #[test]
+    fn estimates_equal_the_outputs() {
+        let u8_value = AttributeProto {
+            name: "value".to_string(),
+            t: Some(Tensor::U8(ArrayD::from_shape_vec(IxDyn(&[1]), vec![7]).unwrap()).to_proto("")),
+            r#type: 4,
+            ..Default::default()
+        };
+        let cases: Vec<(&str, Vec<AttributeProto>, Vec<Tensor>)> = vec![
+            ("ConstantOfShape", vec![], vec![i64s(&[3, 5])]),
+            ("ConstantOfShape", vec![u8_value], vec![i64s(&[3, 5])]),
+            ("Expand", vec![], vec![f32s(&[3, 1]), i64s(&[2, 1, 4])]),
+            ("Tile", vec![], vec![f32s(&[2, 3]), i64s(&[4, 2])]),
+            (
+                "Range",
+                vec![],
+                vec![scalar_i64(2), scalar_i64(17), scalar_i64(4)],
+            ),
+            (
+                "Range",
+                vec![],
+                vec![scalar_i64(5), scalar_i64(1), scalar_i64(1)],
+            ),
+            (
+                "MatMul",
+                vec![],
+                vec![f32s(&[2, 1, 3, 4]), f32s(&[5, 4, 6])],
+            ),
+            ("MatMul", vec![], vec![f32s(&[4]), f32s(&[3, 4, 6])]),
+            ("MatMul", vec![], vec![f32s(&[3, 4]), f32s(&[4])]),
+            // Resize by scales, then by sizes (an empty roi and scales).
+            (
+                "Resize",
+                vec![],
+                vec![f32s(&[1, 2, 3, 5]), empty(), scales(&[1.0, 1.0, 2.5, 1.6])],
+            ),
+            (
+                "Resize",
+                vec![],
+                vec![f32s(&[1, 2, 3, 5]), empty(), empty(), i64s(&[1, 2, 7, 4])],
+            ),
+        ];
+        for (op, attribute, ins) in cases {
+            let node = NodeProto {
+                op_type: op.to_string(),
+                attribute,
+                ..Default::default()
+            };
+            let ins: Vec<_> = ins.into_iter().map(|t| Some(Cow::Owned(t))).collect();
+            let est = estimate_bytes(&node, 19, &ins);
+            let outs = ops::run_op(&Node::new(op, 19, &node), ins).expect(op);
+            assert_eq!(est, Some(bytes(&outs[0])), "{op}");
+        }
+    }
+
+    fn ints(name: &str, v: &[i64]) -> AttributeProto {
+        AttributeProto {
+            name: name.to_string(),
+            ints: v.to_vec(),
+            r#type: 7,
+            ..Default::default()
+        }
+    }
+
+    fn int(name: &str, i: i64) -> AttributeProto {
+        AttributeProto {
+            name: name.to_string(),
+            i,
+            r#type: 2,
+            ..Default::default()
+        }
+    }
+
+    /// Gather's estimate is its output; Conv's and ConvTranspose's bound theirs. A constant
+    /// ConvTranspose with a huge stride is refused before it runs (it would build 576 MB).
+    #[test]
+    fn gather_and_conv_estimates_bound_the_outputs() {
+        let cases: Vec<(&str, Vec<AttributeProto>, Vec<Tensor>)> = vec![
+            (
+                "Gather",
+                vec![],
+                vec![f32s(&[4, 3]), i64s(&[0, 3, 1, 1, 2])],
+            ),
+            (
+                "Gather",
+                vec![int("axis", -1)],
+                vec![f32s(&[2, 4, 3]), i64s(&[2, 0])],
+            ),
+            (
+                "Conv",
+                vec![],
+                vec![f32s(&[1, 2, 5, 6]), f32s(&[3, 2, 3, 3])],
+            ),
+            (
+                "Conv",
+                vec![
+                    ints("pads", &[1, 2, 1, 0]),
+                    ints("strides", &[2, 1]),
+                    int("group", 2),
+                ],
+                vec![f32s(&[2, 2, 5, 6]), f32s(&[4, 1, 3, 3])],
+            ),
+            (
+                "ConvTranspose",
+                vec![],
+                vec![f32s(&[1, 2, 4, 4]), f32s(&[2, 3, 3, 3])],
+            ),
+            (
+                "ConvTranspose",
+                vec![
+                    ints("strides", &[3, 2]),
+                    ints("output_padding", &[1, 0]),
+                    int("group", 2),
+                ],
+                vec![f32s(&[1, 2, 4, 5]), f32s(&[2, 3, 2, 2])],
+            ),
+            (
+                "ConvTranspose",
+                vec![ints("strides", &[2, 2]), ints("output_shape", &[9, 10])],
+                vec![f32s(&[1, 1, 4, 5]), f32s(&[1, 1, 3, 3])],
+            ),
+        ];
+        for (op, attribute, ins) in cases {
+            let node = NodeProto {
+                op_type: op.to_string(),
+                attribute,
+                ..Default::default()
+            };
+            let ins: Vec<_> = ins.into_iter().map(|t| Some(Cow::Owned(t))).collect();
+            let est = estimate_bytes(&node, 19, &ins).expect(op);
+            let outs = ops::run_op(&Node::new(op, 19, &node), ins).expect(op);
+            assert!(est >= bytes(&outs[0]), "{op}: {est} < {}", bytes(&outs[0]));
+            if op == "Gather" {
+                assert_eq!(est, bytes(&outs[0]));
+            }
+        }
+        let node = NodeProto {
+            op_type: "ConvTranspose".to_string(),
+            attribute: vec![ints("strides", &[4000, 4000])],
+            ..Default::default()
+        };
+        let ins = [f32s(&[1, 1, 4, 4]), f32s(&[1, 1, 1, 1])].map(|t| Some(Cow::Owned(t)));
+        let est = estimate_bytes(&node, 19, &ins).expect("estimated");
+        assert!(est > FOLD_MAX_BYTES, "{est}");
+    }
+}

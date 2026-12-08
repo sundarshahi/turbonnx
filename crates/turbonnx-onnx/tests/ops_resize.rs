@@ -92,12 +92,14 @@ fn run_op(
         attribute: attrs,
         ..Default::default()
     };
-    let node = ops::Node {
-        op_type: op,
-        opset,
-        proto: &proto,
-    };
-    let out = ops::run_op(&node, inputs)?;
+    let node = ops::Node::new(op, opset, &proto);
+    let out = ops::run_op(
+        &node,
+        inputs
+            .iter()
+            .map(|t| t.map(std::borrow::Cow::Borrowed))
+            .collect(),
+    )?;
     Ok(out.into_iter().next().expect("one output"))
 }
 

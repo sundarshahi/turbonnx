@@ -3,13 +3,174 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
 //! Elementwise binary ops, with numpy-style multidirectional broadcasting;
-//! unary activations/math; logic; Where. Erf lives in `erf.rs`, Cast in
-//! `cast.rs`.
+//! unary activations/math; logic; Where. Cast lives in `cast.rs`.
+//!
+//! F32 Add/Sub/Mul/Div/Pow/PRelu and the F32 activations run turbonnx-cpu's
+//! kernels when the layout allows (`binary`, `unary`); everything else, and
+//! every other dtype, takes the ndarray path below, which the kernels match
+//! bit for bit.
+
+use std::borrow::Cow;
 
 use crate::error::{Result, TurbonnxError};
-use crate::ops::{Node, check_out, checked_alloc};
+use crate::ops::quant::cpu_err;
+use crate::ops::{Node, arena, check_out, checked_alloc, take_input, try_filled_vec};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
+use turbonnx_cpu::{
+    BinOp, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast, unary_f32_in_place,
+};
+
+/// An op's general (ndarray) implementation.
+pub(crate) type OpFn = fn(&Node, &[Option<&Tensor>]) -> Result<Vec<Tensor>>;
+
+pub(crate) fn lend<'a>(inputs: &'a [Option<Cow<'_, Tensor>>]) -> Vec<Option<&'a Tensor>> {
+    inputs.iter().map(|t| t.as_deref()).collect()
+}
+
+/// A binary F32 op through turbonnx-cpu when both operands are F32 and
+/// their broadcast is a run pattern (a strided operand is copied to standard
+/// layout first), else `general`. The result
+/// goes into an owned operand that already has the output's shape, when
+/// there is one.
+pub(crate) fn binary(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+    op: BinOp,
+    general: OpFn,
+) -> Result<Vec<Tensor>> {
+    let f32_shape = |i: usize| match inputs.get(i).and_then(|t| t.as_deref()) {
+        Some(Tensor::F32(a)) => Some(a.shape().to_vec()),
+        _ => None,
+    };
+    let (Some(sa), Some(sb)) = (f32_shape(0), f32_shape(1)) else {
+        return general(node, &lend(&inputs));
+    };
+    let Some((shape, bc)) = broadcast_shape(&sa, &sb).ok().and_then(|s| {
+        let bc = classify_broadcast(&sa, &sb, &s)?;
+        Some((s, bc))
+    }) else {
+        return general(node, &lend(&inputs));
+    };
+    // A strided F32 operand (a Concat or Transpose result in another memory
+    // order) is copied to standard layout: one copy costs far less than the
+    // general path's per-element broadcast walk, and an elementwise op gives
+    // the same values in any layout.
+    for t in inputs.iter_mut().take(2).flatten() {
+        if let Tensor::F32(a) = t.as_ref()
+            && !a.is_standard_layout()
+        {
+            crate::ops::count_copy(a.len());
+            let copy = Cow::Owned(Tensor::F32(arena::standard_copy(a.view())));
+            arena::recycle_owned([Some(std::mem::replace(t, copy))]);
+        }
+    }
+    // The general path's size check, also when the result reuses an input.
+    let len = checked_alloc::<f32>("broadcast", &shape)?;
+    let (a, b) = (take_input(&mut inputs, 0)?, take_input(&mut inputs, 1)?);
+    let fits = |t: &Cow<'_, Tensor>| matches!(t, Cow::Owned(t) if t.shape() == shape.as_slice());
+    let (Tensor::F32(aa), Tensor::F32(bb)) = (a.as_ref(), b.as_ref()) else {
+        unreachable!("both operands checked to be F32 above")
+    };
+    if !fits(&a) && !fits(&b) {
+        // The standard-layout copies above kept both shapes, so `bc` holds.
+        let mut out = try_filled_vec("broadcast", len, 0.0f32)?;
+        let (sa, sb) = (aa.as_slice(), bb.as_slice());
+        binary_f32(
+            op,
+            sa.expect("standard"),
+            sb.expect("standard"),
+            &bc,
+            &mut out,
+        )
+        .map_err(cpu_err)?;
+        let out = ArrayD::from_shape_vec(IxDyn(&shape), out)
+            .map_err(|e| TurbonnxError::Shape(format!("broadcast collect failed: {e}")))?;
+        arena::recycle_owned([Some(a), Some(b)]);
+        return Ok(vec![Tensor::F32(out)]);
+    }
+    let a_is_lhs = fits(&a);
+    let (dst, other) = if a_is_lhs { (a, b) } else { (b, a) };
+    let (Cow::Owned(Tensor::F32(mut dst)), Tensor::F32(o)) = (dst, other.as_ref()) else {
+        unreachable!("an owned F32 operand checked above")
+    };
+    // Mirrors the (a, b) classification, which succeeded.
+    let bc = classify_broadcast(&shape, o.shape(), &shape).expect("classified above");
+    let d = dst.as_slice_mut().expect("standard");
+    binary_f32_in_place(op, d, o.as_slice().expect("standard"), &bc, a_is_lhs).map_err(cpu_err)?;
+    arena::recycle_owned([Some(other)]);
+    Ok(vec![Tensor::F32(dst)])
+}
+
+/// The kernel op for a unary node on a contiguous F32 input, `None` for the
+/// general path. Clip's bounds are read here, with the general path's errors.
+fn unary_kind(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Option<UnaryOp>> {
+    let Some(Some(Tensor::F32(x))) = inputs.first() else {
+        return Ok(None);
+    };
+    if x.as_slice_memory_order().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(match node.op_type {
+        "Relu" => UnaryOp::Relu,
+        "Sigmoid" => UnaryOp::Sigmoid,
+        "HardSigmoid" => UnaryOp::HardSigmoid {
+            alpha: node.attr_f("alpha").unwrap_or(0.2),
+            beta: node.attr_f("beta").unwrap_or(0.5),
+        },
+        "HardSwish" => UnaryOp::HardSwish,
+        "Sqrt" => UnaryOp::Sqrt,
+        "Exp" => UnaryOp::Exp,
+        "Erf" => UnaryOp::Erf,
+        "Clip" if node.opset < 11 => UnaryOp::Clip {
+            min: node.attr_f("min").unwrap_or(f32::MIN),
+            max: node.attr_f("max").unwrap_or(f32::MAX),
+        },
+        "Clip" => {
+            let f32_of: fn(&Tensor) -> Option<&ArrayD<f32>> = |t| match t {
+                Tensor::F32(a) => Some(a),
+                _ => None,
+            };
+            let min = clip_bound(inputs.get(1).copied().flatten(), f32_of)?;
+            let max = clip_bound(inputs.get(2).copied().flatten(), f32_of)?;
+            UnaryOp::Clip {
+                min: min.unwrap_or(f32::NEG_INFINITY),
+                max: max.unwrap_or(f32::INFINITY),
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// A unary F32 op through turbonnx-cpu, in place in an owned input (a lent
+/// one is copied into the output first), else `general`.
+pub(crate) fn unary(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+    general: OpFn,
+) -> Result<Vec<Tensor>> {
+    let op = {
+        let refs = lend(&inputs);
+        match unary_kind(node, &refs)? {
+            Some(op) => op,
+            None => return general(node, &refs),
+        }
+    };
+    let mut x = match take_input(&mut inputs, 0)? {
+        Cow::Owned(Tensor::F32(a)) => a,
+        Cow::Borrowed(Tensor::F32(a)) => {
+            // A whole-input copy, before the in-place kernel.
+            crate::ops::count_copy(a.len());
+            arena::clone_array(a)
+        }
+        _ => unreachable!("F32 checked by unary_kind"),
+    };
+    let xs = x
+        .as_slice_memory_order_mut()
+        .expect("contiguous, checked by unary_kind");
+    unary_f32_in_place(op, xs);
+    Ok(vec![Tensor::F32(x)])
+}
 
 /// Numpy multidirectional broadcasting: aligns shapes from the right,
 /// treating a missing or `1` dimension as stretchable. Shared by every op
@@ -376,7 +537,7 @@ pub(crate) fn unary_float(
     f64_op: impl Fn(f64) -> f64,
 ) -> Result<Tensor> {
     match x {
-        Tensor::F32(a) => Ok(Tensor::F32(a.mapv(f32_op))),
+        Tensor::F32(a) => Ok(Tensor::F32(arena::map_array(a, f32_op))),
         Tensor::F64(a) => Ok(Tensor::F64(a.mapv(f64_op))),
         other => Err(TurbonnxError::Type(format!(
             "{op_name} does not support {:?}",
@@ -399,26 +560,32 @@ macro_rules! unary_op {
 }
 
 unary_op!(sqrt, "Sqrt", f32::sqrt, f64::sqrt);
-unary_op!(exp, "Exp", f32::exp, f64::exp);
+unary_op!(exp, "Exp", turbonnx_cpu::exp_f32, f64::exp);
 unary_op!(sin, "Sin", f32::sin, f64::sin);
 unary_op!(cos, "Cos", f32::cos, f64::cos);
+// Erf is MLAS's f32 polynomial, also for F64 input.
+unary_op!(erf, "Erf", turbonnx_cpu::erf_f32, |v: f64| f64::from(
+    turbonnx_cpu::erf_f32(v as f32)
+));
 
-/// Relu: F32/F64 throughout; ORT also registers int8 and int32 from opset
+/// Relu: F32/F64 throughout, a NaN staying NaN as in ORT (as
+/// `turbonnx_cpu`'s kernel); ORT also registers int8 and int32 from opset
 /// 14, the version that added them to the type constraint.
 pub(crate) fn relu(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     Ok(vec![match x {
         Tensor::I8(a) if node.opset >= 14 => Tensor::I8(a.mapv(|v| v.max(0))),
         Tensor::I32(a) if node.opset >= 14 => Tensor::I32(a.mapv(|v| v.max(0))),
-        _ => unary_float("Relu", x, |v: f32| v.max(0.0), |v: f64| v.max(0.0))?,
+        _ => unary_float(
+            "Relu",
+            x,
+            |v: f32| if v.is_nan() { v } else { v.max(0.0) },
+            |v: f64| if v.is_nan() { v } else { v.max(0.0) },
+        )?,
     }])
 }
-unary_op!(
-    sigmoid,
-    "Sigmoid",
-    |v: f32| 1.0 / (1.0 + (-v).exp()),
-    |v: f64| 1.0 / (1.0 + (-v).exp())
-);
+unary_op!(sigmoid, "Sigmoid", turbonnx_cpu::sigmoid_f32, |v: f64| 1.0
+    / (1.0 + (-v).exp()));
 
 /// HardSigmoid: `clamp(alpha * x + beta, 0, 1)`. `alpha`/`beta` default to
 /// the ONNX spec's 0.2/0.5.
@@ -465,6 +632,28 @@ fn is_scalar_shape(shape: &[usize]) -> bool {
     matches!(shape, [] | [1])
 }
 
+/// An opset >= 11 Clip `min`/`max` input: absent is `None`; otherwise a
+/// scalar of the input's dtype (`of` picks it out), else `Err`.
+fn clip_bound<T: Copy>(
+    t: Option<&Tensor>,
+    of: fn(&Tensor) -> Option<&ArrayD<T>>,
+) -> Result<Option<T>> {
+    let Some(t) = t else { return Ok(None) };
+    match of(t) {
+        Some(a) if is_scalar_shape(a.shape()) => Ok(Some(
+            *a.iter().next().expect("scalar has exactly one element"),
+        )),
+        Some(a) => Err(TurbonnxError::Shape(format!(
+            "Clip min/max must be scalar, got shape {:?}",
+            a.shape()
+        ))),
+        None => Err(TurbonnxError::Type(format!(
+            "Clip min/max dtype {:?} does not match input dtype",
+            t.dtype()
+        ))),
+    }
+}
+
 /// The opset 6 attribute form: `min`/`max` attributes, defaulting to the
 /// f32 lowest/highest values. F32 only -- opset 6 Clip predates Int
 /// support, which only arrived with the opset >= 11 input form below.
@@ -472,7 +661,9 @@ fn clip_attrs(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let lo = node.attr_f("min").unwrap_or(f32::MIN);
     let hi = node.attr_f("max").unwrap_or(f32::MAX);
     match Node::input(inputs, 0)? {
-        Tensor::F32(xa) => Ok(vec![Tensor::F32(xa.mapv(|v| clamp(v, Some(lo), Some(hi))))]),
+        Tensor::F32(xa) => Ok(vec![Tensor::F32(arena::map_array(xa, |v| {
+            clamp(v, Some(lo), Some(hi))
+        }))]),
         other => Err(TurbonnxError::Type(format!(
             "Clip (opset < 11) only supports F32, got {:?}",
             other.dtype()
@@ -492,39 +683,18 @@ pub(crate) fn clip(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
     let min = inputs.get(1).copied().flatten();
     let max = inputs.get(2).copied().flatten();
 
-    fn bound<T: Copy>(
-        t: Option<&Tensor>,
-        extract: impl Fn(&Tensor) -> Result<T>,
-    ) -> Result<Option<T>> {
-        match t {
-            None => Ok(None),
-            Some(tensor) => Ok(Some(extract(tensor)?)),
-        }
-    }
-
     macro_rules! clip_variant {
         ($variant:ident) => {{
             let Tensor::$variant(xa) = x else {
                 unreachable!()
             };
-            let extract = |t: &Tensor| -> Result<_> {
-                match t {
-                    Tensor::$variant(a) if is_scalar_shape(a.shape()) => {
-                        Ok(*a.iter().next().expect("scalar has exactly one element"))
-                    }
-                    Tensor::$variant(a) => Err(TurbonnxError::Shape(format!(
-                        "Clip min/max must be scalar, got shape {:?}",
-                        a.shape()
-                    ))),
-                    other => Err(TurbonnxError::Type(format!(
-                        "Clip min/max dtype {:?} does not match input dtype",
-                        other.dtype()
-                    ))),
-                }
+            let of: fn(&Tensor) -> Option<&ArrayD<_>> = |t| match t {
+                Tensor::$variant(a) => Some(a),
+                _ => None,
             };
-            let lo = bound(min, extract)?;
-            let hi = bound(max, extract)?;
-            Tensor::$variant(xa.mapv(|v| clamp(v, lo, hi)))
+            let lo = clip_bound(min, of)?;
+            let hi = clip_bound(max, of)?;
+            Tensor::$variant(arena::map_array(xa, |v| clamp(v, lo, hi)))
         }};
     }
 

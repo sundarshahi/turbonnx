@@ -10,10 +10,12 @@
 //! Unsqueeze, Concat, Split, Slice, Gather, GatherElements, Expand, Tile,
 //! Range, ConstantOfShape, ScatterND.
 
+use std::borrow::Cow;
+
 use ndarray::{ArrayD, Axis, IxDyn, concatenate};
 
 use super::elementwise::broadcast_shape;
-use super::{Node, check_out, norm_axis};
+use super::{Node, check_out, count_copy, norm_axis, take_input};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -29,7 +31,7 @@ use crate::tensor::Tensor;
 /// (selected once via `dispatch!`, on the first/data tensor) can pull out
 /// any *other* tensor expected to share that dtype (Concat's later inputs,
 /// ScatterND's `updates`) without a second enum match.
-trait Elem: Clone {
+trait Elem: Copy + 'static {
     fn unwrap(t: &Tensor) -> Option<&ArrayD<Self>>;
     fn wrap(a: ArrayD<Self>) -> Tensor;
 }
@@ -112,6 +114,30 @@ fn reshape_to<T: Clone>(a: &ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
         .map_err(|e| {
             TurbonnxError::Shape(format!("cannot reshape {:?} to {shape:?}: {e}", a.shape()))
         })
+}
+
+/// `a` relabeled to `shape` in place: a standard-layout buffer is moved,
+/// anything else is copied once (and counted).
+fn move_to_shape<T: Clone>(a: ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+    if !a.is_standard_layout() {
+        count_copy(a.len());
+        return reshape_to(&a, shape);
+    }
+    let from = a.shape().to_vec();
+    a.into_shape_with_order(IxDyn(shape))
+        .map_err(|e| TurbonnxError::Shape(format!("cannot reshape {from:?} to {shape:?}: {e}")))
+}
+
+/// The output of Reshape, Flatten, Squeeze and Unsqueeze: `x`'s elements
+/// under `shape`. An owned `x` keeps its buffer; a borrowed one is copied.
+fn relabel(x: Cow<'_, Tensor>, shape: &[usize]) -> Result<Tensor> {
+    Ok(match x {
+        Cow::Owned(t) => dispatch!(t, |a| move_to_shape(a, shape)?),
+        Cow::Borrowed(t) => {
+            count_copy(t.len());
+            dispatch!(t, |a| reshape_to(a, shape)?)
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -242,23 +268,28 @@ fn resolve_reshape(
         .collect()
 }
 
-pub(crate) fn reshape(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let x = Node::input(inputs, 0)?;
-    let requested = Node::input(inputs, 1)?.as_i64_vec()?;
+pub(crate) fn reshape(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
+    let requested = take_input(&mut inputs, 1)?.as_i64_vec()?;
     // `allowzero` is an opset 14 addition (`reshape_helper.h`); below that
     // it doesn't exist on the node and must behave as 0, like Squeeze/
     // Unsqueeze/Split's own explicit opset gates on their newer attributes.
     let allow_zero = node.opset >= 14 && node.attr_i("allowzero").unwrap_or(0) != 0;
     let shape = resolve_reshape(x.shape(), &requested, allow_zero)?;
-    let out = dispatch!(x, |a| reshape_to(a, &shape)?);
-    Ok(vec![out])
+    Ok(vec![relabel(x, &shape)?])
 }
 
 // ---------------------------------------------------------------------------
 // Flatten.
 
-pub(crate) fn flatten(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let x = Node::input(inputs, 0)?;
+pub(crate) fn flatten(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
     let rank = x.shape().len();
     let axis_attr = node.attr_i("axis").unwrap_or(1);
     // Flatten's valid range is [-rank, rank] (axis == rank is allowed, unlike
@@ -277,8 +308,7 @@ pub(crate) fn flatten(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
     };
     let dim0: usize = x.shape()[..axis].iter().product();
     let dim1: usize = x.shape()[axis..].iter().product();
-    let out = dispatch!(x, |a| reshape_to(a, &[dim0, dim1])?);
-    Ok(vec![out])
+    Ok(vec![relabel(x, &[dim0, dim1])?])
 }
 
 // ---------------------------------------------------------------------------
@@ -311,18 +341,173 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
         }
         None => (0..rank).rev().collect(),
     };
-    let out = dispatch!(x, |a| a.clone().permuted_axes(IxDyn(&perm)));
+    // Materialized in standard layout here, once, so no consumer has to
+    // copy it again to get a contiguous buffer. A stride-only relabel was
+    // measured and is no faster overall (1T, Transpose plus its consumers;
+    // every figure below was taken with the machine at load ~10, so read
+    // the ratios, not the absolute ms):
+    // with ndarray elementwise ops, STT 548 vs 424 ms and RF-DETR 152 vs
+    // 130 ms (the repeat run; Task 2's table shows the first, 550 vs 427
+    // and 152 vs 130); with the turbonnx-cpu kernels, which copy strided operands
+    // first, STT 131-138 vs 129-134 ms and RF-DETR 51 vs 52 ms. At default
+    // threads the relabel loses outright (whole run, median of 5 interleaved):
+    // STT int8 833 vs 553 ms and RF-DETR 476 vs 408 ms, as LayerNorm, Gelu,
+    // Concat and Mul then read strided inputs.
+    // A standard-layout input goes through `transpose_copy`; any other
+    // through ndarray's element-by-element copy.
+    let out_shape: Vec<usize> = perm.iter().map(|&p| x.shape()[p]).collect();
+    let out = dispatch!(x, |a| match a.as_slice() {
+        Some(src) =>
+            ArrayD::from_shape_vec(IxDyn(&out_shape), transpose_copy(src, a.shape(), &perm))
+                .expect("transpose_copy fills the output shape"),
+        None => super::arena::standard_copy(a.view().permuted_axes(IxDyn(&perm))),
+    });
     Ok(vec![out])
+}
+
+/// Output elements per rayon task in `strided_copy`: a copy runs at memory
+/// speed, so smaller tasks cost more to start than they save.
+const TRANSPOSE_TASK_MIN: usize = 256 * 1024;
+/// Rows (and columns) per cache tile when the output's last axis is strided
+/// in the input.
+const TRANSPOSE_TILE: usize = 16;
+
+/// `x` (row-major, `shape`) with its axes permuted by `perm`, as a new
+/// row-major buffer: `strided_copy` with the input's strides in `perm`
+/// order.
+pub(crate) fn transpose_copy<T: Copy + Send + Sync + 'static>(
+    x: &[T],
+    shape: &[usize],
+    perm: &[usize],
+) -> Vec<T> {
+    let strides = row_major_strides(shape);
+    let dims: Vec<(usize, isize)> = perm.iter().map(|&p| (shape[p], strides[p])).collect();
+    strided_copy(x, 0, &dims)
+}
+
+/// Row-major strides of `shape`, in elements. Every caller's `shape` is a
+/// real tensor's, so the products fit.
+fn row_major_strides(shape: &[usize]) -> Vec<isize> {
+    let mut strides = vec![1isize; shape.len()];
+    for k in (0..shape.len().saturating_sub(1)).rev() {
+        strides[k] = strides[k + 1] * shape[k + 1] as isize;
+    }
+    strides
+}
+
+/// The row-major array with `dims` (size, stride in `x`) per axis whose
+/// element at index `i` is `x[offset + sum(i[k] * stride[k])]`: a pure copy,
+/// so the bits are the input's. Transpose and Slice are this with their own
+/// strides; every index the caller describes must lie inside `x`.
+///
+/// Size-1 axes are dropped and axes whose strides chain are merged, which
+/// leaves output rows (the last axis) that are either a contiguous run of
+/// `x` (copied whole) or a strided one. In the strided case, when the axis
+/// before reads `x` at stride 1, rows go in groups of `TRANSPOSE_TILE`
+/// filled a tile of columns at a time, so each cache line of `x` is used
+/// whole. Output rows are split across rayon tasks, each writing its own.
+pub(crate) fn strided_copy<T: Copy + Send + Sync + 'static>(
+    x: &[T],
+    offset: usize,
+    dims: &[(usize, isize)],
+) -> Vec<T> {
+    let total: usize = dims.iter().map(|&(d, _)| d).product();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut merged: Vec<(usize, isize)> = Vec::new();
+    for &(d, s) in dims {
+        if d == 1 {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((ld, ls)) if *ls == s * d as isize => {
+                *ld *= d;
+                *ls = s;
+            }
+            _ => merged.push((d, s)),
+        }
+    }
+    let Some(&(row_len, col_stride)) = merged.last() else {
+        return vec![x[offset]];
+    };
+    let outer = &merged[..merged.len() - 1];
+    // The axis before the rows, when it reads `x` at stride 1.
+    let tiled = col_stride != 1 && outer.last().is_some_and(|&(_, s)| s == 1);
+    let base_of = |row: usize| {
+        let (mut r, mut base) = (row, offset as isize);
+        for &(d, s) in outer.iter().rev() {
+            base += (r % d) as isize * s;
+            r /= d;
+        }
+        base
+    };
+    let fill = |first_row: usize, dst: &mut [std::mem::MaybeUninit<T>]| {
+        let rows = dst.len() / row_len;
+        let mut r = 0;
+        while r < rows {
+            let base = base_of(first_row + r);
+            if col_stride == 1 {
+                let src = &x[base as usize..base as usize + row_len];
+                for (d, &v) in dst[r * row_len..(r + 1) * row_len].iter_mut().zip(src) {
+                    d.write(v);
+                }
+                r += 1;
+                continue;
+            }
+            // Rows `r..r + g` start at `base + k`: one run of the axis
+            // before the rows.
+            let g = if tiled {
+                let d_prev = outer[outer.len() - 1].0;
+                TRANSPOSE_TILE
+                    .min(d_prev - (first_row + r) % d_prev)
+                    .min(rows - r)
+            } else {
+                1
+            };
+            for c0 in (0..row_len).step_by(TRANSPOSE_TILE) {
+                let c1 = (c0 + TRANSPOSE_TILE).min(row_len);
+                for k in 0..g {
+                    let row = &mut dst[(r + k) * row_len..(r + k + 1) * row_len];
+                    for (c, d) in (c0..c1).zip(&mut row[c0..c1]) {
+                        d.write(x[(base + k as isize + c as isize * col_stride) as usize]);
+                    }
+                }
+            }
+            r += g;
+        }
+    };
+    let mut out = super::arena::alloc(total).unwrap_or_else(|| Vec::with_capacity(total));
+    let dst = &mut out.spare_capacity_mut()[..total];
+    let rows_per_task = TRANSPOSE_TASK_MIN
+        .div_ceil(row_len)
+        .next_multiple_of(TRANSPOSE_TILE);
+    if total >= 2 * TRANSPOSE_TASK_MIN && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        dst.par_chunks_mut(rows_per_task * row_len)
+            .enumerate()
+            .for_each(|(i, chunk)| fill(i * rows_per_task, chunk));
+    } else {
+        fill(0, dst);
+    }
+    // SAFETY: `fill` wrote every one of the `total` elements: each output
+    // row once, whole rows only (`total` is `row_len` times the product of
+    // the other axes, so every chunk holds whole rows).
+    unsafe { out.set_len(total) };
+    out
 }
 
 // ---------------------------------------------------------------------------
 // Squeeze (opset 13's axes-as-input).
 
-pub(crate) fn squeeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let x = Node::input(inputs, 0)?;
+pub(crate) fn squeeze(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
     let rank = x.shape().len();
     let axes: Option<Vec<i64>> = if node.opset >= 13 {
-        match inputs.get(1).copied().flatten() {
+        match inputs.get(1).and_then(|t| t.as_deref()) {
             Some(t) => Some(t.as_i64_vec()?),
             None => None,
         }
@@ -366,19 +551,21 @@ pub(crate) fn squeeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
         .map(|(_, &d)| d)
         .collect();
 
-    let out = dispatch!(x, |a| reshape_to(a, &new_shape)?);
-    Ok(vec![out])
+    Ok(vec![relabel(x, &new_shape)?])
 }
 
 // ---------------------------------------------------------------------------
 // Unsqueeze (opset 13's axes-as-input; axes normalize against the *output*
 // rank, as the ONNX spec defines them).
 
-pub(crate) fn unsqueeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let x = Node::input(inputs, 0)?;
+pub(crate) fn unsqueeze(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let x = take_input(&mut inputs, 0)?;
     let in_rank = x.shape().len();
     let axes_raw: Vec<i64> = if node.opset >= 13 {
-        Node::input(inputs, 1)?.as_i64_vec()?
+        take_input(&mut inputs, 1)?.as_i64_vec()?
     } else {
         node.attr_ints("axes").ok_or_else(|| {
             TurbonnxError::Model("Unsqueeze requires an 'axes' attribute".to_string())
@@ -418,8 +605,7 @@ pub(crate) fn unsqueeze(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
         }
     }
 
-    let out = dispatch!(x, |a| reshape_to(a, &out_shape)?);
-    Ok(vec![out])
+    Ok(vec![relabel(x, &out_shape)?])
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +663,23 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         for &t in &tensors[1..] {
             views.push(as_elem(t, "Concat")?.view());
         }
-        concatenate(Axis(axis), &views).map_err(|e| TurbonnxError::Shape(format!("Concat: {e}")))?
+        if super::arena::active() && out_shape[..axis].iter().all(|&d| d == 1) {
+            // Every axis before `axis` is 1: the result is the inputs one
+            // after another in memory (as `concatenate` lays it out too), so
+            // it is built in a buffer that can come from the session's arena.
+            let mut out =
+                super::try_reserved_vec("Concat", super::checked_product("Concat", &out_shape)?)?;
+            for v in &views {
+                match v.as_slice() {
+                    Some(s) => out.extend_from_slice(s),
+                    None => out.extend(v.iter().copied()),
+                }
+            }
+            ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape")
+        } else {
+            concatenate(Axis(axis), &views)
+                .map_err(|e| TurbonnxError::Shape(format!("Concat: {e}")))?
+        }
     });
     Ok(vec![out])
 }
@@ -682,8 +884,43 @@ pub(crate) fn slice(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
         resolved[axis] = (start, end, step);
     }
 
-    let out = dispatch!(x, |a| slice_generic(a, &resolved));
+    // A standard-layout input is one `strided_copy`: each axis starts at its
+    // `start` and steps `step` input strides; any other through `select`.
+    let strides = row_major_strides(x.shape());
+    let offset: usize = resolved
+        .iter()
+        .zip(&strides)
+        .map(|(&(start, end, _), &s)| {
+            if start == end {
+                0
+            } else {
+                start as usize * s as usize
+            }
+        })
+        .sum();
+    let dims: Vec<(usize, isize)> = resolved
+        .iter()
+        .zip(&strides)
+        .map(|(&(start, end, step), &s)| (slice_len(start, end, step), step as isize * s))
+        .collect();
+    let out_shape: Vec<usize> = dims.iter().map(|&(d, _)| d).collect();
+    let out = dispatch!(x, |a| match a.as_slice() {
+        Some(src) => ArrayD::from_shape_vec(IxDyn(&out_shape), strided_copy(src, offset, &dims))
+            .expect("strided_copy fills the output shape"),
+        None => slice_generic(a, &resolved),
+    });
     Ok(vec![out])
+}
+
+/// The number of indices `start, start + step, ..` before `end` (exclusive,
+/// either direction): `slice_generic`'s own count.
+fn slice_len(start: i64, end: i64, step: i64) -> usize {
+    let span = if step > 0 { end - start } else { start - end };
+    if span <= 0 {
+        0
+    } else {
+        ((span - 1) / step.abs() + 1) as usize
+    }
 }
 
 /// Slices `a` per `(start, end, step)` on each axis, by repeated `select`:
@@ -835,14 +1072,19 @@ pub(crate) fn expand(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
     let out_shape = broadcast_shape(x.shape(), &shape_in)?;
     let out = dispatch!(x, |a| {
         check_out(a, "Expand", &out_shape)?;
-        a.broadcast(IxDyn(&out_shape))
-            .ok_or_else(|| {
-                TurbonnxError::Shape(format!(
-                    "Expand: cannot broadcast {:?} to {out_shape:?}",
-                    a.shape()
-                ))
-            })?
-            .to_owned()
+        let v = a.broadcast(IxDyn(&out_shape)).ok_or_else(|| {
+            TurbonnxError::Shape(format!(
+                "Expand: cannot broadcast {:?} to {out_shape:?}",
+                a.shape()
+            ))
+        })?;
+        // A broadcast that is not contiguous copies to standard layout
+        // either way; a contiguous one keeps its own layout.
+        if v.as_slice_memory_order().is_some() {
+            v.to_owned()
+        } else {
+            super::arena::standard_copy(v)
+        }
     });
     Ok(vec![out])
 }

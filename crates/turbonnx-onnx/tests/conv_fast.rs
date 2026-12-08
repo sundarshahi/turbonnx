@@ -1,0 +1,593 @@
+//! The direct 2-D depthwise conv and pool kernels against the general N-d
+//! paths. Each case runs once as a 4-D op (the direct kernel, when it covers
+//! the case) and once as the same op over `[n, c, 1, h, w]` with a depth-1
+//! window, which only the general path (im2col + sgemm, or the N-d window
+//! walk) takes. `ops::direct_window_runs` shows which runs took a direct
+//! kernel.
+
+mod common;
+
+use std::cell::Cell;
+use std::sync::Mutex;
+
+use common::{assert_close, run_node, t_f32};
+use turbonnx_onnx::onnx::{
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
+    ValueInfoProto,
+};
+use turbonnx_onnx::ops::direct_window_runs;
+use turbonnx_onnx::{DISABLE_OPT_ENV, Session, Tensor};
+
+thread_local! {
+    static HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Runs of `both` on this thread whose 4-D run took a direct kernel.
+fn hits() -> u64 {
+    HITS.get()
+}
+
+/// Fewest sweep cases that must take the direct kernels, a little under
+/// today's 544 of 624, 278 of 332 and 386 of 430.
+const DW_DIRECT: u64 = 530;
+const MAX_DIRECT: u64 = 270;
+const AVG_DIRECT: u64 = 380;
+
+/// Deterministic values in [-1, 1).
+fn noise(n: usize, seed: u32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        })
+        .collect()
+}
+
+/// `noise` with NaNs (two payloads), infinities and both zeros mixed in.
+fn awkward(n: usize, seed: u32) -> Vec<f32> {
+    let specials = [
+        f32::NAN,
+        f32::from_bits(0xffc0_0001),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        -0.0,
+    ];
+    noise(n, seed)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| if i % 11 == 3 { specials[i / 11 % 6] } else { v })
+        .collect()
+}
+
+fn ints(name: &str, v: &[i64]) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        ints: v.to_vec(),
+        r#type: 7,
+        ..Default::default()
+    }
+}
+
+fn int(name: &str, v: i64) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        i: v,
+        r#type: 2,
+        ..Default::default()
+    }
+}
+
+fn string(name: &str, v: &str) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        s: v.as_bytes().to_vec(),
+        r#type: 3,
+        ..Default::default()
+    }
+}
+
+/// A 2-D window's attributes.
+#[derive(Clone)]
+struct Win {
+    kernel: Option<[i64; 2]>,
+    strides: [i64; 2],
+    dilations: Option<[i64; 2]>,
+    /// `[top, left, bottom, right]`, or an `auto_pad` value.
+    pads: Result<[i64; 4], &'static str>,
+    extra: Vec<AttributeProto>,
+}
+
+impl Win {
+    /// The 2-D attributes, or the depth-1 3-D ones.
+    fn attrs(&self, depth: bool) -> Vec<AttributeProto> {
+        let d = |v: [i64; 2], one: i64| -> Vec<i64> {
+            if depth {
+                vec![one, v[0], v[1]]
+            } else {
+                v.to_vec()
+            }
+        };
+        let mut a = self.extra.clone();
+        if let Some(k) = self.kernel {
+            a.push(ints("kernel_shape", &d(k, 1)));
+        }
+        a.push(ints("strides", &d(self.strides, 1)));
+        if let Some(dl) = self.dilations {
+            a.push(ints("dilations", &d(dl, 1)));
+        }
+        match self.pads {
+            Ok([t, l, b, r]) if depth => a.push(ints("pads", &[0, t, l, 0, b, r])),
+            Ok(p) => a.push(ints("pads", &p)),
+            Err(auto) => a.push(string("auto_pad", auto)),
+        }
+        a
+    }
+}
+
+/// `t` with a size-1 axis inserted at 2 (a bias stays as it is).
+fn add_depth(t: &Tensor) -> Tensor {
+    let Tensor::F32(a) = t else {
+        panic!("f32 only")
+    };
+    let mut shape = a.shape().to_vec();
+    if shape.len() < 3 {
+        return t.clone();
+    }
+    shape.insert(2, 1);
+    t_f32(&shape, a.iter().copied().collect())
+}
+
+/// `t` with axis 2 (size 1) removed.
+fn drop_depth(t: &Tensor) -> Tensor {
+    let Tensor::F32(a) = t else {
+        panic!("f32 only")
+    };
+    let mut shape = a.shape().to_vec();
+    assert_eq!(shape.remove(2), 1);
+    t_f32(&shape, a.iter().copied().collect())
+}
+
+/// The op as 4-D (direct kernel when covered) and as depth-1 5-D (general
+/// path), with `inputs` 4-D; `Err` when either run errors, and the two must
+/// agree on erroring.
+fn both(op: &str, opset: i64, win: &Win, inputs: &[Tensor]) -> Result<(Tensor, Tensor), String> {
+    let before = direct_window_runs();
+    let fast = run_node(op, opset, win.attrs(false), inputs.to_vec(), 1);
+    let direct = direct_window_runs() - before;
+    HITS.set(HITS.get() + direct);
+    let general = run_node(
+        op,
+        opset,
+        win.attrs(true),
+        inputs.iter().map(add_depth).collect(),
+        1,
+    );
+    let general_direct = direct_window_runs() - before - direct;
+    assert_eq!(
+        general_direct, 0,
+        "{op}: the depth-1 run took a direct kernel"
+    );
+    match (fast, general) {
+        (Ok(f), Ok(g)) => Ok((f[0].clone(), drop_depth(&g[0]))),
+        (Err(a), Err(b)) => Err(format!("{a} / {b}")),
+        (f, g) => panic!("{op}: one path errored: 4-D {f:?}, general {g:?}"),
+    }
+}
+
+fn bits(t: &Tensor) -> Vec<u32> {
+    let Tensor::F32(a) = t else {
+        panic!("f32 only")
+    };
+    a.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Pads to try for a `k`-tap window of dilation `d`: none, centred,
+/// lopsided, and the two SAME modes (Conv allows them only undilated).
+fn pad_cases(k: i64, d: i64, conv: bool) -> Vec<Result<[i64; 4], &'static str>> {
+    let ext = (k - 1) * d + 1;
+    let half = ext / 2;
+    let mut v = vec![
+        Ok([0, 0, 0, 0]),
+        Ok([half, half, half, half]),
+        Ok([(ext - 1).min(1), 0, 0, (ext - 1).min(2)]),
+    ];
+    if !conv || d == 1 {
+        v.extend([Err("SAME_UPPER"), Err("SAME_LOWER")]);
+    }
+    v
+}
+
+#[test]
+fn depthwise_matches_general_conv() {
+    let (mut ran, mut seed, h0) = (0, 0u32, hits());
+    for k in [1i64, 3, 5, 9] {
+        for s in [1i64, 2] {
+            for d in [1i64, 2] {
+                for pads in pad_cases(k, d, true) {
+                    for c in [1usize, 4, 17, 256] {
+                        for hw in [1usize, 7, 33] {
+                            seed += 1;
+                            let n = if c == 1 { 2 } else { 1 };
+                            let win = Win {
+                                kernel: None,
+                                strides: [s, s],
+                                dilations: Some([d, d]),
+                                pads,
+                                extra: vec![int("group", c as i64)],
+                            };
+                            let ku = k as usize;
+                            // Weights at a trained conv's scale (~1/sqrt(fan-in)):
+                            // at full scale an 81-tap sum's rounding alone, in
+                            // either order, passes 1e-6 near zero.
+                            let wv = noise(c * ku * ku, seed + 7);
+                            let wv = wv.into_iter().map(|v| v / k as f32).collect();
+                            let mut inputs = vec![
+                                t_f32(&[n, c, hw, hw], noise(n * c * hw * hw, seed)),
+                                t_f32(&[c, 1, ku, ku], wv),
+                            ];
+                            if seed % 2 == 0 {
+                                inputs.push(t_f32(&[c], noise(c, seed + 9)));
+                            }
+                            let Ok((fast, general)) = both("Conv", 13, &win, &inputs) else {
+                                continue;
+                            };
+                            let label = format!("k{k} s{s} d{d} {pads:?} c{c} {hw}x{hw}");
+                            assert_close(&label, &fast, &general, 1e-5, 1e-6);
+                            ran += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(ran > 500, "only {ran} cases ran");
+    let direct = hits() - h0;
+    assert!(
+        direct > DW_DIRECT,
+        "only {direct} of {ran} took the direct kernel"
+    );
+}
+
+#[test]
+fn depthwise_multiplier_2_falls_back() {
+    let (c, k) = (6usize, 3usize);
+    let win = Win {
+        kernel: None,
+        strides: [1, 1],
+        dilations: None,
+        pads: Ok([1, 1, 1, 1]),
+        extra: vec![int("group", c as i64)],
+    };
+    let inputs = [
+        t_f32(&[1, c, 9, 9], noise(c * 81, 1)),
+        t_f32(&[2 * c, 1, k, k], noise(2 * c * k * k, 2)),
+        t_f32(&[2 * c], noise(2 * c, 3)),
+    ];
+    let (fast, general) = both("Conv", 13, &win, &inputs).expect("multiplier-2 conv runs");
+    assert_eq!(fast.shape(), &[1, 2 * c, 9, 9]);
+    assert_close("multiplier 2", &fast, &general, 1e-5, 1e-6);
+}
+
+#[test]
+fn max_pool_bit_identical_with_nan() {
+    let (mut ran, mut seed, h0) = (0, 100u32, hits());
+    for k in [1i64, 2, 3, 5, 9, 13] {
+        for s in [1i64, 2, 3] {
+            for pads in pad_cases(k, 1, false) {
+                for (h, w) in [(1usize, 1usize), (7, 7), (8, 6), (33, 70)] {
+                    seed += 1;
+                    let win = Win {
+                        kernel: Some([k, k]),
+                        strides: [s, s],
+                        dilations: None,
+                        pads,
+                        extra: vec![],
+                    };
+                    let x = t_f32(&[1, 5, h, w], awkward(5 * h * w, seed));
+                    let Ok((fast, general)) = both("MaxPool", 12, &win, &[x]) else {
+                        continue;
+                    };
+                    let label = format!("k{k} s{s} {pads:?} {h}x{w}");
+                    assert_eq!(bits(&fast), bits(&general), "MaxPool {label}");
+                    ran += 1;
+                }
+            }
+        }
+    }
+    assert!(ran > 150, "only {ran} cases ran");
+    let direct = hits() - h0;
+    assert!(
+        direct > MAX_DIRECT,
+        "only {direct} of {ran} took the direct kernel"
+    );
+}
+
+#[test]
+fn avg_pool_matches_general() {
+    let (mut ran, mut seed, h0) = (0, 200u32, hits());
+    for k in [1i64, 2, 3, 5] {
+        for s in [1i64, 2] {
+            for d in [1i64, 2] {
+                for pads in pad_cases(k, d, false) {
+                    for include in [0, 1] {
+                        for (h, w) in [(1usize, 1usize), (7, 7), (12, 40)] {
+                            seed += 1;
+                            let win = Win {
+                                kernel: Some([k, k]),
+                                strides: [s, s],
+                                dilations: Some([d, d]),
+                                pads,
+                                extra: vec![int("count_include_pad", include)],
+                            };
+                            let x = t_f32(&[2, 3, h, w], awkward(6 * h * w, seed));
+                            let Ok((fast, general)) = both("AveragePool", 19, &win, &[x]) else {
+                                continue;
+                            };
+                            let label = format!("k{k} s{s} d{d} {pads:?} pad{include} {h}x{w}");
+                            // A NaN's payload through a sum depends on which
+                            // NaN comes first; any NaN matches any NaN.
+                            let (Tensor::F32(f), Tensor::F32(g)) = (&fast, &general) else {
+                                panic!("f32 only")
+                            };
+                            assert_eq!(f.shape(), g.shape(), "AveragePool {label}");
+                            for (i, (a, b)) in f.iter().zip(g).enumerate() {
+                                assert!(
+                                    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                                    "AveragePool {label} at {i}: {a} vs {b}"
+                                );
+                            }
+                            ran += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(ran > 150, "only {ran} cases ran");
+    let direct = hits() - h0;
+    assert!(
+        direct > AVG_DIRECT,
+        "only {direct} of {ran} took the direct kernel"
+    );
+}
+
+/// A stride far past the input: one output column, which the direct kernels
+/// must run in a plane the size of the input, not of the stride.
+const HUGE: i64 = 1_000_000_000_000_000;
+
+/// Shapes the direct kernels must leave to the general path, or handle as
+/// it does: an empty batch, pads past the kernel, negative SAME pads,
+/// `ceil_mode`, a dilated MaxPool, a stride far past the input, MaxPool's
+/// `Indices`. `direct` is whether the 4-D run (with a batch) takes a direct
+/// kernel.
+#[test]
+fn odd_shapes_fall_back_or_match() {
+    let conv = |n: usize, (h, w): (usize, usize), k: usize, s: [i64; 2], pads, direct: bool| {
+        let c = 3;
+        let win = Win {
+            kernel: None,
+            strides: s,
+            dilations: None,
+            pads,
+            extra: vec![int("group", c as i64)],
+        };
+        let inputs = [
+            t_f32(&[n, c, h, w], noise(n * c * h * w, 5)),
+            t_f32(&[c, 1, k, k], noise(c * k * k, 6)),
+            t_f32(&[c], noise(c, 7)),
+        ];
+        let h0 = hits();
+        let (fast, general) = both("Conv", 13, &win, &inputs).expect("conv runs");
+        let label = format!("odd conv n{n} {h}x{w} k{k} {s:?} {pads:?}");
+        assert_close(&label, &fast, &general, 1e-5, 1e-6);
+        if n > 0 {
+            assert_eq!(hits() - h0, u64::from(direct), "{label}: direct kernel");
+        }
+    };
+    conv(0, (5, 5), 3, [1, 1], Ok([1, 1, 1, 1]), true);
+    conv(1, (5, 5), 3, [1, 1], Ok([5, 4, 3, 6]), false);
+    conv(1, (6, 6), 1, [3, 3], Err("SAME_UPPER"), false);
+    conv(1, (6, 6), 1, [3, 3], Err("SAME_LOWER"), false);
+    conv(1, (6, 1), 1, [1, HUGE], Ok([0, 0, 0, 0]), true);
+    conv(1, (6, 7), 1, [HUGE, 2], Ok([0, 0, 0, 0]), true);
+
+    let pool = |op: &str, k: i64, s: [i64; 2], pads, extra: Vec<AttributeProto>, dil, direct| {
+        let win = Win {
+            kernel: Some([k, k]),
+            strides: s,
+            dilations: dil,
+            pads,
+            extra,
+        };
+        for n in [0usize, 1] {
+            let x = t_f32(&[n, 2, 9, 7], awkward(n * 2 * 63, 9));
+            let h0 = hits();
+            let (fast, general) = both(op, 19, &win, &[x]).expect("pool runs");
+            let label = format!("{op} n{n} k{k} {s:?} {pads:?} {dil:?}");
+            assert_eq!(bits(&fast), bits(&general), "{label}");
+            if n > 0 {
+                assert_eq!(hits() - h0, u64::from(direct), "{label}: direct kernel");
+            }
+        }
+    };
+    for op in ["MaxPool", "AveragePool"] {
+        pool(op, 1, [3, 3], Err("SAME_UPPER"), vec![], None, false);
+        let ceil = || vec![int("ceil_mode", 1)];
+        pool(op, 3, [2, 2], Ok([1, 1, 1, 1]), ceil(), None, false);
+        pool(op, 2, [2, 2], Ok([0, 0, 1, 1]), ceil(), None, false);
+        // MaxPool's direct kernel is undilated only.
+        let dilated = op == "AveragePool";
+        pool(
+            op,
+            3,
+            [1, 1],
+            Ok([1, 1, 1, 1]),
+            vec![],
+            Some([2, 2]),
+            dilated,
+        );
+        pool(op, 1, [1, HUGE], Ok([0, 0, 0, 0]), vec![], None, true);
+        pool(op, 2, [HUGE, 1], Ok([0, 0, 0, 0]), vec![], None, true);
+    }
+
+    // MaxPool with a real `Indices` output takes the scan path; its values
+    // match the general path, its indices count the 4-D layout.
+    let x = t_f32(&[1, 2, 6, 6], noise(72, 11));
+    let attrs = vec![ints("kernel_shape", &[2, 2]), ints("strides", &[2, 2])];
+    let out = run_node("MaxPool", 12, attrs, vec![x], 2).expect("MaxPool with indices");
+    assert_eq!(out[0].shape(), &[1, 2, 3, 3]);
+    assert_eq!(out[1].shape(), &[1, 2, 3, 3]);
+}
+
+static ENV: Mutex<()> = Mutex::new(());
+
+fn vi(name: &str) -> ValueInfoProto {
+    ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    }
+}
+
+fn node(op: &str, inputs: &[&str], output: &str, attribute: Vec<AttributeProto>) -> NodeProto {
+    NodeProto {
+        op_type: op.to_string(),
+        input: inputs.iter().map(|s| s.to_string()).collect(),
+        output: vec![output.to_string()],
+        attribute,
+        ..Default::default()
+    }
+}
+
+/// A depthwise Conv (with bias) + Add(z) + activation, the same without the
+/// Add (inputs with NaNs, infinities and both zeros: Relu then runs in the
+/// kernel's store), and Conv + Add alone, run with the optimiser on and off
+/// (separate nodes): the same bits. The optimiser folds Relu, Sigmoid,
+/// HardSigmoid, Clip, HardSwish and the Add into one FusedConv, except a
+/// HardSwish after the Add, which stays a separate node, as ORT's Conv+Add
+/// fusion leaves it. (No ONNX graph reaches
+/// FusedConv's LeakyRelu: LeakyRelu is not a supported op; the kernel's
+/// every epilogue is checked in turbonnx-cpu's `depthwise_matches_reference`.)
+#[test]
+fn fused_depthwise_matches_unfused() {
+    let c = 8usize;
+    let alpha = |v: f32| AttributeProto {
+        name: "alpha".into(),
+        f: v,
+        r#type: 1,
+        ..Default::default()
+    };
+    let acts: Vec<(Option<NodeProto>, Vec<TensorProto>)> = vec![
+        (Some(node("Relu", &["s"], "y", vec![])), vec![]),
+        (Some(node("Sigmoid", &["s"], "y", vec![])), vec![]),
+        (
+            Some(node("HardSigmoid", &["s"], "y", vec![alpha(0.3)])),
+            vec![],
+        ),
+        (
+            Some(node("Clip", &["s", "lo", "hi"], "y", vec![])),
+            vec![
+                t_f32(&[], vec![-0.2]).to_proto("lo"),
+                t_f32(&[], vec![0.4]).to_proto("hi"),
+            ],
+        ),
+        (Some(node("HardSwish", &["s"], "y", vec![])), vec![]),
+        (None, vec![]),
+    ];
+    for ((act, consts), with_z) in acts
+        .into_iter()
+        .flat_map(|a| [(a.clone(), true), (a, false)])
+        .filter(|((act, _), with_z)| act.is_some() || *with_z)
+    {
+        let mut act = act;
+        if let Some(act) = act.as_mut().filter(|_| !with_z) {
+            act.input[0] = "conv".into();
+        }
+        let mut nodes = vec![
+            node(
+                "Conv",
+                &["x", "w", "b"],
+                "conv",
+                vec![int("group", c as i64), ints("pads", &[2, 2, 2, 2])],
+            ),
+            node("Add", &["conv", "z"], "s", vec![]),
+        ];
+        if !with_z {
+            nodes.pop();
+        }
+        nodes.extend(act.clone());
+        nodes.last_mut().expect("a Conv").output[0] = "y".into();
+        let mut init = vec![
+            t_f32(&[c, 1, 5, 5], noise(c * 25, 1)).to_proto("w"),
+            t_f32(&[c], noise(c, 2)).to_proto("b"),
+        ];
+        init.extend(consts);
+        let model = ModelProto {
+            ir_version: 8,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 17,
+            }],
+            graph: Some(GraphProto {
+                node: nodes.clone(),
+                initializer: init,
+                input: [vi("x"), vi("z")]
+                    .into_iter()
+                    .take(1 + usize::from(with_z))
+                    .collect(),
+                output: vec![vi("y")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut x = noise(c * 900, 3);
+        if !with_z {
+            // A NaN's payload through an Add depends on operand order, so
+            // the awkward values go in only without one.
+            let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0];
+            for (i, v) in x.iter_mut().enumerate().filter(|(i, _)| i % 97 == 13) {
+                *v = specials[i / 97 % specials.len()];
+            }
+        }
+        let mut feed = vec![("x".to_string(), t_f32(&[1, c, 20, 45], x))];
+        if with_z {
+            feed.push(("z".to_string(), t_f32(&[1, c, 20, 45], noise(c * 900, 4))));
+        }
+        let run = |disabled: Option<&str>| {
+            let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: only this test writes the environment in this binary,
+            // under `ENV`, and `Session::new` reads it on this thread.
+            unsafe {
+                match disabled {
+                    Some(v) => std::env::set_var(DISABLE_OPT_ENV, v),
+                    None => std::env::remove_var(DISABLE_OPT_ENV),
+                }
+            }
+            let s = Session::new(model.clone());
+            unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
+            let before = direct_window_runs();
+            let (mut out, timings) = s.expect("session").run_profiled(feed.clone()).expect("run");
+            let direct = direct_window_runs() - before;
+            let ops: Vec<String> = timings.into_iter().map(|t| t.op_type).collect();
+            (ops, direct, out.remove(0).1)
+        };
+        let (fused_ops, fused_direct, fused) = run(None);
+        let (plain_ops, plain_direct, plain) = run(Some("all"));
+        let op = act.as_ref().map_or("Add", |a| a.op_type.as_str());
+        let label = format!("{op} z={with_z}");
+        let want: Vec<&str> = match op {
+            "HardSwish" if with_z => vec!["FusedConv", op],
+            _ => vec!["FusedConv"],
+        };
+        assert_eq!(fused_ops, want, "{label}");
+        let plain_want: Vec<&str> = nodes.iter().map(|n| n.op_type.as_str()).collect();
+        assert_eq!(plain_ops, plain_want, "{label}");
+        assert_eq!(
+            (fused_direct, plain_direct),
+            (1, 1),
+            "{label}: direct kernel"
+        );
+        assert_eq!(bits(&fused), bits(&plain), "{label}");
+    }
+}

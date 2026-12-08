@@ -84,7 +84,7 @@ fn version_prints_semver() {
     let output = turbonnx(&["--version"]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     assert!(
-        stdout(&output).starts_with("turbonnx 0.2.0"),
+        stdout(&output).starts_with("turbonnx 0.3.0"),
         "got stdout: {:?}",
         stdout(&output)
     );
@@ -215,6 +215,90 @@ fn bench_json_has_median() {
     assert_eq!(json["iters"], 3);
     assert!(json["p90_ms"].is_number());
     assert!(json["warmup"].is_number());
+}
+
+fn bench_json(args: &[&str]) -> serde_json::Value {
+    let output = turbonnx(args);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    serde_json::from_str(&stdout(&output))
+        .unwrap_or_else(|e| panic!("invalid JSON ({e}): {:?}", stdout(&output)))
+}
+
+#[test]
+fn bench_profile_json_has_op_table_and_rss() {
+    let json = bench_json(&[
+        "bench",
+        TEST_ADD_MODEL,
+        "--iters",
+        "3",
+        "--profile",
+        "--json",
+    ]);
+    let profile = json["profile"].as_array().expect("profile is an array");
+    let add = profile
+        .iter()
+        .find(|row| row["op_type"] == "Add")
+        .unwrap_or_else(|| panic!("no Add row in {profile:?}"));
+    assert_eq!(add["nodes"], 1);
+    assert!(add["median_ms"].as_f64().expect("median_ms") >= 0.0);
+    assert!(add["percent"].is_number());
+    assert!(json["max_rss_bytes"].as_u64().expect("max_rss_bytes") > 0);
+    assert!(
+        json["load_max_rss_bytes"]
+            .as_u64()
+            .expect("load_max_rss_bytes")
+            > 0
+    );
+    assert_eq!(json["inputs"], "noise");
+}
+
+#[test]
+fn bench_inputs_dir_feeds_fixture_tensors() {
+    let relu = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../turbonnx-onnx/tests/data/node/test_relu"
+    );
+    let model = format!("{relu}/model.onnx");
+    let dir = TempDir::new("bench_inputs_dir");
+    let inputs = dir.path().to_str().expect("utf-8 temp path");
+
+    // An empty dir is an error naming the missing file, never a silent
+    // fall-back to noise.
+    let output = turbonnx(&["bench", &model, "--iters", "1", "--inputs", inputs]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("input_0.pb"),
+        "{}",
+        stderr(&output)
+    );
+
+    std::fs::copy(
+        format!("{relu}/test_data_set_0/input_0.pb"),
+        dir.path().join("input_0.pb"),
+    )
+    .expect("copy input_0.pb");
+    let json = bench_json(&[
+        "bench", &model, "--iters", "1", "--inputs", inputs, "--json",
+    ]);
+    assert_eq!(json["inputs"], "fixture");
+}
+
+#[test]
+fn bench_dims_with_inputs_is_a_usage_error() {
+    // `--dims` only sizes noise inputs; with `--inputs` it would be silently
+    // ignored, so the two flags conflict (exit 2, naming both).
+    let relu = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../turbonnx-onnx/tests/data/node/test_relu"
+    );
+    let model = format!("{relu}/model.onnx");
+    let inputs = format!("{relu}/test_data_set_0");
+    let output = turbonnx(&[
+        "bench", &model, "--iters", "1", "--inputs", &inputs, "--dims", "n=1",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("--inputs") && err.contains("--dims"), "{err}");
 }
 
 // --- Output-name filesystem safety -----------------------------------------
@@ -552,6 +636,42 @@ fn max_tensor_bytes_env_overrides_the_cap() {
         "{}",
         stderr(&output)
     );
+}
+
+/// An int8 packing counts against the cap too: test_matmulinteger's A is
+/// 12 bytes, but packed (4 rows padded to 8, k = 3 to 8, written twice) it
+/// is 128, more than its 32-byte output.
+#[test]
+fn max_tensor_bytes_caps_int8_packings() {
+    let tmp = TempDir::new("max_tensor_bytes_packing");
+    let dir = Path::new(TEST_ADD_MODEL)
+        .parent()
+        .and_then(Path::parent)
+        .expect("node dir")
+        .join("test_matmulinteger");
+    let model = dir.join("model.onnx").display().to_string();
+    let feeds: Vec<String> = ["A", "B", "a_zero_point", "b_zero_point"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let pb = dir.join(format!("test_data_set_0/input_{i}.pb"));
+            format!("{name}={}", pb.display())
+        })
+        .collect();
+    let out_arg = tmp.path().display().to_string();
+    let mut args = vec!["run", model.as_str(), "--out", out_arg.as_str()];
+    for f in &feeds {
+        args.extend(["--input", f.as_str()]);
+    }
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "100")], None);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("128 bytes exceeds the per-tensor limit of 100 bytes"),
+        "{}",
+        stderr(&output)
+    );
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "128")], None);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
 }
 
 #[test]

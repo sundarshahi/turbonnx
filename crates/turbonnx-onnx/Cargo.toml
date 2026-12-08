@@ -1,19 +1,29 @@
 [package]
 name = "turbonnx-onnx"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 gemm = "0.19.0"
+libc = "0.2.191"
+memmap2 = { workspace = true }
 ndarray = "0.17.2"
 prost = "0.14.6"
+rayon = "1.12.0"
 thiserror = "2.0.21"
+turbonnx-cpu = { version = "0.3.0", path = "../turbonnx-cpu" }
 
 [build-dependencies]
 prost-build = "0.14.6"
 protox = "0.10.0"
 
+[features]
+# Test probes (`ops::set_arena_poison`, `ops::arena_calls`); the crate's own
+# dev-dependency below turns it on for its tests, so it never ships.
+test-hooks = []
+
 [dev-dependencies]
+turbonnx-onnx = { path = ".", features = ["test-hooks"] }
 prost = "0.14.6"
 tempfile = "3.27.0"

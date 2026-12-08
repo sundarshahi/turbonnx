@@ -4,8 +4,11 @@
 
 //! LayerNormalization and BatchNormalization.
 
+use std::borrow::Cow;
+
 use ndarray::{ArrayD, IxDyn};
 
+use super::quant::cpu_err;
 use super::{Node, norm_axis};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
@@ -82,6 +85,35 @@ fn broadcast_row<T: Clone>(a: &ArrayD<T>, dims: &[usize], norm_shape: &[usize]) 
     Ok(view.iter().cloned().collect())
 }
 
+/// `turbonnx_cpu::layer_norm_welford` in f64, on one thread.
+fn welford_f64(
+    x: &[f64],
+    scale: &[f64],
+    bias: Option<&[f64]>,
+    eps: f64,
+    out: &mut [f64],
+    means: &mut [f32],
+    inv_std: &mut [f32],
+) -> Result<()> {
+    let n = scale.len();
+    for (r, (row, y_row)) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)).enumerate() {
+        let (mut mean, mut m2) = (0.0f64, 0.0f64);
+        for (h, &v) in row.iter().enumerate() {
+            let delta = v - mean;
+            mean += delta / (h + 1) as f64;
+            m2 = delta.mul_add(v - mean, m2);
+        }
+        let std_dev = (m2 / n as f64 + eps).sqrt();
+        for (i, o) in y_row.iter_mut().enumerate() {
+            let q = (row[i] - mean) / std_dev;
+            *o = bias.map_or(q * scale[i], |b| q.mul_add(scale[i], b[i]));
+        }
+        means[r] = mean as f32;
+        inv_std[r] = (1.0 / std_dev) as f32;
+    }
+    Ok(())
+}
+
 pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     let scale = Node::input(inputs, 1)?;
@@ -116,7 +148,7 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
     let n_out = node.proto.output.len();
 
     macro_rules! arm {
-        ($Variant:ident, $T:ty) => {{
+        ($Variant:ident, $T:ty, $welford:path) => {{
             let (Tensor::$Variant(xa), Tensor::$Variant(sa)) = (x, scale) else {
                 return Err(TurbonnxError::Type(
                     "LayerNormalization: 'scale' dtype must match 'X'".to_string(),
@@ -134,26 +166,43 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
             };
 
             let num_rows = xa.len() / norm_size;
-            let x_flat: Vec<$T> = xa.iter().cloned().collect();
+            let x_flat: Cow<[$T]> = xa
+                .as_slice()
+                .map_or_else(|| Cow::Owned(xa.iter().cloned().collect()), Cow::Borrowed);
             let s_flat: Vec<$T> = broadcast_row(sa, &scale_dims, norm_shape)?;
             let b_flat: Option<Vec<$T>> = match (ba, &bias_dims) {
                 (Some(b), Some(dims)) => Some(broadcast_row(b, dims, norm_shape)?),
                 _ => None,
             };
 
-            let mut y = vec![0.0 as $T; x_flat.len()];
+            let mut y = if super::arena::active() {
+                super::try_filled_vec("LayerNormalization", x_flat.len(), 0.0 as $T)?
+            } else {
+                vec![0.0 as $T; x_flat.len()]
+            };
             // ORT's `layer_norm.cc` registers `U` (Mean/InvStdDev's type) as
             // `float` for every registered `T` (float/double/float16/
             // bfloat16) -- these stay F32 regardless of X's own dtype.
             let mut means = vec![0.0f32; num_rows];
             let mut inv_std = vec![0.0f32; num_rows];
 
-            for (r, (row, y_row)) in x_flat
-                .chunks_exact(norm_size)
-                .zip(y.chunks_exact_mut(norm_size))
-                .enumerate()
-            {
-                if generic {
+            if !generic {
+                $welford(
+                    &x_flat,
+                    &s_flat,
+                    b_flat.as_deref(),
+                    epsilon as $T,
+                    &mut y,
+                    &mut means,
+                    &mut inv_std,
+                )
+                .map_err(cpu_err)?;
+            } else {
+                for (r, (row, y_row)) in x_flat
+                    .chunks_exact(norm_size)
+                    .zip(y.chunks_exact_mut(norm_size))
+                    .enumerate()
+                {
                     let (mut mean, mut mean_sq) = (0.0f64, 0.0f64);
                     for &v in row {
                         let v = f64::from(v);
@@ -170,27 +219,7 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
                     }
                     means[r] = mean as f32;
                     inv_std[r] = (1.0 / denom) as f32;
-                    continue;
                 }
-                let mut mean: $T = 0.0;
-                let mut m2: $T = 0.0;
-                for (h, &v) in row.iter().enumerate() {
-                    let delta = v - mean;
-                    mean += delta / (h + 1) as $T;
-                    let delta2 = v - mean;
-                    m2 = delta.mul_add(delta2, m2);
-                }
-                let std_dev = (m2 / norm_size as $T + epsilon as $T).sqrt();
-
-                for (i, out) in y_row.iter_mut().enumerate() {
-                    let q = (row[i] - mean) / std_dev;
-                    *out = match &b_flat {
-                        Some(b) => q.mul_add(s_flat[i], b[i]),
-                        None => q * s_flat[i],
-                    };
-                }
-                means[r] = mean as f32;
-                inv_std[r] = (1.0 / std_dev) as f32;
             }
 
             let y_t = Tensor::$Variant(
@@ -207,8 +236,8 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
     }
 
     let (y, mean_out, inv_out) = match x {
-        Tensor::F32(_) => arm!(F32, f32),
-        Tensor::F64(_) => arm!(F64, f64),
+        Tensor::F32(_) => arm!(F32, f32, turbonnx_cpu::layer_norm_welford),
+        Tensor::F64(_) => arm!(F64, f64, welford_f64),
         other => {
             return Err(TurbonnxError::Type(format!(
                 "LayerNormalization does not support {:?}",
@@ -328,6 +357,128 @@ macro_rules! batch_norm_fn {
 }
 batch_norm_fn!(batch_norm_f32, f32);
 batch_norm_fn!(batch_norm_f64, f64);
+
+/// Elements per rayon task in the inference fast path: a multiply-add per
+/// element runs at memory speed, so smaller tasks cost more to start than
+/// they save.
+const BN_TASK_MIN: usize = 256 * 1024;
+
+/// BatchNormalization, in inference mode on a contiguous F32 `X` of rank >= 2:
+/// one pass `y = x * s[c] + t[c]` with the general kernel's own per-channel
+/// `s = (1 / sqrt(var + epsilon)) * scale` and `t = B - mean * s`, so every
+/// bit matches it. It writes into `X` when the node owns it, and splits `X`
+/// into fixed element ranges (whole rows at rank 2), so the thread count never
+/// changes a value. Everything else (training mode, F64, strided or rank-1 `X`, a bad
+/// parameter shape) goes to `batch_normalization`.
+///
+/// The scale and shift are recomputed each run rather than held in the
+/// node's cache: the general path still needs the four parameter tensors
+/// (strided `X`, a bad shape and its error), so a cached copy would sit
+/// beside them, while recomputing costs one sqrt and one divide per channel
+/// per node, a few microseconds per run on the fixtures.
+pub(crate) fn batch_normalization_owned(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let training = node.opset >= 14 && node.attr_i("training_mode").unwrap_or(0) != 0;
+    let epsilon = node.attr_f("epsilon").unwrap_or(1e-5);
+    let params = bn_inference_params(&super::elementwise::lend(&inputs), training, epsilon);
+    let Some((s, t, c)) = params else {
+        return batch_normalization(node, &super::elementwise::lend(&inputs));
+    };
+    let mut x = match super::take_input(&mut inputs, 0)? {
+        Cow::Owned(Tensor::F32(a)) => a,
+        Cow::Borrowed(Tensor::F32(a)) => super::arena::clone_array(a),
+        _ => unreachable!("F32 checked by bn_inference_params"),
+    };
+    let plane = x.shape()[2..].iter().product::<usize>();
+    let xs = x
+        .as_slice_mut()
+        .expect("standard layout, checked by bn_inference_params");
+    if plane == 0 || xs.is_empty() {
+        return Ok(vec![Tensor::F32(x)]);
+    }
+    // `run(start, chunk)` for the elements `start..start + chunk.len()`.
+    // Rank 2 (one element per plane) goes row by row, channel against
+    // channel; otherwise each run inside one plane takes its channel's pair,
+    // so a task may start or end mid-plane and one huge plane still splits.
+    let run = |start: usize, chunk: &mut [f32]| {
+        if plane == 1 {
+            for row in chunk.chunks_mut(c) {
+                for ((v, &sk), &tk) in row.iter_mut().zip(&s).zip(&t) {
+                    *v = *v * sk + tk;
+                }
+            }
+            return;
+        }
+        let (mut pos, mut rest) = (start, chunk);
+        while !rest.is_empty() {
+            let k = (pos / plane) % c;
+            let (sk, tk) = (s[k], t[k]);
+            let (head, tail) = rest.split_at_mut((plane - pos % plane).min(rest.len()));
+            for v in head.iter_mut() {
+                *v = *v * sk + tk;
+            }
+            pos += head.len();
+            rest = tail;
+        }
+    };
+    // Rank 2 tasks hold whole rows.
+    let task = if plane == 1 {
+        BN_TASK_MIN.next_multiple_of(c)
+    } else {
+        BN_TASK_MIN
+    };
+    if xs.len() >= 2 * BN_TASK_MIN && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        xs.par_chunks_mut(task)
+            .enumerate()
+            .for_each(|(i, chunk)| run(i * task, chunk));
+    } else {
+        run(0, xs);
+    }
+    Ok(vec![Tensor::F32(x)])
+}
+
+/// The fast path's per-channel scale and shift and the channel count, or
+/// `None` for the general path.
+fn bn_inference_params(
+    inputs: &[Option<&Tensor>],
+    training: bool,
+    epsilon: f32,
+) -> Option<(Vec<f32>, Vec<f32>, usize)> {
+    let f32_of = |i: usize| match inputs.get(i).copied().flatten() {
+        Some(Tensor::F32(a)) => Some(a),
+        _ => None,
+    };
+    let x = f32_of(0)?;
+    if training || x.ndim() < 2 || !x.is_standard_layout() {
+        return None;
+    }
+    let c = x.shape()[1];
+    let [scale, bias, mean, var] = [1, 2, 3, 4].map(f32_of);
+    let p: Vec<&ArrayD<f32>> = [scale?, bias?, mean?, var?]
+        .into_iter()
+        .filter(|t| t.shape() == [c])
+        .collect();
+    let [scale, bias, mean, var] = p.as_slice() else {
+        return None;
+    };
+    let (mut s, mut t) = (Vec::with_capacity(c), Vec::with_capacity(c));
+    for (((&sc, &b), &m), &v) in scale
+        .iter()
+        .zip(bias.iter())
+        .zip(mean.iter())
+        .zip(var.iter())
+    {
+        // The general kernel's arithmetic, step for step.
+        let inv_std = 1.0f32 / (v + epsilon).sqrt();
+        let new_scale = inv_std * sc;
+        s.push(new_scale);
+        t.push(b - m * new_scale);
+    }
+    Some((s, t, c))
+}
 
 pub(crate) fn batch_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;

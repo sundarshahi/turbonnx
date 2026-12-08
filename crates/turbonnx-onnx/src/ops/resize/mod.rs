@@ -159,7 +159,7 @@ impl NearestMode {
 }
 
 /// Resize's element types (ORT registers f32, i32, i8 and u8).
-trait Elem: Copy {
+trait Elem: Copy + Send + Sync + 'static {
     fn to_f32(self) -> f32;
     /// ORT's `static_cast<T>(float)` as it behaves on the pinned build:
     /// f32 -> i32 saturates (NaN -> 0) and the 8-bit types keep the low
@@ -632,6 +632,25 @@ pub(crate) fn static_unsupported(node: &Node) -> Option<TurbonnxError> {
         return Some(unsupported(node, "keep_aspect_ratio_policy"));
     }
     None
+}
+
+/// The element count `resize` would make, worked out as it does but
+/// without running it; `None` wherever `resize` would fail first.
+pub(crate) fn output_elems(node: &Node, inputs: &[Option<&Tensor>]) -> Option<usize> {
+    let in_dims = Node::input(inputs, 0).ok()?.shape();
+    if in_dims.is_empty() {
+        return None;
+    }
+    let attrs = parse_attrs(node).ok()?;
+    let axes = if attrs.axes.is_empty() {
+        None
+    } else {
+        Some(normalize_axes(&attrs.axes, in_dims.len()).ok()?)
+    };
+    let (out_dims, _) = resolve_output(node, &attrs, inputs, in_dims, axes.as_deref()).ok()?;
+    out_dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
 }
 
 pub(crate) fn resize(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {

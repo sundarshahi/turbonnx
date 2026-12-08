@@ -5,7 +5,9 @@
 
 mod common;
 
-use common::{assert_close, run_node, run_node_tests, t_f32, t_i8, t_i32, t_u8};
+use common::{
+    assert_close, run_node, run_node_tests, run_node_with_inits, t_f32, t_i8, t_i32, t_u8,
+};
 use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
 use turbonnx_onnx::{Tensor, TurbonnxError, ops};
 
@@ -83,12 +85,14 @@ fn run_op(
         attribute: attrs,
         ..Default::default()
     };
-    let node = ops::Node {
-        op_type: op,
-        opset,
-        proto: &proto,
-    };
-    let out = ops::run_op(&node, inputs)?;
+    let node = ops::Node::new(op, opset, &proto);
+    let out = ops::run_op(
+        &node,
+        inputs
+            .iter()
+            .map(|t| t.map(std::borrow::Cow::Borrowed))
+            .collect(),
+    )?;
     Ok(out.into_iter().next().expect("one output"))
 }
 
@@ -1020,4 +1024,58 @@ fn conv_integer_rejects_bad_inputs() {
             vec![],
         ),
     );
+}
+
+const PACKING_CHILD_ENV: &str = "TURBONNX_PACKING_CAP_CHILD";
+
+/// B's packing is the largest buffer here: one row (A packs to 8 x 8,
+/// written twice, 128 bytes) against 24 columns (B packs to 24 x 8, 192
+/// bytes), a 96-byte output. So a cap of 191 refuses only that packing, on
+/// every path: MatMulInteger with B fed and as an initializer (prepacked),
+/// and ConvInteger with W fed and as an initializer.
+#[test]
+fn int8_b_packings_obey_the_tensor_cap() {
+    for cap in ["191", "192"] {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "packing_cap_child", "--ignored", "--nocapture"])
+            .env(PACKING_CHILD_ENV, "1")
+            .env("TURBONNX_MAX_TENSOR_BYTES", cap)
+            .output()
+            .expect("spawn child");
+        assert!(
+            out.status.success(),
+            "cap {cap}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// A no-op unless the parent set `PACKING_CHILD_ENV`.
+#[test]
+#[ignore = "run by int8_b_packings_obey_the_tensor_cap"]
+fn packing_cap_child() {
+    if std::env::var_os(PACKING_CHILD_ENV).is_none() {
+        return;
+    }
+    let refuse = std::env::var("TURBONNX_MAX_TENSOR_BYTES").unwrap() == "191";
+    let cases = [
+        ("MatMulInteger", vec![1, 1], vec![1, 24]),
+        ("ConvInteger", vec![1, 1, 1, 1], vec![24, 1, 1, 1]),
+    ];
+    for (op, sa, sb) in cases {
+        for inits in [&[][..], &[1]] {
+            let a = t_u8(&sa, vec![3; sa.iter().product()]);
+            let b = t_u8(&sb, vec![5; sb.iter().product()]);
+            let got = run_node_with_inits(op, 13, vec![], vec![a, b], 1, inits);
+            let what = format!("{op}, initializers {inits:?}");
+            if refuse {
+                let err = got.expect_err(&what).to_string();
+                assert!(err.contains("192 bytes exceeds"), "{what}: {err}");
+            } else {
+                let got = got.expect(&what);
+                assert_eq!(got[0].len(), 24, "{what}");
+            }
+        }
+    }
 }

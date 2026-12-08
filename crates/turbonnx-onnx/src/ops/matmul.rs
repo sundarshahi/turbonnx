@@ -3,28 +3,54 @@
 // Licensed under the MIT License.
 
 //! MatMul (numpy-style batched matrix multiply, `matmul_helper.h`; F32 and
-//! F64) and Gemm (`gemm.cc`; F32 only), both via `sgemm` on the F32 path: a
-//! safe wrapper around the `gemm` crate's single `unsafe` call (Conv's
-//! im2col path reuses it).
+//! F64) and Gemm (`gemm.cc`; F32 only), both via `sgemm` on the F32 path:
+//! `turbonnx_cpu::Sgemm` (MLAS's NEON SGEMM) on aarch64, the `gemm` crate
+//! elsewhere (Conv's im2col path reuses both). A constant B is packed once
+//! at load (`pack_matmul_b_f32`, `pack_gemm_b`) and the node then runs from
+//! the packing alone.
 
-use ndarray::{ArrayD, Axis, IxDyn};
+use ndarray::{ArrayD, ArrayViewD, Axis, CowArray, IxDyn};
+use rayon::prelude::*;
+use turbonnx_cpu::{MatA, MatB, PackedF32, Sgemm, gemv_f32};
 
 use super::elementwise::broadcast_shape;
-use super::{Node, checked_product, try_filled_vec};
+use super::quant::cpu_err;
+use super::{Node, checked_product, count_copy, try_filled_vec};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
+
+/// Whether `node`'s f32 products run on `turbonnx_cpu::Sgemm` with B packed
+/// once at load rather than on the `gemm` crate: on aarch64, where every
+/// shape class measured at or below the gemm crate (Task 8e report), unless
+/// the node is a weight layer feeding a dynamic quantize
+/// (`NodeCache::gemm_crate`). Elsewhere the gemm crate stays.
+pub(crate) fn own_sgemm_packed(node: &Node) -> bool {
+    cfg!(target_arch = "aarch64") && !node.cache.gemm_crate
+}
+
+/// `own_sgemm_packed` for an `[m, k] x [k, n]` product reading B in place:
+/// except a tall, wide one (m >= 128, n >= 4096), the one class where the
+/// gemm crate measured faster (1.06-1.16x at 1 thread, Task 8e report).
+pub(crate) fn own_sgemm(node: &Node, m: usize, n: usize) -> bool {
+    own_sgemm_packed(node) && !(m >= 128 && n >= 4096)
+}
 
 /// `m x k` times `k x n` into `m x n`, in the ONNX convention: `alpha` scales
 /// `A . B`, `beta` scales (pre-existing) `C`. `trans_a`/`trans_b` select
 /// whether `a`/`b` are stored as `[m,k]`/`[k,n]` (row-major) or transposed
 /// (`[k,m]`/`[n,k]`) -- expressed as strides into the data as given, never a
 /// copy. `c` is read (as the prior `C`) only when `beta != 0.0`, and always
-/// holds the result on return.
+/// holds the result on return. `parallel` lets the product use the rayon
+/// pool: `false` inside a task that is already one of several on rayon
+/// threads. `own` picks `turbonnx_cpu::Sgemm` over the gemm crate
+/// (`own_sgemm`). Only rows and columns of the output are split across threads,
+/// never one output's sum, so the choice never changes a value.
 ///
 /// Every caller validates `a`/`b`/`c` lengths against `m`/`n`/`k` itself and
 /// returns `Err(Shape)` before reaching here, so the `assert!` below guards
 /// an internal invariant that a malformed model can never trigger -- it is
-/// the one panic this function is allowed, per the no-panics rule.
+/// the one panic this function is allowed, per the no-panics rule. `Err`
+/// is an allocation failure of the packing scratch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sgemm(
     m: usize,
@@ -37,7 +63,9 @@ pub(crate) fn sgemm(
     c: &mut [f32],
     alpha: f32,
     beta: f32,
-) {
+    parallel: bool,
+    own: bool,
+) -> Result<()> {
     assert!(
         m.checked_mul(k).is_some_and(|mk| a.len() >= mk)
             && k.checked_mul(n).is_some_and(|kn| b.len() >= kn)
@@ -46,7 +74,7 @@ pub(crate) fn sgemm(
     );
 
     if m == 0 || n == 0 {
-        return;
+        return Ok(());
     }
     if k == 0 {
         // A . B is the empty sum (all zeros), so Y is just beta * C -- and
@@ -54,7 +82,30 @@ pub(crate) fn sgemm(
         for v in c[..m * n].iter_mut() {
             *v = if beta == 0.0 { 0.0 } else { beta * *v };
         }
-        return;
+        return Ok(());
+    }
+    if own {
+        return Sgemm {
+            m,
+            n,
+            k,
+            alpha,
+            a: MatA {
+                data: &a[..m * k],
+                ld: if trans_a { m } else { k },
+                trans: trans_a,
+            },
+            b: MatB::Plain {
+                data: &b[..k * n],
+                ld: if trans_b { k } else { n },
+                trans: trans_b,
+            },
+            beta,
+            epilogue: None,
+            parallel,
+        }
+        .run(&mut c[..m * n], n)
+        .map_err(cpu_err);
     }
 
     // Row/column strides (in elements) of the logical [rows, cols] matrix
@@ -78,6 +129,13 @@ pub(crate) fn sgemm(
     // scales C) maps to its alpha, and our `alpha` (which scales A . B) maps
     // to its beta.
     let read_dst = beta != 0.0;
+    let parallelism = if parallel {
+        gemm::Parallelism::Rayon(0)
+    } else {
+        gemm::Parallelism::None
+    };
+    // SAFETY: the assert above keeps every element the strides address
+    // inside `a`, `b` and `c`; `c` is borrowed mutably for the call.
     unsafe {
         gemm::gemm(
             m,
@@ -98,7 +156,87 @@ pub(crate) fn sgemm(
             false,
             false,
             false,
-            gemm::Parallelism::Rayon(0),
+            parallelism,
+        );
+    }
+    Ok(())
+}
+
+/// `C = A . B` for an `A [m, k]` with row stride `lda`, a `B [k, n]` with row
+/// stride `ldb` and a `C [m, n]` with row stride `ldc`, overwriting `C`: `sgemm`
+/// (`alpha` 1, `beta` 0, no transposes) on a block of columns of a wider `B`
+/// and `C`, Conv's column tiles. With the gemm crate a block of more than 64
+/// columns gets the bits the whole product gives those columns: its depth
+/// blocking depends on `k` alone above 64 rows or columns, and each output's
+/// sum over one depth block is one FMA chain.
+///
+/// # Safety
+///
+/// `c` must be valid for writes at `i * ldc + j` for every `i < m`, `j < n`,
+/// and no other thread may read or write those elements during the call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn sgemm_cols(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    c: *mut f32,
+    ldc: usize,
+    parallelism: gemm::Parallelism,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    assert!(
+        lda >= k
+            && ldb >= n
+            && ldc >= n
+            && (m - 1)
+                .checked_mul(lda)
+                .and_then(|x| x.checked_add(k))
+                .is_some_and(|mk| a.len() >= mk)
+            && (k == 0
+                || (k - 1)
+                    .checked_mul(ldb)
+                    .and_then(|x| x.checked_add(n))
+                    .is_some_and(|kn| b.len() >= kn)),
+        "sgemm_cols: buffer too small for m={m}, n={n}, k={k}"
+    );
+    if k == 0 {
+        for i in 0..m {
+            // SAFETY: row `i`, columns `0..n`, per the caller's contract.
+            unsafe { std::slice::from_raw_parts_mut(c.add(i * ldc), n) }.fill(0.0);
+        }
+        return;
+    }
+    // SAFETY: `a` and `b` hold every element read (asserted above), `c` per
+    // the caller's contract. gemm's alpha/beta are swapped against ONNX's
+    // (see `sgemm`): it scales `C` by 0 without reading it and `A . B`
+    // by 1.
+    unsafe {
+        gemm::gemm(
+            m,
+            n,
+            k,
+            c,
+            1,
+            ldc as isize,
+            false,
+            a.as_ptr(),
+            1,
+            lda as isize,
+            b.as_ptr(),
+            1,
+            ldb as isize,
+            0.0,
+            1.0,
+            false,
+            false,
+            false,
+            parallelism,
         );
     }
 }
@@ -106,18 +244,27 @@ pub(crate) fn sgemm(
 /// A 1-D operand gets a 1 prepended (`append = false`, for `A`) or appended
 /// (`append = true`, for `B`) before broadcasting. `ndarray`'s own
 /// `broadcast` only pads missing dims on the left (like numpy), so `B`'s
-/// trailing 1 must be materialized explicitly -- `A`'s leading 1 would
-/// already be implied by right-aligned broadcasting, but this keeps both
-/// paths symmetric and obviously correct.
-fn promote_1d<T: Clone>(arr: &ArrayD<T>, append: bool) -> ArrayD<T> {
-    if arr.ndim() != 1 {
-        return arr.clone();
+/// trailing 1 must be added explicitly -- `A`'s leading 1 would already be
+/// implied by right-aligned broadcasting, but this keeps both paths
+/// symmetric and obviously correct. A view: nothing is copied.
+fn promote_1d<T>(arr: &ArrayD<T>, append: bool) -> ArrayViewD<'_, T> {
+    let view = arr.view();
+    match (arr.ndim(), append) {
+        (1, true) => view.insert_axis(Axis(1)),
+        (1, false) => view.insert_axis(Axis(0)),
+        _ => view,
     }
-    if append {
-        let rank = arr.ndim();
-        arr.clone().insert_axis(Axis(rank))
+}
+
+/// `v` itself when it is already standard layout (the usual case: every
+/// op's output and every initializer is), else a counted standard-layout
+/// copy -- so an operand is never copied just to read it.
+fn standard<T: Clone>(v: ArrayViewD<'_, T>) -> CowArray<'_, T, IxDyn> {
+    if v.is_standard_layout() {
+        CowArray::from(v)
     } else {
-        arr.clone().insert_axis(Axis(0))
+        count_copy(v.len());
+        CowArray::from(v.as_standard_layout().into_owned())
     }
 }
 
@@ -176,12 +323,23 @@ fn broadcast_batch_strides(own_batch: &[usize], batch_rank: usize) -> Vec<usize>
 /// each operand's matrix within that operand's own (unbroadcast) batch,
 /// for per-matrix parameters (MatMulInteger's per-row and per-column zero
 /// points).
-pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
+///
+/// `batch_tasks(batch, m, n, k)` says whether the batch entries run as
+/// rayon tasks; `kernel` then gets `true` as its last argument and should
+/// not thread itself. Each entry is an independent output either way.
+pub(crate) fn matmul_core<TA, TB, TO>(
     op: &str,
     aa: &ArrayD<TA>,
     bb: &ArrayD<TB>,
-    kernel: impl Fn(usize, usize, usize, &[TA], &[TB], (usize, usize), &mut [TO]) -> Result<()>,
-) -> Result<(Vec<TO>, Vec<usize>)> {
+    batch_tasks: impl Fn(usize, usize, usize, usize) -> bool,
+    kernel: impl Fn(usize, usize, usize, &[TA], &[TB], (usize, usize), &mut [TO], bool) -> Result<()>
+    + Sync,
+) -> Result<(Vec<TO>, Vec<usize>)>
+where
+    TA: Copy + Sync,
+    TB: Copy + Sync,
+    TO: Clone + Default + Send + 'static,
+{
     if aa.ndim() == 0 || bb.ndim() == 0 {
         return Err(TurbonnxError::Shape(format!(
             "{op}: 'A' and 'B' must have rank >= 1"
@@ -189,8 +347,8 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
     }
     let a_was_1d = aa.ndim() == 1;
     let b_was_1d = bb.ndim() == 1;
-    let a_eff = promote_1d(aa, false).as_standard_layout().into_owned();
-    let b_eff = promote_1d(bb, true).as_standard_layout().into_owned();
+    let a_eff = standard(promote_1d(aa, false));
+    let b_eff = standard(promote_1d(bb, true));
 
     let a_rank = a_eff.ndim();
     let b_rank = b_eff.ndim();
@@ -213,10 +371,10 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
 
     let a_data = a_eff
         .as_slice()
-        .expect("as_standard_layout().into_owned() is always contiguous");
+        .expect("a standard-layout array is contiguous");
     let b_data = b_eff
         .as_slice()
-        .expect("as_standard_layout().into_owned() is always contiguous");
+        .expect("a standard-layout array is contiguous");
     let a_strides = broadcast_batch_strides(a_batch, batch_shape.len());
     let b_strides = broadcast_batch_strides(b_batch, batch_shape.len());
 
@@ -227,14 +385,23 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
     // most `out_len`.
     let (a_mat_size, b_mat_size) = (m * k, k * n);
     let mut out = try_filled_vec(op, out_len, TO::default())?;
-    for i in 0..batch_total {
+    let tasks = out_mat_size > 0 && batch_total > 1 && batch_tasks(batch_total, m, n, k);
+    let entry = |i: usize, out_slice: &mut [TO]| {
         let coords = unravel(i, &batch_shape);
         let a_idx: usize = coords.iter().zip(&a_strides).map(|(&c, &s)| c * s).sum();
         let b_idx: usize = coords.iter().zip(&b_strides).map(|(&c, &s)| c * s).sum();
         let a_slice = &a_data[a_idx * a_mat_size..(a_idx + 1) * a_mat_size];
         let b_slice = &b_data[b_idx * b_mat_size..(b_idx + 1) * b_mat_size];
-        let out_slice = &mut out[i * out_mat_size..(i + 1) * out_mat_size];
-        kernel(m, n, k, a_slice, b_slice, (a_idx, b_idx), out_slice)?;
+        kernel(m, n, k, a_slice, b_slice, (a_idx, b_idx), out_slice, tasks)
+    };
+    if tasks {
+        out.par_chunks_mut(out_mat_size)
+            .enumerate()
+            .try_for_each(|(i, o)| entry(i, o))?;
+    } else {
+        for i in 0..batch_total {
+            entry(i, &mut out[i * out_mat_size..(i + 1) * out_mat_size])?;
+        }
     }
 
     let mut out_shape = batch_shape;
@@ -245,6 +412,26 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
         out_shape.push(n);
     }
     Ok((out, out_shape))
+}
+
+/// Fewest multiply-adds a batched F32 MatMul needs before its entries run as
+/// rayon tasks: below it the whole product is ~100 us on one core.
+const BATCH_PAR_MIN_MACS: usize = 1 << 22;
+/// A matrix product with fewer multiply-adds than this is too small for gemm
+/// to thread well (its own threshold is 48 x 48 x 256), so a batch of them
+/// runs as rayon tasks even when there are fewer entries than threads.
+const SMALL_GEMM_MACS: usize = 1 << 23;
+
+/// Whether a batched F32 MatMul runs its entries as rayon tasks: with more
+/// than one thread, when the whole product is worth threading and either
+/// every thread gets an entry or each entry is too small for gemm's own
+/// threading.
+fn batch_tasks(batch: usize, m: usize, n: usize, k: usize) -> bool {
+    let per = m.saturating_mul(n).saturating_mul(k);
+    let threads = rayon::current_num_threads();
+    threads > 1
+        && batch.saturating_mul(per) >= BATCH_PAR_MIN_MACS
+        && (batch >= threads || per < SMALL_GEMM_MACS)
 }
 
 /// MatMul (`matmul_helper.h`): a 1-D `A` gets a 1 prepended (removed from the
@@ -258,17 +445,33 @@ pub(crate) fn matmul_core<TA: Copy, TB: Copy, TO: Clone + Default>(
 /// performance path (no real model or benchmark in this plan uses F64
 /// MatMul), needed only because the vendored node-test suite has one F64
 /// MatMul fixture (`test_flexattention_double_expanded_ver26`).
-pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+pub(crate) fn matmul(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let a = Node::input(inputs, 0)?;
+    if let Some(packed) = &node.cache.packed_f32 {
+        return match a {
+            Tensor::F32(aa) => matmul_packed(aa, packed),
+            _ => Err(TurbonnxError::Type(format!(
+                "MatMul: 'A' must be F32 against its F32 'B', got {:?}",
+                a.dtype()
+            ))),
+        };
+    }
     let b = Node::input(inputs, 1)?;
 
     match (a, b) {
         (Tensor::F32(aa), Tensor::F32(bb)) => {
-            let (out, out_shape) =
-                matmul_core("MatMul", aa, bb, |m, n, k, a_mat, b_mat, _, out_mat| {
-                    sgemm(m, n, k, a_mat, false, b_mat, false, out_mat, 1.0, 0.0);
-                    Ok(())
-                })?;
+            let (out, out_shape) = matmul_core(
+                "MatMul",
+                aa,
+                bb,
+                batch_tasks,
+                |m, n, k, a_mat, b_mat, _, out_mat, task| {
+                    let own = own_sgemm(node, m, n);
+                    sgemm(
+                        m, n, k, a_mat, false, b_mat, false, out_mat, 1.0, 0.0, !task, own,
+                    )
+                },
+            )?;
             Ok(vec![Tensor::F32(
                 ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
             )])
@@ -278,7 +481,8 @@ pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
                 "MatMul",
                 aa,
                 bb,
-                |m, n, k, a_mat: &[f64], b_mat: &[f64], _, out_mat: &mut [f64]| {
+                |_, _, _, _| false,
+                |m, n, k, a_mat: &[f64], b_mat: &[f64], _, out_mat: &mut [f64], _| {
                     for row in 0..m {
                         for col in 0..n {
                             let mut acc = 0.0f64;
@@ -303,30 +507,134 @@ pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Ten
     }
 }
 
+/// MatMul against the B the session packed at load (and may have dropped
+/// since): B is 2-D, so every row of A, whatever its batch, is one row of a
+/// single product.
+fn matmul_packed(aa: &ArrayD<f32>, packed: &PackedF32) -> Result<Vec<Tensor>> {
+    let (k, n) = (packed.k(), packed.n());
+    let shape = aa.shape();
+    let Some((&ka, batch)) = shape.split_last() else {
+        return Err(TurbonnxError::Shape(
+            "MatMul: 'A' and 'B' must have rank >= 1".to_string(),
+        ));
+    };
+    if ka != k {
+        return Err(TurbonnxError::Shape(format!(
+            "MatMul: inner dimensions do not match ({ka} vs {k})"
+        )));
+    }
+    let rows = checked_product("MatMul", batch)?;
+    let mut out_shape = batch.to_vec();
+    out_shape.push(n);
+    let mut out = try_filled_vec("MatMul", checked_product("MatMul", &[rows, n])?, 0.0f32)?;
+    let a_std = standard(aa.view());
+    let a_flat = a_std
+        .as_slice()
+        .expect("a standard-layout array is contiguous");
+    Sgemm {
+        m: rows,
+        n,
+        k,
+        alpha: 1.0,
+        a: MatA {
+            data: a_flat,
+            ld: k,
+            trans: false,
+        },
+        b: MatB::Packed(packed),
+        beta: 0.0,
+        epilogue: None,
+        parallel: true,
+    }
+    .run(&mut out, n)
+    .map_err(cpu_err)?;
+    Ok(vec![Tensor::F32(
+        ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
+    )])
+}
+
+/// MatMul's B packed once at load for `Sgemm`: a 2-D F32 tensor in standard
+/// layout, on a target where `Sgemm` runs (aarch64); else `None` (B is then read as
+/// given on every call).
+pub(crate) fn pack_matmul_b_f32(b: &Tensor) -> Option<PackedF32> {
+    match b {
+        Tensor::F32(bb) if bb.ndim() == 2 && cfg!(target_arch = "aarch64") => {
+            PackedF32::new(bb.as_slice()?, bb.shape()[0], bb.shape()[1], false).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Gemm's B packed once at load, as `pack_matmul_b_f32`: stored `[k, n]`, or
+/// `[n, k]` with `trans_b`.
+pub(crate) fn pack_gemm_b(b: &Tensor, trans_b: bool) -> Option<PackedF32> {
+    match b {
+        Tensor::F32(bb) if bb.ndim() == 2 && cfg!(target_arch = "aarch64") => {
+            let (r, c) = (bb.shape()[0], bb.shape()[1]);
+            let (k, n) = if trans_b { (c, r) } else { (r, c) };
+            PackedF32::new(bb.as_slice()?, k, n, trans_b).ok()
+        }
+        _ => None,
+    }
+}
+
+/// `pack_gemm_b` with `trans_b` for a weight the caller gives up: packed in
+/// its own buffer (`PackedF32::from_transposed`), so B is never held twice.
+/// `Err` gives the weight back.
+pub(crate) fn pack_gemm_b_owned(w: ArrayD<f32>) -> std::result::Result<PackedF32, ArrayD<f32>> {
+    if w.ndim() != 2 || !w.is_standard_layout() || !cfg!(target_arch = "aarch64") {
+        return Err(w);
+    }
+    let shape = w.shape().to_vec();
+    let (n, k) = (shape[0], shape[1]);
+    let (mut v, offset) = w.into_raw_vec_and_offset();
+    // Standard layout: the values are the `n * k` from the offset on.
+    v.drain(..offset.unwrap_or(0));
+    v.truncate(n * k);
+    PackedF32::from_transposed(v, k, n).map_err(|v| {
+        ArrayD::from_shape_vec(IxDyn(&shape), v).expect("from_transposed gives back n x k values")
+    })
+}
+
 /// Gemm (`gemm.cc`): `Y = alpha * A' * B' + beta * C`, where `A'`/`B'` are
 /// `A`/`B` or their transpose per `transA`/`transB`, and `C` (optional from
 /// opset 11) broadcasts unidirectionally to `[m, n]`.
 pub(crate) fn gemm(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let a = Node::input(inputs, 0)?;
-    let b = Node::input(inputs, 1)?;
+    let packed = node.cache.packed_f32.as_ref();
+    // A B the session packed is not read (it may be gone).
+    let b = match packed {
+        Some(_) => None,
+        None => Some(Node::input(inputs, 1)?),
+    };
     let c = if node.opset >= 11 {
         inputs.get(2).copied().flatten()
     } else {
         Some(Node::input(inputs, 2)?)
     };
 
-    let (Tensor::F32(aa), Tensor::F32(bb)) = (a, b) else {
+    let bb = match b {
+        None => None,
+        Some(Tensor::F32(bb)) => Some(bb),
+        Some(other) => {
+            return Err(TurbonnxError::Type(format!(
+                "Gemm only supports F32, got {:?} and {:?}",
+                a.dtype(),
+                other.dtype()
+            )));
+        }
+    };
+    let Tensor::F32(aa) = a else {
         return Err(TurbonnxError::Type(format!(
-            "Gemm only supports F32, got {:?} and {:?}",
-            a.dtype(),
-            b.dtype()
+            "Gemm only supports F32, got {:?} for 'A'",
+            a.dtype()
         )));
     };
-    if aa.ndim() != 2 || bb.ndim() != 2 {
+    if aa.ndim() != 2 || bb.is_some_and(|bb| bb.ndim() != 2) {
         return Err(TurbonnxError::Shape(format!(
             "Gemm: 'A' and 'B' must be 2-D, got {:?} and {:?}",
             aa.shape(),
-            bb.shape()
+            bb.map(|bb| bb.shape())
         )));
     }
 
@@ -340,10 +648,11 @@ pub(crate) fn gemm(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
     } else {
         (aa.shape()[0], aa.shape()[1])
     };
-    let (k2, n) = if trans_b {
-        (bb.shape()[1], bb.shape()[0])
-    } else {
-        (bb.shape()[0], bb.shape()[1])
+    let (k2, n) = match (packed, bb) {
+        (Some(p), _) => (p.k(), p.n()),
+        (None, Some(bb)) if trans_b => (bb.shape()[1], bb.shape()[0]),
+        (None, Some(bb)) => (bb.shape()[0], bb.shape()[1]),
+        (None, None) => unreachable!("B is read whenever it is not packed"),
     };
     if k != k2 {
         return Err(TurbonnxError::Shape(format!(
@@ -378,27 +687,90 @@ pub(crate) fn gemm(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
                     ca.shape()
                 ))
             })?;
-            for (dst, &v) in c_buf.iter_mut().zip(view.iter()) {
-                *dst = v;
+            let one_row = n > 0 && ca.len() == n && ca.shape().last() == Some(&n);
+            match ca.as_slice().filter(|_| one_row) {
+                // One row (`[n]` or `[1, n]`), the usual bias: copied per row.
+                Some(row) => c_buf
+                    .chunks_exact_mut(n)
+                    .for_each(|dst| dst.copy_from_slice(row)),
+                None => {
+                    for (dst, &v) in c_buf.iter_mut().zip(view.iter()) {
+                        *dst = v;
+                    }
+                }
             }
             beta
         }
     };
 
-    let a_flat: Vec<f32> = aa.iter().cloned().collect();
-    let b_flat: Vec<f32> = bb.iter().cloned().collect();
+    let (a_std, a_ld) = (standard(aa.view()), if trans_a { m } else { k });
+    let a_flat = a_std
+        .as_slice()
+        .expect("a standard-layout array is contiguous");
+    if let Some(p) = packed {
+        Sgemm {
+            m,
+            n,
+            k,
+            alpha,
+            a: MatA {
+                data: a_flat,
+                ld: a_ld,
+                trans: trans_a,
+            },
+            b: MatB::Packed(p),
+            beta: effective_beta,
+            epilogue: None,
+            parallel: true,
+        }
+        .run(&mut c_buf, n)
+        .map_err(cpu_err)?;
+        return Ok(vec![Tensor::F32(
+            ArrayD::from_shape_vec(IxDyn(&[m, n]), c_buf).expect("length matches shape"),
+        )]);
+    }
+    let bb = bb.expect("B is read whenever it is not packed");
+
+    // One row of A against B stored `[n, k]` (`transB`): a dot product per
+    // output from B's own buffer (`gemv_f32`, threaded over outputs), then
+    // `alpha * AB + beta * C`. A `[1, k]` or `[k, 1]` A is k contiguous
+    // values either way.
+    if m == 1
+        && trans_b
+        && let Some(b_flat) = bb.as_slice()
+    {
+        let mut y = try_filled_vec("Gemm", n, 0.0f32)?;
+        gemv_f32(a_flat, b_flat, &mut y).map_err(cpu_err)?;
+        for (o, &c) in y.iter_mut().zip(&c_buf) {
+            *o = if effective_beta == 0.0 {
+                alpha * *o
+            } else {
+                alpha * *o + effective_beta * c
+            };
+        }
+        return Ok(vec![Tensor::F32(
+            ArrayD::from_shape_vec(IxDyn(&[m, n]), y).expect("length matches shape"),
+        )]);
+    }
+
+    let b_std = standard(bb.view());
+    let b_flat = b_std
+        .as_slice()
+        .expect("a standard-layout array is contiguous");
     sgemm(
         m,
         n,
         k,
-        &a_flat,
+        a_flat,
         trans_a,
-        &b_flat,
+        b_flat,
         trans_b,
         &mut c_buf,
         alpha,
         effective_beta,
-    );
+        true,
+        own_sgemm(node, m, n),
+    )?;
 
     Ok(vec![Tensor::F32(
         ArrayD::from_shape_vec(IxDyn(&[m, n]), c_buf).expect("length matches shape"),

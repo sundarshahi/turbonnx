@@ -3,9 +3,11 @@
 
 //! Nearest-neighbour Resize at any rank (`UpsampleNearestImpl`).
 
+use rayon::prelude::*;
+
 use super::{Elem, Geometry, NearestMode};
 use crate::error::Result;
-use crate::ops::{checked_product, odometer_step, try_reserved_vec};
+use crate::ops::{checked_product, try_filled_vec, try_reserved_vec};
 
 /// Per-axis input offsets (`index * stride`) for every output index;
 /// `None` where tf_crop_and_resize extrapolates.
@@ -47,6 +49,13 @@ fn axis_map(
     Ok(map)
 }
 
+/// Fewest output values per rayon task: a gather runs near memory speed,
+/// so a task is worth waking a thread.
+const PAR_MIN: usize = 256 * 1024;
+
+/// Every output value is the input value its per-axis maps select, so the
+/// planes (the last two axes) are independent: they run on rayon threads,
+/// and an output row whose source row is the previous one's is a copy of it.
 pub(super) fn resize<T: Elem>(x: &[T], g: &Geometry, mode: NearestMode) -> Result<Vec<T>> {
     let rank = g.in_dims.len();
     let mut maps = Vec::with_capacity(rank);
@@ -59,26 +68,66 @@ pub(super) fn resize<T: Elem>(x: &[T], g: &Geometry, mode: NearestMode) -> Resul
     maps.reverse();
     let extrapolated = T::from_f32(g.extrapolation_value);
 
-    let mut y = try_reserved_vec("Resize", checked_product("Resize", g.out_dims)?)?;
-    let (outer_maps, inner) = maps.split_at(rank - 1);
-    let inner = &inner[0];
-    let outer_dims = &g.out_dims[..rank - 1];
-    let rows = checked_product("Resize", outer_dims)?;
-    let mut pos = vec![0usize; rank - 1];
-    for _ in 0..rows {
-        let base = outer_maps
-            .iter()
-            .zip(&pos)
-            .try_fold(0usize, |acc, (m, &p)| m[p].map(|o| acc + o));
-        for &o in inner {
-            y.push(match (base, o) {
-                // Bounded: each axis offset is `index * stride` with
-                // `index < dim`, so the sum is a valid flat input index.
-                (Some(b), Some(o)) => x[b + o],
-                _ => extrapolated,
-            });
+    let out_len = checked_product("Resize", g.out_dims)?;
+    let mut y = try_filled_vec("Resize", out_len, extrapolated)?;
+    if out_len == 0 {
+        return Ok(y);
+    }
+    // A rank-1 input is one plane of one row.
+    let (outer_maps, plane_maps) = maps.split_at(rank.saturating_sub(2));
+    let (row_map, inner): (&[Option<usize>], &[Option<usize>]) = match plane_maps {
+        [rows, cols] => (rows, cols),
+        [cols] => (&[Some(0)], cols),
+        _ => unreachable!("rank >= 1"),
+    };
+    let outer_dims = &g.out_dims[..outer_maps.len()];
+    // Bounded: each is a factor of `out_len`.
+    let row_len = inner.len();
+    let plane_len = row_map.len() * row_len;
+    let inner_all: Option<Vec<usize>> = inner.iter().copied().collect();
+    let plane = |p: usize, dst: &mut [T]| {
+        let mut base = Some(0usize);
+        let mut rest = p;
+        for (m, &d) in outer_maps.iter().zip(outer_dims).rev() {
+            base = base.and_then(|b| m[rest % d].map(|o| b + o));
+            rest /= d;
         }
-        odometer_step(&mut pos, outer_dims);
+        for r in 0..row_map.len() {
+            let (done, row) = dst.split_at_mut(r * row_len);
+            let row = &mut row[..row_len];
+            if r > 0 && row_map[r] == row_map[r - 1] {
+                row.copy_from_slice(&done[(r - 1) * row_len..]);
+                continue;
+            }
+            // Bounded: each axis offset is `index * stride` with
+            // `index < dim`, so the sum is a valid flat input index.
+            match (base.and_then(|b| row_map[r].map(|o| b + o)), &inner_all) {
+                (Some(b), Some(cols)) => {
+                    let src = &x[b..];
+                    for (d, &o) in row.iter_mut().zip(cols) {
+                        *d = src[o];
+                    }
+                }
+                (Some(b), None) => {
+                    for (d, &o) in row.iter_mut().zip(inner) {
+                        if let Some(o) = o {
+                            *d = x[b + o];
+                        }
+                    }
+                }
+                (None, _) => {}
+            }
+        }
+    };
+    if out_len >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+        y.par_chunks_mut(plane_len)
+            .enumerate()
+            .with_min_len(PAR_MIN.div_ceil(plane_len))
+            .for_each(|(p, dst)| plane(p, dst));
+    } else {
+        y.chunks_mut(plane_len)
+            .enumerate()
+            .for_each(|(p, dst)| plane(p, dst));
     }
     Ok(y)
 }
