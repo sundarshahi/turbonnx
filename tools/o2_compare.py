@@ -188,6 +188,12 @@ def self_check() -> None:
         else:
             os.environ["TURBONNX_ISA"] = saved
     assert label("2") == "2T" and label("default", short=True) == "def"
+    # The int8 rows are pessimistic only when ORT has SMMLA (i8mm detected) and turbonnx not.
+    m2 = "detected: i8mm (neon dotprod i8mm; unused: bf16 fp16)\n"
+    assert int8_pessimistic(m2 + "effective: dotprod\n")
+    assert not int8_pessimistic(m2 + "effective: i8mm\n")
+    assert not int8_pessimistic("detected: dotprod (neon dotprod; unused: fp16)\neffective: dotprod\n")
+    assert not int8_pessimistic("detected: scalar\neffective: scalar\n")
     print("o2_compare self-check: ok")
 
 # Recon order and display names.
@@ -250,6 +256,17 @@ def parse_threads(value: str) -> list[str]:
     if len(set(modes)) != len(modes):
         raise argparse.ArgumentTypeError(f"--threads: {value!r} repeats a mode")
     return modes
+
+
+def int8_pessimistic(isa_stdout: str) -> bool:
+    """From `turbonnx isa`'s output: the CPU has i8mm (so ORT runs SMMLA) but turbonnx runs
+    below it, so the int8 ratio is pessimistic. A CPU without i8mm masks ORT too."""
+    lines = isa_stdout.strip().splitlines()
+    if len(lines) < 2:
+        return False
+    detected = lines[0].removeprefix("detected: ").split(" ")[0]
+    effective = lines[-1].removeprefix("effective: ")
+    return detected == "i8mm" and effective in ("scalar", "neon", "dotprod")
 
 
 def label(mode: str, short: bool = False) -> str:
@@ -560,9 +577,8 @@ def main() -> int:
     if isa_out.returncode != 0:
         raise SystemExit(f"turbonnx isa failed: {isa_out.stderr}")
     isa_report = "; ".join(isa_out.stdout.strip().splitlines())
-    # Below i8mm ORT still runs SMMLA on the int8 models, so their ratio is pessimistic.
     effective = isa_out.stdout.strip().splitlines()[-1].removeprefix("effective: ")
-    masked_smmla = platform.machine() in ("arm64", "aarch64") and effective in ("scalar", "neon", "dotprod")
+    masked_smmla = int8_pessimistic(isa_out.stdout)
 
     results = {}
     wait_left = args.max_wait
