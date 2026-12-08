@@ -26,4 +26,5 @@ test-hooks = []
 [dev-dependencies]
 turbonnx-onnx = { path = ".", features = ["test-hooks"] }
 prost = "0.14.6"
+sha2 = "0.11.3"
 tempfile = "3.27.0"

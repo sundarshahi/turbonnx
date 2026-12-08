@@ -1,0 +1,139 @@
+//! `turbonnx_cpu::isa`: level names, the cap, and the source rule that only `isa.rs` detects
+//! features and every `#[target_feature]` names a feature of the level chain (G-R1, G-R2).
+
+use std::path::{Path, PathBuf};
+
+use turbonnx_cpu::isa::{self, Caps, Level};
+
+const ALL: [Level; 9] = [
+    Level::Scalar,
+    Level::Neon,
+    Level::Dotprod,
+    Level::I8mm,
+    Level::Avx2,
+    Level::AvxVnni,
+    Level::Avx512,
+    Level::Avx512Vnni,
+    Level::Amx,
+];
+
+#[test]
+fn level_parse_round_trips_and_rejects_unknown() {
+    for level in ALL {
+        assert_eq!(Level::parse(level.name()), Some(level), "{level:?}");
+        assert!(["aarch64", "x86_64"].contains(&level.arch()), "{level:?}");
+    }
+    assert_eq!(Level::parse(" DOTPROD "), Some(Level::Dotprod));
+    for bad in ["neon-dotprod", "avx3", "", "  ", "n1"] {
+        assert_eq!(Level::parse(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn cap_masks_features_above_level() {
+    let all = Caps {
+        neon: true,
+        dotprod: true,
+        i8mm: true,
+    };
+    assert_eq!(all.level(), Level::I8mm);
+    assert_eq!(all.capped(Level::I8mm), all);
+    let d = all.capped(Level::Dotprod);
+    assert!(d.neon && d.dotprod && !d.i8mm, "{d:?}");
+    assert_eq!(d.level(), Level::Dotprod);
+    let n = all.capped(Level::Neon);
+    assert!(n.neon && !n.dotprod && !n.i8mm, "{n:?}");
+    assert_eq!(n.level(), Level::Neon);
+    assert_eq!(all.capped(Level::Scalar), Caps::default());
+    assert_eq!(Caps::default().level(), Level::Scalar);
+    // A level of the other arch masks every aarch64 feature: scalar (X-R13).
+    assert_eq!(all.capped(Level::Avx2), Caps::default());
+    // The cap never adds a feature.
+    let none = Caps::default();
+    assert_eq!(none.capped(Level::I8mm), none);
+}
+
+#[test]
+fn cap_never_exceeds_detected() {
+    isa::override_level(Some(Level::I8mm));
+    let (got, detected) = (isa::caps(), isa::detected());
+    isa::override_level(None);
+    assert_eq!(got, detected);
+    // The levels on offer stop at the detected one, in order.
+    let levels = isa::levels_available();
+    assert_eq!(levels.first(), Some(&Level::Scalar));
+    assert_eq!(levels.last(), Some(&detected.level()));
+    assert!(levels.windows(2).all(|w| w[0] < w[1]), "{levels:?}");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn detected_agrees_with_std_macro() {
+    let d = isa::detected();
+    assert_eq!(d.neon, std::arch::is_aarch64_feature_detected!("neon"));
+    assert_eq!(
+        d.dotprod,
+        std::arch::is_aarch64_feature_detected!("dotprod")
+    );
+    assert_eq!(d.i8mm, std::arch::is_aarch64_feature_detected!("i8mm"));
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{dir:?}: {e}")) {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn only_isa_detects_and_every_arm_is_in_the_chain() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let isa_rs = crates.join("turbonnx-cpu/src/isa.rs");
+    let mut files = Vec::new();
+    // turbonnx-llm's TLS check (`fetch/hub.rs`) is not a kernel and lies outside these.
+    for dir in ["turbonnx-cpu/src", "turbonnx-onnx/src"] {
+        rust_files(&crates.join(dir), &mut files);
+    }
+    let (mut features, mut detectors, mut bad) = (Vec::new(), 0, Vec::new());
+    for file in &files {
+        let src = std::fs::read_to_string(file).expect("read source");
+        for macro_name in ["is_aarch64_feature_detected!", "is_x86_feature_detected!"] {
+            let n = src.matches(macro_name).count();
+            if file.ends_with("turbonnx-cpu/src/isa.rs") {
+                detectors += n;
+            } else if n > 0 {
+                bad.push(format!("{file:?} calls {macro_name}"));
+            }
+        }
+        for (at, _) in src.match_indices("target_feature(enable") {
+            let rest = &src[at..];
+            let value = rest
+                .split('"')
+                .nth(1)
+                .unwrap_or_else(|| panic!("{file:?}: unquoted target_feature"));
+            for f in value.split(',') {
+                let f = f.trim();
+                if !["neon", "dotprod", "i8mm"].contains(&f) {
+                    bad.push(format!(
+                        "{file:?}: target_feature {f:?} is not in the chain"
+                    ));
+                }
+                features.push(f.to_owned());
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // The scan sees what is there: the SDOT and SMMLA kernels, and isa.rs's own detection.
+    assert!(isa_rs.is_file(), "{isa_rs:?}");
+    assert!(detectors >= 3, "isa.rs detects {detectors} features");
+    for f in ["dotprod", "i8mm"] {
+        assert!(
+            features.iter().any(|x| x == f),
+            "no {f} kernel seen in {features:?}"
+        );
+    }
+}

@@ -342,9 +342,9 @@ impl Post {
 /// One channel's output plane, each output its tap sum after `post`, from
 /// its padded plane `pad` (rows of `pw`).
 fn dw_plane(pad: &[f32], pw: usize, (w_ch, post): (&[f32], Post), g: &Conv2dGeom, out: &mut [f32]) {
-    // Columns `..done` of every row are done on NEON.
+    // Columns `..done` of every row are done on NEON (at the `neon` ISA level and above).
     #[cfg(target_arch = "aarch64")]
-    let done = if g.sw <= 2 {
+    let done = if g.sw <= 2 && crate::isa::caps().neon {
         // SAFETY: `pad` starts at the padded plane row of `g`'s first
         // output row and holds every tap of every output window (whole
         // vectors of four included, `padded_plane`), and `out` is `oh * ow`.

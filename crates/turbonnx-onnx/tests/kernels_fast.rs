@@ -1489,8 +1489,12 @@ fn maxpool_in_place_matches_previous() {
         let in_place = turbonnx_cpu::in_place_max_pools();
         let got = case();
         // The direct 2-D kernel (no dilation, no ceil mode), no leading pad, and not the
-        // separable way (NEON: stride <= 2 and more taps than kh + kw): read in place.
-        let separable = cfg!(target_arch = "aarch64") && s[1] <= 2 && k[0] * k[1] > k[0] + k[1];
+        // separable way (NEON, at the `neon` ISA level and above: stride <= 2 and more taps
+        // than kh + kw): read in place.
+        let separable = cfg!(target_arch = "aarch64")
+            && turbonnx_cpu::isa::caps().neon
+            && s[1] <= 2
+            && k[0] * k[1] > k[0] + k[1];
         let want_in_place = pads[0] == 0 && pads[1] == 0 && d == [1, 1] && ceil == 0 && !separable;
         assert_eq!(
             turbonnx_cpu::in_place_max_pools() - in_place,

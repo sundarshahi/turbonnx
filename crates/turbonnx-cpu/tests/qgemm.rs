@@ -5,11 +5,15 @@ use turbonnx_cpu::{Isa, QA, best_isa, pack_b, pack_b_transposed, qgemm, qgemm_tr
 
 const ISAS: [Isa; 3] = [Isa::Scalar, Isa::Dotprod, Isa::I8mm];
 
-/// The ISAs this host runs; prints the ones it skips.
+/// The ISAs this host runs at the effective level (`TURBONNX_ISA`); prints the ones it skips.
 fn host_isas() -> Vec<Isa> {
     let (run, skipped): (Vec<Isa>, Vec<Isa>) = ISAS.iter().partition(|isa| isa.is_supported());
     if !skipped.is_empty() {
-        println!("skipped, not detected on this host: {skipped:?}");
+        println!(
+            "skipped, above the effective ISA level {:?} (detected {:?}): {skipped:?}",
+            turbonnx_cpu::isa::caps().level(),
+            turbonnx_cpu::isa::detected().level()
+        );
     }
     run
 }

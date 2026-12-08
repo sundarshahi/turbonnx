@@ -332,8 +332,11 @@ impl Session {
     /// the `turbonnx.internal` domain is refused as `Unsupported`: only the
     /// load-time optimiser, which runs after these checks, may create one.
     /// `TURBONNX_DISABLE_OPT` switches its passes off (see `OptStats`); a
-    /// value naming no pass is `Err(Model)`.
+    /// value naming no pass is `Err(Model)`. So is a `TURBONNX_ISA` that is
+    /// empty, unknown or of the other arch, with the text of
+    /// `turbonnx_cpu::isa::check_env`'s refusal, which names this arch's levels.
     pub fn new(mut model: ModelProto) -> Result<Session> {
+        turbonnx_cpu::isa::check_env().map_err(|e| TurbonnxError::Model(e.to_string()))?;
         let mut graph = model
             .graph
             .take()

@@ -79,21 +79,19 @@ pub enum Isa {
 }
 
 impl Isa {
-    /// Whether this host can run it.
+    /// Whether this host can run it at the effective ISA level (`isa::caps`: detected, capped
+    /// by `TURBONNX_ISA`).
     pub fn is_supported(self) -> bool {
+        let caps = crate::isa::caps();
         match self {
             Isa::Scalar => true,
-            #[cfg(target_arch = "aarch64")]
-            Isa::Dotprod => std::arch::is_aarch64_feature_detected!("dotprod"),
-            #[cfg(target_arch = "aarch64")]
-            Isa::I8mm => std::arch::is_aarch64_feature_detected!("i8mm"),
-            #[cfg(not(target_arch = "aarch64"))]
-            _ => false,
+            Isa::Dotprod => caps.dotprod,
+            Isa::I8mm => caps.i8mm,
         }
     }
 }
 
-/// The fastest kernel this host supports: I8MM, then dotprod, then scalar.
+/// The fastest kernel the effective ISA level allows: I8MM, then dotprod, then scalar.
 pub fn best_isa() -> Isa {
     [Isa::I8mm, Isa::Dotprod]
         .into_iter()
@@ -469,7 +467,8 @@ fn runnable(isa: Isa, supported: impl Fn(Isa) -> bool) -> Isa {
 /// `acc[r * NR + c] = Σ a'[r]·b'[c]` over `kblocks` packed blocks of one A and one B panel.
 fn kernel(isa: Isa, kblocks: usize, a: &[i8], b: &[i8], acc: &mut [i32; TILE]) {
     match isa {
-        // SAFETY: `gemm` keeps Dotprod and I8mm only after `is_supported` detected them.
+        // SAFETY: `gemm` keeps Dotprod and I8mm only when `is_supported` says `isa::caps`, which
+        // never exceeds what was detected, has them.
         #[cfg(target_arch = "aarch64")]
         Isa::Dotprod => unsafe { dotprod::tile(kblocks, a, b, acc) },
         #[cfg(target_arch = "aarch64")]

@@ -167,10 +167,13 @@ fn max_separable(_: &mut [f32], _: usize, _: &Conv2dGeom, _: &mut [f32]) -> Resu
     Ok(false)
 }
 
-/// Whether the max takes the separable way (on NEON): more taps than `kh +
-/// kw`, at a stride NEON runs.
+/// Whether the max takes the separable way (on NEON, at the `neon` ISA level
+/// and above): more taps than `kh + kw`, at a stride NEON runs.
 fn separable(g: &Conv2dGeom) -> bool {
-    cfg!(target_arch = "aarch64") && g.sw <= 2 && g.kh * g.kw > g.kh + g.kw
+    cfg!(target_arch = "aarch64")
+        && crate::isa::caps().neon
+        && g.sw <= 2
+        && g.kh * g.kw > g.kh + g.kw
 }
 
 /// One plane's max over the input plane `x` itself (rows of `w`, starting
@@ -191,7 +194,7 @@ fn max_in_place(x: &[f32], g: &Conv2dGeom, (ky, kx): (&[Taps], &[Taps]), out: &m
     // Whole four-column vectors whose loads (8 values apart at stride 2)
     // stay inside each row.
     #[cfg(target_arch = "aarch64")]
-    let cols = if g.sw <= 2 && inner_rows > 0 {
+    let cols = if g.sw <= 2 && inner_rows > 0 && crate::isa::caps().neon {
         let fit = w.saturating_sub((g.kw - 1) * g.dw) / g.sw;
         let cols = fit.min(g.ow) / 4 * 4;
         // SAFETY: rows `..inner_rows` and the vectors of columns `..cols`
@@ -217,9 +220,9 @@ fn pool_plane<const MAX: bool>(
     (ky, kx): (&[Taps], &[Taps]),
     out: &mut [f32],
 ) {
-    // Columns `..done` of every row are done on NEON.
+    // Columns `..done` of every row are done on NEON (at the `neon` ISA level and above).
     #[cfg(target_arch = "aarch64")]
-    let done = if g.sw <= 2 {
+    let done = if g.sw <= 2 && crate::isa::caps().neon {
         // SAFETY: as `conv2d::dw_plane`'s; `ky` and `kx` hold `oh` and `ow`
         // ranges within the kernel.
         unsafe { neon::plane_part::<MAX>(pad, pw, g, (ky, kx), out, (g.oh, g.ow)) }

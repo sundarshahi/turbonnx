@@ -10,6 +10,7 @@ mod attention;
 mod conv2d;
 mod elementwise;
 mod epilogue;
+pub mod isa;
 mod mlas_math;
 mod pool2d;
 mod qgemm;

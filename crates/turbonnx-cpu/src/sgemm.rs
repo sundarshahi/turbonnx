@@ -636,19 +636,16 @@ unsafe fn tile(
     beta: f32,
 ) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: the caller's contract, which `neon::tile` shares.
-    unsafe {
-        neon::tile(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta)
+    if crate::isa::caps().neon {
+        // SAFETY: the caller's contract, which `neon::tile` shares; NEON is detected.
+        return unsafe { neon::tile(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
     // SAFETY: the caller's contract, which `tile_portable` shares.
-    unsafe {
-        tile_portable(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta)
-    }
+    unsafe { tile_portable(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta) }
 }
 
 /// `tile` in plain Rust, one fused multiply-add chain per output in the NEON kernel's order:
-/// the same bits on every target.
+/// the same bits on every target, and what aarch64 runs below the `neon` ISA level.
 ///
 /// ponytail: off aarch64 each `mul_add` here is a libm `fmaf` call on a baseline build (no FMA
 /// instruction to lower it to), orders of magnitude slower than a vector kernel. Harmless
@@ -658,7 +655,6 @@ unsafe fn tile(
 /// # Safety
 /// As `tile`.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn tile_portable(
     r: usize,
     cw: usize,
@@ -689,7 +685,12 @@ unsafe fn tile_portable(
 
 #[cfg(test)]
 mod tests {
-    use super::{NR, tile, tile_portable};
+    // The NEON kernel itself, whatever level `TURBONNX_ISA` sets for `tile`.
+    #[cfg(target_arch = "aarch64")]
+    use super::neon::tile;
+    #[cfg(not(target_arch = "aarch64"))]
+    use super::tile;
+    use super::{NR, tile_portable};
 
     fn values(n: usize, seed: u64) -> Vec<f32> {
         let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;

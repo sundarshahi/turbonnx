@@ -7,7 +7,8 @@
 //! with an optional per-op profile and peak RSS). LLM subcommands:
 //! `fetch` (download a safetensors model, or a slice of its first layers,
 //! from the Hugging Face hub), `generate`, `chat` and `verify` (compare every
-//! layer with a `tools/llm_oracle.py dump`). Every failure prints
+//! layer with a `tools/llm_oracle.py dump`). `isa` reports the detected and
+//! effective ISA levels (`TURBONNX_ISA`). Every failure prints
 //! `error: <message>` to stderr and exits non-zero; nothing in this file
 //! panics.
 //!
@@ -147,6 +148,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the ISA level this CPU has (its features, and those present that
+    /// no kernel uses) and the level the kernels run at, which
+    /// `TURBONNX_ISA=scalar|neon|dotprod|i8mm` caps; exits 1 on a bad value.
+    Isa,
 }
 
 /// Sampling flags; the defaults are greedy (temperature 0, a plain argmax).
@@ -196,6 +201,31 @@ impl From<TurbonnxError> for CliError {
             CliError::Runtime(e.to_string())
         }
     }
+}
+
+/// `turbonnx isa`: `detected: <level> (<features>; unused: <features>)`, then
+/// `effective: <level>`.
+fn isa_cmd() -> Result<(), CliError> {
+    use turbonnx_onnx::isa;
+    isa::check_env().map_err(|e| CliError::Runtime(e.to_string()))?;
+    let d = isa::detected();
+    let mut detail = [("neon", d.neon), ("dotprod", d.dotprod), ("i8mm", d.i8mm)]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let unused = isa::unused_detected();
+    if !unused.is_empty() {
+        detail += &format!("; unused: {}", unused.join(" "));
+    }
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" ({detail})")
+    };
+    println!("detected: {}{detail}", d.level().name());
+    println!("effective: {}", isa::caps().level().name());
+    Ok(())
 }
 
 fn main() {
@@ -260,6 +290,7 @@ fn main() {
             oracle,
             json,
         } => llm::verify_cmd(&model, &oracle, json),
+        Command::Isa => isa_cmd(),
     };
     match result {
         Ok(()) => {}
