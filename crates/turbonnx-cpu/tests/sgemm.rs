@@ -308,36 +308,113 @@ fn sgemm_rejects_short_operands() {
 }
 
 /// Pools of 1, 8 and 3 threads, and no threading at all, give the same bits: k is never split.
+/// Every shape is over `SERIAL_MACS` (1 Mi multiply-adds), so the pools really split it, and
+/// together they reach m = 1, n = 7 and k = 1. Each runs with B plain and packed once, with
+/// and without a fused epilogue.
 #[test]
 fn sgemm_threads_do_not_change_bits() {
     let shapes = [
-        (1, 4000, 64),
-        (300, 7, 65),
+        (1, 20000, 64),
+        (3000, 7, 65),
         (64, 3001, 27),
         (513, 129, 300),
-        (37, 4096, 1),
+        (1100, 1000, 1),
         (256, 256, 576),
     ];
     for (si, &(m, n, k)) in shapes.iter().enumerate() {
+        assert!(m * n * k > 1 << 20, "shape {si} must be threaded");
         for (ta, tb) in [(false, false), (true, true)] {
             let case = Case::new(m, n, k, ta, tb, 50 + si as u64);
-            let run = |parallel| {
-                let mut c = case.c.clone();
-                case.sgemm(case.mat_b(), 0.75, 0.5, None, parallel)
-                    .run(&mut c, case.ldc)
-                    .unwrap();
-                bits(&c)
-            };
-            let want = pool(1).install(|| run(false));
-            for threads in [1, 8, 3] {
-                assert_eq!(
-                    pool(threads).install(|| run(true)),
-                    want,
-                    "shape {si} trans {ta} {tb}, {threads} threads"
-                );
+            let packed = PackedF32::new(&case.b_dense(), k, n, tb).unwrap();
+            let (bias, z) = (values(m, 60), values(m * n, 61));
+            for (pack, fuse) in [(false, false), (true, false), (false, true), (true, true)] {
+                let b = if pack {
+                    MatB::Packed(&packed)
+                } else {
+                    case.mat_b()
+                };
+                let epi = fuse.then_some(GemmEpilogue {
+                    act: Epilogue::Relu,
+                    bias: Some(&bias),
+                    z: Some(&z),
+                    ldz: n,
+                });
+                let run = |parallel| {
+                    let mut c = case.c.clone();
+                    case.sgemm(b, 0.75, 0.5, epi, parallel)
+                        .run(&mut c, case.ldc)
+                        .unwrap();
+                    bits(&c)
+                };
+                let want = pool(1).install(|| run(false));
+                for threads in [1, 8, 3] {
+                    assert_eq!(
+                        pool(threads).install(|| run(true)),
+                        want,
+                        "shape {si} trans {ta} {tb} packed {pack} fused {fuse}, {threads} threads"
+                    );
+                }
             }
         }
     }
+}
+
+/// k = 0 packs to nothing and runs as the empty sum (`sgemm_k_zero_scales_c`); n = 0 packs to
+/// nothing too. Neither panics.
+#[test]
+fn packed_zero_size_b() {
+    for trans in [false, true] {
+        let p = PackedF32::new(&[], 0, 5, trans).unwrap();
+        assert_eq!((p.k(), p.n(), p.bytes()), (0, 5, 0));
+        let p = PackedF32::new(&[], 4, 0, trans).unwrap();
+        assert_eq!((p.k(), p.n(), p.bytes()), (4, 0, 0));
+    }
+    let p = PackedF32::from_transposed(Vec::new(), 0, 5).unwrap();
+    assert_eq!((p.k(), p.n(), p.bytes()), (0, 5, 0));
+    let packed = PackedF32::new(&[], 0, 3, false).unwrap();
+    let mut c = vec![2.0; 6];
+    Sgemm {
+        m: 2,
+        n: 3,
+        k: 0,
+        alpha: 1.0,
+        a: MatA {
+            data: &[],
+            ld: 0,
+            trans: false,
+        },
+        b: MatB::Packed(&packed),
+        beta: 0.5,
+        epilogue: None,
+        parallel: true,
+    }
+    .run(&mut c, 3)
+    .unwrap();
+    assert_eq!(c, [1.0; 6]);
+}
+
+/// Packing a `[n, k]` B in its own buffer gives `PackedF32::new`'s packing exactly, for every
+/// panel tail; a B of the wrong length comes back untouched.
+#[test]
+fn packed_in_place_matches_copied() {
+    for &(k, n) in &[(1, 1), (3, 16), (7, 17), (64, 40), (65, 512), (300, 33)] {
+        let b = values(k * n, (k * 31 + n) as u64);
+        let copied = PackedF32::new(&b, k, n, true).unwrap();
+        let in_place = PackedF32::from_transposed(b.clone(), k, n).unwrap();
+        assert_eq!((in_place.k(), in_place.n()), (k, n));
+        let case = Case::new(9, n, k, false, true, 3);
+        let run = |p: &PackedF32| {
+            let mut c = case.c.clone();
+            case.sgemm(MatB::Packed(p), 1.0, 0.0, None, false)
+                .run(&mut c, case.ldc)
+                .unwrap();
+            bits(&c)
+        };
+        assert_eq!(in_place.bytes(), copied.bytes(), "k {k} n {n}");
+        assert_eq!(run(&in_place), run(&copied), "k {k} n {n}");
+    }
+    let b = values(11, 1);
+    assert_eq!(PackedF32::from_transposed(b.clone(), 4, 3).unwrap_err(), b);
 }
 
 /// A B packed once gives the bits of the same B read in place or packed per call, for both

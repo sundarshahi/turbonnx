@@ -1058,3 +1058,168 @@ fn unsupported_attributes_are_refused_at_session_new() {
     m.opset_import[0].version = 20;
     Session::new(m).expect("keep_aspect_ratio_policy without sizes is accepted");
 }
+
+/// An opset-13 session of `nodes` fed `x`, with the initializers `inits`
+/// and the graph outputs `outputs`.
+fn f32_model(nodes: Vec<NodeProto>, inits: &[(&str, &Tensor)], outputs: &[&str]) -> Session {
+    let graph = GraphProto {
+        node: nodes,
+        initializer: inits.iter().map(|(n, t)| t.to_proto(n)).collect(),
+        input: vec![value_info("x")],
+        output: outputs.iter().map(|o| value_info(o)).collect(),
+        ..Default::default()
+    };
+    Session::new(ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    })
+    .expect("a valid model")
+}
+
+/// `op(inputs) -> output` with the attributes `ints` and `floats`.
+fn op_node(
+    op: &str,
+    inputs: &[&str],
+    output: &str,
+    ints: &[(&str, i64)],
+    floats: &[(&str, f32)],
+) -> NodeProto {
+    let ints = ints.iter().map(|&(name, i)| AttributeProto {
+        name: name.to_string(),
+        i,
+        ..Default::default()
+    });
+    let floats = floats.iter().map(|&(name, f)| AttributeProto {
+        name: name.to_string(),
+        f,
+        ..Default::default()
+    });
+    NodeProto {
+        input: inputs.iter().map(|s| s.to_string()).collect(),
+        output: vec![output.to_string()],
+        op_type: op.to_string(),
+        attribute: ints.chain(floats).collect(),
+        ..Default::default()
+    }
+}
+
+/// A constant f32 B with k = 0 (`[0, n]`, or `[n, 0]` under transB) loads
+/// and runs as the empty sum: MatMul gives zeros, Gemm `beta * C`, as
+/// before the weight was packed at load.
+#[test]
+fn zero_depth_constant_b_loads_and_runs() {
+    let x = t_f32(&[2, 0], vec![]);
+    let c = t_f32(&[3], vec![1.0, -2.0, 4.0]);
+    let cases = [
+        ("MatMul", t_f32(&[0, 3], vec![]), 0, vec![0.0; 6]),
+        (
+            "Gemm",
+            t_f32(&[0, 3], vec![]),
+            0,
+            [0.5, -1.0, 2.0].repeat(2),
+        ),
+        (
+            "Gemm",
+            t_f32(&[3, 0], vec![]),
+            1,
+            [0.5, -1.0, 2.0].repeat(2),
+        ),
+    ];
+    for (op, w, trans_b, want) in cases {
+        let node = if op == "MatMul" {
+            op_node(op, &["x", "w"], "y", &[], &[])
+        } else {
+            op_node(
+                op,
+                &["x", "w", "c"],
+                "y",
+                &[("transB", trans_b)],
+                &[("beta", 0.5)],
+            )
+        };
+        let s = f32_model(vec![node], &[("w", &w), ("c", &c)], &["y"]);
+        let got = s
+            .run(vec![("x".to_string(), x.clone())])
+            .expect("run")
+            .remove(0)
+            .1;
+        assert_close(op, &got, &t_f32(&[2, 3], want), 0.0, 0.0);
+    }
+}
+
+/// A weight several nodes read the same way is packed once, f32 and int8,
+/// and the decoded initializer is dropped.
+#[test]
+fn shared_weight_is_packed_once() {
+    let w = t_f32(&[3, 2], vec![1.0, -1.0, 2.0, 0.5, 3.0, -3.0]);
+    let x = t_f32(&[2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let want = t_f32(&[2, 2], vec![14.0, -9.0, 32.0, -19.5]);
+    let wt = t_f32(&[2, 3], vec![1.0, 2.0, 3.0, -1.0, 0.5, -3.0]);
+    let models = [
+        (
+            vec![
+                op_node("MatMul", &["x", "w"], "y1", &[], &[]),
+                op_node("MatMul", &["x", "w"], "y2", &[], &[]),
+            ],
+            ("w", &w),
+        ),
+        (
+            vec![
+                op_node("Gemm", &["x", "w"], "y1", &[("transB", 1)], &[]),
+                op_node("Gemm", &["x", "w"], "y2", &[("transB", 1)], &[]),
+            ],
+            ("w", &wt),
+        ),
+    ];
+    for (i, (nodes, init)) in models.into_iter().enumerate() {
+        let s = f32_model(nodes, &[init], &["y1", "y2"]);
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(s.prepacked_f32_weights(), (2, 0), "model {i}");
+            assert_eq!(s.distinct_packings(), (0, 1), "model {i}");
+        }
+        for (name, got) in s.run(vec![("x".to_string(), x.clone())]).expect("run") {
+            assert_close(&format!("model {i} {name}"), &got, &want, 0.0, 0.0);
+        }
+    }
+    let wi = t_i8(&[3, 2], vec![1, -1, 2, -2, 3, -3]);
+    let extra = vec![op_node("MatMulInteger", &["x", "w"], "y2", &[], &[])];
+    let s = int8_model("MatMulInteger", &wi, false, extra, &["y", "y2"]).expect("valid model");
+    assert_eq!(s.prepacked_weights(), (2, 0));
+    assert_eq!(s.distinct_packings(), (1, 0));
+}
+
+/// Only a weight layer whose output a DynamicQuantizeLinear reads keeps the
+/// gemm crate: not a product of two activations feeding one, nor a weight
+/// layer feeding none.
+#[test]
+fn only_weight_layers_feeding_a_dynamic_quantize_keep_the_gemm_crate() {
+    let w = t_f32(&[3, 3], (0..9).map(|v| v as f32).collect());
+    let dql = |input: &str, tag: &str| NodeProto {
+        input: vec![input.to_string()],
+        output: ["q", "s", "z"]
+            .iter()
+            .map(|o| format!("{o}{tag}"))
+            .collect(),
+        op_type: "DynamicQuantizeLinear".to_string(),
+        ..Default::default()
+    };
+    let nodes = vec![
+        op_node("MatMul", &["x", "w1"], "a", &[], &[]),
+        op_node("Relu", &["a"], "ar", &[], &[]),
+        dql("ar", "1"),
+        op_node("Transpose", &["x"], "xt", &[], &[]),
+        op_node("MatMul", &["x", "xt"], "b", &[], &[]),
+        dql("b", "2"),
+        op_node("MatMul", &["x", "w2"], "y", &[], &[]),
+    ];
+    let s = f32_model(nodes, &[("w1", &w), ("w2", &w)], &["q1", "q2", "y"]);
+    assert_eq!(s.gemm_crate_nodes(), 1);
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(s.prepacked_f32_weights(), (1, 0), "only w2's reader packs");
+    }
+}

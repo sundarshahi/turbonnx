@@ -17,6 +17,9 @@ mod softmax;
 mod topk;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::error::{Result, TurbonnxError};
@@ -34,20 +37,24 @@ pub use arena::{arena_calls, set_arena_poison};
 /// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
 #[derive(Debug, Default)]
 pub(crate) struct NodeCache {
-    /// MatMulInteger's B or ConvInteger's W, packed for the int8 GEMM.
-    pub(crate) packed_b: Option<PackedB>,
-    /// MatMul's or Gemm's constant f32 B, packed for `turbonnx_cpu::Sgemm`.
-    pub(crate) packed_f32: Option<PackedF32>,
+    /// MatMulInteger's B or ConvInteger's W, packed for the int8 GEMM;
+    /// shared by every node that reads the weight the same way (`Packings`).
+    pub(crate) packed_b: Option<Arc<PackedB>>,
+    /// MatMul's or Gemm's constant f32 B, packed for `turbonnx_cpu::Sgemm`;
+    /// shared as `packed_b` is.
+    pub(crate) packed_f32: Option<Arc<PackedF32>>,
     /// The shape of the weight `packed_b` holds, so the node can run once
     /// the session has dropped the weight itself.
     pub(crate) weight_shape: Vec<usize>,
-    /// The node's f32 products run on the gemm crate, never `Sgemm`: a
-    /// dynamic quantize reads what it computes (`Session::new`). Its rounding
-    /// steps turn last-bit differences into whole quantization steps, so such
-    /// a node keeps the summation order it had before Task 8e. stt_int8 is
-    /// the case: with `Sgemm` in its feature extractor, whose convs then match
-    /// ONNX Runtime's bits on 7 of 8 layers, one frame of 149 still flipped
-    /// its argmax, as ONNX Runtime's own 2-thread run flips two.
+    /// The node's f32 products run on the gemm crate, never `Sgemm`: a layer
+    /// with a constant weight (input 1) whose output a dynamic quantize reads,
+    /// directly or through other nodes (`Session::new`). The quantize's
+    /// rounding turns last-bit differences into whole levels, so such a node
+    /// keeps the summation order it had before Task 8e. A measured choice,
+    /// not a derived one (Task 8e fix round 1): stt_int8's eight convs on
+    /// `Sgemm` flip one frame's argmax of 149 (ONNX Runtime's own 2-thread
+    /// run flips two), while its 48 attention products of two activations,
+    /// and rfdetr_nano_int8's 28, pass on `Sgemm`.
     pub(crate) gemm_crate: bool,
 }
 
@@ -66,53 +73,119 @@ static EMPTY_CACHE: NodeCache = NodeCache {
     gemm_crate: false,
 };
 
+/// The weights one `Session::new` has packed so far, by initializer name and
+/// the layout packed for, so a weight several nodes read is packed and held
+/// once.
+#[derive(Default)]
+pub(crate) struct Packings {
+    /// By (name, transposed).
+    f32: HashMap<(String, bool), Arc<PackedF32>>,
+    /// By (name, ConvInteger's group, or `None` for the MatMul family).
+    int8: HashMap<(String, Option<i64>), Arc<PackedB>>,
+}
+
+/// The packing under `key`, made by `pack` the first time it is asked for.
+fn shared<K: Eq + Hash, T>(
+    made: &mut HashMap<K, Arc<T>>,
+    key: K,
+    pack: impl FnOnce() -> Option<T>,
+) -> Option<Arc<T>> {
+    if let Some(p) = made.get(&key) {
+        return Some(Arc::clone(p));
+    }
+    let p = Arc::new(pack()?);
+    made.insert(key, Arc::clone(&p));
+    Some(p)
+}
+
 /// What `Session::new` prepares for `proto`. `fixed(name)` is the value an
 /// input always has -- an initializer no feed can replace -- or `None`.
-/// `gemm_crate` is `NodeCache::gemm_crate`.
+/// `feeds_quantize`: a dynamic quantize reads what the node computes; with a
+/// constant weight that makes it `NodeCache::gemm_crate`. `owned` is input
+/// 1's initializer when this node is its last reader and the session may
+/// drop it: a packing may then take its buffer. Whatever is not taken comes
+/// back.
 pub(crate) fn node_cache<'t>(
     proto: &NodeProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
-    gemm_crate: bool,
-) -> NodeCache {
-    let Some(weight) = proto.input.get(1).and_then(|name| fixed(name)) else {
-        return NodeCache {
-            gemm_crate,
-            ..NodeCache::default()
-        };
+    feeds_quantize: bool,
+    packings: &mut Packings,
+    mut owned: Option<Tensor>,
+) -> (NodeCache, Option<Tensor>) {
+    let Some(name) = proto.input.get(1) else {
+        return (NodeCache::default(), owned);
     };
+    let gemm_crate = feeds_quantize;
     let internal = proto.domain == INTERNAL_DOMAIN;
-    let packed_f32 = match proto.op_type.as_str() {
-        _ if gemm_crate || !is_onnx_domain(&proto.domain) => None,
-        "MatMul" => matmul::pack_matmul_b_f32(weight),
-        "Gemm" => {
-            let trans_b = proto
-                .attribute
-                .iter()
-                .find(|a| a.name == "transB")
-                .is_some_and(|a| a.i != 0);
-            matmul::pack_gemm_b(weight, trans_b)
+    let onnx = is_onnx_domain(&proto.domain);
+    let trans_b = proto
+        .attribute
+        .iter()
+        .find(|a| a.name == "transB")
+        .is_some_and(|a| a.i != 0);
+    let f32_key = (name.clone(), trans_b && proto.op_type == "Gemm");
+    // A transposed Gemm weight this node alone reads is packed in its own
+    // buffer, so the decoded and packed copies never coexist.
+    if onnx
+        && !gemm_crate
+        && proto.op_type == "Gemm"
+        && trans_b
+        && matches!(owned, Some(Tensor::F32(_)))
+        && !packings.f32.contains_key(&f32_key)
+        && let Some(Tensor::F32(w)) = owned.take()
+    {
+        match matmul::pack_gemm_b_owned(w) {
+            Ok(p) => {
+                packings.f32.insert(f32_key.clone(), Arc::new(p));
+            }
+            Err(w) => owned = Some(Tensor::F32(w)),
         }
+    }
+    let weight = match owned.as_ref() {
+        Some(w) => Some(w),
+        None => fixed(name),
+    };
+    let packed_f32 = match proto.op_type.as_str() {
+        _ if gemm_crate || !onnx => None,
+        "MatMul" => shared(&mut packings.f32, f32_key, || {
+            matmul::pack_matmul_b_f32(weight?)
+        }),
+        "Gemm" => shared(&mut packings.f32, f32_key, || {
+            matmul::pack_gemm_b(weight?, trans_b)
+        }),
         _ => None,
     };
     if packed_f32.is_some() {
-        return NodeCache {
+        let cache = NodeCache {
             packed_f32,
             ..NodeCache::default()
         };
+        return (cache, owned);
     }
+    // No constant weight: never `gemm_crate` (a product of two activations).
+    let Some(weight) = weight else {
+        return (NodeCache::default(), owned);
+    };
+    let name = name.clone();
     let packed_b = match proto.op_type.as_str() {
         "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" if internal => {
-            quant::pack_matmul_b(weight)
+            shared(&mut packings.int8, (name, None), || {
+                quant::pack_matmul_b(weight)
+            })
         }
-        _ if !is_onnx_domain(&proto.domain) => None,
-        "MatMulInteger" => quant::pack_matmul_b(weight),
+        _ if !onnx => None,
+        "MatMulInteger" => shared(&mut packings.int8, (name, None), || {
+            quant::pack_matmul_b(weight)
+        }),
         "ConvInteger" => {
             let group = proto
                 .attribute
                 .iter()
                 .find(|a| a.name == "group")
                 .map_or(1, |a| a.i);
-            conv::pack_conv_w(weight, group)
+            shared(&mut packings.int8, (name, Some(group)), || {
+                conv::pack_conv_w(weight, group)
+            })
         }
         _ => None,
     };
@@ -120,12 +193,13 @@ pub(crate) fn node_cache<'t>(
         Some(_) => weight.shape().to_vec(),
         None => Vec::new(),
     };
-    NodeCache {
+    let cache = NodeCache {
         packed_b,
         packed_f32: None,
         weight_shape,
         gemm_crate,
-    }
+    };
+    (cache, owned)
 }
 
 /// The ops that, holding their input 1 packed (`NodeCache::packed_b` or

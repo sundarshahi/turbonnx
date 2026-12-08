@@ -8,8 +8,8 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ndarray::{ArrayD, IxDyn};
@@ -521,6 +521,26 @@ impl Session {
         self.held_packed(|c| c.packed_f32.is_some())
     }
 
+    /// How many nodes keep their f32 products on the gemm crate
+    /// (`NodeCache::gemm_crate`).
+    #[doc(hidden)]
+    pub fn gemm_crate_nodes(&self) -> usize {
+        self.caches.iter().filter(|c| c.gemm_crate).count()
+    }
+
+    /// How many distinct packings the nodes hold, int8 and f32: one per
+    /// weight and layout however many nodes read it.
+    #[doc(hidden)]
+    pub fn distinct_packings(&self) -> (usize, usize) {
+        let count = |ptrs: Vec<usize>| ptrs.into_iter().collect::<HashSet<_>>().len();
+        let int8 = self.caches.iter().filter_map(|c| c.packed_b.as_ref());
+        let f32 = self.caches.iter().filter_map(|c| c.packed_f32.as_ref());
+        (
+            count(int8.map(|p| Arc::as_ptr(p) as usize).collect()),
+            count(f32.map(|p| Arc::as_ptr(p) as usize).collect()),
+        )
+    }
+
     fn held_packed(&self, which: impl Fn(&NodeCache) -> bool) -> (usize, usize) {
         let packed = self
             .graph
@@ -802,8 +822,16 @@ fn prepare_nodes(
         }
     }
     let feeds_dql = feeds_dynamic_quantize(graph);
+    let mut packings = ops::Packings::default();
     let mut caches = Vec::with_capacity(graph.node.len());
-    for (node, &gemm_crate) in graph.node.iter().zip(&feeds_dql) {
+    for (node, &feeds) in graph.node.iter().zip(&feeds_dql) {
+        // Input 1's initializer, when this node is its last reader, every
+        // earlier one held it packed, and the session may drop it: the
+        // node's packing may take its buffer.
+        let weight = node.input.get(1).map(String::as_str);
+        let owned = weight
+            .filter(|&w| readers.get(w) == Some(&(1, true)) && !in_graph_io(w))
+            .and_then(|w| initializers.remove(w));
         // A value fed by name replaces its initializer, so only an
         // initializer that is not also a graph input is fixed enough to
         // prepare for.
@@ -811,7 +839,10 @@ fn prepare_nodes(
             let fed = graph.input.iter().any(|vi| vi.name == name);
             (!fed).then(|| initializers.get(name)).flatten()
         };
-        let cache = ops::node_cache(node, fixed, gemm_crate);
+        let (cache, back) = ops::node_cache(node, fixed, feeds, &mut packings, owned);
+        if let (Some(w), Some(t)) = (weight, back) {
+            initializers.insert(w.to_string(), t);
+        }
         // Only an op that never reads a weight it holds packed may let the
         // weight go.
         if cache.holds_packed() && !ops::reads_weight_only_packed(node) {
@@ -837,7 +868,8 @@ fn prepare_nodes(
 
 /// Per node, whether a dynamic quantize (`DynamicQuantizeLinear`, or the
 /// optimiser's `DynamicQuantizeMatMul` built from one) reads what it
-/// computes, directly or through other nodes (`NodeCache::gemm_crate`).
+/// computes, directly or through other nodes: with a constant weight, such
+/// a node is `NodeCache::gemm_crate`.
 fn feeds_dynamic_quantize(graph: &GraphProto) -> Vec<bool> {
     let producer: HashMap<&str, usize> = graph
         .node

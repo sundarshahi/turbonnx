@@ -2,7 +2,7 @@
 //! whole column matrices together fit 8 MiB fills them whole (one buffer per pair); otherwise
 //! one buffer holds at most 1 MiB (or 130 columns of a kernel deeper than 2016). The 1x1
 //! stride-1 path takes none, and a conv allocates at most one buffer per thread.
-//! On aarch64 each runs on `turbonnx_cpu::Sgemm`, im2col writing its B panels.
+//! On aarch64 each runs on `turbonnx_cpu::Sgemm`, which reads im2col's row-major tile in place.
 //! Its own test binary, so the process-wide probes see only these runs.
 
 use std::borrow::Cow;

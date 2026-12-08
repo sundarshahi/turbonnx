@@ -20,9 +20,9 @@ use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
 /// Whether `node`'s f32 products run on `turbonnx_cpu::Sgemm` with B packed
-/// (at load, or by im2col straight into panels) rather than on the `gemm`
-/// crate: on aarch64, where every shape class measured at or below the gemm
-/// crate (Task 8e report), unless the node feeds a dynamic quantize
+/// once at load rather than on the `gemm` crate: on aarch64, where every
+/// shape class measured at or below the gemm crate (Task 8e report), unless
+/// the node is a weight layer feeding a dynamic quantize
 /// (`NodeCache::gemm_crate`). Elsewhere the gemm crate stays.
 pub(crate) fn own_sgemm_packed(node: &Node) -> bool {
     cfg!(target_arch = "aarch64") && !node.cache.gemm_crate
@@ -163,7 +163,7 @@ pub(crate) fn sgemm(
 }
 
 /// `C = A . B` for an `A [m, k]` with row stride `lda`, a `B [k, n]` with row
-/// stride `ldb` and a `C [m, n]` with row stride `ldc`, overwriting `C`: `sgemm_with`
+/// stride `ldb` and a `C [m, n]` with row stride `ldc`, overwriting `C`: `sgemm`
 /// (`alpha` 1, `beta` 0, no transposes) on a block of columns of a wider `B`
 /// and `C`, Conv's column tiles. With the gemm crate a block of more than 64
 /// columns gets the bits the whole product gives those columns: its depth
@@ -214,7 +214,7 @@ pub(crate) unsafe fn sgemm_cols(
     }
     // SAFETY: `a` and `b` hold every element read (asserted above), `c` per
     // the caller's contract. gemm's alpha/beta are swapped against ONNX's
-    // (see `sgemm_with`): it scales `C` by 0 without reading it and `A . B`
+    // (see `sgemm`): it scales `C` by 0 without reading it and `A . B`
     // by 1.
     unsafe {
         gemm::gemm(
@@ -576,6 +576,24 @@ pub(crate) fn pack_gemm_b(b: &Tensor, trans_b: bool) -> Option<PackedF32> {
         }
         _ => None,
     }
+}
+
+/// `pack_gemm_b` with `trans_b` for a weight the caller gives up: packed in
+/// its own buffer (`PackedF32::from_transposed`), so B is never held twice.
+/// `Err` gives the weight back.
+pub(crate) fn pack_gemm_b_owned(w: ArrayD<f32>) -> std::result::Result<PackedF32, ArrayD<f32>> {
+    if w.ndim() != 2 || !w.is_standard_layout() || !cfg!(target_arch = "aarch64") {
+        return Err(w);
+    }
+    let shape = w.shape().to_vec();
+    let (n, k) = (shape[0], shape[1]);
+    let (mut v, offset) = w.into_raw_vec_and_offset();
+    // Standard layout: the values are the `n * k` from the offset on.
+    v.drain(..offset.unwrap_or(0));
+    v.truncate(n * k);
+    PackedF32::from_transposed(v, k, n).map_err(|v| {
+        ArrayD::from_shape_vec(IxDyn(&shape), v).expect("from_transposed gives back n x k values")
+    })
 }
 
 /// Gemm (`gemm.cc`): `Y = alpha * A' * B' + beta * C`, where `A'`/`B'` are

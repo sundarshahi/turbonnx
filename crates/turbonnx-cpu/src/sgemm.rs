@@ -147,6 +147,45 @@ impl PackedF32 {
         Ok(PackedF32 { k, n, data })
     }
 
+    /// `new(&b, k, n, true)` in `b`'s own buffer, so B is never held twice: panel `p` of the
+    /// packing lies exactly where B's rows `16p..16p + 16` did, so each group of 16 rows is
+    /// transposed where it lies through a 16-row scratch, and only the last panel's padding is
+    /// added. `Err` gives `b` back, untouched, when its length is not `k x n` or the padding
+    /// or scratch cannot be allocated.
+    pub fn from_transposed(
+        mut b: Vec<f32>,
+        k: usize,
+        n: usize,
+    ) -> std::result::Result<PackedF32, Vec<f32>> {
+        let Some(packed_len) = n
+            .div_ceil(NR)
+            .checked_mul(NR)
+            .and_then(|x| x.checked_mul(k))
+        else {
+            return Err(b);
+        };
+        if k.checked_mul(n) != Some(b.len()) || b.try_reserve_exact(packed_len - b.len()).is_err() {
+            return Err(b);
+        }
+        let Ok(mut rows) = scratch(NR * k) else {
+            return Err(b);
+        };
+        b.resize(packed_len, 0.0);
+        if k > 0 {
+            for (p, panel) in b.chunks_exact_mut(NR * k).enumerate() {
+                let w = NR.min(n - p * NR);
+                rows.clear();
+                rows.extend_from_slice(&panel[..w * k]);
+                for (kk, row) in panel.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+                    for (jj, d) in row.iter_mut().enumerate() {
+                        *d = if jj < w { rows[jj * k + kk] } else { 0.0 };
+                    }
+                }
+            }
+        }
+        Ok(PackedF32 { k, n, data: b })
+    }
+
     pub fn k(&self) -> usize {
         self.k
     }
@@ -514,6 +553,10 @@ fn pack_b(
     ks: std::ops::Range<usize>,
     dst: &mut [MaybeUninit<f32>],
 ) {
+    // No rows, no values: `dst` is empty (and a chunk size of 0 panics).
+    if ks.is_empty() {
+        return;
+    }
     for (p, panel) in dst.chunks_exact_mut(NR * ks.len()).enumerate() {
         let j0 = cols.start + p * NR;
         let w = NR.min(cols.end - j0);
@@ -546,6 +589,9 @@ fn transpose_a(
     ks: std::ops::Range<usize>,
     dst: &mut [MaybeUninit<f32>],
 ) {
+    if ks.is_empty() {
+        return;
+    }
     for (rr, row) in dst.chunks_exact_mut(ks.len()).enumerate().take(r) {
         for (kk, d) in ks.clone().zip(row.iter_mut()) {
             d.write(a.data[kk * a.ld + i + rr]);

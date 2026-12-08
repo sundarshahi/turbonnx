@@ -818,10 +818,38 @@ fn f32_weights_are_held_once() {
             held, 0,
             "{name}: {held} of {packed} prepacked f32 weights are held twice"
         );
+        // One packing per weight: no fixture has two nodes share a weight.
+        assert_eq!(
+            session.distinct_packings().1,
+            packed,
+            "{name}: a packing is shared"
+        );
         let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
         let (row, failures) = check_session(name, &dir, &meta, &session);
         assert!(failures.is_empty(), "{row}\n{}", failures.join("\n"));
         println!("{name}: {packed} prepacked f32 weights, none held twice; {row}");
+    }
+}
+
+/// The f32 conv models run their convs on `turbonnx_cpu::Sgemm` on aarch64:
+/// its call count grows across a run that matches ORT. YuNet and MiniFASNet
+/// hold no constant MatMul or Gemm, so their calls are Conv's.
+#[test]
+#[cfg(target_arch = "aarch64")]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
+fn conv_models_run_on_own_sgemm() {
+    let root =
+        PathBuf::from(std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES is unset"));
+    for name in ["yunet", "minifasnet", "rtmpose"] {
+        let dir = root.join(name);
+        let session = Session::from_path(&dir.join("model.onnx")).expect("load");
+        let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
+        let before = turbonnx_cpu::sgemm_calls();
+        let (row, failures) = check_session(name, &dir, &meta, &session);
+        let calls = turbonnx_cpu::sgemm_calls() - before;
+        assert!(failures.is_empty(), "{row}\n{}", failures.join("\n"));
+        assert!(calls > 0, "{name}: no Sgemm call in a run");
+        println!("{name}: {calls} Sgemm calls; {row}");
     }
 }
 

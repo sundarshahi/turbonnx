@@ -114,7 +114,7 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
     let cached = node
         .cache
         .packed_b
-        .as_ref()
+        .as_deref()
         .filter(|p| group == 1 && p.k() == kernel_dim && p.n() == m);
     let packed: Vec<PackedB> = if cached.is_some() {
         Vec::new()
