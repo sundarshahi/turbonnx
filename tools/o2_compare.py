@@ -638,7 +638,7 @@ def main() -> int:
         "# turbonnx vs ORT (tools/o2_compare.py)",
         "",
         f"- Date: {datetime.datetime.now().isoformat(timespec='minutes')}",
-        f"- turbonnx: HEAD {commit}, release build",
+        "- turbonnx: release build",
         measured_code(commit, [line[3:] for line in changed], args.measured_note),
         f"- turbonnx isa ({isa_set}, turbonnx processes only): {isa_report}",
         f"- ORT: {ort.__version__}, CPUExecutionProvider",
