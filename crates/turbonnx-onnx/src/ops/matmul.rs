@@ -312,17 +312,6 @@ where
     Ok((out, out_shape))
 }
 
-/// MatMul (`matmul_helper.h`): a 1-D `A` gets a 1 prepended (removed from the
-/// result afterwards), a 1-D `B` gets a 1 appended (likewise removed); the
-/// remaining leading dims are batch dims that broadcast numpy-style; the
-/// last two dims of each operand are the `[m,k]`/`[k,n]` matrices multiplied
-/// per batch entry.
-///
-/// F32 uses `sgemm` per batch entry (the same path Conv's im2col also
-/// reuses); F64 is a plain per-batch triple loop -- correctness, not a
-/// performance path (no real model or benchmark in this plan uses F64
-/// MatMul), needed only because the vendored node-test suite has one F64
-/// MatMul fixture (`test_flexattention_double_expanded_ver26`).
 /// Fewest multiply-adds a batched F32 MatMul needs before its entries run as
 /// rayon tasks: below it the whole product is ~100 us on one core.
 const BATCH_PAR_MIN_MACS: usize = 1 << 22;
@@ -340,6 +329,17 @@ fn batch_tasks(batch: usize, m: usize, n: usize, k: usize) -> bool {
         && (batch >= rayon::current_num_threads() || per < SMALL_GEMM_MACS)
 }
 
+/// MatMul (`matmul_helper.h`): a 1-D `A` gets a 1 prepended (removed from the
+/// result afterwards), a 1-D `B` gets a 1 appended (likewise removed); the
+/// remaining leading dims are batch dims that broadcast numpy-style; the
+/// last two dims of each operand are the `[m,k]`/`[k,n]` matrices multiplied
+/// per batch entry.
+///
+/// F32 uses `sgemm` per batch entry (the same path Conv's im2col also
+/// reuses); F64 is a plain per-batch triple loop -- correctness, not a
+/// performance path (no real model or benchmark in this plan uses F64
+/// MatMul), needed only because the vendored node-test suite has one F64
+/// MatMul fixture (`test_flexattention_double_expanded_ver26`).
 pub(crate) fn matmul(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let a = Node::input(inputs, 0)?;
     let b = Node::input(inputs, 1)?;

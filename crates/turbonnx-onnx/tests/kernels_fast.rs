@@ -286,45 +286,75 @@ fn reduce_previous(x: &ArrayD<f32>, h: usize, w: usize, mean: bool) -> Vec<f32> 
         .collect()
 }
 
-/// Nearest NCHW resize by an exact scale, asymmetric + floor or half_pixel +
-/// round_prefer_floor, one gather per output.
-fn nearest_previous(x: &ArrayD<f32>, s: f32, half_pixel: bool) -> ArrayD<f32> {
+/// tf_crop_and_resize's spatial roi (start, end): it reaches past the image on both sides,
+/// so the edges extrapolate.
+const ROI: (f32, f32) = (-0.2, 1.15);
+const EXTRAPOLATION: f32 = 7.5;
+
+/// `GetOriginalCoordinateFromResizedCoordinate` for the modes the cases use.
+fn resize_src(coord: &str, o: usize, s: f32, out_len: usize, in_len: usize) -> f32 {
+    let (x, len_out, len_in) = (o as f32, out_len as f32, in_len as f32);
+    match coord {
+        "asymmetric" => x / s,
+        "half_pixel" => (x + 0.5) / s - 0.5,
+        "align_corners" if len_out == 1.0 => 0.0,
+        "align_corners" => x * (len_in - 1.0) / (len_out - 1.0),
+        "tf_crop_and_resize" => {
+            let (start, end) = ROI;
+            // arm64 ORT's fused multiply-add.
+            start.mul_add(
+                len_in - 1.0,
+                (x * (end - start) * (len_in - 1.0)) / (len_out - 1.0),
+            )
+        }
+        other => unreachable!("{other}"),
+    }
+}
+
+/// tf_crop_and_resize writes the extrapolation value where the source leaves the axis.
+fn resize_outside(coord: &str, v: f32, in_len: usize) -> bool {
+    coord == "tf_crop_and_resize" && (v < 0.0 || v > (in_len - 1) as f32)
+}
+
+/// `GetNearestPixelFromOriginal`, clamped into the axis.
+fn nearest_index(mode: &str, v: f32, len: usize) -> usize {
+    let tie = (v - v.floor() - 0.5).abs() <= 1e-6;
+    let i = match mode {
+        "floor" => v.floor(),
+        "ceil" => v.ceil(),
+        "round_prefer_floor" if tie => v.floor(),
+        "round_prefer_ceil" if tie => v.ceil(),
+        _ => v.round(),
+    };
+    (i.max(0.0) as usize).min(len - 1)
+}
+
+/// Nearest NCHW resize by an exact scale, one gather per output.
+fn nearest_previous(x: &ArrayD<f32>, s: f32, coord: &str, mode: &str) -> ArrayD<f32> {
     let (n, c, h, w) = (x.shape()[0], x.shape()[1], x.shape()[2], x.shape()[3]);
     let (oh, ow) = ((h as f32 * s) as usize, (w as f32 * s) as usize);
-    let map = |o: usize, len: usize| {
-        let src = if half_pixel {
-            (o as f32 + 0.5) / s - 0.5
-        } else {
-            o as f32 / s
-        };
-        let i = if half_pixel {
-            // round_prefer_floor: x.5 goes down.
-            if src.fract() == 0.5 {
-                src.floor()
-            } else {
-                src.round()
-            }
-        } else {
-            src.floor()
-        };
-        (i.max(0.0) as usize).min(len - 1)
-    };
     ArrayD::from_shape_fn(IxDyn(&[n, c, oh, ow]), |i| {
-        x[[i[0], i[1], map(i[2], h), map(i[3], w)]]
+        let vy = resize_src(coord, i[2], s, oh, h);
+        let vx = resize_src(coord, i[3], s, ow, w);
+        if resize_outside(coord, vy, h) || resize_outside(coord, vx, w) {
+            return EXTRAPOLATION;
+        }
+        x[[
+            i[0],
+            i[1],
+            nearest_index(mode, vy, h),
+            nearest_index(mode, vx, w),
+        ]]
     })
 }
 
-/// Bilinear NCHW resize by an exact scale (half_pixel or asymmetric): `upsample.h`'s taps
-/// and coefficients, blended as `fma(c0, X0, c1 * X1)` then one fma per term.
-fn bilinear_previous(x: &ArrayD<f32>, s: f32, half_pixel: bool) -> ArrayD<f32> {
+/// Bilinear NCHW resize by an exact scale: `upsample.h`'s taps and coefficients, blended
+/// as `fma(c0, X0, c1 * X1)` then one fma per term.
+fn bilinear_previous(x: &ArrayD<f32>, s: f32, coord: &str) -> ArrayD<f32> {
     let (n, c, h, w) = (x.shape()[0], x.shape()[1], x.shape()[2], x.shape()[3]);
     let (oh, ow) = ((h as f32 * s) as usize, (w as f32 * s) as usize);
-    let tap = |o: usize, len: usize| {
-        let src = if half_pixel {
-            (o as f32 + 0.5) / s - 0.5
-        } else {
-            o as f32 / s
-        };
+    let tap = |o: usize, len: usize, out_len: usize| {
+        let src = resize_src(coord, o, s, out_len, len);
         let last = len - 1;
         let c = if (last as f32) < src {
             last as f32
@@ -339,11 +369,14 @@ fn bilinear_previous(x: &ArrayD<f32>, s: f32, half_pixel: bool) -> ArrayD<f32> {
         } else {
             ((c - lo as f32).abs(), (c - hi as f32).abs())
         };
-        (lo, hi, d1, d2)
+        (resize_outside(coord, src, len), lo, hi, d1, d2)
     };
     ArrayD::from_shape_fn(IxDyn(&[n, c, oh, ow]), |i| {
-        let (ylo, yhi, y1, y2) = tap(i[2], h);
-        let (xlo, xhi, x1, x2) = tap(i[3], w);
+        let (y_out, ylo, yhi, y1, y2) = tap(i[2], h, oh);
+        let (x_out, xlo, xhi, x1, x2) = tap(i[3], w, ow);
+        if y_out || x_out {
+            return EXTRAPOLATION;
+        }
         let at = |r: usize, q: usize| x[[i[0], i[1], r, q]];
         let coef = [x2 * y2, x1 * y2, x2 * y1, x1 * y1];
         let p = [at(ylo, xlo), at(ylo, xhi), at(yhi, xlo), at(yhi, xhi)];
@@ -353,15 +386,40 @@ fn bilinear_previous(x: &ArrayD<f32>, s: f32, half_pixel: bool) -> ArrayD<f32> {
     })
 }
 
-/// GridSample bilinear, zeros or border padding, per output: `grid_sample.cc`'s formulas.
+/// `GsReflect`: mirrors `v` back into `[lo, hi]`, the remainder fused as on arm64 ORT.
+fn reflect(v: f32, lo: f32, hi: f32) -> f32 {
+    let range = hi - lo;
+    let rem = |d: f32| {
+        let n = (d / range) as i64;
+        (n, (0.0 - n as f32).mul_add(range, d))
+    };
+    if v < lo {
+        let (n, r) = rem(lo - v);
+        if n % 2 == 0 { lo + r } else { hi - r }
+    } else if v > hi {
+        let (n, r) = rem(v - hi);
+        if n % 2 == 0 { hi - r } else { lo + r }
+    } else {
+        v
+    }
+}
+
+/// GridSample per output, bilinear or nearest, zeros, border or reflection padding:
+/// `grid_sample.cc`'s formulas.
 fn grid_sample_previous(
     x: &ArrayD<f32>,
     grid: &ArrayD<f32>,
-    border: bool,
+    padding: &str,
     align: bool,
+    nearest: bool,
 ) -> ArrayD<f32> {
     let (n, c, h, w) = (x.shape()[0], x.shape()[1], x.shape()[2], x.shape()[3]);
     let (oh, ow) = (grid.shape()[1], grid.shape()[2]);
+    let (lo, x_hi, y_hi) = if align {
+        (0.0, w as f32 - 1.0, h as f32 - 1.0)
+    } else {
+        (-0.5, w as f32 - 0.5, h as f32 - 0.5)
+    };
     let denorm = |v: f32, len: usize| {
         if align {
             (v + 1.0) / 2.0 * (len - 1) as f32
@@ -372,22 +430,28 @@ fn grid_sample_previous(
     ArrayD::from_shape_fn(IxDyn(&[n, c, oh, ow]), |i| {
         let gx = denorm(grid[[i[0], i[2], i[3], 0]], w);
         let gy = denorm(grid[[i[0], i[2], i[3], 1]], h);
+        let (hl, wl) = (h as i64 - 1, w as i64 - 1);
         let at = |r: i64, q: i64| {
-            let (r, q) = if border {
-                (r.clamp(0, h as i64 - 1), q.clamp(0, w as i64 - 1))
-            } else if (0..h as i64).contains(&r) && (0..w as i64).contains(&q) {
-                (r, q)
-            } else {
-                return 0.0;
+            let (r, q) = match padding {
+                "zeros" if (0..=hl).contains(&r) && (0..=wl).contains(&q) => (r, q),
+                "zeros" => return 0.0,
+                "border" => (r.clamp(0, hl), q.clamp(0, wl)),
+                _ => (
+                    (reflect(r as f32, lo, y_hi) as i64).clamp(0, hl),
+                    (reflect(q as f32, lo, x_hi) as i64).clamp(0, wl),
+                ),
             };
             x[[i[0], i[1], r as usize, q as usize]]
         };
+        if nearest {
+            return at(gy.round_ties_even() as i64, gx.round_ties_even() as i64);
+        }
         let (x1, y1) = (gx.floor() as i64, gy.floor() as i64);
         let (x2, y2) = (x1 + 1, y1 + 1);
         let (p11, p12, p21, p22) = (at(y1, x1), at(y1, x2), at(y2, x1), at(y2, x2));
         let (dx2, dx1) = (x2 as f32 - gx, gx - x1 as f32);
         let (dy2, dy1) = (y2 as f32 - gy, gy - y1 as f32);
-        if !border && !align {
+        if padding == "zeros" && !align {
             (dy2 * dx2) * p11 + (dy2 * dx1) * p12 + (dy1 * dx2) * p21 + (dy1 * dx1) * p22
         } else {
             dy2 * (dx2 * p11 + dx1 * p12) + dy1 * (dx2 * p21 + dx1 * p22)
@@ -492,45 +556,47 @@ fn reduce_case(op: &str, x: &ArrayD<f32>, axes: &[i64]) -> ArrayD<f32> {
     )
 }
 
-fn resize_case(x: &ArrayD<f32>, s: f32, linear: bool, half_pixel: bool) -> ArrayD<f32> {
+fn resize_case(x: &ArrayD<f32>, s: f32, linear: bool, coord: &str, mode: &str) -> ArrayD<f32> {
     let mut attrs = vec![
         attr_s("mode", if linear { "linear" } else { "nearest" }),
-        attr_s(
-            "coordinate_transformation_mode",
-            if half_pixel {
-                "half_pixel"
-            } else {
-                "asymmetric"
-            },
-        ),
+        attr_s("coordinate_transformation_mode", coord),
+        attr_f("extrapolation_value", EXTRAPOLATION),
     ];
     if !linear {
-        attrs.push(attr_s(
-            "nearest_mode",
-            if half_pixel {
-                "round_prefer_floor"
-            } else {
-                "floor"
-            },
-        ));
+        attrs.push(attr_s("nearest_mode", mode));
     }
     let scales = Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[4]), vec![1.0, 1.0, s, s]).unwrap());
+    let (start, end) = ROI;
+    let roi = Tensor::F32(
+        ArrayD::from_shape_vec(
+            IxDyn(&[8]),
+            vec![0.0, 0.0, start, start, 1.0, 1.0, end, end],
+        )
+        .unwrap(),
+    );
+    let roi = (coord == "tf_crop_and_resize").then_some(&roi);
     run(
         "Resize",
         13,
         attrs,
-        &[Some(&f32t(x)), None, Some(&scales)],
+        &[Some(&f32t(x)), roi, Some(&scales)],
         false,
     )
 }
 
-fn grid_sample_case(x: &ArrayD<f32>, g: &ArrayD<f32>, border: bool, align: bool) -> ArrayD<f32> {
+fn grid_sample_case(
+    x: &ArrayD<f32>,
+    g: &ArrayD<f32>,
+    padding: &str,
+    align: bool,
+    nearest: bool,
+) -> ArrayD<f32> {
     run(
         "GridSample",
         16,
         vec![
-            attr_s("mode", "bilinear"),
-            attr_s("padding_mode", if border { "border" } else { "zeros" }),
+            attr_s("mode", if nearest { "nearest" } else { "bilinear" }),
+            attr_s("padding_mode", padding),
             attr_i("align_corners", i64::from(align)),
         ],
         &[Some(&f32t(x)), Some(&f32t(g))],
@@ -538,18 +604,55 @@ fn grid_sample_case(x: &ArrayD<f32>, g: &ArrayD<f32>, border: bool, align: bool)
     )
 }
 
-fn gemm_m1_case(a: &ArrayD<f32>, b: &ArrayD<f32>, c: &ArrayD<f32>) -> ArrayD<f32> {
+/// Gemm with `transB` (and `transA` when asked); `alpha` and `beta` as given.
+fn gemm_case(
+    a: &ArrayD<f32>,
+    b: &ArrayD<f32>,
+    c: Option<&ArrayD<f32>>,
+    alpha: f32,
+    beta: f32,
+    trans_a: bool,
+) -> ArrayD<f32> {
+    let c = c.map(f32t);
     run(
         "Gemm",
         13,
         vec![
+            attr_i("transA", i64::from(trans_a)),
             attr_i("transB", 1),
-            attr_f("alpha", 0.5),
-            attr_f("beta", 2.0),
+            attr_f("alpha", alpha),
+            attr_f("beta", beta),
         ],
-        &[Some(&f32t(a)), Some(&f32t(b)), Some(&f32t(c))],
+        &[Some(&f32t(a)), Some(&f32t(b)), c.as_ref()],
         false,
     )
+}
+
+/// Gemm's one-row branch computed directly: `turbonnx_cpu::gemv_f32` against B's `[n, k]`
+/// rows, then `alpha * AB`, plus `beta * C` only with a C (`C` broadcast to `[n]`).
+fn gemv_branch(
+    a: &ArrayD<f32>,
+    b: &ArrayD<f32>,
+    c: Option<&ArrayD<f32>>,
+    alpha: f32,
+    beta: f32,
+) -> ArrayD<f32> {
+    let n = b.shape()[0];
+    let mut y = vec![0.0f32; n];
+    turbonnx_cpu::gemv_f32(a.as_slice().unwrap(), b.as_slice().unwrap(), &mut y).unwrap();
+    let beta = if c.is_some() { beta } else { 0.0 };
+    // A scalar, `[n]` or `[1, n]` C: one value, or one per output.
+    let c = c.map(|c| {
+        let v: Vec<f32> = c.iter().copied().collect();
+        if v.len() == 1 { vec![v[0]; n] } else { v }
+    });
+    for (j, o) in y.iter_mut().enumerate() {
+        *o = match &c {
+            Some(c) if beta != 0.0 => alpha * *o + beta * c[j],
+            _ => alpha * *o,
+        };
+    }
+    ArrayD::from_shape_vec(IxDyn(&[1, n]), y).unwrap()
 }
 
 fn conv_attrs() -> Vec<AttributeProto> {
@@ -610,7 +713,7 @@ fn match_previous() {
 
     // Unary ops against the forms they replaced: Erf (and Gelu) bit for bit, now vectorised;
     // the MLAS polynomials for Sigmoid, Exp and Tanh within a bound a little above the largest
-    // difference seen on this sweep (printed for the report).
+    // difference seen on this sweep (`TURBONNX_PRINT_DIFFS=1` prints it).
     let xs: Vec<f32> = (0..200_000).map(|_| rng.uniform(12.0)).collect();
     let specials = [
         0.0,
@@ -663,7 +766,9 @@ fn match_previous() {
                 }
             }
         }
-        eprintln!("{name}: max |diff| {max_abs:e}, max rel diff (|want| > 1e-6) {max_rel:e}");
+        if std::env::var_os("TURBONNX_PRINT_DIFFS").is_some() {
+            eprintln!("{name}: max |diff| {max_abs:e}, max rel diff (|want| > 1e-6) {max_rel:e}");
+        }
         assert_within(name, got.as_slice().unwrap(), &want, |i| {
             if want[i].is_infinite() {
                 0.0
@@ -778,7 +883,8 @@ fn match_previous() {
     let want = x.sum_axis(ndarray::Axis(0)).insert_axis(ndarray::Axis(0));
     assert_bits("ReduceSum axis 0", &got, &want);
 
-    // Resize, nearest and linear: per output the same arithmetic, so bit for bit.
+    // Resize, nearest and linear: per output the same arithmetic, so bit for bit, across the
+    // coordinate modes, the nearest roundings and tf_crop_and_resize's extrapolation.
     for (shape, s) in [
         (vec![1, 32, 80, 80], 2.0),
         (vec![2, 3, 7, 5], 4.0),
@@ -786,17 +892,29 @@ fn match_previous() {
         (vec![1, 2, 9, 11], 3.0),
     ] {
         let x = rng.tensor(&shape, 5.0);
-        for half_pixel in [false, true] {
-            let label = format!("{shape:?} x{s} half_pixel {half_pixel}");
+        for (coord, mode) in [
+            ("asymmetric", "floor"),
+            ("half_pixel", "round_prefer_floor"),
+            ("align_corners", "round_prefer_ceil"),
+            ("half_pixel", "ceil"),
+            ("tf_crop_and_resize", "round_prefer_ceil"),
+        ] {
             assert_bits(
-                &format!("Resize nearest {label}"),
-                &resize_case(&x, s, false, half_pixel),
-                &nearest_previous(&x, s, half_pixel),
+                &format!("Resize nearest {shape:?} x{s} {coord} {mode}"),
+                &resize_case(&x, s, false, coord, mode),
+                &nearest_previous(&x, s, coord, mode),
             );
+        }
+        for coord in [
+            "asymmetric",
+            "half_pixel",
+            "align_corners",
+            "tf_crop_and_resize",
+        ] {
             assert_bits(
-                &format!("Resize linear {label}"),
-                &resize_case(&x, s, true, half_pixel),
-                &bilinear_previous(&x, s, half_pixel),
+                &format!("Resize linear {shape:?} x{s} {coord}"),
+                &resize_case(&x, s, true, coord, ""),
+                &bilinear_previous(&x, s, coord),
             );
         }
     }
@@ -808,13 +926,15 @@ fn match_previous() {
     ] {
         let x = rng.tensor(&xs, 4.0);
         let g = rng.tensor(&gs, 1.2);
-        for border in [false, true] {
+        for padding in ["zeros", "border", "reflection"] {
             for align in [false, true] {
-                assert_bits(
-                    &format!("GridSample {xs:?} border {border} align {align}"),
-                    &grid_sample_case(&x, &g, border, align),
-                    &grid_sample_previous(&x, &g, border, align),
-                );
+                for nearest in [false, true] {
+                    assert_bits(
+                        &format!("GridSample {xs:?} {padding} align {align} nearest {nearest}"),
+                        &grid_sample_case(&x, &g, padding, align, nearest),
+                        &grid_sample_previous(&x, &g, padding, align, nearest),
+                    );
+                }
             }
         }
     }
@@ -842,31 +962,52 @@ fn match_previous() {
         );
     }
 
-    // Gemm m = 1, transB: within the dot-product bound of the f64 result.
-    for (k, n) in [(2048, 512), (25088, 16), (3, 5), (1, 1)] {
-        let a = rng.tensor(&[1, k], 1.0);
+    // Gemm m = 1, transB: bit for bit the gemv branch (so it ran), and within the
+    // dot-product bound of the f64 result, which the sgemm it replaced also met. C as `[n]`,
+    // `[1, n]`, a scalar or absent; beta 0; transA.
+    type GemmM1 = (usize, usize, Option<Vec<usize>>, f32, f32, bool);
+    let cases: [GemmM1; 9] = [
+        (2048, 512, Some(vec![512]), 0.5, 2.0, false),
+        (25088, 16, Some(vec![16]), 0.5, 2.0, false),
+        (3, 5, Some(vec![5]), 0.5, 2.0, false),
+        (1, 1, Some(vec![1]), 0.5, 2.0, false),
+        (300, 40, Some(vec![]), 1.5, -1.0, false),
+        (300, 40, None, 1.5, 2.0, false),
+        (300, 40, Some(vec![1, 40]), 1.0, 1.0, false),
+        (300, 40, Some(vec![40]), 2.0, 0.0, false),
+        (300, 40, Some(vec![40]), 1.0, 1.0, true),
+    ];
+    for (k, n, c_shape, alpha, beta, trans_a) in cases {
+        let label = format!(
+            "Gemm m=1 k={k} n={n} C {c_shape:?} alpha {alpha} beta {beta} transA {trans_a}"
+        );
+        let a = rng.tensor(&if trans_a { [k, 1] } else { [1, k] }, 1.0);
         let b = rng.tensor(&[n, k], 1.0);
-        let c = rng.tensor(&[n], 1.0);
-        let got = gemm_m1_case(&a, &b, &c);
+        let c = c_shape.map(|s| rng.tensor(&s, 1.0));
+        let got = gemm_case(&a, &b, c.as_ref(), alpha, beta, trans_a);
+        assert_bits(&label, &got, &gemv_branch(&a, &b, c.as_ref(), alpha, beta));
+        let c_at = |j: usize| {
+            c.as_ref()
+                .map_or(0.0, |c| c.iter().nth(j % c.len()).copied().unwrap())
+        };
+        let beta = if c.is_some() { f64::from(beta) } else { 0.0 };
         let (mut want, mut bound) = (vec![], vec![]);
         for j in 0..n {
             let (mut dot, mut abs) = (0.0f64, 0.0f64);
-            for i in 0..k {
-                let p = f64::from(a[[0, i]]) * f64::from(b[[j, i]]);
+            for (i, &av) in a.iter().enumerate() {
+                let p = f64::from(av) * f64::from(b[[j, i]]);
                 dot += p;
                 abs += p.abs();
             }
-            want.push((0.5 * dot + 2.0 * f64::from(c[j])) as f32);
-            // 16 lanes of k / 16 steps each, then a 4-step fold.
+            let w = f64::from(alpha) * dot + beta * f64::from(c_at(j));
+            want.push(w as f32);
+            // 16 lanes of k / 16 steps each, then a 4-step fold; then the scale and add.
             let steps = (k / 16 + 5) as f64;
-            bound.push((0.5 * abs * steps * f64::from(f32::EPSILON)) as f32 + 1e-6);
+            let err =
+                (f64::from(alpha).abs() * abs * steps + 2.0 * w.abs()) * f64::from(f32::EPSILON);
+            bound.push(err as f32 + 1e-6);
         }
-        assert_within(
-            &format!("Gemm m=1 k={k} n={n}"),
-            got.as_slice().unwrap(),
-            &want,
-            |i| bound[i],
-        );
+        assert_within(&label, got.as_slice().unwrap(), &want, |i| bound[i]);
     }
 
     // Grouped Conv against one Conv per group, at 8 threads so the group tasks run.
@@ -923,14 +1064,20 @@ fn threads_do_not_change_bits() {
     });
 
     let x = rng.tensor(&[1, 32, 80, 80], 5.0);
-    same_bits_on_any_pool("Resize nearest", || resize_case(&x, 2.0, false, false));
-    same_bits_on_any_pool("Resize linear", || resize_case(&x, 2.0, true, true));
+    same_bits_on_any_pool("Resize nearest", || {
+        resize_case(&x, 2.0, false, "asymmetric", "floor")
+    });
+    same_bits_on_any_pool("Resize linear", || {
+        resize_case(&x, 2.0, true, "half_pixel", "")
+    });
 
     let (x, g) = (
         rng.tensor(&[16, 16, 24, 24], 4.0),
         rng.tensor(&[16, 300, 2, 2], 1.2),
     );
-    same_bits_on_any_pool("GridSample", || grid_sample_case(&x, &g, false, false));
+    same_bits_on_any_pool("GridSample", || {
+        grid_sample_case(&x, &g, "zeros", false, false)
+    });
 
     let (a, b) = (
         rng.tensor(&[16, 64, 64], 1.0),
@@ -964,7 +1111,7 @@ fn threads_do_not_change_bits() {
         rng.tensor(&[512, 2048], 1.0),
         rng.tensor(&[512], 1.0),
     );
-    same_bits_on_any_pool("Gemm m=1", || gemm_m1_case(&a, &b, &c));
+    same_bits_on_any_pool("Gemm m=1", || gemm_case(&a, &b, Some(&c), 0.5, 2.0, false));
 
     let (x, w) = (
         rng.tensor(&[1, 64, 32, 32], 1.0),
@@ -979,8 +1126,14 @@ fn threads_do_not_change_bits() {
     same_bits_on_any_pool("LayerNormalization", || layer_norm_case(&x, &s, &bias));
 }
 
-/// A Gemm with one row of A and a constant B (`transB`, AuraFace's head) reads B from the
-/// initializer's own buffer: no element is copied.
+/// A Gemm with one row of A and a constant B (`transB`, AuraFace's head) takes the gemv
+/// branch, reading B and C in the initializers' own buffers.
+///
+/// The output must be the gemv branch's bits: sgemm, the path it replaced, sums in another
+/// order and differs at k = 4096, so this fails if the branch is skipped. The copy count
+/// guards that the session's hand-off of A, B and C to this path stays copy-free (no
+/// `into_owned` or `standard()` copy). It is a regression guard only: the old sgemm path made
+/// no counted copy here either, as every operand is already in standard layout.
 #[test]
 fn gemm_m1_has_no_operand_copy() {
     let mut rng = Rng(5);
@@ -1024,15 +1177,13 @@ fn gemm_m1_has_no_operand_copy() {
         0,
         "Gemm m=1 copied an operand"
     );
-    let Tensor::F32(y) = &out[0].1 else {
-        panic!("F32 output")
+    let (Tensor::F32(y), Tensor::F32(a), Tensor::F32(b), Tensor::F32(c)) = (&out[0].1, &a, &b, &c)
+    else {
+        panic!("F32 tensors")
     };
-    let want = run(
-        "Gemm",
-        13,
-        vec![attr_i("transB", 1)],
-        &[Some(&a), Some(&b), Some(&c)],
-        false,
+    assert_bits(
+        "Gemm m=1 through the session",
+        y,
+        &gemv_branch(a, b, Some(c), 1.0, 1.0),
     );
-    assert_bits("Gemm m=1 through the session", y, &want);
 }

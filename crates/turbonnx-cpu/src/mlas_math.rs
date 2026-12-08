@@ -5,9 +5,10 @@
 //! Each function is branch-free (both erf halves are computed and one is selected), so a
 //! loop over a slice compiles to NEON, and an element's value never depends on where it sits
 //! in a slice or on how a slice is split across threads. Sigmoid, Tanh and Exp fuse every
-//! multiply-add as MLAS's `MlasMultiplyAddFloat32x4` (`vfmaq_f32`) does, and match ORT 1.32
-//! bit for bit on 2 M inputs; Erf keeps MLAS's scalar loop (see `erf_f32`). A clamp is written
-//! `if x < lo`, which keeps a NaN, as `vmaxq_f32`/`vminq_f32` do.
+//! multiply-add as MLAS's `MlasMultiplyAddFloat32x4` (`vfmaq_f32`) does (`fmadd`), and on
+//! aarch64 match ORT 1.32 bit for bit on 2 M inputs; Erf keeps MLAS's scalar loop (see
+//! `erf_f32`). A clamp is written `if x < lo`, which keeps a NaN, as `vmaxq_f32`/`vminq_f32`
+//! do.
 
 // The constants are MLAS's own literals, digit for digit.
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
@@ -20,6 +21,22 @@ fn at_least(v: f32, lo: f32) -> f32 {
 #[inline(always)]
 fn at_most(v: f32, hi: f32) -> f32 {
     if v > hi { hi } else { v }
+}
+
+/// `a * b + c`, fused where the target has a fused multiply-add instruction (every aarch64,
+/// and x86_64 built with `+fma`), as MLAS's `MlasMultiplyAddFloat32x4` is. Without one,
+/// `f32::mul_add` is a libm `fmaf` call per element that stops the loop vectorising, so it
+/// is a plain multiply then add there (x86 bits then differ from aarch64's in the last place).
+#[inline(always)]
+pub(crate) fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
 }
 
 const ERF_SPLIT_BOUNDARY: f32 = 0.921875;
@@ -138,14 +155,14 @@ pub fn sigmoid_f32(value: f32) -> f32 {
     ];
     let v = at_most(at_least(value, -18.0), 18.0);
     let sq = v * v;
-    let mut p = sq.mul_add(ALPHA[0], ALPHA[1]);
+    let mut p = fmadd(sq, ALPHA[0], ALPHA[1]);
     for &a in &ALPHA[2..] {
-        p = p.mul_add(sq, a);
+        p = fmadd(p, sq, a);
     }
     let p = p * v;
-    let mut q = sq.mul_add(BETA[0], BETA[1]);
+    let mut q = fmadd(sq, BETA[0], BETA[1]);
     for &b in &BETA[2..] {
-        q = q.mul_add(sq, b);
+        q = fmadd(q, sq, b);
     }
     at_most(at_least(p / q + 0.5, 0.0), 1.0)
 }
@@ -170,14 +187,14 @@ pub fn tanh_f32(value: f32) -> f32 {
     ];
     let v = at_most(at_least(value, -9.0), 9.0);
     let sq = v * v;
-    let mut p = sq.mul_add(ALPHA[0], ALPHA[1]);
+    let mut p = fmadd(sq, ALPHA[0], ALPHA[1]);
     for &a in &ALPHA[2..] {
-        p = p.mul_add(sq, a);
+        p = fmadd(p, sq, a);
     }
     let p = p * v;
-    let mut q = sq.mul_add(BETA[0], BETA[1]);
+    let mut q = fmadd(sq, BETA[0], BETA[1]);
     for &b in &BETA[2..] {
-        q = q.mul_add(sq, b);
+        q = fmadd(q, sq, b);
     }
     p / q
 }
@@ -205,10 +222,10 @@ const EXP_MAXIMUM_EXPONENT: i32 = 0x3F80_0000;
 #[inline(always)]
 pub fn exp_f32(value: f32) -> f32 {
     let v = at_most(at_least(value, EXP_LOWER_RANGE), EXP_UPPER_RANGE);
-    let biased = v.mul_add(EXP_LOG2_RECIPROCAL, EXP_ROUNDING_BIAS);
+    let biased = fmadd(v, EXP_LOG2_RECIPROCAL, EXP_ROUNDING_BIAS);
     let m = biased - EXP_ROUNDING_BIAS;
-    let v = m.mul_add(EXP_LOG2_HIGH, v);
-    let v = m.mul_add(EXP_LOG2_LOW, v);
+    let v = fmadd(m, EXP_LOG2_HIGH, v);
+    let v = fmadd(m, EXP_LOG2_LOW, v);
 
     let overflow = (biased.to_bits() as i32).wrapping_shl(23);
     let normal = overflow.clamp(EXP_MINIMUM_EXPONENT, EXP_MAXIMUM_EXPONENT);
@@ -219,11 +236,11 @@ pub fn exp_f32(value: f32) -> f32 {
 
     let mut p = EXP_POLY[0];
     for &c in &EXP_POLY[1..] {
-        p = p.mul_add(v, c);
+        p = fmadd(p, v, c);
     }
-    let p = p.mul_add(v, EXP_POLY_56);
+    let p = fmadd(p, v, EXP_POLY_56);
     let overflow = f32::from_bits(overflow as u32);
     let v = v * overflow;
-    let p = p.mul_add(v, overflow);
+    let p = fmadd(p, v, overflow);
     p * f32::from_bits(normal as u32)
 }

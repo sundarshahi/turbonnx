@@ -96,15 +96,15 @@ pub fn matmul_f32(
     Ok(())
 }
 
-/// `a . b_t[j]` in sixteen fused multiply-add lanes, folded in halves (8, 4, 2, 1), then
-/// the tail in order: a fixed order the compiler vectorises.
+/// `a . b_t[j]` in sixteen multiply-add lanes (fused where the target can, `fmadd`), folded
+/// in halves (8, 4, 2, 1), then the tail in order: a fixed order the compiler vectorises.
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let (a16, a_tail) = a.as_chunks::<16>();
     let (b16, b_tail) = b.as_chunks::<16>();
     let mut acc = [0.0f32; 16];
     for (x, y) in a16.iter().zip(b16) {
         for ((s, &x), &y) in acc.iter_mut().zip(x).zip(y) {
-            *s = x.mul_add(y, *s);
+            *s = mlas_math::fmadd(x, y, *s);
         }
     }
     let mut width = acc.len();
@@ -117,7 +117,7 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     a_tail
         .iter()
         .zip(b_tail)
-        .fold(acc[0], |s, (&x, &y)| x.mul_add(y, s))
+        .fold(acc[0], |s, (&x, &y)| mlas_math::fmadd(x, y, s))
 }
 
 /// Fewest multiply-adds per rayon task in `gemv_f32`: about 0.13 ns each on one core, so a
