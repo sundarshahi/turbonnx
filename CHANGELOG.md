@@ -36,8 +36,8 @@ O2: CPU speed and memory for the ONNX runtime, measured against ONNX Runtime 1.3
 - A session activation arena that reuses large freed activation buffers across nodes and runs
   (`TURBONNX_ARENA_BYTES=0` disables it; `Session::trim()` frees them to the allocator, which
   may keep them resident rather than return them to the OS). A held block is reused only for a
-  request of at least half its size, so a value under half a block's size never takes it
-  (unmeasured on glibc).
+  request of at least half its size, so a held block is never more than twice the value it
+  serves (the effect on RSS is measured on macOS, not on glibc).
 - `Session::from_path`: loads a model through a read-only memory map that is released once
   the session is built (the CLI and the tests use it). `load_model` still returns a
   heap-owned model.

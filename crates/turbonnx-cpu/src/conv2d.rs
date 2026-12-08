@@ -46,8 +46,8 @@ impl Conv2dGeom {
     /// Checks the geometry against `x` and `out` and returns the input and
     /// output plane sizes. `Err` on a zero kernel, stride or dilation, on a
     /// size (`kh * kw` included) that overflows, on lengths that are not
-    /// `n * c` planes, on window coordinates that do
-    /// not fit `isize`, or on a padded plane `padded_plane` refuses.
+    /// `n * c` planes, on window coordinates that do not fit `isize`, or on
+    /// a padded plane `padded_plane` refuses.
     pub(crate) fn planes(&self, x_len: usize, out_len: usize) -> Result<(usize, usize)> {
         let g = self;
         let bad = |what: &str| Err(TurbonnxError::Shape(format!("Conv2dGeom: {what} in {g:?}")));

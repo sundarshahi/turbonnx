@@ -438,22 +438,38 @@ fn overflowing_geometry_or_wrong_lengths_are_err() {
     assert!(dw(&w, Some(&[1.0, 2.0]), Some(&x), &mut y).is_ok());
 }
 
-/// A kernel area `kh * kw` past `usize` is `Err` even when the output is
-/// empty: debug used to panic on the multiply and release to wrap to `Ok`.
+/// A kernel area `kh * kw` past `usize` with an empty output (`c = 0`, so
+/// every length matches and only the area check can refuse it). Each entry
+/// point has its own test below, so each is seen to fail without the check:
+/// debug used to panic on the multiply and release to wrap to `Ok`.
 #[cfg(target_pointer_width = "64")]
-#[test]
-fn depthwise_kernel_area_overflow_is_err() {
-    let g = Conv2dGeom {
+fn area_overflow() -> Conv2dGeom {
+    Conv2dGeom {
         c: 0,
         kh: 1 << 33,
         kw: 1 << 33,
         oh: 0,
         ..geom(1, 1, 1, 1, 1, 1, 1, 0)
-    };
-    let mut y: Vec<f32> = Vec::new();
-    assert!(depthwise_conv2d_f32(&[], &[], None, None, &g, Epilogue::None, &mut y).is_err());
-    assert!(max_pool2d_f32(&[], &g, &mut y).is_err());
-    assert!(avg_pool2d_f32(&[], &g, true, &mut y).is_err());
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn depthwise_kernel_area_overflow_is_err() {
+    let g = area_overflow();
+    assert!(depthwise_conv2d_f32(&[], &[], None, None, &g, Epilogue::None, &mut []).is_err());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn max_pool_kernel_area_overflow_is_err() {
+    assert!(max_pool2d_f32(&[], &area_overflow(), &mut []).is_err());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn avg_pool_kernel_area_overflow_is_err() {
+    assert!(avg_pool2d_f32(&[], &area_overflow(), true, &mut []).is_err());
 }
 
 /// Windows wholly right of the input (stride 4 over one column): the max
