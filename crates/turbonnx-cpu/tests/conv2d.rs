@@ -438,6 +438,24 @@ fn overflowing_geometry_or_wrong_lengths_are_err() {
     assert!(dw(&w, Some(&[1.0, 2.0]), Some(&x), &mut y).is_ok());
 }
 
+/// A kernel area `kh * kw` past `usize` is `Err` even when the output is
+/// empty: debug used to panic on the multiply and release to wrap to `Ok`.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn depthwise_kernel_area_overflow_is_err() {
+    let g = Conv2dGeom {
+        c: 0,
+        kh: 1 << 33,
+        kw: 1 << 33,
+        oh: 0,
+        ..geom(1, 1, 1, 1, 1, 1, 1, 0)
+    };
+    let mut y: Vec<f32> = Vec::new();
+    assert!(depthwise_conv2d_f32(&[], &[], None, None, &g, Epilogue::None, &mut y).is_err());
+    assert!(max_pool2d_f32(&[], &g, &mut y).is_err());
+    assert!(avg_pool2d_f32(&[], &g, true, &mut y).is_err());
+}
+
 /// Windows wholly right of the input (stride 4 over one column): the max
 /// read in place never slices past the input, and every kernel gives the
 /// empty window's fill.

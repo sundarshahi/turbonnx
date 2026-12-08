@@ -147,7 +147,8 @@ fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>])
         }
         // Upper bounds: each spatial output dim is at most the padded input's (Conv) or
         // `stride * (in - 1) + output_padding + dilated kernel` before the pads are taken off
-        // (ConvTranspose), unless `output_shape` gives it.
+        // (ConvTranspose; at least `stride * in` under auto_pad SAME), unless `output_shape`
+        // gives it.
         "Conv" => {
             let (x, w) = (get(0)?, get(1)?);
             let spatial = x.shape().get(2..)?;
@@ -169,6 +170,11 @@ fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>])
             let (kernel, strides) = (ints(node, "kernel_shape"), ints(node, "strides"));
             let (dilations, out_pad) = (ints(node, "dilations"), ints(node, "output_padding"));
             let at = |v: &[usize], d: usize, default: usize| v.get(d).copied().unwrap_or(default);
+            // The ONNX spec makes a SAME output `stride * in`, more than the formula when
+            // the kernel is shorter than the stride; ORT (and the op here) clamp the total
+            // pad at 0 and give the formula. The larger of the two bounds either reading.
+            let same = attr(node, "auto_pad")
+                .is_some_and(|a| matches!(a.s.as_slice(), b"SAME_UPPER" | b"SAME_LOWER"));
             let out = if given.len() == spatial.len() {
                 given
             } else {
@@ -176,11 +182,17 @@ fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>])
                 (0..spatial.len())
                     .map(|d| {
                         let k = at(&kernel, d, *ks.get(d).unwrap_or(&1)).saturating_sub(1);
-                        at(&strides, d, 1)
+                        let s = at(&strides, d, 1);
+                        let formula = s
                             .saturating_mul(spatial[d].saturating_sub(1))
                             .saturating_add(at(&out_pad, d, 0))
                             .saturating_add(k.saturating_mul(at(&dilations, d, 1)))
-                            .saturating_add(1)
+                            .saturating_add(1);
+                        if same {
+                            formula.max(s.saturating_mul(spatial[d]))
+                        } else {
+                            formula
+                        }
                     })
                     .collect()
             };
@@ -462,5 +474,33 @@ mod tests {
         let ins = [f32s(&[1, 1, 4, 4]), f32s(&[1, 1, 1, 1])].map(|t| Some(Cow::Owned(t)));
         let est = estimate_bytes(&node, 19, &ins).expect("estimated");
         assert!(est > FOLD_MAX_BYTES, "{est}");
+    }
+
+    /// With auto_pad SAME the ONNX spec's output is `stride * in` per spatial dim (10x10
+    /// here), past the pad-free formula (9x9, which ORT 1.32 and the op here give) when the
+    /// kernel is shorter than the stride. The estimate bounds both.
+    #[test]
+    fn conv_transpose_same_estimate_bounds_the_output() {
+        for pad in ["SAME_UPPER", "SAME_LOWER"] {
+            let node = NodeProto {
+                op_type: "ConvTranspose".to_string(),
+                attribute: vec![
+                    AttributeProto {
+                        name: "auto_pad".to_string(),
+                        s: pad.into(),
+                        r#type: 3,
+                        ..Default::default()
+                    },
+                    ints("kernel_shape", &[1, 1]),
+                    ints("strides", &[2, 2]),
+                ],
+                ..Default::default()
+            };
+            let ins = [f32s(&[1, 1, 5, 5]), f32s(&[1, 1, 1, 1])].map(|t| Some(Cow::Owned(t)));
+            let est = estimate_bytes(&node, 19, &ins).expect("estimated");
+            let outs =
+                ops::run_op(&Node::new("ConvTranspose", 19, &node), ins.to_vec()).expect(pad);
+            assert!(est >= 400 && est >= bytes(&outs[0]), "{pad}: {est} < 400");
+        }
     }
 }

@@ -36,8 +36,8 @@ O2: CPU speed and memory for the ONNX runtime, measured against ONNX Runtime 1.3
 - A session activation arena that reuses large freed activation buffers across nodes and runs
   (`TURBONNX_ARENA_BYTES=0` disables it; `Session::trim()` frees them to the allocator, which
   may keep them resident rather than return them to the OS). A held block is reused only for a
-  request of at least half its size, so a small value never strands a large block that a
-  later value of that size then allocates beside.
+  request of at least half its size, so a value under half a block's size never takes it
+  (unmeasured on glibc).
 - `Session::from_path`: loads a model through a read-only memory map that is released once
   the session is built (the CLI and the tests use it). `load_model` still returns a
   heap-owned model.
@@ -92,7 +92,8 @@ O2's bars are not loosened. These misses are measured, and each one's next kerne
   fixture's 1.0000 bar on x86. The earlier optimiser-on loss (0.9799) came from LayerNorm's fused
   multiply-add on baseline x86, not from the LayerNorms ORT leaves unfused, and is fixed.
 - **MaxPool and NaN:** with `storage_order` 0, a NaN in a window gives more NaN outputs than ORT's
-  MLAS kernels do; matching ORT needs a port of its per-ISA pooling kernels.
+  MLAS kernels do; matching ORT needs a port of its per-ISA pooling kernels. Ruled: turbonnx
+  keeps its rule; no port.
 - **x86 speed** is untuned (0.6–19× ORT on a Kaggle Broadwell Xeon, measured at 8ac4b74); milestone
   X1.
 

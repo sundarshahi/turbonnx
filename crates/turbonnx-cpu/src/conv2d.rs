@@ -44,8 +44,9 @@ pub struct Conv2dGeom {
 
 impl Conv2dGeom {
     /// Checks the geometry against `x` and `out` and returns the input and
-    /// output plane sizes. `Err` on a zero kernel, stride or dilation, on
-    /// lengths that are not `n * c` planes, on window coordinates that do
+    /// output plane sizes. `Err` on a zero kernel, stride or dilation, on a
+    /// size (`kh * kw` included) that overflows, on lengths that are not
+    /// `n * c` planes, on window coordinates that do
     /// not fit `isize`, or on a padded plane `padded_plane` refuses.
     pub(crate) fn planes(&self, x_len: usize, out_len: usize) -> Result<(usize, usize)> {
         let g = self;
@@ -54,9 +55,14 @@ impl Conv2dGeom {
             return bad("zero kernel, stride or dilation");
         }
         let mul = |a: usize, b: usize| a.checked_mul(b);
-        let (Some(x_plane), Some(out_plane), Some(planes)) =
-            (mul(g.h, g.w), mul(g.oh, g.ow), mul(g.n, g.c))
-        else {
+        // The kernel area is checked even for an empty output, which skips
+        // the padded-plane bound below.
+        let (Some(x_plane), Some(out_plane), Some(planes), Some(_)) = (
+            mul(g.h, g.w),
+            mul(g.oh, g.ow),
+            mul(g.n, g.c),
+            mul(g.kh, g.kw),
+        ) else {
             return bad("size overflows");
         };
         if Some(x_len) != mul(planes, x_plane) {
@@ -265,7 +271,7 @@ pub fn depthwise_conv2d_f32(
     out: &mut [f32],
 ) -> Result<()> {
     let (x_plane, out_plane) = g.planes(x.len(), out.len())?;
-    // Fits: `planes` checked the padded plane, at least `kh` by `kw`.
+    // Fits: `planes` checked `kh * kw`.
     let taps_per_channel = g.kh * g.kw;
     if Some(w.len()) != g.c.checked_mul(taps_per_channel)
         || bias.is_some_and(|b| b.len() != g.c)
