@@ -529,6 +529,42 @@ fn initializer_returned_directly_as_graph_output() {
     }
 }
 
+/// A graph output listed twice comes back twice, with the same value, both
+/// for a node's output and for an initializer.
+#[test]
+fn graph_output_listed_twice_is_returned_twice() {
+    let graph = GraphProto {
+        node: vec![NodeProto {
+            input: vec!["x".to_string()],
+            output: vec!["y".to_string()],
+            op_type: "Relu".to_string(),
+            ..Default::default()
+        }],
+        input: vec![value_info("x")],
+        initializer: vec![t_f32(&[1], vec![5.0]).to_proto("w")],
+        output: ["y", "w", "y", "w"].map(value_info).to_vec(),
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 8,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 14,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let session = Session::new(model).expect("valid model");
+    let x = t_f32(&[2], vec![1.0, -2.0]);
+    let out = session.run(vec![("x".to_string(), x)]).expect("run");
+    let names: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["y", "w", "y", "w"]);
+    for (k, want) in [(0, vec![1.0, 0.0]), (2, vec![1.0, 0.0]), (3, vec![5.0])] {
+        let len = want.len();
+        assert_close("twice", &out[k].1, &t_f32(&[len], want), 0.0, 0.0);
+    }
+}
+
 /// A one-node `op` session reading `x` and the weight `w`, which is an
 /// initializer and, when `feedable`, also a graph input a feed can replace.
 fn int8_weight_session(op: &str, w: &Tensor, feedable: bool) -> Session {

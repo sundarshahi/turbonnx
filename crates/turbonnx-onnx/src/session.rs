@@ -744,11 +744,19 @@ impl Session {
 
         let mut result = Vec::with_capacity(self.graph.output.len());
         for out in &self.graph.output {
+            // A graph output listed twice gets the first one's value again.
+            let earlier = || result.iter().find(|(n, _)| *n == out.name).map(|(_, t)| t);
             let tensor = match values.remove(&out.name) {
                 Some(t) => arena::fit(t),
-                None => self.initializers.get(&out.name).cloned().ok_or_else(|| {
-                    TurbonnxError::Model(format!("graph output '{}' was never produced", out.name))
-                })?,
+                None => earlier()
+                    .or_else(|| self.initializers.get(&out.name))
+                    .cloned()
+                    .ok_or_else(|| {
+                        TurbonnxError::Model(format!(
+                            "graph output '{}' was never produced",
+                            out.name
+                        ))
+                    })?,
             };
             result.push((out.name.clone(), tensor));
         }

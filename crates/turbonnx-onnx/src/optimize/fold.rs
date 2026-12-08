@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use super::Ctx;
 use crate::error::Result;
-use crate::onnx::NodeProto;
+use crate::onnx::{AttributeProto, NodeProto};
 use crate::ops::{self, Node, elementwise::lend, resize};
 use crate::session::topological_order;
 use crate::tensor::{DType, Tensor};
@@ -69,12 +69,23 @@ fn broadcast(a: &[usize], b: &[usize]) -> Vec<usize> {
     (0..n).map(|k| at(a, k).max(at(b, k))).collect()
 }
 
-/// The output size in bytes of an op that can make a large tensor from
-/// small constant inputs, worked out before running it, as ORT's
-/// `EstimateNodeOutputSizeInBytes`. `None` for any other op, or inputs it
-/// can't read, which the run then checks after the fact. (Pad, OneHot and
-/// Upsample, the other such ops, are not implemented: they fail to run
-/// before allocating.)
+fn attr<'n>(node: &'n NodeProto, name: &str) -> Option<&'n AttributeProto> {
+    node.attribute.iter().find(|a| a.name == name)
+}
+
+/// An ints attribute, negatives as 0; empty when absent.
+fn ints(node: &NodeProto, name: &str) -> Vec<usize> {
+    attr(node, name).map_or_else(Vec::new, |a| {
+        a.ints.iter().map(|&v| v.max(0) as usize).collect()
+    })
+}
+
+/// The output size in bytes (or an upper bound on it) of an op that can
+/// make a large tensor from small constant inputs, worked out before running
+/// it, as ORT's `EstimateNodeOutputSizeInBytes`. `None` for any other op, or
+/// inputs it can't read, which the run then checks after the fact. (Pad,
+/// OneHot and Upsample, the other such ops, are not implemented: they fail
+/// to run before allocating.)
 fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>]) -> Option<usize> {
     let get = |k: usize| ins.get(k)?.as_deref();
     let (elems, dtype) = match node.op_type.as_str() {
@@ -123,6 +134,59 @@ fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>])
             (
                 product(batch).saturating_mul(m).saturating_mul(n),
                 a.dtype(),
+            )
+        }
+        "Gather" => {
+            let (data, indices) = (get(0)?, get(1)?);
+            let rank = data.shape().len() as i64;
+            let axis = attr(node, "axis").map_or(0, |a| a.i);
+            let axis = usize::try_from(if axis < 0 { axis + rank } else { axis }).ok()?;
+            let dim = *data.shape().get(axis)?;
+            let rows = data.len().checked_div(dim).unwrap_or(0);
+            (rows.saturating_mul(indices.len()), data.dtype())
+        }
+        // Upper bounds: each spatial output dim is at most the padded input's (Conv) or
+        // `stride * (in - 1) + output_padding + dilated kernel` before the pads are taken off
+        // (ConvTranspose), unless `output_shape` gives it.
+        "Conv" => {
+            let (x, w) = (get(0)?, get(1)?);
+            let spatial = x.shape().get(2..)?;
+            let pads = ints(node, "pads");
+            let pad = |d: usize, k: usize| pads.get(k * spatial.len() + d).copied().unwrap_or(0);
+            let out = spatial
+                .iter()
+                .enumerate()
+                .map(|(d, &i)| i.saturating_add(pad(d, 0)).saturating_add(pad(d, 1)));
+            let nm = x.shape()[0].saturating_mul(*w.shape().first()?);
+            (nm.saturating_mul(product(out)), x.dtype())
+        }
+        "ConvTranspose" => {
+            let (x, w) = (get(0)?, get(1)?);
+            let spatial = x.shape().get(2..)?;
+            let group = attr(node, "group").map_or(1, |a| a.i.max(1) as usize);
+            let m = w.shape().get(1)?.saturating_mul(group);
+            let given = ints(node, "output_shape");
+            let (kernel, strides) = (ints(node, "kernel_shape"), ints(node, "strides"));
+            let (dilations, out_pad) = (ints(node, "dilations"), ints(node, "output_padding"));
+            let at = |v: &[usize], d: usize, default: usize| v.get(d).copied().unwrap_or(default);
+            let out = if given.len() == spatial.len() {
+                given
+            } else {
+                let ks = w.shape().get(2..)?;
+                (0..spatial.len())
+                    .map(|d| {
+                        let k = at(&kernel, d, *ks.get(d).unwrap_or(&1)).saturating_sub(1);
+                        at(&strides, d, 1)
+                            .saturating_mul(spatial[d].saturating_sub(1))
+                            .saturating_add(at(&out_pad, d, 0))
+                            .saturating_add(k.saturating_mul(at(&dilations, d, 1)))
+                            .saturating_add(1)
+                    })
+                    .collect()
+            };
+            (
+                x.shape()[0].saturating_mul(m).saturating_mul(product(out)),
+                x.dtype(),
             )
         }
         _ => return None,
@@ -227,7 +291,7 @@ mod tests {
 
     use ndarray::{ArrayD, IxDyn};
 
-    use super::{bytes, estimate_bytes};
+    use super::{FOLD_MAX_BYTES, bytes, estimate_bytes};
     use crate::onnx::{AttributeProto, NodeProto};
     use crate::ops::{self, Node};
     use crate::tensor::Tensor;
@@ -307,5 +371,96 @@ mod tests {
             let outs = ops::run_op(&Node::new(op, 19, &node), ins).expect(op);
             assert_eq!(est, Some(bytes(&outs[0])), "{op}");
         }
+    }
+
+    fn ints(name: &str, v: &[i64]) -> AttributeProto {
+        AttributeProto {
+            name: name.to_string(),
+            ints: v.to_vec(),
+            r#type: 7,
+            ..Default::default()
+        }
+    }
+
+    fn int(name: &str, i: i64) -> AttributeProto {
+        AttributeProto {
+            name: name.to_string(),
+            i,
+            r#type: 2,
+            ..Default::default()
+        }
+    }
+
+    /// Gather's estimate is its output; Conv's and ConvTranspose's bound theirs. A constant
+    /// ConvTranspose with a huge stride is refused before it runs (it would build 576 MB).
+    #[test]
+    fn gather_and_conv_estimates_bound_the_outputs() {
+        let cases: Vec<(&str, Vec<AttributeProto>, Vec<Tensor>)> = vec![
+            (
+                "Gather",
+                vec![],
+                vec![f32s(&[4, 3]), i64s(&[0, 3, 1, 1, 2])],
+            ),
+            (
+                "Gather",
+                vec![int("axis", -1)],
+                vec![f32s(&[2, 4, 3]), i64s(&[2, 0])],
+            ),
+            (
+                "Conv",
+                vec![],
+                vec![f32s(&[1, 2, 5, 6]), f32s(&[3, 2, 3, 3])],
+            ),
+            (
+                "Conv",
+                vec![
+                    ints("pads", &[1, 2, 1, 0]),
+                    ints("strides", &[2, 1]),
+                    int("group", 2),
+                ],
+                vec![f32s(&[2, 2, 5, 6]), f32s(&[4, 1, 3, 3])],
+            ),
+            (
+                "ConvTranspose",
+                vec![],
+                vec![f32s(&[1, 2, 4, 4]), f32s(&[2, 3, 3, 3])],
+            ),
+            (
+                "ConvTranspose",
+                vec![
+                    ints("strides", &[3, 2]),
+                    ints("output_padding", &[1, 0]),
+                    int("group", 2),
+                ],
+                vec![f32s(&[1, 2, 4, 5]), f32s(&[2, 3, 2, 2])],
+            ),
+            (
+                "ConvTranspose",
+                vec![ints("strides", &[2, 2]), ints("output_shape", &[9, 10])],
+                vec![f32s(&[1, 1, 4, 5]), f32s(&[1, 1, 3, 3])],
+            ),
+        ];
+        for (op, attribute, ins) in cases {
+            let node = NodeProto {
+                op_type: op.to_string(),
+                attribute,
+                ..Default::default()
+            };
+            let ins: Vec<_> = ins.into_iter().map(|t| Some(Cow::Owned(t))).collect();
+            let est = estimate_bytes(&node, 19, &ins).expect(op);
+            let outs = ops::run_op(&Node::new(op, 19, &node), ins).expect(op);
+            assert!(est >= bytes(&outs[0]), "{op}: {est} < {}", bytes(&outs[0]));
+            if op == "Gather" {
+                assert_eq!(est, bytes(&outs[0]));
+            }
+        }
+        let node = NodeProto {
+            op_type: "ConvTranspose".to_string(),
+            attribute: vec![ints("strides", &[4000, 4000])],
+            ..Default::default()
+        };
+        let ins = [f32s(&[1, 1, 4, 4]), f32s(&[1, 1, 1, 1])].map(|t| Some(Cow::Owned(t)));
+        let est = estimate_bytes(&node, 19, &ins).expect("estimated");
+        assert!(est > FOLD_MAX_BYTES, "{est}");
     }
 }

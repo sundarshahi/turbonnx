@@ -28,7 +28,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 /// Set by a parent test in the child it spawns: where the child writes its outputs.
 const CHILD_OUT: &str = "TURBONNX_ARENA_CHILD_OUT";
-/// Set with `CHILD_OUT`: the child's model, `conv` (`session`) or `tile` (`tile_session`).
+/// Set with `CHILD_OUT`: the child's model, `conv` (`session`), `tile` (`tile_session`) or
+/// `mixed` (`mixed_session`).
 const CHILD_MODEL: &str = "TURBONNX_ARENA_CHILD_MODEL";
 
 /// One activation of the model, `[1, 16, 384, 384]` f32: 9.4 MiB, over the arena's 8 MiB floor.
@@ -165,6 +166,54 @@ fn tile_session() -> Session {
 
 const TILE_SHAPE: [usize; 4] = [1, 6, 1024, 1024];
 
+/// x and x2 (64 MiB each), z and z2 (9 MiB each): A = Mul(x, x2) and its ReduceSum, B =
+/// Mul(z, z), C = Add(x, x2) and its ReduceSum, then ReduceSum(Mul(B, z2)); x, x2 and z are
+/// read again last, so no op runs in place on a feed. A's 64 MiB block is free when B, 9 MiB,
+/// is made: taking it would leave C, 64 MiB again, to allocate beside it.
+fn mixed_session() -> Session {
+    let vi = |name: &str| ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            node("Mul", &["x", "x2"], &["a"], vec![]),
+            node("ReduceSum", &["a"], &["ra"], vec![]),
+            node("Mul", &["z", "z"], &["b"], vec![]),
+            node("Add", &["x", "x2"], &["c"], vec![]),
+            node("ReduceSum", &["c"], &["rc"], vec![]),
+            node("Mul", &["b", "z2"], &["bm"], vec![]),
+            node("ReduceSum", &["bm"], &["rbm"], vec![]),
+            node("ReduceSum", &["x"], &["sx"], vec![]),
+            node("ReduceSum", &["x2"], &["sx2"], vec![]),
+            node("ReduceSum", &["z"], &["sz"], vec![]),
+        ],
+        input: ["x", "x2", "z", "z2"].map(vi).to_vec(),
+        output: ["ra", "rc", "rbm", "sx", "sx2", "sz"].map(vi).to_vec(),
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 8,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    Session::new(model).expect("valid model")
+}
+
+fn mixed_feeds() -> Vec<(String, Tensor)> {
+    let (big, small) = ([16, 1024, 1024], [9, 256, 1024]);
+    vec![
+        ("x".to_string(), f32s(&big, 11)),
+        ("x2".to_string(), f32s(&big, 12)),
+        ("z".to_string(), f32s(&small, 13)),
+        ("z2".to_string(), f32s(&small, 14)),
+    ]
+}
+
 /// Peak resident bytes of this process so far.
 fn max_rss() -> u64 {
     // SAFETY: getrusage only writes the plain-integer struct handed to it.
@@ -187,18 +236,19 @@ fn arena_child() {
     let Some(path) = std::env::var_os(CHILD_OUT) else {
         return;
     };
-    let tile = std::env::var(CHILD_MODEL).is_ok_and(|m| m == "tile");
-    let s = if tile { tile_session() } else { session() };
-    let feed = if tile {
-        f32s(&TILE_SHAPE, 2)
-    } else {
-        f32s(&SHAPE, 1)
+    let (s, feeds) = match std::env::var(CHILD_MODEL).as_deref() {
+        Ok("tile") => (
+            tile_session(),
+            vec![("x".to_string(), f32s(&TILE_SHAPE, 2))],
+        ),
+        Ok("mixed") => (mixed_session(), mixed_feeds()),
+        _ => (session(), vec![("x".to_string(), f32s(&SHAPE, 1))]),
     };
     let mut out = Vec::new();
     let mut rss1 = 0;
     for run in 0..6 {
         drop(out);
-        out = s.run(vec![("x".to_string(), feed.clone())]).expect("run");
+        out = s.run(feeds.clone()).expect("run");
         if run == 0 {
             rss1 = max_rss();
         }
@@ -436,6 +486,32 @@ fn arena_foreign_output_costs_one_first_run_block_at_most() {
     assert!(
         on.max_rss - on.max_rss1 <= off.max_rss - off.max_rss1 + noise,
         "runs 2-6 grew the arena's peak"
+    );
+}
+
+/// A free block far larger than a request is not handed to it: on the mixed model the arena's
+/// peak RSS is no more than plain allocation's (4 MiB of noise allowed), where serving B from
+/// A's 64 MiB block cost 55 MiB more every run.
+#[test]
+fn arena_peak_never_exceeds_plain_allocation() {
+    let _serial = serial();
+    let off = child("mixed", "0");
+    let on = child("mixed", &DEFAULT_CAP.to_string());
+    let mib = |b: u64| b as f64 / MIB as f64;
+    println!(
+        "max RSS after 6 runs: no arena {:.1} MiB, arena {:.1} MiB; reused {}",
+        mib(off.max_rss),
+        mib(on.max_rss),
+        on.reused
+    );
+    assert!(on.bytes == off.bytes, "the arena changed the outputs");
+    assert!(on.reused > 0, "the arena was used");
+    let noise = 4 * MIB as u64;
+    assert!(
+        on.max_rss <= off.max_rss + noise,
+        "arena peak {:.1} MiB over no-arena {:.1} MiB",
+        mib(on.max_rss),
+        mib(off.max_rss)
     );
 }
 

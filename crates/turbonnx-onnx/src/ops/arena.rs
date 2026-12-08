@@ -90,9 +90,12 @@ impl<T> Default for Pool<T> {
 
 impl<T> Pool<T> {
     /// A free block of exactly `cap` elements when `exact`, else the
-    /// smallest free block of at least `cap`. Any larger block will do (a
-    /// tighter fit was measured to keep more blocks): a graph output that
-    /// lands in a much larger one is copied out by `fit`.
+    /// smallest free block of at least `cap` and at most 1/8 larger
+    /// (`free_one`'s and `fit`'s slack). A far larger block is left for a
+    /// request of its own size: libmalloc would have handed the freed region
+    /// only to such a request, so serving a small one from it makes the next
+    /// large one allocate afresh beside it, every run, and raises the peak
+    /// over plain allocation (a 9 MiB value in a 64 MiB block, +55 MiB).
     fn take(&mut self, cap: usize, exact: bool) -> Option<Vec<T>> {
         let (i, _) = self
             .0
@@ -102,7 +105,7 @@ impl<T> Pool<T> {
                 if exact {
                     v.capacity() == cap
                 } else {
-                    v.capacity() >= cap
+                    (cap..=cap.saturating_add(cap / 8)).contains(&v.capacity())
                 }
             })
             .min_by_key(|(_, (v, _))| v.capacity())?;
