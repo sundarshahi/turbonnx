@@ -1,6 +1,7 @@
-//! Conv's im2col scratch has a fixed size per task, whatever the image: one buffer holds at
-//! most 1 MiB (or 130 columns of a kernel deeper than 2015), the 1x1 stride-1 path takes none,
-//! and a conv allocates at most one buffer per thread.
+//! Conv's im2col scratch has a fixed size per task, whatever the image: a conv whose pairs'
+//! whole column matrices together fit 8 MiB fills them whole (one buffer per pair); otherwise
+//! one buffer holds at most 1 MiB (or 130 columns of a kernel deeper than 2016). The 1x1
+//! stride-1 path takes none, and a conv allocates at most one buffer per thread.
 //! Its own test binary, so the process-wide probe sees only these runs.
 
 use std::borrow::Cow;
@@ -104,6 +105,21 @@ fn conv_scratch_is_bounded() {
         // 144 x 65536 columns: a 37.7 MB im2col untiled.
         let p = conv_peak(&[1, 16, 256, 256], &[32, 16, 3, 3], pad(), threads);
         check("3x3", &p, BUDGET, threads);
+
+        // A batch of 4 whose pairs are 5.3 MB each, 21 MB together: tiled, not 4 whole.
+        let p = conv_peak(&[4, 16, 96, 96], &[32, 16, 3, 3], pad(), threads);
+        check("batch", &p, BUDGET, threads);
+
+        // 4 groups of 2.7 MB each, 10.6 MB together: tiled likewise.
+        let mut attrs = pad();
+        attrs.push(AttributeProto {
+            name: "group".into(),
+            r#type: 2,
+            i: 4,
+            ..Default::default()
+        });
+        let p = conv_peak(&[1, 32, 96, 96], &[32, 8, 3, 3], attrs, threads);
+        check("small groups", &p, BUDGET, threads);
 
         // Grouped (4 groups of 8 channels), strided: the same rule (72 x 36864 columns per
         // group, 10.6 MB untiled, past the 8 MiB a pair may fill whole).

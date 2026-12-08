@@ -26,11 +26,14 @@ use crate::tensor::Tensor;
 /// expand a fixed-size block per thread), so its scratch no longer grows
 /// with the image.
 pub(crate) const CONV_COL_BUDGET: usize = 1 << 20;
-/// A `(batch, group)` pair whose whole column matrix is at most this many
-/// bytes is not tiled: it fills one buffer and runs one gemm on every
-/// thread, as before tiling. A set of per-thread tiles would hold more at
-/// once than one matrix this small, and macOS keeps freed blocks below
-/// 8 MiB resident (RTMPose: 45 MiB run RSS tiled, 41 untiled, as at 29fbf53).
+/// A conv whose `(batch, group)` pairs' whole column matrices together are
+/// at most this many bytes is not tiled: each pair fills one buffer and
+/// runs one gemm on every thread, as before tiling. A set of per-thread
+/// tiles would hold more at once than matrices this small, and macOS keeps
+/// freed blocks below 8 MiB resident (RTMPose: 45 MiB run RSS tiled, 41
+/// untiled, as at 29fbf53). Counting every pair keeps the buffers in use at
+/// once (at most one per pair) within this, whatever the batch, the groups
+/// or the thread count.
 pub(crate) const CONV_WHOLE_MAX: usize = 8 << 20;
 /// Fewest output columns a tile targets, unless the conv has fewer: a very
 /// deep `kernel_dim` takes a tile past the budget rather than below this
@@ -134,8 +137,9 @@ pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor
 /// im2cols only its tile into a buffer of at most `CONV_COL_BUDGET` bytes
 /// and runs one `sgemm_cols` for those columns, so the scratch stays
 /// bounded however large the image (MLAS's segmented expand-then-gemm does
-/// the same). A pair whose whole matrix fits `CONV_WHOLE_MAX` is one tile. When the kernel is all-1s with unit stride/dilation and no
-/// padding, `im2col` is skipped entirely and the input slice is handed to
+/// the same). When all pairs' whole matrices together fit `CONV_WHOLE_MAX`,
+/// each pair is one tile. When the kernel is all-1s with unit
+/// stride/dilation and no padding, `im2col` is skipped entirely and the input slice is handed to
 /// the gemm directly -- ORT's own fast path (`conv.cc`'s
 /// `HasStridesOneAndNoPadding` check).
 ///
@@ -249,8 +253,11 @@ fn conv_with_budget(
         && pad_tail.iter().all(|&pt| pt == 0)
         && p.dilations.iter().all(|&d| d == 1);
     // The pointwise fast path reads x in place: no column buffer, one tile.
-    // A small matrix is one tile too (see `CONV_WHOLE_MAX`).
-    let whole = kernel_dim.saturating_mul(out_spatial).saturating_mul(4) <= whole_max;
+    // Small matrices are one tile too (see `CONV_WHOLE_MAX`).
+    let whole = [kernel_dim, out_spatial, 4, n, group]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .is_some_and(|b| b <= whole_max);
     let tiles = if fast_path || whole {
         ColTiles::whole(out_spatial)
     } else {
