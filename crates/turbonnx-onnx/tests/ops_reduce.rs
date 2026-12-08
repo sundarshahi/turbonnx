@@ -493,7 +493,14 @@ fn layer_norm_matches_ort_bit_for_bit() {
     // contracts `M2 += delta * delta2` and `* scale + bias` into fused
     // multiply-adds. Summing in f64, or dropping either fused multiply-add,
     // changes 2-3 of these six outputs by an ulp. Oracle values
-    // (onnxruntime 1.32.0, arm64, epsilon 1e-5).
+    // (onnxruntime 1.32.0, arm64, epsilon 1e-5). Baseline x86_64 has no fused
+    // multiply-add in ORT's build or ours, so there both round each step and
+    // land within an ulp of these.
+    let atol = if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        0.0
+    } else {
+        1e-6
+    };
     let x = t_f32(&[1, 6], vec![0.09, 3.6, -2.85, 3.59, -1.51, -0.61]);
     let scale = t_f32(&[6], vec![1.31, -0.36, 0.2, -1.89, 1.01, 0.15]);
     let bias = t_f32(&[6], vec![-0.34, 0.58, -0.39, -0.09, -0.73, -0.19]);
@@ -514,7 +521,7 @@ fn layer_norm_matches_ort_bit_for_bit() {
             ],
         ),
         0.0,
-        0.0,
+        atol,
     );
     assert_close(
         "layer_norm_mean",
@@ -528,7 +535,7 @@ fn layer_norm_matches_ort_bit_for_bit() {
         &outputs[2],
         &t_f32(&[1, 1], vec![0.40972134]),
         0.0,
-        0.0,
+        atol,
     );
 }
 

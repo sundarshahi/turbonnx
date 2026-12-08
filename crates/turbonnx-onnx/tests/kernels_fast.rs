@@ -478,14 +478,24 @@ fn layer_norm_previous(x: &ArrayD<f32>, s: &[f32], b: &[f32], eps: f32) -> Array
         for (h, &v) in xr.iter().enumerate() {
             let delta = v - mu;
             mu += delta / (h + 1) as f32;
-            m2 = delta.mul_add(v - mu, m2);
+            m2 = ort_fma(delta, v - mu, m2);
         }
         let sd = (m2 / n as f32 + eps).sqrt();
         for (i, (o, &v)) in or.iter_mut().zip(xr).enumerate() {
-            *o = ((v - mu) / sd).mul_add(s[i], b[i]);
+            *o = ort_fma((v - mu) / sd, s[i], b[i]);
         }
     }
     out
+}
+
+/// A multiply-add rounded as ORT's build rounds it: fused on aarch64 and with `+fma`, two
+/// roundings on baseline x86_64.
+fn ort_fma(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
 }
 
 /// Each batch entry of `a @ b` as its own 2-D MatMul node (`b` 3-D or shared 2-D).
