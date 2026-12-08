@@ -160,7 +160,11 @@ fn main() {
                         .expect("qgemm")
                 }));
             }
-            let eff = peak.map_or("-".to_owned(), |p| format!("{:.2}", row[0] / p));
+            // The SDOT peak is no bar for the scalar reader.
+            let eff = match peak {
+                Some(p) if isa != Isa::Scalar => format!("{:.2}", row[0] / p),
+                _ => "-".to_owned(),
+            };
             println!(
                 "| {name} | {m} | {k} | {n} | {isa:?} | {:.1} | {:.1} | {eff} |",
                 row[0], row[1]

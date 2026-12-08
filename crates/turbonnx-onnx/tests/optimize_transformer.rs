@@ -461,9 +461,9 @@ fn dq_matmul_holds_b_once() {
 }
 
 #[test]
-fn dq_matmul_per_column_scale_falls_back_exactly() {
-    // A per-column B scale is not one value, so the fused op takes the
-    // unfused Mul and Add path.
+fn dq_matmul_per_column_scale_matches_unfused() {
+    // A per-column B scale: one scale per column in the f32 epilogue, the
+    // unfused Mul's values.
     let mut m = dq_model(false, true, &["y"]);
     let g = m.graph.as_mut().unwrap();
     let bs = g.initializer.iter_mut().find(|t| t.name == "bs").unwrap();
@@ -635,4 +635,57 @@ fn degenerate_layer_norm_shapes_err_once_fused() {
             .unwrap_or_else(|e| panic!("{label}: unfused must run: {e}"));
         assert!(on.run(feed(&x, 1.0)).is_err(), "{label}: fused gives Err");
     }
+}
+
+/// The fused int8 ops write their f32 result straight from the GEMM: a DynamicQuantizeMatMul
+/// (one reader of its DynamicQuantizeLinear) and MatMulIntegerToFloats (three readers share
+/// it), U8 and I8 weights, with and without bias, one scale or one per column, B's zero point
+/// per tensor or per column, build no i32 tensor and give the unfused graph's bits.
+#[test]
+fn fused_int8_ops_build_no_i32_tensor() {
+    let per_column_scale = |m: ModelProto| with_init(&m, "bs", t_f32(&[N], noise(N, 8, 0.02)));
+    let per_column_zp = |m: ModelProto| {
+        with_init(
+            &m,
+            "bzp",
+            t_u8(&[N], (0..N).map(|j| 120 + j as u8).collect()),
+        )
+    };
+    for signed in [false, true] {
+        for bias in [false, true] {
+            for (op, outs, x) in [
+                ("DynamicQuantizeMatMul", &["y"][..], &[2, 150, K][..]),
+                ("MatMulIntegerToFloat", &["y0", "y1", "y2"][..], &[4, K][..]),
+            ] {
+                let m = dq_model(signed, bias, outs);
+                let mut cases = vec![
+                    ("", m.clone()),
+                    (" per-column scale", per_column_scale(m.clone())),
+                ];
+                if !signed {
+                    cases.push((" per-column zero point", per_column_zp(m)));
+                }
+                for (what, m) in cases {
+                    let label = format!("{op} signed {signed} bias {bias}{what}");
+                    check(&label, &m, "dq_matmul", outs.len(), x, 0.0);
+                }
+            }
+        }
+    }
+    // A strided x (here a feed in another layout) is copied to row-major, not sent to the
+    // unfused path.
+    let m = dq_model(false, true, &["y"]);
+    let strided = || {
+        let Tensor::F32(a) = t_f32(&[K, 150, 2], noise(2 * 150 * K, 9, 3.0)) else {
+            unreachable!()
+        };
+        vec![("x".to_string(), Tensor::F32(a.reversed_axes()))]
+    };
+    let (off, on) = (session(&m, Some("dq_matmul")), session(&m, None));
+    assert_bits("strided x", &run(&on, strided()), &run(&off, strided()));
+    assert_eq!(
+        turbonnx_onnx::ops::i32_intermediates(),
+        0,
+        "a fused int8 op built an i32 tensor"
+    );
 }

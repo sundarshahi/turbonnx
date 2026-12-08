@@ -33,6 +33,8 @@ pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use arena::{arena_calls, set_arena_poison};
+#[doc(hidden)]
+pub use fused::i32_intermediates;
 
 /// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
 #[derive(Debug, Default)]

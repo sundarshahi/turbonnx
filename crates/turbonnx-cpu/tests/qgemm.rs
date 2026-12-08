@@ -6,8 +6,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use turbonnx_cpu::isa::{self, Level};
 use turbonnx_cpu::{
-    Isa, Layout, PackedB, QA, best_isa, pack_b, pack_b_transposed, pack_b_with, qgemm,
-    qgemm_transposed,
+    Isa, Layout, PackedB, QA, best_isa, dynamic_quantize_linear, pack_a, pack_b, pack_b_transposed,
+    pack_b_with, qgemm, qgemm_f32, qgemm_transposed, quantize_pack_a,
 };
 
 const ISAS: [Isa; 3] = [Isa::Scalar, Isa::Dotprod, Isa::I8mm];
@@ -478,5 +478,236 @@ fn pack_b_with_zero_k_and_huge_n_does_not_panic() {
         let mut out = vec![i32::MIN; 2 * 5];
         qgemm(isa, 2, QA::I8(&[]), 7, &packed, &[3], &mut out).unwrap();
         assert_eq!(out, vec![0; 10], "{isa:?} {layout:?}");
+    }
+}
+
+/// ORT's DynamicQuantizeLinear for NaN-free `x`, written out plainly: the range widened to
+/// include 0 mapped onto [0, 255] (`qmath.h`), then each value divided, clamped, rounded half to
+/// even and shifted (`MlasQuantizeLinear`).
+fn dql_reference(x: &[f32]) -> (Vec<u8>, f32, u8) {
+    let (lo, hi) = x
+        .iter()
+        .fold((0.0f32, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let scale = if hi == lo { 1.0 } else { (hi - lo) / 255.0 };
+    // `std::max(0, std::min(255, zp))`: a NaN zero point (-Inf / Inf) becomes 255.
+    let zp = match 0.0 - lo / scale {
+        z if z.is_nan() => 255.0,
+        z => z.clamp(0.0, 255.0),
+    }
+    .round_ties_even();
+    let y = x
+        .iter()
+        .map(|&v| ((v / scale).max(-zp).min(255.0 - zp).round_ties_even() + zp) as u8)
+        .collect();
+    (y, scale, zp as u8)
+}
+
+/// DynamicQuantizeLinear inputs of `len` values: seeded noise, rows each one constant, noise
+/// with ±Inf, and NaN-free extremes (huge, tiny, subnormal, signed zeros, the f32 range ends).
+fn dql_inputs(m: usize, k: usize, rng: &mut Rng) -> Vec<(&'static str, Vec<f32>)> {
+    let len = m * k;
+    let noise = |scale: f32, rng: &mut Rng| -> Vec<f32> {
+        (0..len)
+            .map(|_| ((rng.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale)
+            .collect()
+    };
+    let mut inf = noise(6.0, rng);
+    inf[len / 3] = f32::INFINITY;
+    inf[2 * len / 3] = f32::NEG_INFINITY;
+    let constant: Vec<f32> = (0..len).map(|i| (i / k) as f32 * 0.75 - 2.0).collect();
+    const EXTREMES: [f32; 10] = [
+        1e30,
+        -1e30,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        1e-45,
+        -0.0,
+        0.0,
+        65504.0,
+        -1.5e-7,
+        3.0,
+    ];
+    let extremes = (0..len)
+        .map(|_| EXTREMES[(rng.next() % 10) as usize])
+        .collect();
+    let mut ends = noise(1.0, rng);
+    ends[0] = f32::MAX;
+    ends[len - 1] = f32::MIN;
+    // Range [-127.5, 127.5]: scale 1 and zero point 128 (a tie itself), so every odd
+    // half step is a rounding tie.
+    let mut ties: Vec<f32> = (0..len).map(|i| (i % 511) as f32 * 0.5 - 127.5).collect();
+    ties[len - 1] = 127.5;
+    vec![
+        ("ties", ties),
+        ("noise", noise(8.0, rng)),
+        ("constant rows", constant),
+        ("inf", inf),
+        ("extremes", extremes),
+        ("range ends", ends),
+    ]
+}
+
+/// `quantize_pack_a` is DynamicQuantizeLinear followed by `pack_a`, in both layouts, and the
+/// quantisation is ORT's at every level: the NEON passes give the portable ones' bits.
+#[test]
+fn quantize_pack_a_matches_dql_then_pack() {
+    let _serial = serial();
+    let mut rng = Rng(0xd91a_0000_0000_0003);
+    for m in [1, 7, 8, 9, 149, 300] {
+        for k in [1, 4, 17, 1024] {
+            for (case, x) in dql_inputs(m, k, &mut rng) {
+                let (want_y, want_scale, want_zp) = dql_reference(&x);
+                for level in [Level::Scalar, Level::Neon, isa::detected().level()] {
+                    let _forced = Forced::new(level);
+                    let label = format!("{case} m={m} k={k} {level:?}");
+                    let mut y = vec![0u8; m * k];
+                    let (scale, zp) = dynamic_quantize_linear(&x, &mut y).unwrap();
+                    assert_eq!(scale.to_bits(), want_scale.to_bits(), "{label}: scale");
+                    assert_eq!(zp, want_zp, "{label}: zero point");
+                    assert!(y == want_y, "{label}: y differs from the reference");
+                    for layout in LAYOUTS {
+                        let want = pack_a(QA::U8(&y), m, k, layout).unwrap();
+                        let (got, s, z) = quantize_pack_a(&x, m, k, layout).unwrap();
+                        assert_eq!(s.to_bits(), scale.to_bits(), "{label} {layout:?}: scale");
+                        assert_eq!(z, zp, "{label} {layout:?}: zero point");
+                        assert!(got == want, "{label} {layout:?}: packing differs");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `qgemm_f32` is the unfused graph's MatMulInteger -> Cast -> Mul -> Add, bit for bit: one
+/// scale or one per column, with and without a bias, k = 0 included (every sum 0).
+#[test]
+fn qgemm_f32_equals_cast_mul_add() {
+    let _serial = serial();
+    let mut rng = Rng(0xf32e_0000_0000_0004);
+    for (m, k, n) in [
+        (1, 1, 1),
+        (7, 17, 9),
+        (25, 257, 129),
+        (149, 1023, 40),
+        (3, 0, 5),
+    ] {
+        for (a_signed, b_signed) in SIGN_PAIRS {
+            let a = Data::random(a_signed, m * k, &mut rng);
+            let b = Data::random(b_signed, k * n, &mut rng);
+            let (az, bz) = (a.extremes()[2] + 3, vec![b.extremes()[0]]);
+            let per_col: Vec<f32> = (0..n).map(|j| 0.0123 * (j as f32 - 3.5)).collect();
+            let bias: Vec<f32> = (0..n).map(|j| (j as f32 - 4.0) * 0.37).collect();
+            for (isa, layout) in arms() {
+                let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
+                let pa = pack_a(a.qa(), m, k, layout).unwrap();
+                let mut acc = vec![i32::MIN; m * n];
+                qgemm(isa, m, a.qa(), az, &packed, &bz, &mut acc).unwrap();
+                for scale in [vec![0.0123f32 * 0.0371], per_col.clone(), vec![1e30]] {
+                    for bias in [None, Some(&bias[..])] {
+                        let want: Vec<f32> = acc
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| {
+                                let j = i % n;
+                                let y = v as f32 * scale[if scale.len() == 1 { 0 } else { j }];
+                                bias.map_or(y, |b| b[j] + y)
+                            })
+                            .collect();
+                        let mut got = vec![f32::NAN; m * n];
+                        qgemm_f32(isa, &pa, az, &packed, &bz, &scale, bias, &mut got).unwrap();
+                        let diff = got
+                            .iter()
+                            .zip(&want)
+                            .position(|(g, w)| g.to_bits() != w.to_bits());
+                        assert!(
+                            diff.is_none(),
+                            "{isa:?} {layout:?} m={m} k={k} n={n} scales={} bias={}: first \
+                             differing index {diff:?}",
+                            scale.len(),
+                            bias.is_some()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bad lengths and an A packed in another layout than B are an error, never a panic.
+#[test]
+fn qgemm_f32_rejects_mismatches() {
+    let _serial = serial();
+    let (m, k, n) = (3, 5, 4);
+    let a = vec![1u8; m * k];
+    let b = vec![2i8; k * n];
+    let packed = pack_b_with(QA::I8(&b), k, n, Layout::Dot4).unwrap();
+    let pa = pack_a(QA::U8(&a), m, k, Layout::Dot4).unwrap();
+    let mut out = vec![0f32; m * n];
+    let run = |pa, bz: &[i32], scale: &[f32], bias, out: &mut [f32]| {
+        qgemm_f32(best_isa(), pa, 0, &packed, bz, scale, bias, out)
+    };
+    assert!(run(&pa, &[0], &[1.0], None, &mut out).is_ok());
+    assert!(run(&pa, &[0], &[1.0], None, &mut out[..11]).is_err());
+    assert!(run(&pa, &[0, 0], &[1.0], None, &mut out).is_err());
+    assert!(run(&pa, &[0], &[1.0, 2.0], None, &mut out).is_err());
+    assert!(run(&pa, &[0], &[1.0], Some(&[0.0; 3]), &mut out).is_err());
+    let other = pack_a(QA::U8(&a), m, k, Layout::Mmla8).unwrap();
+    assert!(run(&other, &[0], &[1.0], None, &mut out).is_err());
+    let short_k = pack_a(QA::U8(&a[..m * 4]), m, 4, Layout::Dot4).unwrap();
+    assert!(run(&short_k, &[0], &[1.0], None, &mut out).is_err());
+    assert!(pack_a(QA::U8(&a), m, k + 1, Layout::Dot4).is_err());
+    assert!(quantize_pack_a(&[0.0; 4], 2, 3, Layout::Dot4).is_err());
+}
+
+/// m from 1 to 300 in steps of 13, where the part grid splits a small-m product on both axes:
+/// 8 threads give 1 thread's exact integers and f32 values, both output layouts.
+#[test]
+fn small_m_split_threads_do_not_change_result() {
+    let _serial = serial();
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    };
+    let (one, eight) = (pool(1), pool(8));
+    let mut rng = Rng(0x5a11_0000_0000_0005);
+    // Rows split (n <= m for most m) and columns split (n > m).
+    for (k, n) in [(384, 40), (256, 520)] {
+        let b = Data::random(true, k * n, &mut rng);
+        let bz: Vec<i32> = (0..n).map(|j| (j % 5) as i32 - 2).collect();
+        let scale: Vec<f32> = (0..n).map(|j| 0.001 * (j + 1) as f32).collect();
+        let bias: Vec<f32> = (0..n).map(|j| j as f32 * -0.25).collect();
+        for m in (1..=300).step_by(13) {
+            let a = Data::random(false, m * k, &mut rng);
+            let a_t = a.transposed(m, k);
+            let want = reference(m, k, n, &a, 9, &b, &bz);
+            for (isa, layout) in arms() {
+                let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
+                let run = |pool: &rayon::ThreadPool| {
+                    pool.install(|| {
+                        let mut out = vec![i32::MIN; m * n];
+                        qgemm(isa, m, a.qa(), 9, &packed, &bz, &mut out).unwrap();
+                        let mut out_t = vec![i32::MIN; n * m];
+                        qgemm_transposed(isa, m, a_t.qa(), 9, &packed, &bz, &mut out_t).unwrap();
+                        let pa = pack_a(a.qa(), m, k, layout).unwrap();
+                        let mut f = vec![f32::NAN; m * n];
+                        qgemm_f32(isa, &pa, 9, &packed, &bz, &scale, Some(&bias), &mut f).unwrap();
+                        (
+                            out,
+                            out_t,
+                            f.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        )
+                    })
+                };
+                let (o1, t1, f1) = run(&one);
+                let (o8, t8, f8) = run(&eight);
+                let label = format!("{isa:?} {layout:?} m={m} k={k} n={n}");
+                assert!(o1 == want, "{label}: {:?}", first_mismatch(&o1, &want));
+                assert!(o8 == o1, "{label} 8 vs 1: {:?}", first_mismatch(&o8, &o1));
+                assert!(t8 == t1, "{label} transposed 8 vs 1");
+                assert!(f8 == f1, "{label} f32 8 vs 1");
+            }
+        }
     }
 }

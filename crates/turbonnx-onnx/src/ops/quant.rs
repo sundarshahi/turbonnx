@@ -11,8 +11,10 @@
 //! zero-point helpers MatMulInteger and ConvInteger share.
 
 use ndarray::{ArrayD, IxDyn};
-use rayon::prelude::*;
-use turbonnx_cpu::{PackedB, QA, best_isa, pack_b, packed_bytes, qgemm};
+use turbonnx_cpu::{
+    PackedB, QA, best_isa, dynamic_quantize_params, dynamic_quantize_value, pack_b, packed_bytes,
+    qgemm,
+};
 
 use super::matmul::matmul_core;
 use super::{
@@ -107,131 +109,10 @@ pub(crate) fn cpu_err(e: impl std::fmt::Display) -> TurbonnxError {
 // ---------------------------------------------------------------------------
 // DynamicQuantizeLinear
 
-/// C++ `std::min(a, b)`: `b < a ? b : a`, so a NaN `b` is skipped and a
-/// NaN `a` sticks.
-fn cpp_min(a: f32, b: f32) -> f32 {
-    if b < a { b } else { a }
-}
-
-/// C++ `std::max(a, b)`: `a < b ? b : a`.
-fn cpp_max(a: f32, b: f32) -> f32 {
-    if a < b { b } else { a }
-}
-
-/// `GetQuantizationParameter<uint8_t>` (`qmath.h`): the input's range,
-/// widened to include 0, mapped onto `[0, 255]`.
-///
-/// The min/max pass is MLAS's `MlasReduceMinimumMaximumF32Kernel`
-/// (`compute.cpp`) as built for arm64: NEON lanes over the first
-/// `len - len % 4` elements, where FMIN/FMAX make a NaN stick, then a
-/// scalar `std::min`/`std::max` tail that skips a NaN.
-///
-/// The lanes part is the minimum and maximum of `x[..len - len % 4]` and
-/// the seeds `f32::MAX` / `f32::MIN`, or NaN for both when it holds a NaN.
-/// Min and max are order-free (a `-0` against a `+0` changes no output:
-/// see `lanes_min_max`), so it runs in blocks, on rayon threads for a large
-/// input, with the single pass's result.
-///
-/// ponytail: the single-pass result, which is ORT's with one intra-op
-/// thread; ORT's thread pool splits inputs above roughly 10^5 elements
-/// (with default intra-op threads) into blocks and drops a block holding a
-/// NaN, so its result there differs only when such an input holds a NaN.
-/// Port the block split if a real model ever feeds DynamicQuantizeLinear
-/// a NaN.
-fn quantization_parameter(x: &[f32]) -> (f32, u8) {
-    let (lanes, tail) = x.split_at(x.len() - x.len() % 4);
-    let (min, max) = if lanes.len() >= 2 * DQL_PAR_MIN && rayon::current_num_threads() > 1 {
-        lanes
-            .par_chunks(DQL_PAR_MIN)
-            .map(lanes_min_max)
-            .reduce(|| (f32::MAX, f32::MIN), merge_min_max)
-    } else {
-        lanes_min_max(lanes)
-    };
-    scale_and_zero_point((min, max), tail.iter().copied())
-}
-
-/// `quantization_parameter` from the lanes part's `(min, max)`: folds in
-/// the tail (`std::min`/`std::max`, skipping a NaN), widens to include 0
-/// and maps onto `[0, 255]`.
-fn scale_and_zero_point(
-    (mut min, mut max): (f32, f32),
-    tail: impl Iterator<Item = f32>,
-) -> (f32, u8) {
-    for v in tail {
-        (min, max) = (cpp_min(min, v), cpp_max(max, v));
-    }
-    let min = cpp_min(min, 0.0);
-    let max = cpp_max(max, 0.0);
-
-    let scale = if max == min { 1.0 } else { (max - min) / 255.0 };
-    let initial_zero_point = 0.0 - min / scale;
-    // The clamp comes before the rounding, in `std::max(qmin,
-    // std::min(qmax, zp))` order: a NaN `initial_zero_point` becomes 255.
-    // Bounded: the clamped value is a finite number in [0, 255].
-    let zero_point = cpp_max(0.0, cpp_min(255.0, initial_zero_point)).round_ties_even() as u8;
-    (scale, zero_point)
-}
-
-/// Fewest elements per rayon task in DynamicQuantizeLinear's two passes
-/// (a multiple of 4, so every block but the last is whole NEON lanes).
-const DQL_PAR_MIN: usize = 64 * 1024;
-
-/// The minimum and maximum of `x` and the seeds `f32::MAX` / `f32::MIN`,
-/// NaN for both when `x` holds a NaN: MLAS's FMIN/FMAX lanes, which make a
-/// NaN stick. Eight independent lanes, so the loop vectorises. A `-0`
-/// against a `+0` may come out either way; that changes no output: a zero
-/// minimum or maximum enters the scale and zero point only through `max -
-/// min`, `max == min` and `0 - min / scale`, which give the same values for
-/// either sign.
-fn lanes_min_max(x: &[f32]) -> (f32, f32) {
-    let (mut min, mut max, mut nan) = ([f32::MAX; 8], [f32::MIN; 8], [false; 8]);
-    let (blocks, rest) = x.as_chunks::<8>();
-    for b in blocks {
-        for (i, &v) in b.iter().enumerate() {
-            nan[i] |= v.is_nan();
-            min[i] = min[i].min(v);
-            max[i] = max[i].max(v);
-        }
-    }
-    for (i, &v) in rest.iter().enumerate() {
-        nan[i] |= v.is_nan();
-        min[i] = min[i].min(v);
-        max[i] = max[i].max(v);
-    }
-    let lanes = (0..8).fold((f32::MAX, f32::MIN), |acc, i| {
-        merge_min_max(acc, (min[i], max[i]))
-    });
-    if nan.contains(&true) {
-        (f32::NAN, f32::NAN)
-    } else {
-        lanes
-    }
-}
-
-/// Two blocks' `lanes_min_max`, as one block's.
-fn merge_min_max(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
-    if a.0.is_nan() || b.0.is_nan() {
-        (f32::NAN, f32::NAN)
-    } else {
-        (a.0.min(b.0), a.1.max(b.1))
-    }
-}
-
-/// `MlasQuantizeLinearVector` (`quantize.cpp`) for one value: divide,
-/// clamp to the zero-point-shifted `[0, 255]` with FMAXNM/FMINNM (which
-/// pick the number over a NaN, as `f32::max`/`f32::min` do), round half to
-/// even, then add the zero point back.
-fn quantize(v: f32, scale: f32, zero_point: u8) -> u8 {
-    let zp = f32::from(zero_point);
-    let q = (v / scale).max(-zp).min(255.0 - zp);
-    // Bounded: `q` is a finite whole number in [-zp, 255 - zp].
-    (q.round_ties_even() + zp) as u8
-}
-
 /// DynamicQuantizeLinear (`dynamicquantizelinear.cc`): `y = saturate(x /
 /// scale + zero_point)` with the scale and zero point computed from `x`
-/// itself; F32 in, U8 out.
+/// itself; F32 in, U8 out. The arithmetic is `turbonnx_cpu`'s
+/// (`dynamic_quantize_linear`), which `quantize_pack_a` shares.
 pub(crate) fn dynamic_quantize_linear(
     _node: &Node,
     inputs: &[Option<&Tensor>],
@@ -247,31 +128,16 @@ pub(crate) fn dynamic_quantize_linear(
     let Some(x) = xa.as_slice() else {
         // A strided view: the same rule in one pass in logical order, with
         // no copy of the input.
-        let lanes_end = xa.len() - xa.len() % 4;
-        let lanes = xa
-            .iter()
-            .take(lanes_end)
-            .fold((f32::MAX, f32::MIN), |r, &v| merge_min_max(r, (v, v)));
-        let (scale, zero_point) = scale_and_zero_point(lanes, xa.iter().skip(lanes_end).copied());
+        let (scale, zero_point) = dynamic_quantize_params(xa.len(), xa.iter().copied());
         let mut y = try_reserved_vec(op, xa.len())?;
-        y.extend(xa.iter().map(|&v| quantize(v, scale, zero_point)));
+        y.extend(
+            xa.iter()
+                .map(|&v| dynamic_quantize_value(v, scale, zero_point)),
+        );
         return Ok(dql_outputs(xa.shape(), y, scale, zero_point));
     };
-    let (scale, zero_point) = quantization_parameter(x);
     let mut y = try_filled_vec(op, x.len(), 0u8)?;
-    // One output per element: any split gives the same bytes.
-    let run = |y: &mut [u8], x: &[f32]| {
-        for (d, &v) in y.iter_mut().zip(x) {
-            *d = quantize(v, scale, zero_point);
-        }
-    };
-    if x.len() >= 2 * DQL_PAR_MIN && rayon::current_num_threads() > 1 {
-        y.par_chunks_mut(DQL_PAR_MIN)
-            .zip(x.par_chunks(DQL_PAR_MIN))
-            .for_each(|(y, x)| run(y, x));
-    } else {
-        run(&mut y, x);
-    }
+    let (scale, zero_point) = turbonnx_cpu::dynamic_quantize_linear(x, &mut y).map_err(cpu_err)?;
     Ok(dql_outputs(xa.shape(), y, scale, zero_point))
 }
 
@@ -319,7 +185,7 @@ fn is_zero_point_supported(zp: &[usize], operand: &[usize], k_from_end: usize) -
 /// One MatMulInteger operand's zero point as `i32` values, and whether it
 /// is per row/column: then it holds one run of zero points per operand
 /// matrix, in the operand's own batch order. Absent is a per-tensor 0.
-fn matmul_zero_points<T: QuantElem>(
+pub(crate) fn matmul_zero_points<T: QuantElem>(
     name: &str,
     zp: Option<&Tensor>,
     operand: &[usize],

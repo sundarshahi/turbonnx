@@ -1,10 +1,10 @@
 //! The portable kernel: plain wrapping i32 arithmetic on the packed panels, in either layout.
 //!
 //! ponytail: about 11 GMAC/s (22 GOP/s) on an M2 core, `examples/qgemm_speed.rs` (0.7 GMAC/s
-//! when the run length was a run-time value, not `G`): only hosts without SDOT/SMMLA, and an
-//! ISA handed a layout it can't read, run it,
-//! and x86 speed is a non-goal. If x86 int8 speed starts to matter, loop `t` outermost over the
-//! whole `[i32; TILE]` so it auto-vectorizes, or add an AVX2/VNNI kernel beside the NEON ones.
+//! when the run length was a run-time value, not `G`). Only hosts without SDOT/SMMLA, and an
+//! ISA handed a layout it can't read, run it, and x86 speed is a non-goal. If x86 int8 speed
+//! starts to matter, loop `t` outermost over the whole `[i32; TILE]` so it auto-vectorizes, or
+//! add an AVX2/VNNI kernel beside the NEON ones.
 
 use super::{KB, MR, NR, TILE};
 

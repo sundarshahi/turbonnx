@@ -3,11 +3,12 @@
 
 //! f32 CPU kernels for the LLM decoder: matmul, norms, activations, RoPE and attention.
 //! Each mirrors the transformers op it replaces, so the decoder matches it numerically.
-//! `elementwise` holds the ONNX runtime's broadcast and unary kernels, `qgemm` its int8 GEMM,
-//! `sgemm` its f32 GEMM.
+//! `elementwise` holds the ONNX runtime's broadcast and unary kernels, `qgemm` its int8 GEMM
+//! (`dql` the DynamicQuantizeLinear that feeds it), `sgemm` its f32 GEMM.
 
 mod attention;
 mod conv2d;
+mod dql;
 mod elementwise;
 mod epilogue;
 pub mod isa;
@@ -19,6 +20,7 @@ mod sgemm;
 
 pub use attention::{AttnOpts, attention};
 pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32};
+pub use dql::{dynamic_quantize_linear, dynamic_quantize_params, dynamic_quantize_value};
 pub use elementwise::{
     BinOp, Broadcast, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast,
     unary_f32_in_place,
@@ -27,8 +29,8 @@ pub use epilogue::Epilogue;
 pub use mlas_math::{erf_f32, exp_f32, sigmoid_f32, tanh_f32};
 pub use pool2d::{avg_pool2d_f32, in_place_max_pools, max_pool2d_f32};
 pub use qgemm::{
-    Isa, Layout, PackedB, QA, best_isa, pack_b, pack_b_transposed, pack_b_with, packed_bytes,
-    qgemm, qgemm_transposed,
+    Isa, Layout, PackedA, PackedB, QA, best_isa, pack_a, pack_b, pack_b_transposed, pack_b_with,
+    packed_bytes, qgemm, qgemm_f32, qgemm_f32_uninit, qgemm_transposed, quantize_pack_a,
 };
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
