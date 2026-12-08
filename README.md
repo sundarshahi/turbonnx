@@ -5,7 +5,7 @@ linking, no BLAS, no system `protoc`.
 
 Milestone 1 (M1) is a CPU runtime that runs a fixed set of 61 ONNX
 operators and matches ONNX Runtime 1.32.0 (`CPUExecutionProvider`) on ten
-real models. O2 made it fast and lean on the CPU: see
+real models. O2 made it faster and leaner on the CPU: see
 [Speed and memory](#speed-and-memory) and `docs/bench/o2.md`.
 
 ## Workspace layout
@@ -105,33 +105,35 @@ all of turbonnx single-threaded; any other value sets the pool size.
 
 Measured against ONNX Runtime 1.32 (`CPUExecutionProvider`) on the ten real models, on an Apple M2 Pro.
 Every figure below comes from [`docs/bench/o2.md`](docs/bench/o2.md), which has the method, the
-per-op tables and two repeat passes.
+per-op tables and a repeat pass. Both sides are timed unprofiled; ratios published before the final
+review timed ORT with its profiler on and are superseded.
 
 | | 1 thread each | default threads |
 |---|---|---|
-| time, ×ORT (lower is faster), gate pass | 0.78 – 1.40 | 0.88 – 1.94 |
-| models within 1.10× ORT in every pass | 5 / 10 | 2 / 10 |
-| models faster than ORT in every pass | 4 / 10 | 1 / 10 |
+| time, ×ORT (lower is faster), gate pass | 0.83 – 1.48 | 0.94 – 2.37 |
+| models within 1.10× ORT in both passes | 4 / 10 | 2 / 10 |
+| models faster than ORT in both passes | 3 / 10 | 2 / 10 |
 
-- **Faster than ORT at 1 thread:** PP-OCRv5 rec (0.78×), MiniFASNet (0.85×), PP-OCRv6 det (0.92×) and
-  PP-OCRv5 det (0.94×). YuNet is at parity (0.99× / 1.07× / 1.07×). PP-OCRv6 det is also faster at
-  default threads (0.88× / 0.81×).
-- **Slowest:** RF-DETR nano int8 (1.40× / 1.94×) and RTMPose (1.18× / 1.88×). `o2.md` names the per-op
-  gaps and the kernel that would close each one.
-- **Memory:** peak RSS for load plus one run is at most 1.2× ORT's net on 9 of 10 models, and at or below
-  ORT's on 6. Those six run in 0.70–0.88× of ORT's memory, including AuraFace at 285 vs 371 MiB and STT
-  int8 at 503 vs 595 MiB. YuNet is the exception at 1.88× (45 vs 24 MiB); `o2.md` explains where the
+- **Faster than ORT at 1 thread:** PP-OCRv5 rec (0.83× / 0.85×), MiniFASNet (0.96× / 0.96×) and
+  PP-OCRv6 det (0.98× / 0.98×). PP-OCRv5 det is within 1.10× (0.93× / 1.06×). At default threads,
+  YuNet (0.94× / 0.95×) and PP-OCRv6 det (0.96× / 0.81×) are faster.
+- **Slowest:** RF-DETR nano int8 (1.48× at 1 thread, 2.12× at default) and RTMPose (1.24× / 2.37×).
+  Small models lose most at default threads, where each node's threaded split costs more than it
+  saves. `o2.md` names the per-op gaps and the kernel that would close each one.
+- **Memory:** peak RSS for load plus one run is at most 1.2× ORT's net on 9 of 10 models, and below
+  ORT's on 6. Those six use 0.70–0.89× of ORT's memory, including AuraFace at 284 vs 382 MiB and STT
+  int8 at 522 vs 589 MiB. YuNet is the exception at 1.94× (47 vs 24 MiB); `o2.md` explains where the
   bytes go.
 - **Load:** every model loads within 1.3× its weight bytes + 30 MiB.
 - **Correctness:** outputs match ORT at the M1 tolerances, and they are the same bits at any thread count.
+- **Default threads:** these figures were measured at load 2.3–6.7 and vary between passes more than
+  the 1-thread ones (STT int8 1.07× / 1.40×); `o2.md` shows both.
 
-- **Default threads:** these figures were measured at load ≥ 2.5 and vary between runs. AuraFace read
-  1.09×, 1.68× and 0.95× in three passes, and STT int8 1.10×, 1.25× and 0.78×; `o2.md` shows every pass.
-
-O2's bar was ≤ 1.10× ORT on every model in both modes. In every pass, it is met on 5 of 10 models at
-1 thread and on 2 of 10 at default threads, so turbonnx is not yet at parity with ORT. The remaining gaps, and the kernel
-for each, are in `o2.md`. x86 is untuned (milestone X1), and it passes 9 of 10 models; STT int8's x86 gap,
-and its likely cause (not yet isolated), are in `o2.md`.
+O2's bar was ≤ 1.10× ORT on every model in both modes. In both passes it is met on 4 of 10 models at
+1 thread and on 2 of 10 at default threads, so turbonnx is not yet at parity with ORT. The remaining
+gaps, and the kernel for each, are in `o2.md`. x86 is untuned (milestone X1). On a Kaggle x86_64 VM
+(at fc5c537) 9 of 10 models pass the parity test; STT int8 reaches argmax 0.9933 against the aarch64
+fixture, the same as ORT x86 itself, and misses that fixture's 1.0000 bar as 0.2.0 did (`o2.md`).
 
 ## The M1 op set
 
@@ -147,9 +149,11 @@ that set.
 # engine's own unit tests:
 cargo test
 
-# Real-model parity against ONNX Runtime 1.32.0. Needs a fixtures
-# directory (see below); point TURBONNX_FIXTURES at it:
-TURBONNX_FIXTURES=/path/to/turbonnx-fixtures cargo test --release --test real_models -- --ignored
+# Real-model gate against ONNX Runtime 1.32.0: parity with the optimiser
+# on and off, thread invariance, the load-peak RSS bar and the arena's
+# repeat runs. Needs a fixtures directory (see below); point
+# TURBONNX_FIXTURES at it:
+TURBONNX_FIXTURES=/path/to/turbonnx-fixtures cargo test -p turbonnx-onnx --release -- --ignored
 
 # No C at build time: no C build tool anywhere in the graph, build-deps of
 # normal dependencies and every target included (prints nothing when clean):
