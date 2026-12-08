@@ -27,11 +27,13 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
   gap = turbonnx ms - ORT ms.
 - RSS: turbonnx's peak RSS after load and after all runs comes from the bench
   JSON (default threads). The bar's figure, load plus one run, is the median
-  of 3 separate `bench --warmup 0 --iters 1` processes (default threads). ORT's is `/usr/bin/time -l` max RSS of a cold Python
-  child that loads the model and runs once, minus a baseline child that only
-  does the imports and reads the input. macOS only (`time -l`).
+  of 3 separate `bench --warmup 0 --iters 1` processes (default threads).
+  ORT's is the median of 3 `/usr/bin/time -l` max RSS readings of a cold
+  Python child that loads the model and runs once, minus the median of 3 of a
+  baseline child that only does the imports and reads the input. macOS only
+  (`time -l`).
 - Load average is recorded before and after each model. With --max-load, each
-  model first waits (up to --max-wait seconds in total over the whole run)
+  model first waits (up to --max-wait seconds of sleeping, summed over the run)
   until the 1-minute load average is at or below it; a model measured above
   it is flagged.
 
@@ -238,9 +240,14 @@ def one_run_rss(binary: Path, model_dir: Path) -> tuple[int, int]:
     return statistics.median(loads), statistics.median(runs)
 
 
-def wait_for_load(max_load: float, deadline: float) -> None:
-    while os.getloadavg()[0] > max_load and time.time() < deadline:
+def wait_for_load(max_load: float, budget: float) -> float:
+    """Sleeps until the 1-minute load average is at most `max_load` or
+    `budget` seconds have been slept; returns the seconds slept."""
+    slept = 0.0
+    while os.getloadavg()[0] > max_load and slept < budget:
         time.sleep(15)
+        slept += 15
+    return slept
 
 
 def run_ort(model_dir: Path, mode: str, big: bool) -> dict:
@@ -395,11 +402,11 @@ def main() -> int:
     binary = build_turbonnx()
 
     results = {}
-    deadline = time.time() + args.max_wait
+    wait_left = args.max_wait
     for m in models:
         d, big = FIXTURES / m, m in BIG
         if args.max_load is not None:
-            wait_for_load(args.max_load, deadline)
+            wait_left -= wait_for_load(args.max_load, wait_left)
         r = {"tnx": {}, "ort": {}, "load": os.getloadavg()[0]}
         for mode in modes:
             print(f"{m}: turbonnx {mode} (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
@@ -410,8 +417,10 @@ def main() -> int:
         print(f"{m}: turbonnx one-run RSS", file=sys.stderr)
         r["rss1_load"], r["rss1_run"] = one_run_rss(binary, d)
         print(f"{m}: ORT RSS", file=sys.stderr)
-        r["ort_rss"] = max_rss_child(d, True)
-        r["py_rss"] = max_rss_child(d, False)
+        # Median of 3 cold children each side, as for turbonnx: for small
+        # models the net is a small difference of two large numbers.
+        r["ort_rss"] = statistics.median(max_rss_child(d, True) for _ in range(3))
+        r["py_rss"] = statistics.median(max_rss_child(d, False) for _ in range(3))
         r["model_bytes"] = (d / "model.onnx").stat().st_size
         results[m] = r
 

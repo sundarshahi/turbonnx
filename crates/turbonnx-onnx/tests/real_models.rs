@@ -593,15 +593,7 @@ fn check_session(
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
 fn real_models_match_ort() {
-    let root = std::env::var_os("TURBONNX_FIXTURES")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            panic!(
-                "TURBONNX_FIXTURES is unset or empty: point it at the directory \
-                 tools/oracle.py wrote"
-            )
-        });
+    let root = fixtures_root();
 
     println!(
         "{:<20} {:>4} {:>14} {:>12}  check",
@@ -656,7 +648,9 @@ fn fixtures_root() -> PathBuf {
     std::env::var_os("TURBONNX_FIXTURES")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .expect("TURBONNX_FIXTURES is unset or empty")
+        .expect(
+            "TURBONNX_FIXTURES is unset or empty: point it at the directory tools/oracle.py wrote",
+        )
 }
 
 /// The child half of `real_models_thread_invariant`: with the parent's `RAYON_NUM_THREADS`,
@@ -728,7 +722,7 @@ fn real_models_thread_invariant() {
     let (one, eight) = (dir.path().join("1"), dir.path().join("8"));
     let models = subdirs(&one, |_| true);
     assert_eq!(models.len(), EXPECTED_MODELS, "models run: {models:?}");
-    let (mut files, mut differ) = (0, Vec::new());
+    let (mut files, mut sets, mut differ) = (0, 0, Vec::new());
     for model in &models {
         let name = model.file_name().expect("model dir name");
         let mut outputs: Vec<PathBuf> = fs::read_dir(model)
@@ -736,6 +730,17 @@ fn real_models_thread_invariant() {
             .map(|e| e.expect("dir entry").path())
             .collect();
         outputs.sort();
+        let mut set_ids: Vec<String> = outputs
+            .iter()
+            .filter_map(|p| {
+                p.file_name()?
+                    .to_str()?
+                    .split_once('_')
+                    .map(|(k, _)| k.to_owned())
+            })
+            .collect();
+        set_ids.dedup();
+        sets += set_ids.len();
         assert_eq!(
             outputs.len(),
             fs::read_dir(eight.join(name))
@@ -754,9 +759,10 @@ fn real_models_thread_invariant() {
         }
     }
     println!(
-        "{files} outputs of {} models compared at 1 and 8 threads",
+        "{files} outputs of {sets} data sets of {} models compared at 1 and 8 threads",
         models.len()
     );
+    assert_eq!(sets, EXPECTED_SETS, "data sets with outputs");
     assert!(
         differ.is_empty(),
         "{} of {files} outputs differ between 1 and 8 threads:\n{}",
@@ -925,8 +931,7 @@ fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
 #[cfg(target_arch = "aarch64")]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
 fn f32_weights_are_held_once() {
-    let root =
-        PathBuf::from(std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES is unset"));
+    let root = fixtures_root();
     for name in ["auraface", "ppocr_v5_rec_deva", "rfdetr_nano", "rtmpose"] {
         let dir = root.join(name);
         let session = Session::from_path(&dir.join("model.onnx")).expect("load");
@@ -956,8 +961,7 @@ fn f32_weights_are_held_once() {
 #[cfg(target_arch = "aarch64")]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
 fn conv_models_run_on_own_sgemm() {
-    let root =
-        PathBuf::from(std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES is unset"));
+    let root = fixtures_root();
     for name in ["yunet", "minifasnet", "rtmpose"] {
         let dir = root.join(name);
         let session = Session::from_path(&dir.join("model.onnx")).expect("load");
@@ -977,8 +981,7 @@ fn conv_models_run_on_own_sgemm() {
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test --release --test real_models -- --ignored"]
 fn int8_weights_are_held_once() {
-    let root =
-        PathBuf::from(std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES is unset"));
+    let root = fixtures_root();
     for name in ["stt_int8", "rfdetr_nano_int8"] {
         let dir = root.join(name);
         let session = Session::from_path(&dir.join("model.onnx")).expect("load");

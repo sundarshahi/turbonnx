@@ -18,7 +18,9 @@ O2: CPU speed and memory for the ONNX runtime, measured against ONNX Runtime 1.3
   writes the per-model and per-op comparison (`--gate` fails on a ratio over the bar).
 - `turbonnx-cpu` kernels:
   - an own NEON f32 SGEMM (MLAS-style blocking, constant B packed at load, fused conv
-    epilogue), replacing the `gemm` crate for f32 Conv, MatMul and Gemm on aarch64;
+    epilogue), replacing the `gemm` crate for f32 Conv, MatMul and Gemm on aarch64, except
+    weight layers that feed a DynamicQuantizeLinear and products with m ≥ 128 and n ≥ 4096,
+    which stay on the `gemm` crate;
   - a packed int8 GEMM (SDOT / I8MM, with a scalar fallback that gives the same integers)
     for MatMulInteger, ConvInteger and the fused dynamic-int8 MatMul;
   - broadcast-pattern elementwise kernels, threaded and in place;
@@ -49,9 +51,10 @@ O2: CPU speed and memory for the ONNX runtime, measured against ONNX Runtime 1.3
   held once.
 - Conv scratch is bounded (1 MiB tiles, freed per conv, never zero-filled).
 - Output bits changed against 0.2.0 where a kernel's arithmetic order changed: MLAS's
-  exp/tanh/sigmoid, the Gemm m = 1 GEMV, the direct depthwise conv and the own SGEMM. Every
-  model still meets the M1 correctness bars. With the optimiser off, every other O2 change is
-  byte-neutral, checked commit by commit (see `docs/bench/o2.md`).
+  exp/tanh/sigmoid, the Gemm m = 1 GEMV, the direct depthwise conv and the own SGEMM. With the
+  optimiser on (the default), its fusions also change bits against 0.2.0, as x86 STT shows.
+  Every model still meets the M1 correctness bars. With the optimiser off, every other O2 change
+  is byte-neutral, checked at 7 checkpoints, task by task (see `docs/bench/o2.md`).
 
 ### Known gaps
 
@@ -61,14 +64,17 @@ O2's bars are not loosened. These misses are measured, and each one's next kerne
 - **Speed, over 1.10× ORT:**
   - At 1 thread: AuraFace 1.14×, RTMPose 1.18×, RF-DETR nano 1.12×, RF-DETR nano int8 1.40× and STT
     int8 1.14×.
-  - At default threads, measured at load ≥ 2.5: MiniFASNet 1.25×, RTMPose 1.88×, RF-DETR nano 1.35×,
-    RF-DETR nano int8 1.94×, PP-OCRv5 det 1.10× / 1.16× and PP-OCRv5 rec 1.51×. AuraFace (1.09× / 1.68×)
-    and STT int8 (1.10× / 1.25×) passed in one run and missed in the other.
-- **Memory:** YuNet peaks at 1.88× ORT's net RSS. Its freed 6.25 MiB activations stay resident in
+  - At default threads, measured at load ≥ 2.5: MiniFASNet 1.25× / 1.37×, RTMPose 1.88×, RF-DETR nano
+    1.35×, RF-DETR nano int8 1.94× and PP-OCRv5 rec 1.51× / 1.20× miss in every pass. AuraFace (1.09× /
+    1.68× / 0.95×), STT int8 (1.10× / 1.25× / 0.78×) and PP-OCRv5 det (1.10× / 1.16× / 1.06×) are within
+    the bar in some passes and not others.
+- **Memory:** YuNet peaks at 1.88× ORT's net RSS (1.87× in a second pass). Its freed 6.25 MiB activations stay resident in
   libmalloc. The fix, a planned activation buffer, is for the next milestone.
 - **x86_64, STT int8:** per-frame argmax 0.9799 against the fixture, 0.9933 with the optimiser off (as
-  in 0.2.0). The LayerNorm fusion fires on 7 LayerNorms that ORT leaves unfused after its transpose
-  optimizer. aarch64 is unaffected. Porting that transpose optimizer is the next milestone's first task.
+  in 0.2.0); turning off the LayerNorm fusion restores 0.9933. The likely cause, not yet isolated, is
+  the 7 LayerNorms that turbonnx fuses and ORT leaves unfused after its transpose optimizer. aarch64 is
+  unaffected. The next milestone's first task checks that cause (fuse all but those 7), then ports
+  the transpose optimizer.
 - **x86 speed** is untuned (0.6–19× ORT on a Kaggle Broadwell Xeon); milestone X1.
 
 ## 0.2.0 — unreleased

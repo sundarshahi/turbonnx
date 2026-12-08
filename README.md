@@ -105,16 +105,17 @@ all of turbonnx single-threaded; any other value sets the pool size.
 
 Measured against ONNX Runtime 1.32 (`CPUExecutionProvider`) on the ten real models, on an Apple M2 Pro.
 Every figure below comes from [`docs/bench/o2.md`](docs/bench/o2.md), which has the method, the
-per-op tables and a second pass.
+per-op tables and two repeat passes.
 
 | | 1 thread each | default threads |
 |---|---|---|
-| time, ×ORT (lower is faster) | 0.78 – 1.40 | 0.88 – 1.94 |
-| models within 1.10× ORT | 5 / 10 | 4 / 10 (2 / 10 in both passes) |
-| models faster than ORT | 5 / 10 | 1 / 10 |
+| time, ×ORT (lower is faster), gate pass | 0.78 – 1.40 | 0.88 – 1.94 |
+| models within 1.10× ORT in every pass | 5 / 10 | 2 / 10 |
+| models faster than ORT in every pass | 4 / 10 | 1 / 10 |
 
-- **Faster than ORT at 1 thread:** PP-OCRv5 rec (0.78×), MiniFASNet (0.85×), PP-OCRv6 det (0.92×),
-  PP-OCRv5 det (0.94×) and YuNet (0.99×). PP-OCRv6 det is also faster at default threads (0.88×).
+- **Faster than ORT at 1 thread:** PP-OCRv5 rec (0.78×), MiniFASNet (0.85×), PP-OCRv6 det (0.92×) and
+  PP-OCRv5 det (0.94×). YuNet is at parity (0.99× / 1.07× / 1.07×). PP-OCRv6 det is also faster at
+  default threads (0.88× / 0.81×).
 - **Slowest:** RF-DETR nano int8 (1.40× / 1.94×) and RTMPose (1.18× / 1.88×). `o2.md` names the per-op
   gaps and the kernel that would close each one.
 - **Memory:** peak RSS for load plus one run is at most 1.2× ORT's net on 9 of 10 models, and at or below
@@ -125,12 +126,12 @@ per-op tables and a second pass.
 - **Correctness:** outputs match ORT at the M1 tolerances, and they are the same bits at any thread count.
 
 - **Default threads:** these figures were measured at load ≥ 2.5 and vary between runs. AuraFace read
-  1.09× in one run and 1.68× in the other; `o2.md` shows both.
+  1.09×, 1.68× and 0.95× in three passes, and STT int8 1.10×, 1.25× and 0.78×; `o2.md` shows every pass.
 
-O2's bar was ≤ 1.10× ORT on every model in both modes. It is met on 5 of 10 models at 1 thread and on
-2 of 10 at default threads, so turbonnx is not yet at parity with ORT. The remaining gaps, and the kernel
-for each, are in `o2.md`. x86 is untuned (milestone X1), and it passes 9 of 10 models; STT int8's x86 gap
-is explained in `o2.md`.
+O2's bar was ≤ 1.10× ORT on every model in both modes. In every pass, it is met on 5 of 10 models at
+1 thread and on 2 of 10 at default threads, so turbonnx is not yet at parity with ORT. The remaining gaps, and the kernel
+for each, are in `o2.md`. x86 is untuned (milestone X1), and it passes 9 of 10 models; STT int8's x86 gap,
+and its likely cause (not yet isolated), are in `o2.md`.
 
 ## The M1 op set
 
