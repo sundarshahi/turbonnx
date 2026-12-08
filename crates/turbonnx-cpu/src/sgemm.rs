@@ -152,8 +152,8 @@ impl PackedF32 {
     /// rows is transposed where it lies through a 16-row scratch, and only the last panel's
     /// padding is added. Growing the buffer for that padding (n not a multiple of 16) may still
     /// move it, a copy of B for that moment, unless the allocator grows it in place (on macOS
-    /// and Linux a large block is usually remapped, not copied). `Err` gives `b` back, untouched, when its length is not `k x n` or the padding
-    /// or scratch cannot be allocated.
+    /// and Linux a large block is usually remapped, not copied). `Err` gives `b` back,
+    /// untouched, when its length is not `k x n` or the padding or scratch cannot be allocated.
     pub fn from_transposed(
         mut b: Vec<f32>,
         k: usize,

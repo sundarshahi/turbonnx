@@ -155,7 +155,8 @@ pub struct ArenaStats {
     /// `foreign` outputs made while the arena held a free block at least as
     /// large that it had not freed ahead of their node: a region the
     /// kernel's allocation could have reused. Only a shape's first run should
-    /// add to it.
+    /// add to it, unless the held block is over 1/8 larger than the output:
+    /// that one is never freed for it (`free_one`), so it counts every run.
     pub foreign_held: u64,
     /// Bytes held free now.
     pub held: usize,
@@ -353,7 +354,7 @@ impl Arena {
         self.foreign_seen.push((self.node, bytes));
         if self.freed_ahead > 0 {
             self.freed_ahead -= 1;
-        } else if self.free_one(bytes) {
+        } else if self.free_one(bytes).is_some() {
             self.stats.foreign_held += 1;
         }
     }
@@ -371,8 +372,9 @@ impl Arena {
             .map(|&(_, b)| b)
             .collect();
         for bytes in ahead {
-            self.free_one(bytes);
-            self.freed_ahead += 1;
+            if self.free_one(bytes) == Some(true) {
+                self.freed_ahead += 1;
+            }
         }
     }
 
@@ -380,9 +382,9 @@ impl Arena {
     /// it is at most 1/8 larger (`fit`'s slack): libmalloc's large cache
     /// hands a freed region only to a request of about its size, so freeing
     /// a far larger block would not serve `bytes` and would only make the
-    /// next request that planned on it allocate afresh. Returns whether any
-    /// held block was at least `bytes`, freed or not.
-    fn free_one(&mut self, bytes: usize) -> bool {
+    /// next request that planned on it allocate afresh. Returns `None` when
+    /// no held block is at least `bytes`, else whether it was freed.
+    fn free_one(&mut self, bytes: usize) -> Option<bool> {
         let best = [
             self.f32.smallest_from(bytes),
             self.i32.smallest_from(bytes),
@@ -394,11 +396,9 @@ impl Arena {
         .enumerate()
         .filter_map(|(k, c)| c.map(|(i, b)| (k, i, b)))
         .min_by_key(|&(_, _, b)| b);
-        let Some((k, i, b)) = best else {
-            return false;
-        };
+        let (k, i, b) = best?;
         if b > bytes.saturating_add(bytes / 8) {
-            return true;
+            return Some(false);
         }
         match k {
             0 => drop(self.f32.0.swap_remove(i)),
@@ -409,7 +409,7 @@ impl Arena {
         }
         self.stats.held -= b;
         self.stats.evicted += 1;
-        true
+        Some(true)
     }
 }
 
@@ -743,5 +743,13 @@ mod tests {
         let s = a.stats();
         assert_eq!((s.foreign, s.foreign_held, s.evicted), (1, 1, 0));
         assert_eq!(s.held, far, "a block 4x the output stays held");
+        // The next run plans to free a block for the output but frees
+        // nothing, so the far block is counted again.
+        a.end_run();
+        a.before_node(0);
+        a.note_output(1, out);
+        let s = a.stats();
+        assert_eq!((s.foreign, s.foreign_held, s.evicted), (2, 2, 0));
+        assert_eq!(s.held, far);
     }
 }

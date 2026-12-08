@@ -179,6 +179,19 @@ pub fn run_node(
     inputs: Vec<Tensor>,
     n_out: usize,
 ) -> turbonnx_onnx::Result<Vec<Tensor>> {
+    run_node_with_inits(op, opset, attrs, inputs, n_out, &[])
+}
+
+/// `run_node`, with the inputs at positions `inits` stored as initializers
+/// instead of fed.
+pub fn run_node_with_inits(
+    op: &str,
+    opset: i64,
+    attrs: Vec<AttributeProto>,
+    inputs: Vec<Tensor>,
+    n_out: usize,
+    inits: &[usize],
+) -> turbonnx_onnx::Result<Vec<Tensor>> {
     let input_names: Vec<String> = (0..inputs.len()).map(|i| format!("in{i}")).collect();
     let output_names: Vec<String> = (0..n_out).map(|i| format!("out{i}")).collect();
 
@@ -189,11 +202,20 @@ pub fn run_node(
         attribute: attrs,
         ..Default::default()
     };
+    let (mut feed, mut initializer) = (Vec::new(), Vec::new());
+    for (i, (name, t)) in input_names.into_iter().zip(inputs).enumerate() {
+        if inits.contains(&i) {
+            initializer.push(t.to_proto(&name));
+        } else {
+            feed.push((name, t));
+        }
+    }
     let graph = GraphProto {
         node: vec![node],
-        input: input_names
+        initializer,
+        input: feed
             .iter()
-            .map(|name| ValueInfoProto {
+            .map(|(name, _)| ValueInfoProto {
                 name: name.clone(),
                 ..Default::default()
             })
@@ -218,7 +240,6 @@ pub fn run_node(
     };
 
     let session = Session::new(model)?;
-    let feed: Vec<(String, Tensor)> = input_names.into_iter().zip(inputs).collect();
     let mut outputs = session.run(feed)?;
     outputs.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(outputs.into_iter().map(|(_, t)| t).collect())

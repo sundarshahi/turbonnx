@@ -594,7 +594,7 @@ impl Session {
     ///
     /// `Session` is `Sync`: any number of threads may call `run` on one
     /// session, or on several, at once.
-    pub fn run(&self, inputs: Vec<(String, Tensor)>) -> Result<Vec<(String, Tensor)>> {
+    pub fn run(&self, inputs: NamedTensors) -> Result<NamedTensors> {
         self.run_inner(inputs, None)
     }
 
@@ -609,9 +609,9 @@ impl Session {
 
     fn run_inner(
         &self,
-        inputs: Vec<(String, Tensor)>,
+        inputs: NamedTensors,
         timings: Option<&mut Vec<NodeTiming>>,
-    ) -> Result<Vec<(String, Tensor)>> {
+    ) -> Result<NamedTensors> {
         let mut values: HashMap<String, Tensor> = HashMap::new();
         for (name, tensor) in inputs {
             if !self.graph.input.iter().any(|vi| vi.name == name) {
@@ -659,7 +659,7 @@ impl Session {
         &self,
         values: HashMap<String, Tensor>,
         timings: Option<&mut Vec<NodeTiming>>,
-    ) -> Result<Vec<(String, Tensor)>> {
+    ) -> Result<NamedTensors> {
         let cap = arena::arena_cap();
         if cap == 0 {
             // Off: no arena at all, so every allocation is plain.
@@ -679,7 +679,7 @@ impl Session {
         &self,
         mut values: HashMap<String, Tensor>,
         mut timings: Option<&mut Vec<NodeTiming>>,
-    ) -> Result<Vec<(String, Tensor)>> {
+    ) -> Result<NamedTensors> {
         arena::note_inputs(values.values());
         for (pos, &idx) in self.order.iter().enumerate() {
             let node_proto = &self.graph.node[idx];

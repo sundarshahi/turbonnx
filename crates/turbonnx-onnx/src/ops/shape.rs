@@ -347,7 +347,10 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
     // with ndarray elementwise ops, STT 548 vs 424 ms and RF-DETR 152 vs
     // 130 ms (the repeat run; Task 2's table shows the first, 550 vs 427
     // and 152 vs 130); with the turbonnx-cpu kernels, which copy strided operands
-    // first, STT 131-138 vs 129-134 ms and RF-DETR 51 vs 52 ms.
+    // first, STT 131-138 vs 129-134 ms and RF-DETR 51 vs 52 ms. At default
+    // threads the relabel loses outright (whole run, median of 5 interleaved):
+    // STT int8 833 vs 553 ms and RF-DETR 476 vs 408 ms, as LayerNorm, Gelu,
+    // Concat and Mul then read strided inputs.
     // A standard-layout input goes through `transpose_copy`; any other
     // through ndarray's element-by-element copy.
     let out_shape: Vec<usize> = perm.iter().map(|&p| x.shape()[p]).collect();
