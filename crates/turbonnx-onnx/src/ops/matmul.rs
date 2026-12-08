@@ -315,7 +315,7 @@ pub(crate) fn matmul_core<TA, TB, TO>(
 where
     TA: Copy + Sync,
     TB: Copy + Sync,
-    TO: Clone + Default + Send,
+    TO: Clone + Default + Send + 'static,
 {
     if aa.ndim() == 0 || bb.ndim() == 0 {
         return Err(TurbonnxError::Shape(format!(

@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use ndarray::{Axis, IxDyn};
 use rayon::prelude::*;
 
-use super::{Node, norm_axis, take_input};
+use super::{Node, arena, norm_axis, take_input};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -79,7 +79,11 @@ pub(crate) fn softmax(
         if row_len > 0 && !xa.is_empty() {
             let mut y = match x {
                 Cow::Owned(Tensor::F32(a)) if a.is_standard_layout() => a,
-                _ => xa.as_standard_layout().into_owned(),
+                _ => {
+                    let y = arena::standard_copy(xa);
+                    arena::recycle_owned([Some(x)]);
+                    y
+                }
             };
             softmax_rows_f32(y.as_slice_mut().expect("standard layout"), row_len);
             return Ok(vec![Tensor::F32(y)]);

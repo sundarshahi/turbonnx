@@ -57,6 +57,8 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
         };
     }
     match x {
+        // A copy, in a buffer of the session's arena when it is large.
+        Tensor::F32(a) if to == DType::F32 => Tensor::F32(crate::ops::arena::clone_array(a)),
         Tensor::F32(a) => match to {
             // One documented rule for an out-of-range value: convert to a
             // 32-bit int (saturating, NaN -> 0), then truncate to the

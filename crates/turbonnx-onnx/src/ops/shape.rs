@@ -31,7 +31,7 @@ use crate::tensor::Tensor;
 /// (selected once via `dispatch!`, on the first/data tensor) can pull out
 /// any *other* tensor expected to share that dtype (Concat's later inputs,
 /// ScatterND's `updates`) without a second enum match.
-trait Elem: Clone {
+trait Elem: Copy + 'static {
     fn unwrap(t: &Tensor) -> Option<&ArrayD<Self>>;
     fn wrap(a: ArrayD<Self>) -> Tensor;
 }
@@ -373,7 +373,7 @@ const TRANSPOSE_TILE: usize = 16;
 /// `x` (row-major, `shape`) with its axes permuted by `perm`, as a new
 /// row-major buffer: `strided_copy` with the input's strides in `perm`
 /// order.
-pub(crate) fn transpose_copy<T: Copy + Send + Sync>(
+pub(crate) fn transpose_copy<T: Copy + Send + Sync + 'static>(
     x: &[T],
     shape: &[usize],
     perm: &[usize],
@@ -404,7 +404,7 @@ fn row_major_strides(shape: &[usize]) -> Vec<isize> {
 /// before reads `x` at stride 1, rows go in groups of `TRANSPOSE_TILE`
 /// filled a tile of columns at a time, so each cache line of `x` is used
 /// whole. Output rows are split across rayon tasks, each writing its own.
-pub(crate) fn strided_copy<T: Copy + Send + Sync>(
+pub(crate) fn strided_copy<T: Copy + Send + Sync + 'static>(
     x: &[T],
     offset: usize,
     dims: &[(usize, isize)],
@@ -475,7 +475,7 @@ pub(crate) fn strided_copy<T: Copy + Send + Sync>(
             r += g;
         }
     };
-    let mut out = Vec::with_capacity(total);
+    let mut out = super::arena::alloc(total).unwrap_or_else(|| Vec::with_capacity(total));
     let dst = &mut out.spare_capacity_mut()[..total];
     let rows_per_task = TRANSPOSE_TASK_MIN
         .div_ceil(row_len)
@@ -661,7 +661,23 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         for &t in &tensors[1..] {
             views.push(as_elem(t, "Concat")?.view());
         }
-        concatenate(Axis(axis), &views).map_err(|e| TurbonnxError::Shape(format!("Concat: {e}")))?
+        if out_shape[..axis].iter().all(|&d| d == 1) {
+            // Every axis before `axis` is 1: the result is the inputs one
+            // after another in memory (as `concatenate` lays it out too), so
+            // it is built in a buffer that can come from the session's arena.
+            let mut out =
+                super::try_reserved_vec("Concat", super::checked_product("Concat", &out_shape)?)?;
+            for v in &views {
+                match v.as_slice() {
+                    Some(s) => out.extend_from_slice(s),
+                    None => out.extend(v.iter().copied()),
+                }
+            }
+            ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape")
+        } else {
+            concatenate(Axis(axis), &views)
+                .map_err(|e| TurbonnxError::Shape(format!("Concat: {e}")))?
+        }
     });
     Ok(vec![out])
 }

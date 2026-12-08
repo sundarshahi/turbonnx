@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 use turbonnx_cpu::{BinOp, Epilogue};
 
-use super::{Node, conv, elementwise};
+use super::{Node, arena, conv, elementwise};
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::NodeProto;
 use crate::tensor::Tensor;
@@ -53,9 +53,15 @@ pub(crate) fn fused_conv(
     };
     let refs: Vec<Option<&Tensor>> = inputs.iter().map(|t| t.as_deref()).collect();
     let (y, applied) = conv::conv_epilogue(node, &refs, z_f32, act)?;
-    let Some(z) = z.filter(|_| !applied) else {
+    drop(refs);
+    arena::recycle_owned(inputs);
+    let Some(z) = z else {
         return Ok(vec![y]);
     };
+    if applied {
+        arena::recycle_owned([Some(z)]);
+        return Ok(vec![y]);
+    }
     // Z only broadcasts to the conv output: the separate Add and activation,
     // exactly as the unfused nodes would run them.
     let add = NodeProto {

@@ -357,10 +357,12 @@ fn conv_with_budget(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let run_units = |_: usize| -> Result<()> {
         let mut col: Vec<f32> = try_reserved_vec("Conv", col_len)?;
-        let _in_use = (col_len > 0).then(|| InUse::new(col_len * 4));
+        let in_use = (col_len > 0).then(|| InUse::new(col_len * 4));
         loop {
             let u = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if u >= units {
+                drop(in_use);
+                crate::ops::arena::give_back(col);
                 return Ok(());
             }
             unit(u, &mut col.spare_capacity_mut()[..col_len]);

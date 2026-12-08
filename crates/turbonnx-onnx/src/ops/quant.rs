@@ -21,7 +21,7 @@ use crate::tensor::{DType, Tensor};
 
 /// The 8-bit element types ORT's integer kernels register (`uint8_t` and
 /// `int8_t`), with the `Tensor` variant each one lives in.
-pub(crate) trait QuantElem: Copy + Default + Into<i32> + Send + Sync {
+pub(crate) trait QuantElem: Copy + Default + Into<i32> + Send + Sync + 'static {
     const DTYPE: DType;
     fn array(t: &Tensor) -> Option<&ArrayD<Self>>;
     fn qa(s: &[Self]) -> QA<'_>;

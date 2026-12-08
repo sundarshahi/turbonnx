@@ -1,6 +1,7 @@
 //! Op dispatch: `Node` pairs a `NodeProto` with its resolved opset, and
 //! `run_op` matches on `op_type` to call the implementation.
 
+pub(crate) mod arena;
 mod cast;
 mod conv;
 mod elementwise;
@@ -23,6 +24,9 @@ use crate::onnx::{AttributeProto, NodeProto};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{BinOp, PackedB};
+
+#[doc(hidden)]
+pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP, set_arena_poison};
 
 /// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
 #[derive(Debug, Default)]
@@ -453,7 +457,7 @@ pub(crate) fn check_out<T>(_like: &ArrayD<T>, op: &str, dims: &[usize]) -> Resul
 /// Allocates a `Vec<T>` of `len` elements set to `val`, after the
 /// `check_alloc` byte cap. `Vec::try_reserve_exact` then turns genuine
 /// allocator failure into `Err` rather than a panic or abort.
-pub(crate) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<Vec<T>> {
+pub(crate) fn try_filled_vec<T: Clone + 'static>(op: &str, len: usize, val: T) -> Result<Vec<T>> {
     let mut v = try_reserved_vec(op, len)?;
     v.resize(len, val);
     Ok(v)
@@ -462,9 +466,14 @@ pub(crate) fn try_filled_vec<T: Clone>(op: &str, len: usize, val: T) -> Result<V
 /// Like `try_filled_vec`, but reserves capacity without writing any
 /// element: for a buffer the caller is about to fill itself (e.g. by
 /// `push`ing), where pre-filling would mean every element is written
-/// twice.
-pub(crate) fn try_reserved_vec<T>(op: &str, len: usize) -> Result<Vec<T>> {
+/// twice. A free block of the session's arena serves it when one fits
+/// (`arena::alloc`): still empty, so the caller writes every element it
+/// reads either way.
+pub(crate) fn try_reserved_vec<T: 'static>(op: &str, len: usize) -> Result<Vec<T>> {
     check_alloc::<T>(op, len)?;
+    if let Some(v) = arena::alloc(len) {
+        return Ok(v);
+    }
     let mut v = Vec::new();
     v.try_reserve_exact(len).map_err(|_| shape_overflow(op))?;
     Ok(v)
@@ -592,7 +601,16 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         _ => {}
     }
     let refs: Vec<Option<&Tensor>> = inputs.iter().map(|t| t.as_deref()).collect();
-    let inputs = refs.as_slice();
+    let out = run_lent(node, &refs);
+    drop(refs);
+    // The values this node was the last reader of: their buffers go to the
+    // session's arena rather than the allocator.
+    arena::recycle_owned(inputs);
+    out
+}
+
+/// `run_op` for the ops that only read their inputs.
+fn run_lent(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     match node.op_type {
         "Constant" => constant(node, inputs),
         "Mod" => elementwise::modulo(node, inputs),

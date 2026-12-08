@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 
 use crate::error::{Result, TurbonnxError};
-use crate::ops::{Node, check_out, checked_alloc, take_input, try_filled_vec};
+use crate::ops::{Node, arena, check_out, checked_alloc, take_input, try_filled_vec};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{
@@ -58,7 +58,8 @@ pub(crate) fn binary(
             && !a.is_standard_layout()
         {
             crate::ops::count_copy(a.len());
-            *t = Cow::Owned(Tensor::F32(a.as_standard_layout().into_owned()));
+            let copy = Cow::Owned(Tensor::F32(arena::standard_copy(a)));
+            arena::recycle_owned([Some(std::mem::replace(t, copy))]);
         }
     }
     // The general path's size check, also when the result reuses an input.
@@ -81,17 +82,19 @@ pub(crate) fn binary(
         );
         let out = ArrayD::from_shape_vec(IxDyn(&shape), out)
             .map_err(|e| TurbonnxError::Shape(format!("broadcast collect failed: {e}")))?;
+        arena::recycle_owned([Some(a), Some(b)]);
         return Ok(vec![Tensor::F32(out)]);
     }
     let a_is_lhs = fits(&a);
     let (dst, other) = if a_is_lhs { (a, b) } else { (b, a) };
-    let (Cow::Owned(Tensor::F32(mut dst)), Tensor::F32(other)) = (dst, other.as_ref()) else {
+    let (Cow::Owned(Tensor::F32(mut dst)), Tensor::F32(o)) = (dst, other.as_ref()) else {
         unreachable!("an owned F32 operand checked above")
     };
     // Mirrors the (a, b) classification, which succeeded.
-    let bc = classify_broadcast(&shape, other.shape(), &shape).expect("classified above");
+    let bc = classify_broadcast(&shape, o.shape(), &shape).expect("classified above");
     let d = dst.as_slice_mut().expect("standard");
-    binary_f32_in_place(op, d, other.as_slice().expect("standard"), &bc, a_is_lhs);
+    binary_f32_in_place(op, d, o.as_slice().expect("standard"), &bc, a_is_lhs);
+    arena::recycle_owned([Some(other)]);
     Ok(vec![Tensor::F32(dst)])
 }
 
@@ -151,7 +154,7 @@ pub(crate) fn unary(
     };
     let mut x = match take_input(&mut inputs, 0)? {
         Cow::Owned(Tensor::F32(a)) => a,
-        Cow::Borrowed(Tensor::F32(a)) => a.clone(),
+        Cow::Borrowed(Tensor::F32(a)) => arena::clone_array(a),
         _ => unreachable!("F32 checked by unary_kind"),
     };
     let xs = x

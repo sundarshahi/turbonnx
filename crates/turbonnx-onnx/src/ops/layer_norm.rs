@@ -175,7 +175,7 @@ pub(crate) fn layer_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
                 _ => None,
             };
 
-            let mut y = vec![0.0 as $T; x_flat.len()];
+            let mut y = super::try_filled_vec("LayerNormalization", x_flat.len(), 0.0 as $T)?;
             // ORT's `layer_norm.cc` registers `U` (Mean/InvStdDev's type) as
             // `float` for every registered `T` (float/double/float16/
             // bfloat16) -- these stay F32 regardless of X's own dtype.
@@ -385,7 +385,7 @@ pub(crate) fn batch_normalization_owned(
     };
     let mut x = match super::take_input(&mut inputs, 0)? {
         Cow::Owned(Tensor::F32(a)) => a,
-        Cow::Borrowed(Tensor::F32(a)) => a.clone(),
+        Cow::Borrowed(Tensor::F32(a)) => super::arena::clone_array(a),
         _ => unreachable!("F32 checked by bn_inference_params"),
     };
     let plane = x.shape()[2..].iter().product::<usize>();

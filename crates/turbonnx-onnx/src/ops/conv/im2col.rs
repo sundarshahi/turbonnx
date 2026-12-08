@@ -437,7 +437,7 @@ mod tests {
     /// `Conv` and `ConvInteger` call `im2col_into` directly to reuse one buffer
     /// across groups; this checked form serves the tests.
     #[allow(clippy::too_many_arguments)]
-    fn im2col<T: Copy + Send + Sync>(
+    fn im2col<T: Copy + Send + Sync + 'static>(
         x: &[T],
         channels: usize,
         in_dims: &[usize],

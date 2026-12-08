@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -17,7 +18,8 @@ use crate::error::{Result, TurbonnxError};
 use crate::onnx::{
     self, GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto, ValueInfoProto,
 };
-use crate::ops::{self, Node, NodeCache};
+use crate::ops::arena::{self, Arena};
+use crate::ops::{self, ArenaStats, Node, NodeCache};
 use crate::optimize::{OptStats, optimize};
 use crate::tensor::Tensor;
 
@@ -54,6 +56,11 @@ pub struct Session {
     /// value (see `compute_owned_plan`).
     owned_at: Vec<Vec<usize>>,
     opt_stats: OptStats,
+    /// Activation buffers kept free between runs (see `ops::arena`). A run
+    /// takes the arena out for itself and puts it back when it ends, so two
+    /// runs at once never share one: the second starts with an empty arena,
+    /// and whichever ends last frees its own.
+    arena: Mutex<Option<Arena>>,
 }
 
 /// The `opset_import` version for `domain`, treating an empty domain and
@@ -444,7 +451,33 @@ impl Session {
             drop_at,
             owned_at,
             opt_stats,
+            arena: Mutex::new(None),
         })
+    }
+
+    /// Frees the activation buffers this session keeps between runs.
+    ///
+    /// Each run reuses the activation buffers over 8 MiB that it and earlier
+    /// runs freed, as ONNX Runtime's arena does, so a session holds about
+    /// one run's large buffers between runs (at most `TURBONNX_ARENA_BYTES`,
+    /// 1 GiB by default; `0` keeps none). Smaller buffers go back to the
+    /// allocator, which reuses them itself. The kept buffers are freed when
+    /// the session is dropped, or now by `trim`; the next run then allocates
+    /// afresh. A run in progress keeps its own.
+    pub fn trim(&self) {
+        drop(self.lock_arena().take());
+    }
+
+    /// What the arena parked in this session has done, `None` when no run
+    /// has parked one (none yet, or since `trim`).
+    #[doc(hidden)]
+    pub fn arena_stats(&self) -> Option<ArenaStats> {
+        self.lock_arena().as_ref().map(Arena::stats)
+    }
+
+    fn lock_arena(&self) -> std::sync::MutexGuard<'_, Option<Arena>> {
+        // The arena only holds free blocks: one a panicking run left is fine.
+        self.arena.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// What the load-time optimiser rewrote, per pass.
@@ -584,8 +617,26 @@ impl Session {
         self.run_nodes(values, timings)
     }
 
-    /// `run_inner` after the feeds are checked: every node in order.
+    /// `run_inner` after the feeds are checked: every node in order, with
+    /// the session's arena (or a new one, while another run has it)
+    /// installed on this thread.
     fn run_nodes(
+        &self,
+        values: HashMap<String, Tensor>,
+        timings: Option<&mut Vec<NodeTiming>>,
+    ) -> Result<Vec<(String, Tensor)>> {
+        let cap = arena::arena_cap();
+        let mine = self.lock_arena().take().unwrap_or_else(|| Arena::new(cap));
+        let (outputs, mut mine) = arena::scoped(mine, || self.run_nodes_in(values, timings));
+        mine.end_run();
+        let mut parked = self.lock_arena();
+        if parked.is_none() && cap > 0 {
+            *parked = Some(mine);
+        }
+        outputs
+    }
+
+    fn run_nodes_in(
         &self,
         mut values: HashMap<String, Tensor>,
         mut timings: Option<&mut Vec<NodeTiming>>,
@@ -639,14 +690,16 @@ impl Session {
             }
 
             for name in &self.drop_at[pos] {
-                values.remove(name);
+                if let Some(t) = values.remove(name) {
+                    arena::recycle(t);
+                }
             }
         }
 
         let mut result = Vec::with_capacity(self.graph.output.len());
         for out in &self.graph.output {
             let tensor = match values.remove(&out.name) {
-                Some(t) => t,
+                Some(t) => arena::fit(t),
                 None => self.initializers.get(&out.name).cloned().ok_or_else(|| {
                     TurbonnxError::Model(format!("graph output '{}' was never produced", out.name))
                 })?,

@@ -16,7 +16,8 @@ use crate::tensor::Tensor;
 
 /// The float types ORT's GridSample kernel is instantiated for.
 trait GsFloat:
-    Copy
+    'static
+    + Copy
     + PartialOrd
     + Add<Output = Self>
     + Sub<Output = Self>

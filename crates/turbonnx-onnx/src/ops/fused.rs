@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use ndarray::ArrayD;
 use turbonnx_cpu::{BinOp, UnaryOp, unary_f32_in_place};
 
-use super::{Node, elementwise, quant, take_input};
+use super::{Node, arena, elementwise, quant, take_input};
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::NodeProto;
 use crate::tensor::Tensor;
@@ -22,7 +22,11 @@ fn owned_f32(op: &str, x: Cow<'_, Tensor>) -> Result<ArrayD<f32>> {
     match x {
         Cow::Owned(Tensor::F32(a)) if a.is_standard_layout() => Ok(a),
         x => match x.as_ref() {
-            Tensor::F32(a) => Ok(a.as_standard_layout().into_owned()),
+            Tensor::F32(a) => {
+                let copy = arena::standard_copy(a);
+                arena::recycle_owned([Some(x)]);
+                Ok(copy)
+            }
             other => Err(TurbonnxError::Type(format!(
                 "{op} only supports F32, got {:?}",
                 other.dtype()
