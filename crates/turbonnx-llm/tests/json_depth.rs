@@ -7,9 +7,11 @@ use std::path::Path;
 use turbonnx_llm::{ChatTemplate, Decoder, Tokenizer, Weights, verify};
 
 const DEPTH: usize = 100_000;
-// Room for serde_json's 128-level limit in an unoptimised build (256 KiB is not), far short of
-// what 100 000 levels of recursion would need.
-const SMALL_STACK: usize = 512 * 1024;
+// Measured on an unoptimised build: refusing the deep documents needs under 448 KiB and the
+// deepest accepted tokenizer under 1 MiB, so 4 MiB leaves at least 4x headroom. Unbounded
+// recursion over DEPTH levels needs more than 16 MiB even optimised, so it still overflows.
+// `tests/fetch.rs` uses the same size.
+const SMALL_STACK: usize = 4 * 1024 * 1024;
 
 /// Top-level objects (a safetensors header must start with `{`) holding 100 000 levels of
 /// arrays and of objects.
@@ -139,4 +141,37 @@ fn deeply_nested_json_is_refused_by_every_loader() {
             assert_depth_refused(&label, load_on_small_stack(files(&doc), load));
         }
     }
+}
+
+/// A `tokenizer.json` whose normalizer is a `Sequence` of `Sequence`s `levels` deep, with a
+/// config that names a class `Tokenizer::from_dir` accepts verbatim.
+fn nested_normalizer_tokenizer(levels: usize) -> Vec<(&'static str, Vec<u8>)> {
+    let mut normalizer = r#"{"type":"Lowercase"}"#.to_string();
+    for _ in 0..levels {
+        normalizer = format!(r#"{{"type":"Sequence","normalizers":[{normalizer}]}}"#);
+    }
+    let tokenizer = format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":{normalizer},"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{"a":0}},"unk_token":"a"}}}}"#
+    );
+    vec![
+        ("tokenizer.json", tokenizer.into_bytes()),
+        (
+            "tokenizer_config.json",
+            br#"{"tokenizer_class":"PreTrainedTokenizerFast"}"#.to_vec(),
+        ),
+    ]
+}
+
+/// The deep documents above stop at `Tokenizer::from_dir`'s bounded `Value` parse, so they never
+/// reach the typed `tokenizers` parse behind it, which recurses once per nested normalizer. The
+/// deepest chain the 128-level limit lets through (62 `Sequence`s, 126 JSON levels) does reach
+/// it, and must load on the same small stack; one more level is refused at the limit.
+#[test]
+fn deepest_accepted_tokenizer_loads_through_the_typed_parse() {
+    load_on_small_stack(nested_normalizer_tokenizer(62), tokenizer)
+        .expect("62 nested Sequence normalizers");
+    assert_depth_refused(
+        "63 nested Sequence normalizers",
+        load_on_small_stack(nested_normalizer_tokenizer(63), tokenizer),
+    );
 }

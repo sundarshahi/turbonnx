@@ -2441,10 +2441,12 @@ fn fetch_is_refused_on_unsupported_architectures() {
 
 /// Each JSON document a fetch parses (the listing, `config.json`, the index, a shard header and
 /// the local fetch record) refuses 100 000 levels of nesting with a clean `Err`. Each fetch runs
-/// on a 512 KiB stack, so a parser that recursed once per level would abort the test binary.
+/// on a 4 MiB stack, so a parser that recursed once per level would abort the test binary. The
+/// size and its margins are explained at `SMALL_STACK` in `tests/json_depth.rs`.
 #[test]
 fn deeply_nested_json_is_refused_by_every_fetch_parse() {
     const DEPTH: usize = 100_000;
+    const SMALL_STACK: usize = 4 * 1024 * 1024;
     let docs = [
         format!("{{\"a\":{}{}}}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
         format!("{}1{}", "{\"a\":".repeat(DEPTH), "}".repeat(DEPTH)),
@@ -2516,7 +2518,7 @@ fn deeply_nested_json_is_refused_by_every_fetch_parse() {
             }
             let dest = out.path().to_path_buf();
             let err = std::thread::Builder::new()
-                .stack_size(512 * 1024)
+                .stack_size(SMALL_STACK)
                 .spawn(move || {
                     fetch(REPO, "main", &dest, select, &client(&server.url))
                         .unwrap_err()

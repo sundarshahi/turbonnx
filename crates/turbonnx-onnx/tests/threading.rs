@@ -668,9 +668,10 @@ fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 /// Every split floor lives in `turbonnx_cpu::par`: no other source declares a const named
-/// like one (`*PAR_MIN*`, `*SERIAL_*`, `*TASK_MIN*`, `PAR_WORK`, or a name ending in `_MACS`,
-/// which is how a threshold counted in multiply-adds is named). A const that only mentions
-/// MACs elsewhere in its name, such as `MACS_PER_TILE`, is not split policy and passes.
+/// like one (`*PAR_MIN*`, `*SERIAL_*`, `*TASK_MIN*`, `PAR_WORK`, or `MACS` as a word anywhere
+/// in the name, as in `SMALL_GEMM_MACS` or `GEMM_MACS_FLOOR`: a threshold counted in
+/// multiply-adds is split policy). A per-unit count named `MACS_PER_*`, such as
+/// `MACS_PER_TILE`, is not a threshold and passes, as does `MACS` inside a word (`HMACS`).
 #[test]
 fn no_split_constant_outside_par() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -696,10 +697,15 @@ fn no_split_constant_outside_par() {
                 continue;
             };
             let name = rest.split(':').next().unwrap_or("").trim();
+            let words: Vec<&str> = name.split('_').collect();
+            let macs_threshold = words
+                .iter()
+                .enumerate()
+                .any(|(i, w)| *w == "MACS" && words.get(i + 1) != Some(&"PER"));
             let floor_like = ["PAR_MIN", "SERIAL_", "TASK_MIN"]
                 .iter()
                 .any(|p| name.contains(p))
-                || name.ends_with("_MACS")
+                || macs_threshold
                 || name == "PAR_WORK";
             if floor_like {
                 bad.push(format!("{file:?}:{}: const {name}", i + 1));
@@ -709,7 +715,8 @@ fn no_split_constant_outside_par() {
     assert!(
         bad.is_empty(),
         "split floors outside par.rs (move each into turbonnx_cpu::par; a const that is not \
-         split policy must not end in _MACS or contain PAR_MIN, SERIAL_ or TASK_MIN):\n{}",
+         split policy must not have MACS as a word unless it is MACS_PER_*, nor contain PAR_MIN, \
+         SERIAL_ or TASK_MIN):\n{}",
         bad.join("\n")
     );
 }

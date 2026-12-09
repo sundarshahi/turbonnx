@@ -359,7 +359,7 @@ built with `panic = "abort"` are covered too.
 ## `Cargo.lock`
 
 Not read by the workspace build (the root `Cargo.lock` resolves this crate), only by a build
-of this directory on its own. Its `serde_json` moved from 1.0.140 to 1.0.157 and `serde` from
-1.0.228 to 1.0.230 (`serde_core` and `serde_derive` follow, `syn` 2.0.101 becomes 3.0.10 for
-the new `serde_derive`, and `ryu` drops out), past RUSTSEC-2026-0649, -0650 and -0659, so
-scanners of this file stop flagging it.
+of this directory on its own. Its `serde_json` moved from 1.0.140 to 1.0.157, past
+RUSTSEC-2026-0649, -0650 and -0659, so scanners of this file stop flagging it. 1.0.157 uses
+`serde_core` and `zmij` (both already locked) instead of `ryu`, which drops out. No other
+package moved.
