@@ -11,15 +11,10 @@
 //! zero-point helpers MatMulInteger and ConvInteger share.
 
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_cpu::{
-    PackedB, QA, best_isa, dynamic_quantize_params, dynamic_quantize_value, pack_b, packed_bytes,
-    qgemm,
-};
+use turbonnx_cpu::{PackedB, QA, best_isa, pack_b, packed_bytes, qgemm};
 
 use super::matmul::matmul_core;
-use super::{
-    Node, check_tensor_bytes, checked_product, count_copy, try_filled_vec, try_reserved_vec,
-};
+use super::{Node, check_tensor_bytes, checked_product, count_copy, try_filled_vec};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::{DType, Tensor};
 
@@ -125,16 +120,18 @@ pub(crate) fn dynamic_quantize_linear(
             x.dtype()
         )));
     };
-    let Some(x) = xa.as_slice() else {
-        // A strided view: the same rule in one pass in logical order, with
-        // no copy of the input.
-        let (scale, zero_point) = dynamic_quantize_params(xa.len(), xa.iter().copied());
-        let mut y = try_reserved_vec(op, xa.len())?;
-        y.extend(
-            xa.iter()
-                .map(|&v| dynamic_quantize_value(v, scale, zero_point)),
-        );
-        return Ok(dql_outputs(xa.shape(), y, scale, zero_point));
+    let copy;
+    let x = match xa.as_slice() {
+        Some(x) => x,
+        None => {
+            // A strided view (RF-DETR int8 feeds a channels-last [1, 128, 24, 24]) is copied to
+            // row-major by Transpose's tiled copy, then quantised as a contiguous input: the same
+            // bits, as the rule reads values in logical order. Walking the view element by
+            // element took 2.2 ms for those 74K values.
+            count_copy(xa.len());
+            copy = super::shape::row_major(xa);
+            &copy[..]
+        }
     };
     let mut y = try_filled_vec(op, x.len(), 0u8)?;
     let (scale, zero_point) = turbonnx_cpu::dynamic_quantize_linear(x, &mut y).map_err(cpu_err)?;

@@ -3,7 +3,8 @@
 
 //! The dynamic-int8 MatMul: MatMulInteger -> Cast -> Mul(scale) [-> Add(bias)]
 //! becomes `MatMulIntegerToFloat`, and that becomes `DynamicQuantizeMatMul`
-//! when a DynamicQuantizeLinear feeds it alone, as ORT's two rewrites do.
+//! when a DynamicQuantizeLinear feeds it, as ORT's two rewrites do (ORT only
+//! for a DynamicQuantizeLinear with one reader).
 
 use super::Ctx;
 use crate::error::Result;
@@ -95,38 +96,37 @@ fn match_to_float(cx: &Ctx, mul: usize) -> Option<ToFloat> {
     })
 }
 
-/// `MatMulIntegerToFloat` `m` with its A, scale and zero point all from one
-/// DynamicQuantizeLinear, each of whose outputs only it reads (ORT's
-/// `DynamicQuantizeMatMulFusion`): the DynamicQuantizeLinear's input, B,
-/// B's scale, zero point and the bias.
-fn match_dynamic(cx: &Ctx, m: usize) -> Option<(usize, Vec<String>)> {
-    let n = cx.node(m);
-    if cx.removed[m] || n.domain != INTERNAL_DOMAIN || n.op_type != "MatMulIntegerToFloat" {
+/// The `MatMulIntegerToFloat`s reading DynamicQuantizeLinear `d`'s three outputs as their A,
+/// A scale and A zero point, when they are those outputs' only readers: ORT's
+/// `DynamicQuantizeMatMulFusion` asks for one; here several may share `d`, each becoming a
+/// `DynamicQuantizeMatMul` of `d`'s input, and at run time they quantise and pack that input
+/// once (`fused::shared_a`).
+fn match_dynamic(cx: &Ctx, d: usize) -> Option<Vec<usize>> {
+    let ok = !cx.removed[d]
+        && cx.is_op(d, "DynamicQuantizeLinear", 11)
+        && cx.arity(d, 1, 1)
+        && !cx.node(d).input[0].is_empty();
+    let outs = &cx.node(d).output;
+    if !ok || outs.len() != 3 || outs.iter().any(|o| o.is_empty() || cx.is_output(o)) {
         return None;
     }
-    let ins = &n.input;
-    let dql = cx.producer(ins.first()?)?;
-    let outs = &cx.node(dql).output;
-    let ok = cx.is_op(dql, "DynamicQuantizeLinear", 11)
-        && cx.arity(dql, 1, 1)
-        && !cx.node(dql).input[0].is_empty()
-        && outs.len() == 3
-        && [0, 2, 4]
-            .iter()
-            .zip(outs)
-            .all(|(&slot, o)| ins.get(slot) == Some(o) && cx.lone_reader(o) == Some((m, slot)));
-    if !ok {
-        return None;
-    }
-    let get = |k: usize| ins.get(k).cloned().unwrap_or_default();
-    let inputs = vec![
-        cx.node(dql).input[0].clone(),
-        get(1),
-        get(3),
-        get(5),
-        get(6),
-    ];
-    Some((dql, inputs))
+    let readers: Vec<usize> = cx.readers(&outs[0]).iter().map(|&(m, _)| m).collect();
+    let fits = |m: usize| {
+        let n = cx.node(m);
+        !cx.removed[m]
+            && n.domain == INTERNAL_DOMAIN
+            && n.op_type == "MatMulIntegerToFloat"
+            && [0, 2, 4]
+                .iter()
+                .zip(outs)
+                .all(|(&slot, o)| n.input.get(slot) == Some(o))
+            && cx.sole_output(m).is_some()
+    };
+    let only = [0, 2, 4].iter().zip(outs).all(|(&slot, o)| {
+        let r = cx.readers(o);
+        r.len() == readers.len() && r.iter().all(|&(_, s)| s == slot)
+    });
+    (!readers.is_empty() && only && readers.iter().all(|&m| fits(m))).then_some(readers)
 }
 
 /// Counts each MatMulInteger fused, as either op.
@@ -143,21 +143,25 @@ pub(super) fn dq_matmul(cx: &mut Ctx) -> Result<usize> {
         cx.rewrite(f.mmi, op, f.inputs, vec![], &f.out);
         fused += 1;
     }
-    for m in 0..cx.graph.node.len() {
-        let Some((dql, inputs)) = match_dynamic(cx, m) else {
+    for d in 0..cx.graph.node.len() {
+        let Some(readers) = match_dynamic(cx, d) else {
             continue;
         };
-        let Some(out) = cx.sole_output(m).map(str::to_string) else {
-            continue;
-        };
-        cx.remove(dql);
-        cx.rewrite(
-            m,
-            (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
-            inputs,
-            vec![],
-            &out,
-        );
+        let x = cx.node(d).input[0].clone();
+        cx.remove(d);
+        for m in readers {
+            let ins = &cx.node(m).input;
+            let get = |k: usize| ins.get(k).cloned().unwrap_or_default();
+            let inputs = vec![x.clone(), get(1), get(3), get(5), get(6)];
+            let out = cx.sole_output(m).expect("checked").to_string();
+            cx.rewrite(
+                m,
+                (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
+                inputs,
+                vec![],
+                &out,
+            );
+        }
     }
     Ok(fused)
 }

@@ -9,6 +9,9 @@
 //! (`qgemm_f32`), with no i32 tensor between.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ndarray::{ArrayD, IxDyn};
@@ -310,6 +313,80 @@ fn per_tensor_zero_point(a: QA, zp: Option<&Tensor>, shape: &[usize]) -> Option<
     }
 }
 
+/// A quantised, packed A with its scale and zero point (`quantize_pack_a`).
+type QuantisedA = Rc<(PackedA, f32, u8)>;
+
+thread_local! {
+    /// The run whose nodes this thread runs: its quantised As still to be
+    /// read, by the name of the value quantised, with how many readers have
+    /// yet to take each. `None` outside a run.
+    static SHARED_A: RefCell<Option<HashMap<String, (usize, QuantisedA)>>> =
+        const { RefCell::new(None) };
+}
+
+/// Installs an empty `SHARED_A` for one run's nodes on this thread, and puts
+/// back what was there (a run nested on a pool worker) when dropped.
+pub(crate) struct SharedAScope(Option<HashMap<String, (usize, QuantisedA)>>);
+
+impl SharedAScope {
+    pub(crate) fn enter() -> SharedAScope {
+        let outer = SHARED_A
+            .try_with(|s| s.borrow_mut().replace(HashMap::new()))
+            .ok()
+            .flatten();
+        SharedAScope(outer)
+    }
+}
+
+impl Drop for SharedAScope {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        let _ = SHARED_A.try_with(|s| *s.borrow_mut() = outer);
+    }
+}
+
+/// `quantize()` of the value `name`, which `readers` DynamicQuantizeMatMuls
+/// quantise in this run: the first makes it, the others take it, and the
+/// last one's take drops it. Each checks the shape it needs, so a mismatch
+/// (which the optimiser never makes) only costs a quantisation of its own.
+fn shared_a(
+    name: &str,
+    readers: usize,
+    fits: impl Fn(&PackedA) -> bool,
+    quantize: impl FnOnce() -> Result<(PackedA, f32, u8)>,
+) -> Result<QuantisedA> {
+    if readers < 2 {
+        return Ok(Rc::new(quantize()?));
+    }
+    let taken = SHARED_A
+        .try_with(|s| {
+            let mut s = s.borrow_mut();
+            let map = s.as_mut()?;
+            let (left, a) = map.get_mut(name)?;
+            if !fits(&a.0) {
+                return None;
+            }
+            let a = Rc::clone(a);
+            *left -= 1;
+            if *left == 0 {
+                map.remove(name);
+            }
+            Some(a)
+        })
+        .ok()
+        .flatten();
+    if let Some(a) = taken {
+        return Ok(a);
+    }
+    let a = Rc::new(quantize()?);
+    let _ = SHARED_A.try_with(|s| {
+        if let Some(map) = s.borrow_mut().as_mut() {
+            map.insert(name.to_string(), (readers - 1, Rc::clone(&a)));
+        }
+    });
+    Ok(a)
+}
+
 /// DynamicQuantizeMatMul: A (F32), B, B's scale, B's zero point and an
 /// optional bias. A is quantised as DynamicQuantizeLinear does, straight into
 /// B's packed layout (`quantize_pack_a`), when every operand fits
@@ -326,15 +403,19 @@ pub(crate) fn dynamic_quantize_matmul(
         && let Some(f) = fast(node, xa.shape(), b_scale, get(3), get(4))
     {
         f.check()?;
-        // A strided view is copied to row-major first.
-        if !xa.is_standard_layout() {
-            count_copy(xa.len());
-        }
-        let xa = xa.as_standard_layout();
-        let xs = xa.as_slice().expect("standard layout is contiguous");
-        let (pa, a_scale, a_zero) =
-            quantize_pack_a(xs, f.rows, f.packed.k(), f.packed.layout()).map_err(quant::cpu_err)?;
-        return f.run(&pa, i32::from(a_zero), &[a_scale]);
+        let (k, layout) = (f.packed.k(), f.packed.layout());
+        let fits = |a: &PackedA| a.m() == f.rows && a.k() == k && a.layout() == layout;
+        let qa = shared_a(&node.proto.input[0], node.cache.a_readers, fits, || {
+            // A strided view is copied to row-major first.
+            if !xa.is_standard_layout() {
+                count_copy(xa.len());
+            }
+            let xa = xa.as_standard_layout();
+            let xs = xa.as_slice().expect("standard layout is contiguous");
+            quantize_pack_a(xs, f.rows, k, layout).map_err(quant::cpu_err)
+        })?;
+        let (pa, a_scale, a_zero) = &*qa;
+        return f.run(pa, i32::from(*a_zero), &[*a_scale]);
     }
     let q = quant::dynamic_quantize_linear(node, &[Some(x)])?;
     let [a, a_scale, a_zp] = q.as_slice() else {

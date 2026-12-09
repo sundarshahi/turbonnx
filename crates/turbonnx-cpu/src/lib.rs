@@ -20,7 +20,7 @@ mod sgemm;
 
 pub use attention::{AttnOpts, attention};
 pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32};
-pub use dql::{dynamic_quantize_linear, dynamic_quantize_params, dynamic_quantize_value};
+pub use dql::dynamic_quantize_linear;
 pub use elementwise::{
     BinOp, Broadcast, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast,
     unary_f32_in_place,

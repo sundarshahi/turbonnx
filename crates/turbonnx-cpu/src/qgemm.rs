@@ -353,7 +353,7 @@ fn pack_b_from(b: QA, k: usize, n: usize, k_major: bool, layout: Layout) -> Resu
 /// with `k_major`, as `[k, rows]` (8-bit values only). Panels of `MR` rows; per k block, 8
 /// bytes per row in `layout`. Padding is 0. Also returns each row's wrapping sum, padded with
 /// zeros to whole panels. An f32 `src`
-/// is quantised one row at a time into a row buffer, then packed as a u8 row is.
+/// is quantised 8 values at a time straight into its row's blocks.
 ///
 /// With `k == 0` it returns two empty buffers: `rows` then bounds no data, and `gemm` never
 /// reads a k = 0 packing.
@@ -448,11 +448,11 @@ fn pack_panels(
                     neon,
                 } = src
                 {
-                    let mut quantised = vec![0u8; k];
                     for (r, s) in rows {
                         let x = &x[(p * MR + r) * k..][..k];
-                        crate::dql::quantize(x, scale, zero_point, &mut quantised, neon);
-                        pack_row(r, s, &quantised);
+                        *s = crate::dql::quantize_blocks(x, scale, zero_point, neon, |kb, raw| {
+                            put(kb, r, raw)
+                        });
                     }
                 } else {
                     for (r, s) in rows {
@@ -494,12 +494,9 @@ pub fn qgemm(
     let a = pack_a_from(Src::Q(a), m, b.k, false, b.layout)?;
     let (n, len, dst) = (b.n, out.len(), Out(out.as_mut_ptr()));
     gemm(isa, &a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
-        for r in 0..rows {
-            // SAFETY: row i0 + r, columns j0..j0 + cols of `[m, n]`: inside it (`gemm` checked
-            // its length), and only this tile writes them.
-            let row = unsafe { dst.run((i0 + r) * n + j0, cols) };
-            put_row(row, &t.row(r));
-        }
+        // SAFETY: rows i0..i0 + rows, columns j0..j0 + cols of `[m, n]`: inside it (`gemm`
+        // checked its length), and only this tile writes them.
+        unsafe { emit_i32(t, rows, cols, dst, i0 * n + j0, n) }
     })
 }
 
@@ -592,25 +589,110 @@ pub fn qgemm_f32_uninit(
     gemm(isa, a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
         let tile = |v: &[f32]| -> [f32; NR] { v[j0..j0 + NR].try_into().expect("padded") };
         let (scale, bias) = (tile(&scale), bias.as_deref().map(tile));
-        for r in 0..rows {
-            let t = t.row(r);
-            let y: [f32; NR] = match bias {
-                // The unfused Add(bias, y): f32 addition is commutative, bit for bit. No bias
-                // adds nothing (adding 0 would turn a -0 into +0).
-                Some(b) => std::array::from_fn(|c| b[c] + t[c] as f32 * scale[c]),
-                None => std::array::from_fn(|c| t[c] as f32 * scale[c]),
-            };
-            // SAFETY: row i0 + r, columns j0..j0 + cols of `[m, n]`: inside it (`gemm` checked
-            // its length), and only this tile writes them.
-            let row = unsafe { dst.run((i0 + r) * n + j0, cols) };
-            put_row(row, &y.map(MaybeUninit::new));
-        }
+        // SAFETY: rows i0..i0 + rows, columns j0..j0 + cols of `[m, n]`: inside it (`gemm`
+        // checked its length), and only this tile writes them.
+        unsafe { emit_f32(t, rows, cols, &scale, bias.as_ref(), dst, i0 * n + j0, n) }
     })
+}
+
+/// Writes the first `rows` rows of `t`'s exact sums to `cols` elements each, row `r` from
+/// `start + r * stride` of `dst`.
+///
+/// # Safety
+/// Those elements lie inside the output, and no other thread touches them meanwhile.
+#[inline(always)]
+unsafe fn emit_i32(t: &Tile, rows: usize, cols: usize, dst: Out<i32>, start: usize, stride: usize) {
+    for r in 0..rows {
+        // SAFETY: the caller's contract.
+        let row = unsafe { dst.run(start + r * stride, cols) };
+        #[cfg(target_arch = "aarch64")]
+        {
+            let [lo, hi] = t.row_neon(r);
+            // SAFETY: a whole row has NR = 8 elements, two stores of 4.
+            match <&mut [i32; NR]>::try_from(&mut *row) {
+                Ok(whole) => unsafe {
+                    use core::arch::aarch64::vst1q_s32;
+                    vst1q_s32(whole.as_mut_ptr(), lo);
+                    vst1q_s32(whole.as_mut_ptr().add(4), hi);
+                },
+                Err(_) => put_part(row, &neon::to_array([lo, hi])),
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        put_row(row, &t.row(r));
+    }
+}
+
+/// `emit_i32` for `qgemm_f32`: each sum as `bias + (sum as f32) * scale`, or
+/// `(sum as f32) * scale` with no bias (adding 0 would turn a -0 into +0). `bias + y` gives
+/// the unfused Add's bits in either operand order but one: when both are NaN, IEEE keeps the
+/// first one's payload. This is the order the fast path had before Task 3; `to_float`'s Add
+/// takes `y + bias`.
+///
+/// # Safety
+/// As `emit_i32`'s.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn emit_f32(
+    t: &Tile,
+    rows: usize,
+    cols: usize,
+    scale: &[f32; NR],
+    bias: Option<&[f32; NR]>,
+    dst: Out<MaybeUninit<f32>>,
+    start: usize,
+    stride: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: each load reads 4 of an 8-value array; each store writes 4 of a whole row.
+        unsafe {
+            let sc = [vld1q_f32(scale.as_ptr()), vld1q_f32(scale.as_ptr().add(4))];
+            let bi = bias.map(|b| [vld1q_f32(b.as_ptr()), vld1q_f32(b.as_ptr().add(4))]);
+            for r in 0..rows {
+                let [lo, hi] = t.row_neon(r);
+                let mut y = [
+                    vmulq_f32(vcvtq_f32_s32(lo), sc[0]),
+                    vmulq_f32(vcvtq_f32_s32(hi), sc[1]),
+                ];
+                if let Some(b) = bi {
+                    y = [vaddq_f32(b[0], y[0]), vaddq_f32(b[1], y[1])];
+                }
+                let row = dst.run(start + r * stride, cols);
+                match <&mut [MaybeUninit<f32>; NR]>::try_from(&mut *row) {
+                    Ok(whole) => {
+                        let p = whole.as_mut_ptr().cast::<f32>();
+                        vst1q_f32(p, y[0]);
+                        vst1q_f32(p.add(4), y[1]);
+                    }
+                    Err(_) => {
+                        let mut v = [0f32; NR];
+                        vst1q_f32(v.as_mut_ptr(), y[0]);
+                        vst1q_f32(v.as_mut_ptr().add(4), y[1]);
+                        put_part(row, &v.map(MaybeUninit::new));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for r in 0..rows {
+        let t = t.row(r);
+        let y: [f32; NR] = match bias {
+            Some(b) => std::array::from_fn(|c| b[c] + t[c] as f32 * scale[c]),
+            None => std::array::from_fn(|c| t[c] as f32 * scale[c]),
+        };
+        // SAFETY: the caller's contract.
+        let row = unsafe { dst.run(start + r * stride, cols) };
+        put_row(row, &y.map(MaybeUninit::new));
+    }
 }
 
 /// `row = v[..row.len()]`: a whole row is one fixed-size store. A run-time length calls
 /// `memcpy` per row, so the partial rows of edge tiles go through a separate cold function
 /// (inline, LLVM merged both into one `memcpy` call: about 22 ns per tile).
+#[cfg(not(target_arch = "aarch64"))]
 fn put_row<T: Copy>(row: &mut [T], v: &[T; NR]) {
     match <&mut [T; NR]>::try_from(&mut *row) {
         Ok(whole) => *whole = *v,
@@ -669,6 +751,47 @@ impl Tile<'_> {
                 .wrapping_sub(self.zb[c].wrapping_mul(s))
                 .wrapping_add(self.colterm[c])
         })
+    }
+
+    /// `row(r)` as two NEON halves, columns 0-3 and 4-7: `(acc + colterm) − zb·s`, which NEON's
+    /// wrapping lanes give bit for bit (LLVM made `row`'s closures half scalar: about 0.45 ns
+    /// per output in `qgemm_f32`).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn row_neon(&self, r: usize) -> [core::arch::aarch64::int32x4_t; 2] {
+        use core::arch::aarch64::*;
+        let acc = &self.acc.as_chunks::<NR>().0[r];
+        // SAFETY: each load reads 4 of an 8-value array.
+        unsafe {
+            let s = vdupq_n_s32(self.rowsum[r]);
+            let half = |h: usize| {
+                let sum = vaddq_s32(
+                    vld1q_s32(acc.as_ptr().add(4 * h)),
+                    vld1q_s32(self.colterm.as_ptr().add(4 * h)),
+                );
+                vmlsq_s32(sum, vld1q_s32(self.zb.as_ptr().add(4 * h)), s)
+            };
+            [half(0), half(1)]
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    use super::NR;
+
+    /// Two halves as one row.
+    #[inline(always)]
+    pub(super) fn to_array([lo, hi]: [int32x4_t; 2]) -> [i32; NR] {
+        let mut v = [0; NR];
+        // SAFETY: two stores of 4 into an 8-value array.
+        unsafe {
+            vst1q_s32(v.as_mut_ptr(), lo);
+            vst1q_s32(v.as_mut_ptr().add(4), hi);
+        }
+        v
     }
 }
 

@@ -33,6 +33,7 @@ pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use arena::{arena_calls, set_arena_poison};
+pub(crate) use fused::SharedAScope;
 #[doc(hidden)]
 pub use fused::i32_intermediates;
 
@@ -58,6 +59,10 @@ pub(crate) struct NodeCache {
     /// run flips two), while its 48 attention products of two activations,
     /// and rfdetr_nano_int8's 28, pass on `Sgemm`.
     pub(crate) gemm_crate: bool,
+    /// A DynamicQuantizeMatMul's count of DynamicQuantizeMatMuls (itself
+    /// included) quantising the same input: from 2 they quantise and pack it
+    /// once per run (`fused::shared_a`).
+    pub(crate) a_readers: usize,
 }
 
 impl NodeCache {
@@ -73,6 +78,7 @@ static EMPTY_CACHE: NodeCache = NodeCache {
     packed_f32: None,
     weight_shape: Vec::new(),
     gemm_crate: false,
+    a_readers: 0,
 };
 
 /// The weights one `Session::new` has packed so far, by initializer name and
@@ -207,6 +213,7 @@ pub(crate) fn node_cache<'t>(
         packed_f32: None,
         weight_shape,
         gemm_crate,
+        a_readers: 0,
     };
     (cache, owned)
 }

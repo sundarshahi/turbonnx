@@ -395,6 +395,23 @@ fn row_major_strides(shape: &[usize]) -> Vec<isize> {
     strides
 }
 
+/// `a`'s values in row-major order: `strided_copy` when its memory is one block in some order
+/// (a permuted view), else an element-by-element walk.
+pub(crate) fn row_major<T: Copy + Send + Sync + 'static>(a: &ArrayD<T>) -> Vec<T> {
+    if let Some(mem) = a.as_slice_memory_order()
+        && a.strides().iter().all(|&s| s >= 0)
+    {
+        let dims: Vec<(usize, isize)> = a
+            .shape()
+            .iter()
+            .copied()
+            .zip(a.strides().iter().copied())
+            .collect();
+        return strided_copy(mem, 0, &dims);
+    }
+    a.iter().copied().collect()
+}
+
 /// The row-major array with `dims` (size, stride in `x`) per axis whose
 /// element at index `i` is `x[offset + sum(i[k] * stride[k])]`: a pure copy,
 /// so the bits are the input's. Transpose and Slice are this with their own

@@ -2,8 +2,8 @@
 
 //! DynamicQuantizeLinear's arithmetic: the scale and zero point from the input's range, and the
 //! u8 quantisation. The min/max and quantise passes run NEON when `isa::caps().neon` allows,
-//! else a portable version with the same bits. `qgemm::quantize_pack_a` quantises straight into
-//! packed panels with the same two passes.
+//! else a portable version with the same bits. `qgemm::quantize_pack_a` runs the same two passes,
+//! the second writing each 8 values straight into packed panels (`quantize_blocks`).
 
 use rayon::prelude::*;
 use turbonnx_core::{Result, TurbonnxError};
@@ -49,18 +49,6 @@ pub(crate) fn params(x: &[f32], neon: bool) -> (f32, u8) {
         lanes_min_max(lanes, neon)
     };
     scale_and_zero_point((min, max), tail.iter().copied())
-}
-
-/// `params` for values in logical order from any layout (a strided view), in one pass: the
-/// first `len - len % 4` are the lanes part.
-pub fn dynamic_quantize_params(len: usize, values: impl Iterator<Item = f32>) -> (f32, u8) {
-    let lanes_end = len - len % 4;
-    let mut values = values;
-    let lanes = values
-        .by_ref()
-        .take(lanes_end)
-        .fold((f32::MAX, f32::MIN), |r, v| merge_min_max(r, (v, v)));
-    scale_and_zero_point(lanes, values)
 }
 
 /// `params` from the lanes part's `(min, max)`: folds in the tail (`std::min`/`std::max`,
@@ -133,7 +121,7 @@ fn merge_min_max(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
 /// `MlasQuantizeLinearVector` (`quantize.cpp`) for one value: divide, clamp to the
 /// zero-point-shifted `[0, 255]` with FMAXNM/FMINNM (which pick the number over a NaN, as
 /// `f32::max`/`f32::min` do), round half to even, then add the zero point back.
-pub fn dynamic_quantize_value(v: f32, scale: f32, zero_point: u8) -> u8 {
+fn dynamic_quantize_value(v: f32, scale: f32, zero_point: u8) -> u8 {
     let zp = f32::from(zero_point);
     let q = (v / scale).max(-zp).min(255.0 - zp);
     // Bounded: `q` is a finite whole number in [-zp, 255 - zp].
@@ -152,6 +140,57 @@ pub(crate) fn quantize(x: &[f32], scale: f32, zero_point: u8, y: &mut [u8], neon
     for (d, &v) in y.iter_mut().zip(x) {
         *d = dynamic_quantize_value(v, scale, zero_point);
     }
+}
+
+/// `quantize` for a packing: each 8 values' bytes go to `put(block, bytes)`, the last block
+/// padded with 128 (i8 0 once the packing flips the top bit). Returns the wrapping sum of the
+/// values as i8 (`q − 128`), the row sum a u8 A's packing keeps.
+pub(crate) fn quantize_blocks(
+    x: &[f32],
+    scale: f32,
+    zero_point: u8,
+    neon: bool,
+    mut put: impl FnMut(usize, [u8; 8]),
+) -> i32 {
+    let (blocks, rest) = x.as_chunks::<8>();
+    #[cfg(target_arch = "aarch64")]
+    let mut sum = if neon {
+        // SAFETY: as in `lanes_min_max`.
+        unsafe { neon::quantize_blocks(blocks, scale, zero_point, &mut put) }
+    } else {
+        portable_blocks(blocks, scale, zero_point, &mut put)
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut sum = {
+        let _ = neon;
+        portable_blocks(blocks, scale, zero_point, &mut put)
+    };
+    if !rest.is_empty() {
+        let mut raw = [128u8; 8];
+        for (d, &v) in raw.iter_mut().zip(rest) {
+            *d = dynamic_quantize_value(v, scale, zero_point);
+            sum = sum.wrapping_add(i32::from(*d) - 128);
+        }
+        put(blocks.len(), raw);
+    }
+    sum
+}
+
+fn portable_blocks(
+    blocks: &[[f32; 8]],
+    scale: f32,
+    zero_point: u8,
+    put: &mut impl FnMut(usize, [u8; 8]),
+) -> i32 {
+    let mut sum = 0i32;
+    for (i, b) in blocks.iter().enumerate() {
+        let raw = b.map(|v| dynamic_quantize_value(v, scale, zero_point));
+        sum = raw
+            .iter()
+            .fold(sum, |s, &q| s.wrapping_add(i32::from(q) - 128));
+        put(i, raw);
+    }
+    sum
 }
 
 /// DynamicQuantizeLinear of `x` into `y` (as long as `x`): returns the scale and zero point.
@@ -217,35 +256,95 @@ mod neon {
             .fold(lanes, |acc, &v| merge_min_max(acc, (v, v)))
     }
 
-    /// `quantize` eight values at a time: FDIV, FMAXNM, FMINNM, FRINTN, FADD, then FCVTZU,
-    /// which is exact for the whole numbers in [0, 255] the steps before leave.
+    /// `quantize` eight values at a time (`Quantiser`).
     ///
     /// # Safety
     /// `y` is as long as `x`.
     pub(super) unsafe fn quantize(x: &[f32], scale: f32, zero_point: u8, y: &mut [u8]) {
-        let zp = f32::from(zero_point);
         let (blocks, rest) = x.as_chunks::<8>();
-        // SAFETY: block `i` reads x[8i..8i + 8] and writes y[8i..8i + 8], inside both slices.
+        // SAFETY: block `i` writes y[8i..8i + 8], inside `y`, which is as long as `x`.
         unsafe {
-            let (s, lo, hi, z) = (
-                vdupq_n_f32(scale),
-                vdupq_n_f32(-zp),
-                vdupq_n_f32(255.0 - zp),
-                vdupq_n_f32(zp),
-            );
-            let q = |v: float32x4_t| {
-                let v = vminnmq_f32(vmaxnmq_f32(vdivq_f32(v, s), lo), hi);
-                vcvtq_u32_f32(vaddq_f32(vrndnq_f32(v), z))
-            };
+            let q = Quantiser::new(scale, zero_point);
             for (i, b) in blocks.iter().enumerate() {
-                let (q0, q1) = (q(vld1q_f32(b.as_ptr())), q(vld1q_f32(b.as_ptr().add(4))));
-                let w = vcombine_u16(vmovn_u32(q0), vmovn_u32(q1));
-                vst1_u8(y.as_mut_ptr().add(8 * i), vmovn_u16(w));
+                let (q0, q1) = q.block(b);
+                vst1_u8(y.as_mut_ptr().add(8 * i), narrow(q0, q1));
             }
         }
         let done = x.len() - rest.len();
         for (d, &v) in y[done..].iter_mut().zip(rest) {
             *d = dynamic_quantize_value(v, scale, zero_point);
         }
+    }
+
+    /// `super::quantize_blocks` for the whole blocks: the bytes, and the sum of `q − 128`.
+    ///
+    /// # Safety
+    /// None beyond NEON.
+    pub(super) unsafe fn quantize_blocks(
+        blocks: &[[f32; 8]],
+        scale: f32,
+        zero_point: u8,
+        put: &mut impl FnMut(usize, [u8; 8]),
+    ) -> i32 {
+        // SAFETY: registers and the 8-byte array only.
+        unsafe {
+            let q = Quantiser::new(scale, zero_point);
+            let mut acc = vdupq_n_u32(0);
+            for (i, b) in blocks.iter().enumerate() {
+                let (q0, q1) = q.block(b);
+                acc = vaddq_u32(acc, vaddq_u32(q0, q1));
+                put(
+                    i,
+                    vget_lane_u64::<0>(vreinterpret_u64_u8(narrow(q0, q1))).to_ne_bytes(),
+                );
+            }
+            // Each lane sums at most 2 x 255 per block; wrapping keeps the i32 sum exact mod 2^32.
+            (vaddvq_u32(acc) as i32).wrapping_sub((blocks.len() as i32).wrapping_mul(8 * 128))
+        }
+    }
+
+    /// FDIV, FMAXNM, FMINNM, FRINTN, FADD, then FCVTZU, which is exact for the whole numbers in
+    /// [0, 255] the steps before leave.
+    struct Quantiser {
+        s: float32x4_t,
+        lo: float32x4_t,
+        hi: float32x4_t,
+        z: float32x4_t,
+    }
+
+    impl Quantiser {
+        #[inline(always)]
+        unsafe fn new(scale: f32, zero_point: u8) -> Self {
+            let zp = f32::from(zero_point);
+            // SAFETY: registers only.
+            unsafe {
+                Quantiser {
+                    s: vdupq_n_f32(scale),
+                    lo: vdupq_n_f32(-zp),
+                    hi: vdupq_n_f32(255.0 - zp),
+                    z: vdupq_n_f32(zp),
+                }
+            }
+        }
+
+        /// One 8-value block as two vectors of u32 in [0, 255].
+        #[inline(always)]
+        unsafe fn block(&self, b: &[f32; 8]) -> (uint32x4_t, uint32x4_t) {
+            // SAFETY: two loads of 4 inside the block.
+            unsafe {
+                let q = |v: float32x4_t| {
+                    let v = vminnmq_f32(vmaxnmq_f32(vdivq_f32(v, self.s), self.lo), self.hi);
+                    vcvtq_u32_f32(vaddq_f32(vrndnq_f32(v), self.z))
+                };
+                (q(vld1q_f32(b.as_ptr())), q(vld1q_f32(b.as_ptr().add(4))))
+            }
+        }
+    }
+
+    /// Two vectors of values in [0, 255] as 8 bytes.
+    #[inline(always)]
+    unsafe fn narrow(q0: uint32x4_t, q1: uint32x4_t) -> uint8x8_t {
+        // SAFETY: registers only.
+        unsafe { vmovn_u16(vcombine_u16(vmovn_u32(q0), vmovn_u32(q1))) }
     }
 }

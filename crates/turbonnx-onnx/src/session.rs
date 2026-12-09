@@ -16,7 +16,7 @@ use ndarray::{ArrayD, IxDyn};
 
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::{
-    self, GraphProto, ModelProto, OperatorSetIdProto, SparseTensorProto, ValueInfoProto,
+    self, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto, ValueInfoProto,
 };
 use crate::ops::arena::{self, Arena};
 use crate::ops::{self, ArenaStats, Node, NodeCache};
@@ -684,6 +684,7 @@ impl Session {
         mut timings: Option<&mut Vec<NodeTiming>>,
     ) -> Result<NamedTensors> {
         arena::note_inputs(values.values());
+        let _shared = ops::SharedAScope::enter();
         for (pos, &idx) in self.order.iter().enumerate() {
             let node_proto = &self.graph.node[idx];
             let node = Node {
@@ -836,6 +837,14 @@ fn prepare_nodes(
         }
     }
     let feeds_dql = feeds_dynamic_quantize(graph);
+    let is_dqmm =
+        |n: &NodeProto| n.domain == ops::INTERNAL_DOMAIN && n.op_type == "DynamicQuantizeMatMul";
+    let mut quantised: HashMap<&str, usize> = HashMap::new();
+    for n in graph.node.iter().filter(|n| is_dqmm(n)) {
+        if let Some(x) = n.input.first() {
+            *quantised.entry(x).or_default() += 1;
+        }
+    }
     let mut packings = ops::Packings::default();
     let mut caches = Vec::with_capacity(graph.node.len());
     for (node, &feeds) in graph.node.iter().zip(&feeds_dql) {
@@ -853,7 +862,10 @@ fn prepare_nodes(
             let fed = graph.input.iter().any(|vi| vi.name == name);
             (!fed).then(|| initializers.get(name)).flatten()
         };
-        let (cache, back) = ops::node_cache(node, fixed, feeds, &mut packings, owned);
+        let (mut cache, back) = ops::node_cache(node, fixed, feeds, &mut packings, owned);
+        if is_dqmm(node) {
+            cache.a_readers = node.input.first().map_or(0, |x| quantised[x.as_str()]);
+        }
         if let (Some(w), Some(t)) = (weight, back) {
             initializers.insert(w.to_string(), t);
         }
