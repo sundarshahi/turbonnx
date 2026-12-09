@@ -7,7 +7,7 @@
 //! Softmax lives in `softmax.rs`, LayerNormalization/BatchNormalization in
 //! `layer_norm.rs`, TopK in `topk.rs`.
 
-use ndarray::{ArrayD, Axis, IxDyn, indices};
+use ndarray::{ArrayD, ArrayViewD, Axis, IxDyn, indices};
 use rayon::prelude::*;
 
 use super::{Node, checked_alloc, norm_axis};
@@ -83,11 +83,10 @@ fn empty_reduce_output_shape(orig_shape: &[usize], axes: &[usize], keepdims: boo
 /// `x` is non-empty -- callers handle the empty-input case themselves via
 /// `empty_reduce_output_shape`.
 ///
-/// Takes `x` by value: a caller that already owns the array it wants
-/// reduced (e.g. one produced by its own `mapv` conversion) passes it
-/// straight through instead of paying for a second copy here.
-fn reduce_core<T: Clone>(
-    x: ArrayD<T>,
+/// Reads `x` in place: the first fold makes the first array, and the result
+/// goes into a block from the session's slots when one fits.
+fn reduce_core<T: Copy + 'static>(
+    x: ArrayViewD<'_, T>,
     axes: &[usize],
     keepdims: bool,
     identity: impl Fn() -> T,
@@ -99,14 +98,20 @@ fn reduce_core<T: Clone>(
 
     let mut desc = axes.to_vec();
     desc.sort_unstable_by(|a, b| b.cmp(a));
-    let mut acc: ArrayD<T> = x;
+    let mut acc: Option<ArrayD<T>> = None;
     for &a in &desc {
-        acc = acc.fold_axis(Axis(a), identity(), |acc_v, v| {
-            fold(acc_v.clone(), v.clone())
+        let f = |acc_v: &T, v: &T| fold(*acc_v, *v);
+        acc = Some(match &acc {
+            Some(m) => m.fold_axis(Axis(a), identity(), f),
+            None => x.fold_axis(Axis(a), identity(), f),
         });
     }
 
-    let mut acc = acc.mapv(|v| finalize(v, count));
+    // The result, in a block from the session's slots when one fits.
+    let mut acc = match &acc {
+        Some(m) => super::arena::map_array(m, |v| finalize(v, count)),
+        None => x.mapv(|v| finalize(v, count)),
+    };
     let mut asc = axes.to_vec();
     asc.sort_unstable();
     if keepdims {
@@ -224,7 +229,8 @@ fn reduce_trailing_f32(
     let h = if axes.len() == 2 { x.shape()[first] } else { 1 };
     let block = h * w;
     let finish = |s: f32| if mean { s / block as f32 } else { s };
-    let mut out = vec![0.0f32; data.len() / block];
+    // In a block from the session's slots when one fits.
+    let mut out = super::try_filled_vec("ReduceSum", data.len() / block, 0.0f32).ok()?;
     // Four outputs at a time; a last partial group one by one.
     let group = |(o, xs): (&mut [f32], &[f32])| {
         let b = |k: usize| &xs[k * block..(k + 1) * block];
@@ -406,7 +412,7 @@ fn reduce_sum_or_mean(
                     Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0.0 as $T))
                 }
                 Some(axes) => Tensor::$Variant(reduce_core(
-                    xa.to_owned(),
+                    xa.view(),
                     axes,
                     keepdims,
                     || 0.0 as $T,
@@ -547,7 +553,7 @@ pub(crate) fn global_average_pool(_node: &Node, inputs: &[Option<&Tensor>]) -> R
                 Tensor::$Variant(ArrayD::from_elem(IxDyn(&shape), 0.0 as $T))
             } else {
                 Tensor::$Variant(reduce_core(
-                    xa.to_owned(),
+                    xa.view(),
                     &axes,
                     true,
                     || 0.0 as $T,

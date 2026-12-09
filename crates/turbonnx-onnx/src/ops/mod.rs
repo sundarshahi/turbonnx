@@ -708,8 +708,17 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
             "FusedConv" => fused_conv::fused_conv(node, inputs),
             "Gelu" => fused::gelu(node, inputs),
             "QuickGelu" => fused::quick_gelu(node, inputs),
-            "MatMulIntegerToFloat" => fused::matmul_integer_to_float(node, &lend(&inputs)),
-            "DynamicQuantizeMatMul" => fused::dynamic_quantize_matmul(node, &lend(&inputs)),
+            "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" => {
+                let refs = lend(&inputs);
+                let out = if node.op_type == "DynamicQuantizeMatMul" {
+                    fused::dynamic_quantize_matmul(node, &refs)
+                } else {
+                    fused::matmul_integer_to_float(node, &refs)
+                };
+                drop(refs);
+                arena::recycle_owned(inputs);
+                out
+            }
             other => Err(TurbonnxError::Unsupported {
                 op: other.to_string(),
                 domain: INTERNAL_DOMAIN.to_string(),

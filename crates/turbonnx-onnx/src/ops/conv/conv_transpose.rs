@@ -194,6 +194,7 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
             );
         }
     }
+    crate::ops::arena::give_back(col_buffer);
     add_bias(&mut y, p.bias, n, m, out_spatial);
 
     let mut shape = vec![n, m];

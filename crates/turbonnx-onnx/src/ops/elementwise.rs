@@ -878,16 +878,13 @@ pub(crate) fn where_op(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
             let cv = broadcast_to(cond_arr, &shape)?;
             let xv = broadcast_to(xa, &shape)?;
             let yv = broadcast_to(ya, &shape)?;
-            let data: Vec<_> = cv
-                .iter()
-                .zip(xv.iter())
-                .zip(yv.iter())
-                .map(|((&c, &xv), &yv)| if c { xv } else { yv })
-                .collect();
-            Tensor::$Variant(
-                ArrayD::from_shape_vec(IxDyn(&shape), data)
-                    .map_err(|e| TurbonnxError::Shape(format!("broadcast collect failed: {e}")))?,
-            )
+            Tensor::$Variant(arena::from_iter(
+                &shape,
+                cv.iter()
+                    .zip(xv.iter())
+                    .zip(yv.iter())
+                    .map(|((&c, &xv), &yv)| if c { xv } else { yv }),
+            ))
         }};
     }
 

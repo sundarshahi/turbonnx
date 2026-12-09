@@ -583,7 +583,9 @@ fn quantize_pack_a_matches_dql_then_pack() {
 }
 
 /// `qgemm_f32` is the unfused graph's MatMulInteger -> Cast -> Mul -> Add, bit for bit: one
-/// scale or one per column, with and without a bias, k = 0 included (every sum 0).
+/// scale or one per column, with and without a bias, k = 0 included (every sum 0); B's zero
+/// point one value or one per column, the per-column ones mixing 8-column tiles (`NR`) whose
+/// zero points are all 0 after the u8 shift with tiles that have a non-zero one.
 #[test]
 fn qgemm_f32_equals_cast_mul_add() {
     let _serial = serial();
@@ -607,9 +609,23 @@ fn qgemm_f32_equals_cast_mul_add() {
                 // B's zero point 0 after the u8 shift, as symmetric weights have: the epilogue
                 // drops that term.
                 let symmetric = if b_signed { 0 } else { 128 };
-                for (bz, (isa, layout)) in [b.extremes()[0], symmetric]
+                let skew = b.extremes()[0];
+                // Odd tiles non-zero; then one non-zero column in the last tile alone.
+                let tiles: Vec<i32> = (0..n)
+                    .map(|j| {
+                        if (j / 8) % 2 == 1 {
+                            skew + (j % 3) as i32
+                        } else {
+                            symmetric
+                        }
+                    })
+                    .collect();
+                let last: Vec<i32> = (0..n)
+                    .map(|j| if j + 1 == n { skew } else { symmetric })
+                    .collect();
+                for (bz, (isa, layout)) in [vec![skew], vec![symmetric], tiles, last]
                     .into_iter()
-                    .flat_map(|bz| arms().into_iter().map(move |arm| ([bz], arm)))
+                    .flat_map(|bz| arms().into_iter().map(move |arm| (bz.clone(), arm)))
                 {
                     let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
                     let pa = pack_a(a.qa(), m, k, layout).unwrap();

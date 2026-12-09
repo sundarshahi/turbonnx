@@ -108,17 +108,17 @@ fn to_usize_dims(dims: &[i64], op: &str) -> Result<Vec<usize>> {
 /// Reshapes `a` to `shape` (same total element count), copying if `a`'s
 /// current memory layout doesn't already support it as a pure relabeling
 /// (e.g. a non-contiguous array coming out of Transpose).
-fn reshape_to<T: Clone>(a: &ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+fn reshape_to<T: Copy + 'static>(a: &ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+    let err = |e| TurbonnxError::Shape(format!("cannot reshape {:?} to {shape:?}: {e}", a.shape()));
+    // The copy goes into a block from the session's slots when one fits.
     a.to_shape(IxDyn(shape))
-        .map(|c| c.into_owned())
-        .map_err(|e| {
-            TurbonnxError::Shape(format!("cannot reshape {:?} to {shape:?}: {e}", a.shape()))
-        })
+        .map_err(err)
+        .map(|c| super::arena::standard_copy(c.view()))
 }
 
 /// `a` relabeled to `shape` in place: a standard-layout buffer is moved,
 /// anything else is copied once (and counted).
-fn move_to_shape<T: Clone>(a: ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+fn move_to_shape<T: Copy + 'static>(a: ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
     if !a.is_standard_layout() {
         count_copy(a.len());
         return reshape_to(&a, shape);
@@ -680,16 +680,19 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         for &t in &tensors[1..] {
             views.push(as_elem(t, "Concat")?.view());
         }
-        if super::arena::active() && out_shape[..axis].iter().all(|&d| d == 1) {
-            // Every axis before `axis` is 1: the result is the inputs one
-            // after another in memory (as `concatenate` lays it out too), so
-            // it is built in a buffer that can come from the session's arena.
+        if super::arena::active() {
+            // Row-major, each index of the axes before `axis` takes each
+            // input's run for it in turn (as `concatenate` lays it out), in
+            // a buffer that can come from the session's slots.
             let mut out =
                 super::try_reserved_vec("Concat", super::checked_product("Concat", &out_shape)?)?;
-            for v in &views {
-                match v.as_slice() {
-                    Some(s) => out.extend_from_slice(s),
-                    None => out.extend(v.iter().copied()),
+            let outer: usize = out_shape[..axis].iter().product();
+            let rows: Vec<_> = views.iter().map(|v| v.as_standard_layout()).collect();
+            for o in 0..outer {
+                for r in &rows {
+                    let s = r.as_slice().expect("standard layout is contiguous");
+                    let run = s.len() / outer.max(1);
+                    out.extend_from_slice(&s[o * run..][..run]);
                 }
             }
             ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape")
@@ -702,8 +705,8 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
 }
 
 // ---------------------------------------------------------------------------
-// Split (opset 13's split-as-input, opset 18's num_outputs). Implemented as
-// repeated contiguous `Slice`s along `axis`.
+// Split (opset 13's split-as-input, opset 18's num_outputs): one copy of a
+// contiguous range of `axis` per output.
 
 pub(crate) fn split(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
@@ -791,19 +794,11 @@ pub(crate) fn split(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
     let mut start = 0usize;
     for &len in &sizes {
         let end = start + len;
-        let resolved: Vec<(i64, i64, i64)> = x
-            .shape()
-            .iter()
-            .enumerate()
-            .map(|(d, &dv)| {
-                if d == axis {
-                    (start as i64, end as i64, 1)
-                } else {
-                    (0, dv as i64, 1)
-                }
-            })
-            .collect();
-        outputs.push(dispatch!(x, |a| slice_generic(a, &resolved)));
+        // A contiguous range of `axis`: one copy, into a block from the
+        // session's slots when one fits.
+        outputs.push(dispatch!(x, |a| super::arena::standard_copy(
+            a.slice_axis(Axis(axis), ndarray::Slice::from(start..end))
+        )));
         start = end;
     }
     Ok(outputs)
@@ -997,7 +992,7 @@ pub(crate) fn gather(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
     Ok(vec![out])
 }
 
-fn gather_generic<T: Clone>(
+fn gather_generic<T: Copy + 'static>(
     a: &ArrayD<T>,
     axis: usize,
     resolved: &[usize],
@@ -1007,8 +1002,23 @@ fn gather_generic<T: Clone>(
     out_shape.extend_from_slice(idx_shape);
     out_shape.extend_from_slice(&a.shape()[axis + 1..]);
     check_out(a, "Gather", &out_shape)?;
-    let selected = a.select(Axis(axis), resolved);
-    reshape_to(&selected, &out_shape)
+    // Row-major, each outer index takes the `inner`-long run of every
+    // resolved index in turn: `select`'s elements, in a block from the
+    // session's slots when one fits.
+    let a = a.as_standard_layout();
+    let src = a.as_slice().expect("standard layout is contiguous");
+    let (dim, inner) = (
+        a.shape()[axis],
+        a.shape()[axis + 1..].iter().product::<usize>(),
+    );
+    let outer: usize = a.shape()[..axis].iter().product();
+    let mut out = super::try_reserved_vec("Gather", outer * resolved.len() * inner)?;
+    for o in 0..outer {
+        for &i in resolved {
+            out.extend_from_slice(&src[(o * dim + i) * inner..][..inner]);
+        }
+    }
+    Ok(ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,16 +1142,19 @@ pub(crate) fn tile(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
     Ok(vec![out])
 }
 
-fn tile_generic<T: Clone>(a: &ArrayD<T>, out_shape: &[usize]) -> ArrayD<T> {
+fn tile_generic<T: Copy + 'static>(a: &ArrayD<T>, out_shape: &[usize]) -> ArrayD<T> {
     let in_shape = a.shape().to_vec();
     let rank = in_shape.len();
-    ArrayD::from_shape_fn(IxDyn(out_shape), |idx| {
-        let mut src = vec![0usize; rank];
-        for d in 0..rank {
-            src[d] = idx[d] % in_shape[d].max(1);
-        }
-        a[src.as_slice()].clone()
-    })
+    let mut src = vec![0usize; rank];
+    super::arena::from_iter(
+        out_shape,
+        ndarray::indices(IxDyn(out_shape)).into_iter().map(|idx| {
+            for d in 0..rank {
+                src[d] = idx[d] % in_shape[d].max(1);
+            }
+            a[src.as_slice()]
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------

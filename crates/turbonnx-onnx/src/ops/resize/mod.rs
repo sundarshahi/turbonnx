@@ -713,7 +713,7 @@ pub(crate) fn resize(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         )));
     }
     if out_dims == in_dims {
-        return Ok(vec![x.clone()]);
+        return Ok(vec![crate::ops::arena::clone_tensor(x)]);
     }
 
     let g = Geometry {

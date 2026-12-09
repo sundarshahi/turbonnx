@@ -11,6 +11,7 @@
 //! `cast_tensor` below for the oracle evidence.
 
 use crate::error::{Result, TurbonnxError};
+use crate::ops::arena::map_array;
 use crate::ops::{Node, check_tensor_bytes};
 use crate::tensor::{DType, Tensor};
 
@@ -46,13 +47,13 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
     macro_rules! numeric_to_all {
         ($arr:expr) => {
             match to {
-                DType::F32 => Tensor::F32($arr.mapv(|v| v as f32)),
-                DType::F64 => Tensor::F64($arr.mapv(|v| v as f64)),
-                DType::I64 => Tensor::I64($arr.mapv(|v| v as i64)),
-                DType::I32 => Tensor::I32($arr.mapv(|v| v as i32)),
-                DType::I8 => Tensor::I8($arr.mapv(|v| v as i8)),
-                DType::U8 => Tensor::U8($arr.mapv(|v| v as u8)),
-                DType::Bool => Tensor::Bool($arr.mapv(nonzero)),
+                DType::F32 => Tensor::F32(map_array($arr, |v| v as f32)),
+                DType::F64 => Tensor::F64(map_array($arr, |v| v as f64)),
+                DType::I64 => Tensor::I64(map_array($arr, |v| v as i64)),
+                DType::I32 => Tensor::I32(map_array($arr, |v| v as i32)),
+                DType::I8 => Tensor::I8(map_array($arr, |v| v as i8)),
+                DType::U8 => Tensor::U8(map_array($arr, |v| v as u8)),
+                DType::Bool => Tensor::Bool(map_array($arr, nonzero)),
             }
         };
     }
@@ -76,8 +77,8 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
             // this rule; other lengths and positions don't. turbonnx keeps
             // the one rule for every element, and a parity check must not
             // treat out-of-range F32 -> U8 as a failure.
-            DType::I8 => Tensor::I8(a.mapv(|v| v as i32 as i8)),
-            DType::U8 => Tensor::U8(a.mapv(|v| v as i32 as u8)),
+            DType::I8 => Tensor::I8(map_array(a, |v| v as i32 as i8)),
+            DType::U8 => Tensor::U8(map_array(a, |v| v as i32 as u8)),
             _ => numeric_to_all!(a),
         },
         Tensor::F64(a) => match to {
@@ -100,9 +101,9 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
             // this engine always returns. turbonnx does not replicate that
             // position-dependent split; it applies the one bulk rule to
             // every element.
-            DType::I8 => Tensor::I8(a.mapv(|v| v as i64 as i8)),
-            DType::U8 => Tensor::U8(a.mapv(|v| v as i64 as u8)),
-            DType::I32 => Tensor::I32(a.mapv(|v| v as i64 as i32)),
+            DType::I8 => Tensor::I8(map_array(a, |v| v as i64 as i8)),
+            DType::U8 => Tensor::U8(map_array(a, |v| v as i64 as u8)),
+            DType::I32 => Tensor::I32(map_array(a, |v| v as i64 as i32)),
             _ => numeric_to_all!(a),
         },
         Tensor::I64(a) => numeric_to_all!(a),
@@ -111,12 +112,12 @@ fn cast_tensor(x: &Tensor, to: DType) -> Tensor {
         Tensor::U8(a) => numeric_to_all!(a),
         Tensor::Bool(a) => match to {
             DType::Bool => Tensor::Bool(a.clone()),
-            DType::F32 => Tensor::F32(a.mapv(|v| v as u8 as f32)),
-            DType::F64 => Tensor::F64(a.mapv(|v| v as u8 as f64)),
-            DType::I64 => Tensor::I64(a.mapv(|v| v as i64)),
-            DType::I32 => Tensor::I32(a.mapv(|v| v as i32)),
-            DType::I8 => Tensor::I8(a.mapv(|v| v as i8)),
-            DType::U8 => Tensor::U8(a.mapv(|v| v as u8)),
+            DType::F32 => Tensor::F32(map_array(a, |v| v as u8 as f32)),
+            DType::F64 => Tensor::F64(map_array(a, |v| v as u8 as f64)),
+            DType::I64 => Tensor::I64(map_array(a, |v| v as i64)),
+            DType::I32 => Tensor::I32(map_array(a, |v| v as i32)),
+            DType::I8 => Tensor::I8(map_array(a, |v| v as i8)),
+            DType::U8 => Tensor::U8(map_array(a, |v| v as u8)),
         },
     }
 }

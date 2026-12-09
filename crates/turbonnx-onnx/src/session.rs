@@ -59,11 +59,34 @@ pub struct Session {
     /// value (see `compute_owned_plan`).
     owned_at: Vec<Vec<usize>>,
     opt_stats: OptStats,
-    /// Activation buffers kept free between runs (see `ops::arena`). A run
-    /// takes the arena out for itself and puts it back when it ends, so two
-    /// runs at once never share one: the second starts with an empty arena,
-    /// and whichever ends last frees its own.
-    arena: Mutex<Option<Arena>>,
+    /// The activation slots and their plans (see `ops::arena`). A run takes
+    /// them out for itself and puts them back when it ends, so two runs at
+    /// once never share them: a run that finds them out allocates plainly.
+    arena: Mutex<Parked>,
+}
+
+/// Where a session's slots are between runs.
+#[derive(Debug, Default)]
+enum Parked {
+    /// None yet, or freed by `trim`.
+    #[default]
+    Empty,
+    Idle(Box<Arena>),
+    /// A run has them.
+    Busy,
+}
+
+/// Puts `Parked::Empty` back when a run that took the slots unwinds
+/// without returning them.
+struct Unbusy<'a>(&'a Session);
+
+impl Drop for Unbusy<'_> {
+    fn drop(&mut self) {
+        let mut p = self.0.lock_arena();
+        if matches!(*p, Parked::Busy) {
+            *p = Parked::Empty;
+        }
+    }
 }
 
 /// The `opset_import` version for `domain`, treating an empty domain and
@@ -457,19 +480,20 @@ impl Session {
             drop_at,
             owned_at,
             opt_stats,
-            arena: Mutex::new(None),
+            arena: Mutex::new(Parked::Empty),
         })
     }
 
     /// Frees the activation buffers this session keeps between runs.
     ///
-    /// Each run reuses the activation buffers over 8 MiB that it and earlier
-    /// runs freed, as ONNX Runtime's arena does, so a session holds about
-    /// one run's large buffers between runs (at most `TURBONNX_ARENA_BYTES`,
-    /// 1 GiB by default; `0` keeps none). Smaller buffers go back to the
-    /// allocator, which reuses them itself. The kept buffers are freed when
-    /// the session is dropped, or now by `trim`; the next run then allocates
-    /// afresh. A run in progress keeps its own.
+    /// Each run keeps its activation buffers of 64 KiB and more in slots,
+    /// planned per input shape (at most 4 shapes) as ONNX Runtime's memory
+    /// pattern is, so a session holds about one run's large buffers between
+    /// runs (at most `TURBONNX_ARENA_BYTES`, 1 GiB by default; `0` keeps
+    /// none). Smaller buffers go back to the allocator, which reuses them
+    /// itself. The slots are freed when the session is dropped, or now by
+    /// `trim`; the next run then learns them afresh. A run in progress keeps
+    /// its own.
     ///
     /// This returns the buffers to the allocator, not to the OS: the process
     /// RSS need not fall. macOS libmalloc keeps freed large regions resident
@@ -477,18 +501,24 @@ impl Session {
     /// after `trim`, 217-297 MiB two seconds later). Other allocations reuse
     /// them either way.
     pub fn trim(&self) {
-        drop(self.lock_arena().take());
+        let mut p = self.lock_arena();
+        if matches!(*p, Parked::Idle(_)) {
+            *p = Parked::Empty;
+        }
     }
 
-    /// What the arena parked in this session has done, `None` when no run
-    /// has parked one (none yet, or since `trim`).
+    /// What the slots parked in this session have done, `None` when no run
+    /// has parked any (none yet, since `trim`, or while a run has them).
     #[doc(hidden)]
     pub fn arena_stats(&self) -> Option<ArenaStats> {
-        self.lock_arena().as_ref().map(Arena::stats)
+        match &*self.lock_arena() {
+            Parked::Idle(a) => Some(a.stats()),
+            _ => None,
+        }
     }
 
-    fn lock_arena(&self) -> std::sync::MutexGuard<'_, Option<Arena>> {
-        // The arena only holds free blocks: one a panicking run left is fine.
+    fn lock_arena(&self) -> std::sync::MutexGuard<'_, Parked> {
+        // The slots only hold free blocks: ones a panicking run left are fine.
         self.arena.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -656,8 +686,8 @@ impl Session {
     }
 
     /// `run_inner` after the feeds are checked: every node in order, with
-    /// the session's arena (or a new one, while another run has it)
-    /// installed on this thread.
+    /// the session's slots installed on this thread, or none (plain
+    /// allocation) while another run has them.
     fn run_nodes(
         &self,
         values: HashMap<String, Tensor>,
@@ -665,22 +695,56 @@ impl Session {
     ) -> Result<NamedTensors> {
         let cap = arena::arena_cap();
         if cap == 0 {
-            // Off: no arena at all, so every allocation is plain.
+            // Off: no slots at all, so every allocation is plain.
             return self.run_nodes_in(values, timings);
         }
-        let mine = self.lock_arena().take().unwrap_or_else(|| Arena::new(cap));
-        let (outputs, mut mine) = arena::scoped(mine, || self.run_nodes_in(values, timings));
-        mine.end_run();
-        let mut parked = self.lock_arena();
-        if parked.is_none() {
-            *parked = Some(mine);
+        let mine = match std::mem::replace(&mut *self.lock_arena(), Parked::Busy) {
+            Parked::Idle(a) => Some(*a),
+            Parked::Empty => Some(Arena::new(cap)),
+            Parked::Busy => None,
+        };
+        let Some(mut mine) = mine else {
+            // Another run has the slots. None installed here, so a run nested
+            // on a worker inside one with slots does not take from them.
+            return arena::scoped(None, || self.run_nodes_in(values, timings)).0;
+        };
+        let unbusy = Unbusy(self);
+        let key = self
+            .graph
+            .input
+            .iter()
+            .filter_map(|vi| values.get(&vi.name))
+            .map(|t| (t.dtype().onnx_code(), t.shape().to_vec()))
+            .collect();
+        mine.begin_run(key);
+        let (outputs, mine) = arena::scoped(Some(mine), || self.run_nodes_in(values, timings));
+        if let Some(mut mine) = mine {
+            mine.end_run(outputs.is_ok());
+            *self.lock_arena() = Parked::Idle(Box::new(mine));
         }
+        drop(unbusy);
         outputs
     }
 
+    /// Every node in order. On an error, the values still live go back to
+    /// their slots before it is returned.
     fn run_nodes_in(
         &self,
         mut values: HashMap<String, Tensor>,
+        timings: Option<&mut Vec<NodeTiming>>,
+    ) -> Result<NamedTensors> {
+        let r = self.run_nodes_with(&mut values, timings);
+        if r.is_err() {
+            for (_, t) in values.drain() {
+                arena::recycle(t);
+            }
+        }
+        r
+    }
+
+    fn run_nodes_with(
+        &self,
+        values: &mut HashMap<String, Tensor>,
         mut timings: Option<&mut Vec<NodeTiming>>,
     ) -> Result<NamedTensors> {
         arena::note_inputs(values.values());

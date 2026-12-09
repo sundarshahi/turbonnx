@@ -159,9 +159,11 @@ fn only_isa_detects_and_every_arm_is_in_the_chain() {
     }
 }
 
-/// A block compiled for aarch64 alone (`#[cfg(target_arch = "aarch64")] { .. }`) runs whatever
-/// `TURBONNX_ISA` says, so it must not reach NEON: a NEON arm is an `if neon` / `caps()` branch
-/// or an `Isa` match arm (G-R2). `isa.rs`, the detector, is exempt.
+/// A block or statement compiled for aarch64 alone (`#[cfg(target_arch = "aarch64")]` before
+/// `{ .. }`, `unsafe { .. }` or a statement, in any spacing) runs whatever `TURBONNX_ISA` says,
+/// so it must not reach NEON: a NEON arm is an `if neon` / `caps()` branch (such a statement is
+/// its own gate) or an `Isa` match arm (G-R2). Items (a `fn`, `mod`, `use`, ..) are gated where
+/// they are called. `isa.rs`, the detector, is exempt.
 #[test]
 fn no_aarch64_only_block_runs_neon() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -169,35 +171,71 @@ fn no_aarch64_only_block_runs_neon() {
     for dir in ["turbonnx-cpu/src", "turbonnx-onnx/src"] {
         rust_files(&crates.join(dir), &mut files);
     }
-    let attr = "#[cfg(target_arch = \"aarch64\")]";
+    let squash = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    let items = [
+        "fn ",
+        "pub",
+        "mod ",
+        "use ",
+        "impl",
+        "const ",
+        "static ",
+        "struct ",
+        "enum ",
+        "type ",
+        "trait ",
+        "unsafe fn",
+        "unsafe impl",
+        "extern ",
+        "macro_rules!",
+        "#[",
+    ];
     let (mut blocks, mut bad) = (0, Vec::new());
     for file in files
         .iter()
         .filter(|f| !f.ends_with("turbonnx-cpu/src/isa.rs"))
     {
         let src = std::fs::read_to_string(file).expect("read source");
-        for (at, _) in src.match_indices(attr) {
-            let rest = src[at + attr.len()..].trim_start();
-            if !rest.starts_with('{') {
+        for (at, _) in src.match_indices("#[cfg(") {
+            let Some(close) = src[at..].find(")]") else {
+                continue;
+            };
+            if squash(&src[at..at + close + 2]) != "#[cfg(target_arch=\"aarch64\")]" {
                 continue;
             }
-            let mut depth = 0;
+            let rest = src[at + close + 2..].trim_start();
+            if items.iter().any(|k| rest.starts_with(k)) {
+                continue;
+            }
+            // A block runs to its closing brace, a statement to its `;`; either ends early
+            // where its enclosing block does.
+            let block = rest.starts_with('{') || rest.starts_with("unsafe");
+            let mut depth = 0i32;
             let end = rest
                 .char_indices()
                 .find_map(|(i, c)| {
                     depth += match c {
-                        '{' => 1,
-                        '}' => -1,
+                        '{' | '(' | '[' => 1,
+                        '}' | ')' | ']' => -1,
                         _ => 0,
                     };
-                    (depth == 0).then_some(i)
+                    let done = depth < 0 || (depth == 0 && c == if block { '}' } else { ';' });
+                    done.then_some(i)
                 })
                 .unwrap_or(rest.len());
             blocks += 1;
             let body = &rest[..end];
-            if ["arch::aarch64", "neon", "unsafe"]
-                .iter()
-                .any(|t| body.contains(t))
+            // `if neon { .. }` (or `let v = if neon ..`) or an `Isa::..` match arm: the
+            // statement is the gate itself.
+            let head = &body[..body.find('{').unwrap_or(body.len())];
+            let cond = head.split_once('=').map_or(head, |(_, c)| c).trim_start();
+            let gated = (cond.starts_with("if ")
+                && (cond.contains("neon") || cond.contains("caps")))
+                || head.starts_with("Isa::");
+            if !gated
+                && ["arch::aarch64", "neon", "unsafe"]
+                    .iter()
+                    .any(|t| body.contains(t))
             {
                 let line = src[..at].lines().count() + 1;
                 bad.push(format!(

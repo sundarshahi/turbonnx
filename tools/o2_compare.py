@@ -6,6 +6,8 @@ Usage (from anywhere; a relative --out is taken from the repo root):
     tools/.venv/bin/python -I tools/o2_compare.py [--models a,b]
         [--threads both|1,2,default] [--isa dotprod] [--gate 1.10]
         [--out docs/bench/o2-compare.md]
+    tools/.venv/bin/python -I tools/o2_compare.py --rss-variants plain,base:<binary>,head
+        [--runs-rss 10] [--threads 2,default] [--isa dotprod] [--models a,b]
 
 Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
 
@@ -50,6 +52,15 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
   figures). With --max-load, each model first waits (up to --max-wait seconds
   of sleeping, summed over the run) until the 1-minute load average is at or
   below it; a model measured above it is flagged.
+
+- --rss-variants (memory comparison only; no timing against ORT, no per-op
+  tables): a comma list of turbonnx variants, `head` (the built binary),
+  `plain` (the built binary with TURBONNX_ARENA_BYTES=0) and `base:<path>` (a
+  binary built elsewhere, e.g. the task's BASE, R-O6). Each cell, per model,
+  thread mode and variant, is the median of RSS_ROUNDS fresh processes, the
+  variants interleaved round by round: `bench --warmup 0 --iters 1` (load + 1
+  run) and `--iters <--runs-rss>` (after that many runs, whose timed samples
+  give the variant's time). ORT's net RSS (as above) goes beside it.
 
 Exit status: 1 when any model's median ratio (turbonnx / ORT) in any measured
 thread mode exceeds --gate; 0 otherwise or without --gate.
@@ -198,6 +209,28 @@ def self_check() -> None:
     assert measured_code("abc1234", [], None) == "- Measured code: abc1234, clean tree"
     assert measured_code("abc1234", ["a.rs", "b.py"], "rows 1-3 at def5678") == (
         "- Measured code: abc1234 plus uncommitted changes to a.rs, b.py; rows 1-3 at def5678")
+    # --rss-variants: plain is the head binary with the arena off; base:<path> any binary.
+    v = parse_variants("plain,base:/tmp/b,head")
+    assert [x[0] for x in v] == ["plain", "base", "head"]
+    assert v[0][1] is None and v[0][2] == {"TURBONNX_ARENA_BYTES": "0"}
+    assert v[1][1] == Path("/tmp/b") and v[1][2] == {} and v[2] == ("head", None, {})
+    for bad in ("", "head,head", "base:", "turbo", "plain,,head"):
+        try:
+            parse_variants(bad)
+            raise AssertionError(f"--rss-variants must refuse {bad!r}")
+        except argparse.ArgumentTypeError:
+            pass
+    env = variant_env("2", None, {"TURBONNX_ARENA_BYTES": "0"})
+    assert env["RAYON_NUM_THREADS"] == "2" and env["TURBONNX_ARENA_BYTES"] == "0"
+    saved = os.environ.get("TURBONNX_ARENA_BYTES")
+    os.environ["TURBONNX_ARENA_BYTES"] = "5"
+    try:
+        assert "TURBONNX_ARENA_BYTES" not in variant_env("default", None, {})
+    finally:
+        if saved is None:
+            del os.environ["TURBONNX_ARENA_BYTES"]
+        else:
+            os.environ["TURBONNX_ARENA_BYTES"] = saved
     print("o2_compare self-check: ok")
 
 
@@ -408,6 +441,140 @@ def one_run_rss(binary: Path, model_dir: Path, isa: str | None) -> tuple[int, in
     return statistics.median(loads), statistics.median(runs)
 
 
+def parse_variants(value: str) -> list[tuple[str, Path | None, dict]]:
+    """`--rss-variants`: (name, binary or None for the built one, extra env) per variant."""
+    out = []
+    for v in value.split(","):
+        if v == "head":
+            out.append(("head", None, {}))
+        elif v == "plain":
+            out.append(("plain", None, {"TURBONNX_ARENA_BYTES": "0"}))
+        elif v.startswith("base:") and len(v) > len("base:"):
+            out.append(("base", Path(v[len("base:"):]).expanduser(), {}))
+        else:
+            raise argparse.ArgumentTypeError(
+                f"--rss-variants: {v!r} is not head, plain or base:<binary>")
+    names = [n for n, _, _ in out]
+    if len(set(names)) != len(names):
+        raise argparse.ArgumentTypeError(f"--rss-variants: {value!r} repeats a variant")
+    return out
+
+
+def variant_env(mode: str, isa: str | None, extra: dict) -> dict:
+    """tnx_env, with any caller's TURBONNX_ARENA_BYTES dropped and the variant's own set."""
+    env = tnx_env(mode, isa)
+    env.pop("TURBONNX_ARENA_BYTES", None)
+    env.update(extra)
+    return env
+
+
+# Fresh processes per RSS-variant cell.
+RSS_ROUNDS = 5
+
+
+def rss_variants(variants: list, binary: Path, model_dir: Path, mode: str, isa: str | None,
+                 runs: int) -> dict:
+    """Per variant: median (load + 1 run, after `runs` runs) peak RSS bytes over RSS_ROUNDS
+    fresh processes, interleaved round by round, and the median ms of the `runs` processes'
+    samples."""
+    got = {name: {"one": [], "many": [], "ms": []} for name, _, _ in variants}
+    for _ in range(RSS_ROUNDS):
+        for name, b, extra in variants:
+            env = variant_env(mode, isa, extra)
+            for iters, key in ((1, "one"), (runs, "many")):
+                cmd = tnx_total_cmd(b or binary, model_dir, 0, iters)
+                out = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                if out.returncode != 0:
+                    raise SystemExit(f"{' '.join(cmd)} failed ({out.returncode}): {out.stderr}")
+                j = json.loads(out.stdout)
+                got[name][key].append(j["max_rss_bytes"])
+                if key == "many":
+                    got[name]["ms"] += j["samples_ms"]
+    return {name: {k: statistics.median(v) for k, v in cells.items()} for name, cells in got.items()}
+
+
+def rss_variants_report(args, variants, binary: Path, models: list[str], modes: list[str],
+                        isa_report: str, out_path: Path) -> int:
+    """`--rss-variants`: the memory table only."""
+    results = {}
+    wait_left = args.max_wait
+    for m in models:
+        d = FIXTURES / m
+        if args.max_load is not None:
+            wait_left -= wait_for_load(args.max_load, wait_left)
+        r = {"load": os.getloadavg()[0], "uptime": [uptime()], "cells": {}}
+        print(f"{m}: {r['uptime'][0]}", file=sys.stderr)
+        for mode in modes:
+            print(f"{m}: RSS variants {mode} (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
+            r["cells"][mode] = rss_variants(variants, binary, d, mode, args.isa, args.runs_rss)
+        r["load_end"] = os.getloadavg()[0]
+        r["uptime"].append(uptime())
+        print(f"{m}: ORT RSS", file=sys.stderr)
+        r["ort_net"] = (statistics.median(max_rss_child(d, True) for _ in range(3))
+                        - statistics.median(max_rss_child(d, False) for _ in range(3)))
+        results[m] = r
+    commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+    changed = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"],
+                             capture_output=True, text=True).stdout.splitlines()
+    names = [n for n, _, _ in variants]
+    desc = {"head": f"the built binary ({binary})", "plain": "the built binary, TURBONNX_ARENA_BYTES=0"}
+    for n, b, _ in variants:
+        if n == "base":
+            desc["base"] = str(b)
+    lines = [
+        "# turbonnx RSS variants (tools/o2_compare.py --rss-variants)",
+        "",
+        f"- Date: {datetime.datetime.now().isoformat(timespec='minutes')}",
+        measured_code(commit, [line[3:] for line in changed], args.measured_note),
+        f"- turbonnx isa ({'TURBONNX_ISA=' + args.isa if args.isa else 'TURBONNX_ISA unset'}): {isa_report}",
+        "- Variants: " + "; ".join(f"{n} = {desc[n]}" for n in names),
+        f"- Machine: {platform.platform()}, {os.cpu_count()} logical CPUs",
+        f"- Each cell: median of {RSS_ROUNDS} fresh processes, variants interleaved per round; "
+        f"`1` = peak RSS after load + 1 run (`bench --warmup 0 --iters 1`), `{args.runs_rss}` = after "
+        f"{args.runs_rss} runs; ms = median of the {args.runs_rss}-run processes' samples. "
+        "ORT net as in the main report (default threads).",
+    ]
+    floor = [n for n in ("plain", "base") if n in names]
+    for mode in modes:
+        lines += ["", f"## {label(mode)} (MiB; ms)", ""]
+        head = ["model"]
+        for n in names:
+            head += [f"{n} 1", f"{n} {args.runs_rss}"]
+        head += ["ORT net", "head 1 / ORT net"] if "head" in names else ["ORT net"]
+        if "head" in names and floor:
+            head += [f"head <= min({', '.join(floor)}) + 1"]
+        head += [f"{n} ms" for n in names]
+        if "head" in names and "base" in names:
+            head += ["head / base ms"]
+        head += ["load avg (start / end)"]
+        lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+        for m, r in results.items():
+            c = r["cells"][mode]
+            row = [MODELS.get(m, m)]
+            for n in names:
+                row += [f"{c[n]['one'] / 1048576:.1f}", f"{c[n]['many'] / 1048576:.1f}"]
+            row.append(f"{r['ort_net'] / 1048576:.1f}")
+            if "head" in names:
+                row.append(f"{c['head']['one'] / r['ort_net']:.2f}" if r["ort_net"] > 0 else "-")
+                if floor:
+                    ok = all(c["head"][k] <= min(c[f][k] for f in floor) + 1048576 for k in ("one", "many"))
+                    row.append("yes" if ok else "**no**")
+            row += [ms(c[n]["ms"]) for n in names]
+            if "head" in names and "base" in names:
+                row.append(f"{c['head']['ms'] / c['base']['ms']:.3f}")
+            flag = args.max_load is not None and max(r["load"], r["load_end"]) > args.max_load
+            row.append(f"{r['load']:.1f} / {r['load_end']:.1f}" + (" (over)" if flag else ""))
+            lines.append("| " + " | ".join(row) + " |")
+    lines += ["", "## Load per model (`uptime` before and after)", ""]
+    for m, r in results.items():
+        lines.append(f"- {MODELS.get(m, m)}: {r['uptime'][0]} → {r['uptime'][1]}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n")
+    print(f"wrote {out_path}", file=sys.stderr)
+    return 0
+
+
 def wait_for_load(max_load: float, budget: float) -> float:
     """Sleeps until the 1-minute load average is at most `max_load` or
     `budget` seconds have been slept; returns the seconds slept."""
@@ -564,6 +731,10 @@ def main() -> int:
                     help="appended to the header's Measured code line (e.g. rows measured at another commit)")
     ap.add_argument("--max-wait", type=float, default=1800.0,
                     help="seconds of --max-load waiting allowed over the whole run")
+    ap.add_argument("--rss-variants", type=parse_variants, default=None,
+                    help="memory comparison only: comma list of head, plain, base:<binary>")
+    ap.add_argument("--runs-rss", type=int, default=10,
+                    help="with --rss-variants: runs in the after-many-runs process")
     ap.add_argument("--self-check", action="store_true", help="test this script's binary, op-bucket and run-window logic, then exit")
     args = ap.parse_args()
     if args.self_check:
@@ -591,6 +762,13 @@ def main() -> int:
     isa_report = "; ".join(isa_out.stdout.strip().splitlines())
     effective = isa_out.stdout.strip().splitlines()[-1].removeprefix("effective: ")
     masked_smmla = int8_pessimistic(isa_out.stdout)
+    if args.rss_variants is not None:
+        if args.runs_rss < 1:
+            raise SystemExit("--runs-rss must be at least 1")
+        for n, b, _ in args.rss_variants:
+            if b is not None and not b.is_file():
+                raise SystemExit(f"--rss-variants: no binary {b}")
+        return rss_variants_report(args, args.rss_variants, binary, models, modes, isa_report, out_path)
 
     results = {}
     wait_left = args.max_wait

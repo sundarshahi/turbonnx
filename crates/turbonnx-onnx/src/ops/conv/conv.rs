@@ -395,14 +395,27 @@ fn conv_with_budget(
     // all before it returns. Letting each rayon split take its own buffer
     // instead measured 3-6% faster on the PP-OCR detectors (a thread blocked
     // in the gemm's `join` steals a pending unit) at 10-25 MiB more run RSS.
+    // Only the one-by-one path's buffer is a session slot (`slot`): a rayon
+    // task may or may not run on the run's own thread, where the slots are,
+    // so its buffer is a plain allocation and each run asks the slots for
+    // the same buffers. Keeping one tile per worker across convs instead
+    // (G-R6's per-worker scratch) measured 2-13 MiB more RSS at default
+    // threads on YuNet, PP-OCRv5/v6 det and AuraFace (G1 Task 4 report).
     // The buffer is
     // never zero-filled; im2col writes each unit's columns whole before its
     // gemm reads them. The tiles depend on the shape alone and each output
     // is written by one gemm call, so the schedule never changes a bit.
     let col_len = if fast_path { 0 } else { col_len };
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let run_units = |_: usize| -> Result<()> {
-        let mut col: Vec<f32> = try_reserved_vec("Conv", col_len)?;
+    let run_units = |slot: bool| -> Result<()> {
+        let mut col: Vec<f32> = if slot {
+            try_reserved_vec("Conv", col_len)?
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(col_len)
+                .map_err(|_| crate::ops::shape_overflow("Conv"))?;
+            v
+        };
         let in_use = (col_len > 0).then(|| InUse::new(col_len * 4));
         loop {
             let u = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -417,9 +430,11 @@ fn conv_with_budget(
     let threads = rayon::current_num_threads();
     if threads > 1 && units >= 2 && y_len.saturating_mul(kernel_dim) >= PAR_UNITS_MIN_MACS {
         let tasks = units.min(threads);
-        (0..tasks).into_par_iter().try_for_each(run_units)?;
+        (0..tasks)
+            .into_par_iter()
+            .try_for_each(|_| run_units(false))?;
     } else {
-        run_units(0)?;
+        run_units(true)?;
     }
     // The epilogue, pair by pair, over the finished rows (fused into the
     // GEMM blocks on `turbonnx_cpu::Sgemm`).

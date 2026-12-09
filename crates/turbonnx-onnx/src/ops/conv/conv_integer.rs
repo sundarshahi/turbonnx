@@ -204,6 +204,7 @@ fn conv_integer_typed<X: QuantElem, W: QuantElem>(
             .map_err(cpu_err)?;
         }
     }
+    crate::ops::arena::give_back(col);
 
     y_tensor(y)
 }
