@@ -18,6 +18,7 @@ mod pool2d;
 mod qgemm;
 mod rope;
 mod sgemm;
+mod softmax;
 
 pub use attention::{AttnOpts, attention};
 pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32};
@@ -36,6 +37,7 @@ pub use qgemm::{
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
 pub use sgemm::{GemmEpilogue, MatA, MatB, PackedF32, Sgemm, sgemm_calls};
+pub use softmax::softmax_rows_f32;
 use turbonnx_core::{Result, TurbonnxError};
 
 fn len_of(what: &str, a: usize, b: usize) -> Result<usize> {

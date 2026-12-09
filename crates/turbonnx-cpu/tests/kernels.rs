@@ -9,6 +9,7 @@ use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
     AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_in_place, gelu_erf,
     gelu_tanh, layer_norm, layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
+    softmax_rows_f32,
 };
 
 const EPS: f32 = f32::EPSILON;
@@ -930,4 +931,123 @@ fn erf_neon_bits_equal_scalar() {
             assert_eq!(bits(&got), want[from..end], "offset {start} len {len}");
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+/// One case of the oracle file: rows of `row_len`, the input, ORT's Softmax and LogSoftmax.
+struct SoftmaxCase {
+    row_len: usize,
+    x: Vec<f32>,
+    softmax: Vec<f32>,
+    log_softmax: Vec<f32>,
+}
+
+#[cfg(target_arch = "aarch64")]
+/// `tests/data/softmax_ort132_aarch64.bin`, written by `tools/softmax_oracle.py`.
+fn softmax_oracle() -> Vec<SoftmaxCase> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/softmax_ort132_aarch64.bin"
+    );
+    let data = std::fs::read(path).expect("oracle file");
+    assert_eq!(&data[..8], b"TNXSMX01");
+    let mut at = 8;
+    let u32_at = |at: &mut usize| {
+        let v = u32::from_le_bytes(data[*at..*at + 4].try_into().unwrap());
+        *at += 4;
+        v as usize
+    };
+    let cases = u32_at(&mut at);
+    let mut out = Vec::new();
+    for _ in 0..cases {
+        let (row_len, rows) = (u32_at(&mut at), u32_at(&mut at));
+        let mut f32s = || {
+            let v: Vec<f32> = data[at..at + rows * row_len * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            at += rows * row_len * 4;
+            v
+        };
+        let (x, softmax, log_softmax) = (f32s(), f32s(), f32s());
+        out.push(SoftmaxCase {
+            row_len,
+            x,
+            softmax,
+            log_softmax,
+        });
+    }
+    assert_eq!(at, data.len(), "trailing bytes");
+    out
+}
+
+/// MLAS's softmax, ported, gives ORT 1.32's bits on aarch64 for every row of the oracle file
+/// (NaN rows included), at every ISA level this CPU has: NEON and the portable body agree.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn softmax_matches_ort_1_32_bits() {
+    let cases = softmax_oracle();
+    assert_eq!(cases.len(), 14);
+    for level in turbonnx_cpu::isa::levels_available() {
+        turbonnx_cpu::isa::override_level(Some(level));
+        for case in &cases {
+            for (log, want) in [(false, &case.softmax), (true, &case.log_softmax)] {
+                let mut got = case.x.clone();
+                softmax_rows_f32(&mut got, case.row_len, log).unwrap();
+                let bad = got
+                    .iter()
+                    .zip(want.iter())
+                    .position(|(g, w)| g.to_bits() != w.to_bits());
+                turbonnx_cpu::isa::override_level(None);
+                assert!(
+                    bad.is_none(),
+                    "{level:?} row_len {} log {log}: first difference at {}: got {:e}, ORT {:e}",
+                    case.row_len,
+                    bad.unwrap_or(0),
+                    got[bad.unwrap_or(0)],
+                    want[bad.unwrap_or(0)],
+                );
+                turbonnx_cpu::isa::override_level(Some(level));
+            }
+        }
+    }
+    turbonnx_cpu::isa::override_level(None);
+}
+
+/// Rows split across threads only whole, so 8 threads give 1 thread's bits; a bad shape is
+/// `Err`, never a panic.
+#[test]
+fn softmax_threads_do_not_change_bits() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let many = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap();
+    let mut rand = unit_rng(0x9e37_79b9_7f4a_7c15);
+    for (rows, row_len) in [(64, 1000), (300, 300), (2, 40_000), (5000, 7), (1, 17)] {
+        let x: Vec<f32> = (0..rows * row_len).map(|_| rand() * 40.0 - 20.0).collect();
+        for log in [false, true] {
+            let run = |pool: &rayon::ThreadPool| {
+                let mut y = x.clone();
+                pool.install(|| softmax_rows_f32(&mut y, row_len, log))
+                    .unwrap();
+                y
+            };
+            assert_eq!(
+                bits(&run(&one)),
+                bits(&run(&many)),
+                "{rows}x{row_len} log {log}"
+            );
+        }
+    }
+    let shape = |r: Result<(), TurbonnxError>| matches!(r, Err(TurbonnxError::Shape(_)));
+    assert!(shape(softmax_rows_f32(&mut [1.0; 6], 4, false)));
+    assert!(shape(softmax_rows_f32(&mut [1.0; 6], 0, true)));
+    assert!(softmax_rows_f32(&mut [], 0, false).is_ok());
+    assert!(softmax_rows_f32(&mut [], 5, false).is_ok());
 }

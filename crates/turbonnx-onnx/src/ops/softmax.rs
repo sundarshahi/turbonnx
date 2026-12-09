@@ -38,10 +38,9 @@ fn softmax_row_f32(row: &mut [f32]) {
 /// `softmax_row_f32` over contiguous rows of `row_len`, in place, rows on
 /// rayon threads, each whole on one, so the split never changes a value.
 ///
-/// MLAS's softmax (its exp polynomial, a four-lane sum) was ported and matched
-/// ORT 1.32 bit for bit, but with the optimiser off it moved stt_int8 below its
-/// argmax bar, so the arithmetic stays as it was.
-fn softmax_rows_f32(x: &mut [f32], row_len: usize) {
+/// Only a Softmax a dynamic quantize reads runs this (`NodeCache::reaches_quantize`):
+/// with MLAS's arithmetic, the optimiser off moved stt_int8 below its argmax bar.
+fn softmax_rows_libm(x: &mut [f32], row_len: usize) {
     let row = softmax_row_f32;
     // ~3 ns a value: libm's `expf`.
     let rows = x.len() / row_len;
@@ -56,9 +55,11 @@ fn softmax_rows_f32(x: &mut [f32], row_len: usize) {
 }
 
 /// F32 Softmax whose rows are contiguous -- every opset < 13 axis, and the
-/// last axis from 13 -- runs `softmax_rows_f32` in place in an owned input; a
-/// lent input is copied into the output first. Anything else is the general
-/// path.
+/// last axis from 13 -- runs in place in an owned input (a lent input is
+/// copied into the output first): MLAS's softmax
+/// (`turbonnx_cpu::softmax_rows_f32`, ORT 1.32's bits on aarch64), or
+/// `softmax_rows_libm` where a dynamic quantize reads the output. Anything
+/// else is the general path.
 pub(crate) fn softmax(
     node: &Node,
     mut inputs: Vec<Option<Cow<'_, Tensor>>>,
@@ -84,7 +85,13 @@ pub(crate) fn softmax(
                     y
                 }
             };
-            softmax_rows_f32(y.as_slice_mut().expect("standard layout"), row_len);
+            let rows = y.as_slice_mut().expect("standard layout");
+            if node.cache.reaches_quantize {
+                softmax_rows_libm(rows, row_len);
+            } else {
+                turbonnx_cpu::softmax_rows_f32(rows, row_len, false)
+                    .map_err(super::quant::cpu_err)?;
+            }
             return Ok(vec![Tensor::F32(y)]);
         }
     }

@@ -253,6 +253,13 @@ fn sigmoid_previous(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
 }
 
+/// `turbonnx_cpu::softmax_rows_f32` over rows of `row` of `x`, shape kept.
+fn softmax_mlas(x: &ArrayD<f32>, row: usize) -> ArrayD<f32> {
+    let mut out = x.as_standard_layout().into_owned();
+    turbonnx_cpu::softmax_rows_f32(out.as_slice_mut().unwrap(), row, false).unwrap();
+    out
+}
+
 /// Softmax over the last axis as the general path's lane function: max, `exp(x - max)`
 /// (libm), the sum in order, then a divide.
 fn softmax_previous(x: &ArrayD<f32>) -> ArrayD<f32> {
@@ -792,8 +799,11 @@ fn match_previous() {
         });
     }
 
-    // Softmax: last axis (opset 13), the coerced 2-D form (opset 11), rows of 1, 2, 3 and
-    // 300, owned and borrowed; a non-last axis takes the unchanged general path.
+    // Softmax with contiguous rows, outside a session (no dynamic quantize reads it): MLAS's
+    // rows (`turbonnx_cpu::softmax_rows_f32`). Last axis (opset 13), the coerced 2-D form
+    // (opset 11), rows of 1, 2, 3 and 300, owned and borrowed. The path a dynamic quantize
+    // reads keeps `softmax_previous`'s bits: `softmax_guard_keeps_libm_bits_before_a_dql`.
+    // A non-last axis takes the unchanged general path.
     for (shape, opset, axis) in [
         (vec![4, 6, 40, 300], 13, -1i64),
         (vec![8, 300, 16, 2], 13, 3),
@@ -805,15 +815,10 @@ fn match_previous() {
         let row: usize = shape[(axis.rem_euclid(shape.len() as i64)) as usize..]
             .iter()
             .product();
-        let flat = x
-            .clone()
-            .into_shape_with_order(IxDyn(&[x.len() / row, row]))
-            .unwrap();
-        let want = softmax_previous(&flat);
+        let want = softmax_mlas(&x, row);
         for owned in [false, true] {
             let got = softmax_case(&x, opset, axis, owned);
             assert_eq!(got.shape(), x.shape());
-            let want = want.clone().into_shape_with_order(IxDyn(&shape)).unwrap();
             assert_bits(&format!("Softmax {shape:?} owned {owned}"), &got, &want);
         }
     }
@@ -2153,5 +2158,111 @@ fn strided_binary_matches_previous() {
                 }
             }
         }
+    }
+}
+
+/// The rows of length 100 of ORT 1.32's Softmax oracle (`tools/softmax_oracle.py`): the input
+/// and ORT's output, each `[32, 100]`.
+fn softmax_oracle_rows_of_100() -> (ArrayD<f32>, ArrayD<f32>) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../turbonnx-cpu/tests/data/softmax_ort132_aarch64.bin"
+    );
+    let data = std::fs::read(path).expect("oracle file");
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = 12;
+    for _ in 0..word(8) {
+        let (row_len, rows) = (word(at), word(at + 4));
+        at += 8;
+        let n = rows * row_len;
+        let f32s = |from: usize| {
+            let v = data[from..from + 4 * n]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            ArrayD::from_shape_vec(IxDyn(&[rows, row_len]), v).unwrap()
+        };
+        if row_len == 100 {
+            return (f32s(at), f32s(at + 4 * n));
+        }
+        at += 12 * n;
+    }
+    panic!("no rows of 100 in the oracle")
+}
+
+/// A session over `x [32, 100] -> Softmax -> s -> MatMul(w) -> m`, then, with `dql`,
+/// `m -> Reshape [32, 16] -> DynamicQuantizeLinear`. Returns `s`.
+fn softmax_before(dql: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
+    let vi = |name: &str| ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let node = |op: &str, inputs: &[&str], outputs: &[&str]| NodeProto {
+        input: inputs.iter().map(|s| s.to_string()).collect(),
+        output: outputs.iter().map(|s| s.to_string()).collect(),
+        op_type: op.into(),
+        ..Default::default()
+    };
+    let w = Tensor::F32(Rng(11).tensor(&[100, 16], 1.0));
+    let shape = Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[2]), vec![32, 16]).unwrap());
+    let mut nodes = vec![
+        node("Softmax", &["x"], &["s"]),
+        node("MatMul", &["s", "w"], &["m"]),
+    ];
+    let mut outputs = vec![vi("s"), vi("m")];
+    if dql {
+        nodes.push(node("Reshape", &["m", "shape"], &["r"]));
+        nodes.push(node("DynamicQuantizeLinear", &["r"], &["q", "scale", "zp"]));
+        outputs.extend([vi("q"), vi("scale"), vi("zp")]);
+    }
+    let graph = GraphProto {
+        node: nodes,
+        input: vec![vi("x")],
+        output: outputs,
+        initializer: vec![w.to_proto("w"), shape.to_proto("shape")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let session = Session::new(model).expect("valid model");
+    let out = session
+        .run(vec![("x".to_string(), Tensor::F32(x.clone()))])
+        .expect("run");
+    let Some((_, Tensor::F32(s))) = out.into_iter().find(|(name, _)| name == "s") else {
+        panic!("no F32 s")
+    };
+    s
+}
+
+/// The Softmax fast-path guard (`NodeCache::reaches_quantize`, the `gemm_crate` mask): a
+/// Softmax that a DynamicQuantizeLinear reads through a MatMul keeps the libm bits it had
+/// before (`softmax_previous`); one no dynamic quantize reads takes MLAS's rows, ORT 1.32's
+/// bits on aarch64. The two differ on these rows, so each assertion tells the paths apart.
+#[test]
+fn softmax_guard_keeps_libm_bits_before_a_dql() {
+    let (x, ort) = softmax_oracle_rows_of_100();
+    let previous = softmax_previous(&x);
+    let mlas = softmax_mlas(&x, 100);
+    assert!(
+        previous
+            .iter()
+            .zip(&mlas)
+            .any(|(a, b)| a.to_bits() != b.to_bits()),
+        "the oracle rows do not tell libm from MLAS"
+    );
+    assert_bits("Softmax before a DQL", &softmax_before(true, &x), &previous);
+    let fast = softmax_before(false, &x);
+    assert_bits("Softmax with no DQL", &fast, &mlas);
+    if cfg!(target_arch = "aarch64") {
+        assert_bits("Softmax with no DQL against ORT 1.32", &fast, &ort);
     }
 }

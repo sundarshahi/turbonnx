@@ -63,6 +63,13 @@ pub(crate) struct NodeCache {
     /// included) quantising the same input: from 2 they quantise and pack it
     /// once per run (`fused::shared_a`).
     pub(crate) a_readers: usize,
+    /// A Softmax whose output a dynamic quantize reads, directly or through
+    /// other nodes (`Session::new`, the `gemm_crate` mask): it keeps the libm
+    /// arithmetic it had before G1, never MLAS's. On stt_int8 and
+    /// rfdetr_nano_int8 every Softmax reaches one through its attention MatMul;
+    /// with MLAS's bits there, stt_int8's argmax fell to 0.9933 with the
+    /// optimiser off and rfdetr_nano_int8's min IoU to 0.9641 (G1 Task 6).
+    pub(crate) reaches_quantize: bool,
 }
 
 impl NodeCache {
@@ -79,6 +86,7 @@ static EMPTY_CACHE: NodeCache = NodeCache {
     weight_shape: Vec::new(),
     gemm_crate: false,
     a_readers: 0,
+    reaches_quantize: false,
 };
 
 /// The weights one `Session::new` has packed so far, by initializer name and
@@ -214,6 +222,7 @@ pub(crate) fn node_cache<'t>(
         weight_shape,
         gemm_crate,
         a_readers: 0,
+        reaches_quantize: false,
     };
     (cache, owned)
 }

@@ -969,6 +969,8 @@ fn prepare_nodes(
             (!fed).then(|| initializers.get(name)).flatten()
         };
         let (mut cache, back) = ops::node_cache(node, fixed, feeds, &mut packings, owned);
+        cache.reaches_quantize =
+            feeds && node.op_type == "Softmax" && ops::is_onnx_domain(&node.domain);
         if is_dqmm(node) {
             cache.a_readers = node.input.first().map_or(0, |x| quantised[x.as_str()]);
         }
@@ -1001,7 +1003,8 @@ fn prepare_nodes(
 /// Per node, whether a dynamic quantize (`DynamicQuantizeLinear`, or the
 /// optimiser's `DynamicQuantizeMatMul` built from one) reads what it
 /// computes, directly or through other nodes: with a constant weight, such
-/// a node is `NodeCache::gemm_crate`.
+/// a node is `NodeCache::gemm_crate`, and a Softmax keeps its libm arithmetic
+/// (`NodeCache::reaches_quantize`).
 ///
 /// ponytail: every ancestor, not only the nearest weight layer on each path.
 /// O2 Task 8e kept 7 of stt_int8's 8 convs on the gemm crate and its argmax
