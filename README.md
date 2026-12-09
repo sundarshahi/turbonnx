@@ -42,8 +42,8 @@ hard part.
   `bindgen`, `openssl-sys`, `ring` or `aws-lc-sys` enters the dependency graph.
 - **One executable.** The `turbonnx` CLI is a single binary. It needs no runtime library besides
   the system C library.
-- **Predictable memory.** Every tensor allocation passes one size check first (4 GiB per tensor by
-  default). `Session::from_path` reads the model through a memory map, so loading peaks near the
+- **Predictable memory.** Every tensor the ONNX runtime allocates passes one size check first
+  (4 GiB per tensor by default). `Session::from_path` reads the model through a memory map, so loading peaks near the
   weight size, not twice it. Peak RSS is measured against ONNX Runtime for each release (see
   [Memory](#memory)).
 - **Model files are untrusted input.** A malformed or hostile `.onnx` file, safetensors file,
@@ -51,8 +51,9 @@ hard part.
   External-data paths cannot leave the model's directory. Pickle checkpoints are refused.
   [docs/security.md](docs/security.md) says what is defended and what is not.
 - **ARM first.** Apple Silicon and Graviton-class (Neoverse N1) CPUs are the primary targets. The
-  f32 and int8 GEMM kernels are NEON, SDOT and I8MM ports of ONNX Runtime's MLAS kernels, picked
-  at run time, so one binary runs on every aarch64 CPU.
+  NEON f32 SGEMM and the SDOT int8 GEMM are ports of ONNX Runtime's MLAS kernels, and an I8MM
+  int8 kernel runs where the CPU has it. Kernels are picked at run time, so one binary runs on
+  every aarch64 CPU.
 - **Deterministic.** Outputs are the same bits at any thread count. No parallel split ever
   divides one reduction.
 
@@ -343,7 +344,7 @@ More in [docs/architecture.md](docs/architecture.md).
 |---|---|
 | macOS, Apple Silicon | Primary development and benchmark platform. CI runs the test suite on `macos-latest`. |
 | Linux aarch64 (for example AWS Graviton2, Neoverse N1) | Same kernels as Apple Silicon, at the `dotprod` level. Correctness is checked on a Mac with the higher features turned off (`TURBONNX_ISA=dotprod`). No measurements on real hardware yet. |
-| Linux x86_64 | The unit suite passes; CI runs it on `ubuntu-latest`. Speed is not tuned. One real-model check (the int8 speech model) misses its aarch64-derived bar on x86, as ONNX Runtime x86 itself does. |
+| Linux x86_64 | The unit suite passes (checked on a 4-vCPU x86_64 VM); CI runs it on `ubuntu-latest`. Speed is not tuned. One real-model check (the int8 speech model) misses its aarch64-derived bar on x86, as ONNX Runtime x86 itself does. |
 | Windows | Not tested. |
 
 turbonnx detects CPU features at run time, so one binary serves every CPU of an architecture. On
