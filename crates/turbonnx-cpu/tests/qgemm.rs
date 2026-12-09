@@ -601,10 +601,16 @@ fn qgemm_f32_equals_cast_mul_add() {
             for (a_signed, b_signed) in SIGN_PAIRS {
                 let a = Data::random(a_signed, m * k, &mut rng);
                 let b = Data::random(b_signed, k * n, &mut rng);
-                let (az, bz) = (a.extremes()[2] + 3, vec![b.extremes()[0]]);
+                let az = a.extremes()[2] + 3;
                 let per_col: Vec<f32> = (0..n).map(|j| 0.0123 * (j as f32 - 3.5)).collect();
                 let bias: Vec<f32> = (0..n).map(|j| (j as f32 - 4.0) * 0.37).collect();
-                for (isa, layout) in arms() {
+                // B's zero point 0 after the u8 shift, as symmetric weights have: the epilogue
+                // drops that term.
+                let symmetric = if b_signed { 0 } else { 128 };
+                for (bz, (isa, layout)) in [b.extremes()[0], symmetric]
+                    .into_iter()
+                    .flat_map(|bz| arms().into_iter().map(move |arm| ([bz], arm)))
+                {
                     let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
                     let pa = pack_a(a.qa(), m, k, layout).unwrap();
                     let mut acc = vec![i32::MIN; m * n];

@@ -52,6 +52,11 @@ const DOT_PANELS_M: usize = 24 / MR;
 const DOT_PANELS_N: usize = 128 / NR;
 const DOT_BLOCKS_K: usize = 256 / KB;
 
+/// The SMMLA and scalar paths' A block: about this many bytes of row panels stay in L1 while
+/// every column panel passes. On an M2 at 1T, 16-64 KB ran the RF-DETR and STT shapes
+/// 1.006-1.02x the unblocked loop; 32 KB is a quarter of its L1D and half a Neoverse V1's.
+const A_BLOCK: usize = 32 * 1024;
+
 /// Below this many multiply-adds a call runs on the calling thread only.
 const PAR_MIN_MACS: usize = 1 << 18;
 /// Below this many packed bytes a packing runs on the calling thread only (about 15 us at the
@@ -630,7 +635,7 @@ unsafe fn emit_i32(
         for r in 0..rows {
             // SAFETY: the caller's contract.
             let row = unsafe { dst.run(start + r * stride, cols) };
-            let [lo, hi] = t.row_neon(r);
+            let [lo, hi] = t.row_neon::<true>(r);
             // SAFETY: a whole row has NR = 8 elements, two stores of 4.
             match <&mut [i32; NR]>::try_from(&mut *row) {
                 Ok(whole) => unsafe {
@@ -674,34 +679,18 @@ unsafe fn emit_f32(
 ) {
     #[cfg(target_arch = "aarch64")]
     if neon {
-        use core::arch::aarch64::*;
-        // SAFETY: each load reads 4 of an 8-value array; each store writes 4 of a whole row.
+        // SAFETY: the caller's contract. One loop per case: an `Option` tested per row became
+        // a select of both sums (about 1 ns per tile at k = 384 on an M2), and B zero points
+        // that are all 0 (symmetric weights) skip their term (RF-DETR int8's shapes ran
+        // 1.01x).
         unsafe {
-            let sc = [vld1q_f32(scale.as_ptr()), vld1q_f32(scale.as_ptr().add(4))];
-            let bi = bias.map(|b| [vld1q_f32(b.as_ptr()), vld1q_f32(b.as_ptr().add(4))]);
-            for r in 0..rows {
-                let [lo, hi] = t.row_neon(r);
-                let mut y = [
-                    vmulq_f32(vcvtq_f32_s32(lo), sc[0]),
-                    vmulq_f32(vcvtq_f32_s32(hi), sc[1]),
-                ];
-                if let Some(b) = bi {
-                    y = [vaddq_f32(b[0], y[0]), vaddq_f32(b[1], y[1])];
-                }
-                let row = dst.run(start + r * stride, cols);
-                match <&mut [MaybeUninit<f32>; NR]>::try_from(&mut *row) {
-                    Ok(whole) => {
-                        let p = whole.as_mut_ptr().cast::<f32>();
-                        vst1q_f32(p, y[0]);
-                        vst1q_f32(p.add(4), y[1]);
-                    }
-                    Err(_) => {
-                        let mut v = [0f32; NR];
-                        vst1q_f32(v.as_mut_ptr(), y[0]);
-                        vst1q_f32(v.as_mut_ptr().add(4), y[1]);
-                        put_part(row, &v.map(MaybeUninit::new));
-                    }
-                }
+            use neon::emit_f32 as f;
+            let (z, b) = (t.zb != [0; NR], bias.unwrap_or(scale));
+            match (bias.is_some(), z) {
+                (true, true) => f::<true, true>(t, rows, cols, scale, b, dst, start, stride),
+                (true, false) => f::<true, false>(t, rows, cols, scale, b, dst, start, stride),
+                (false, true) => f::<false, true>(t, rows, cols, scale, b, dst, start, stride),
+                (false, false) => f::<false, false>(t, rows, cols, scale, b, dst, start, stride),
             }
         }
         return;
@@ -784,10 +773,10 @@ impl Tile<'_> {
 
     /// `row(r)` as two NEON halves, columns 0-3 and 4-7: `(acc + colterm) − zb·s`, which NEON's
     /// wrapping lanes give bit for bit (LLVM made `row`'s closures half scalar: about 0.45 ns
-    /// per output in `qgemm_f32`).
+    /// per output in `qgemm_f32`). `ZB` false says every `zb` is 0, and drops that term.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn row_neon(&self, r: usize) -> [core::arch::aarch64::int32x4_t; 2] {
+    fn row_neon<const ZB: bool>(&self, r: usize) -> [core::arch::aarch64::int32x4_t; 2] {
         use core::arch::aarch64::*;
         let acc = &self.acc.as_chunks::<NR>().0[r];
         // SAFETY: each load reads 4 of an 8-value array.
@@ -798,7 +787,11 @@ impl Tile<'_> {
                     vld1q_s32(acc.as_ptr().add(4 * h)),
                     vld1q_s32(self.colterm.as_ptr().add(4 * h)),
                 );
-                vmlsq_s32(sum, vld1q_s32(self.zb.as_ptr().add(4 * h)), s)
+                if ZB {
+                    vmlsq_s32(sum, vld1q_s32(self.zb.as_ptr().add(4 * h)), s)
+                } else {
+                    sum
+                }
             };
             [half(0), half(1)]
         }
@@ -808,8 +801,56 @@ impl Tile<'_> {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::*;
+    use std::mem::MaybeUninit;
 
-    use super::NR;
+    use super::{NR, Out, Tile, put_part};
+
+    /// `super::emit_f32`'s NEON rows, adding `bias` when `BIAS`; `ZB` as `Tile::row_neon`'s.
+    ///
+    /// # Safety
+    /// As `super::emit_f32`'s.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) unsafe fn emit_f32<const BIAS: bool, const ZB: bool>(
+        t: &Tile,
+        rows: usize,
+        cols: usize,
+        scale: &[f32; NR],
+        bias: &[f32; NR],
+        dst: Out<MaybeUninit<f32>>,
+        start: usize,
+        stride: usize,
+    ) {
+        // SAFETY: each load reads 4 of an 8-value array; each store writes 4 of a whole row.
+        unsafe {
+            let sc = [vld1q_f32(scale.as_ptr()), vld1q_f32(scale.as_ptr().add(4))];
+            let bi = [vld1q_f32(bias.as_ptr()), vld1q_f32(bias.as_ptr().add(4))];
+            for r in 0..rows {
+                let [lo, hi] = t.row_neon::<ZB>(r);
+                let mut y = [
+                    vmulq_f32(vcvtq_f32_s32(lo), sc[0]),
+                    vmulq_f32(vcvtq_f32_s32(hi), sc[1]),
+                ];
+                if BIAS {
+                    y = [vaddq_f32(bi[0], y[0]), vaddq_f32(bi[1], y[1])];
+                }
+                let row = dst.run(start + r * stride, cols);
+                match <&mut [MaybeUninit<f32>; NR]>::try_from(&mut *row) {
+                    Ok(whole) => {
+                        let p = whole.as_mut_ptr().cast::<f32>();
+                        vst1q_f32(p, y[0]);
+                        vst1q_f32(p.add(4), y[1]);
+                    }
+                    Err(_) => {
+                        let mut v = [0f32; NR];
+                        vst1q_f32(v.as_mut_ptr(), y[0]);
+                        vst1q_f32(v.as_mut_ptr().add(4), y[1]);
+                        put_part(row, &v.map(MaybeUninit::new));
+                    }
+                }
+            }
+        }
+    }
 
     /// Two halves as one row.
     #[inline(always)]
@@ -932,17 +973,20 @@ fn gemm(
         };
         emit(i0, j0, rows, cols, &tile);
     };
-    // Row panels `ps` by column panels `qs`, column panel by column panel so a B panel stays in
-    // cache across the rows. SMMLA and the scalar reader: one tile at a time over all of k.
+    // Row panels `ps` by column panels `qs`. SMMLA and the scalar reader: one tile at a time
+    // over all of k, row panels in `A_BLOCK` blocks, each block across the columns.
     // SDOT: MLAS-sized blocks of 3 x 16 tiles, each summed k block by k block, a row panel
     // across the columns (not MLAS's loop order; see `DOT_PANELS_M`).
     let run = |ps: Range<usize>, qs: Range<usize>| {
         if isa != Isa::Dotprod {
             let mut acc = [0i32; TILE];
-            for q in qs {
-                for p in ps.clone() {
-                    sum(p, q, 0, kblocks, &mut acc);
-                    store(p, q, &acc);
+            let pb = (A_BLOCK / a_panel).max(1);
+            for p0 in ps.clone().step_by(pb) {
+                for q in qs.clone() {
+                    for p in p0..(p0 + pb).min(ps.end) {
+                        sum(p, q, 0, kblocks, &mut acc);
+                        store(p, q, &acc);
+                    }
                 }
             }
             return;
