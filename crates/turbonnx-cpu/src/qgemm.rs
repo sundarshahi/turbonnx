@@ -493,10 +493,11 @@ pub fn qgemm(
 ) -> Result<()> {
     let a = pack_a_from(Src::Q(a), m, b.k, false, b.layout)?;
     let (n, len, dst) = (b.n, out.len(), Out(out.as_mut_ptr()));
+    let neon = crate::isa::caps().neon;
     gemm(isa, &a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
         // SAFETY: rows i0..i0 + rows, columns j0..j0 + cols of `[m, n]`: inside it (`gemm`
         // checked its length), and only this tile writes them.
-        unsafe { emit_i32(t, rows, cols, dst, i0 * n + j0, n) }
+        unsafe { emit_i32(t, rows, cols, dst, i0 * n + j0, n, neon) }
     })
 }
 
@@ -586,27 +587,49 @@ pub fn qgemm_f32_uninit(
     let scale = padded(scale)?;
     let bias = bias.map(padded).transpose()?;
     let (len, dst) = (out.len(), Out(out.as_mut_ptr()));
+    let neon = crate::isa::caps().neon;
     gemm(isa, a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
         let tile = |v: &[f32]| -> [f32; NR] { v[j0..j0 + NR].try_into().expect("padded") };
         let (scale, bias) = (tile(&scale), bias.as_deref().map(tile));
         // SAFETY: rows i0..i0 + rows, columns j0..j0 + cols of `[m, n]`: inside it (`gemm`
         // checked its length), and only this tile writes them.
-        unsafe { emit_f32(t, rows, cols, &scale, bias.as_ref(), dst, i0 * n + j0, n) }
+        unsafe {
+            emit_f32(
+                t,
+                rows,
+                cols,
+                &scale,
+                bias.as_ref(),
+                dst,
+                i0 * n + j0,
+                n,
+                neon,
+            )
+        }
     })
 }
 
 /// Writes the first `rows` rows of `t`'s exact sums to `cols` elements each, row `r` from
-/// `start + r * stride` of `dst`.
+/// `start + r * stride` of `dst`: as NEON rows when `neon` (`caps()` read once by the caller).
 ///
 /// # Safety
 /// Those elements lie inside the output, and no other thread touches them meanwhile.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn emit_i32(t: &Tile, rows: usize, cols: usize, dst: Out<i32>, start: usize, stride: usize) {
-    for r in 0..rows {
-        // SAFETY: the caller's contract.
-        let row = unsafe { dst.run(start + r * stride, cols) };
-        #[cfg(target_arch = "aarch64")]
-        {
+unsafe fn emit_i32(
+    t: &Tile,
+    rows: usize,
+    cols: usize,
+    dst: Out<i32>,
+    start: usize,
+    stride: usize,
+    neon: bool,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if neon {
+        for r in 0..rows {
+            // SAFETY: the caller's contract.
+            let row = unsafe { dst.run(start + r * stride, cols) };
             let [lo, hi] = t.row_neon(r);
             // SAFETY: a whole row has NR = 8 elements, two stores of 4.
             match <&mut [i32; NR]>::try_from(&mut *row) {
@@ -618,7 +641,12 @@ unsafe fn emit_i32(t: &Tile, rows: usize, cols: usize, dst: Out<i32>, start: usi
                 Err(_) => put_part(row, &neon::to_array([lo, hi])),
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        return;
+    }
+    let _ = neon;
+    for r in 0..rows {
+        // SAFETY: the caller's contract.
+        let row = unsafe { dst.run(start + r * stride, cols) };
         put_row(row, &t.row(r));
     }
 }
@@ -642,9 +670,10 @@ unsafe fn emit_f32(
     dst: Out<MaybeUninit<f32>>,
     start: usize,
     stride: usize,
+    neon: bool,
 ) {
     #[cfg(target_arch = "aarch64")]
-    {
+    if neon {
         use core::arch::aarch64::*;
         // SAFETY: each load reads 4 of an 8-value array; each store writes 4 of a whole row.
         unsafe {
@@ -675,8 +704,9 @@ unsafe fn emit_f32(
                 }
             }
         }
+        return;
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    let _ = neon;
     for r in 0..rows {
         let t = t.row(r);
         let y: [f32; NR] = match bias {
@@ -692,7 +722,6 @@ unsafe fn emit_f32(
 /// `row = v[..row.len()]`: a whole row is one fixed-size store. A run-time length calls
 /// `memcpy` per row, so the partial rows of edge tiles go through a separate cold function
 /// (inline, LLVM merged both into one `memcpy` call: about 22 ns per tile).
-#[cfg(not(target_arch = "aarch64"))]
 fn put_row<T: Copy>(row: &mut [T], v: &[T; NR]) {
     match <&mut [T; NR]>::try_from(&mut *row) {
         Ok(whole) => *whole = *v,

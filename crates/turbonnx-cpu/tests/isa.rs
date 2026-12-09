@@ -158,3 +158,55 @@ fn only_isa_detects_and_every_arm_is_in_the_chain() {
         );
     }
 }
+
+/// A block compiled for aarch64 alone (`#[cfg(target_arch = "aarch64")] { .. }`) runs whatever
+/// `TURBONNX_ISA` says, so it must not reach NEON: a NEON arm is an `if neon` / `caps()` branch
+/// or an `Isa` match arm (G-R2). `isa.rs`, the detector, is exempt.
+#[test]
+fn no_aarch64_only_block_runs_neon() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for dir in ["turbonnx-cpu/src", "turbonnx-onnx/src"] {
+        rust_files(&crates.join(dir), &mut files);
+    }
+    let attr = "#[cfg(target_arch = \"aarch64\")]";
+    let (mut blocks, mut bad) = (0, Vec::new());
+    for file in files
+        .iter()
+        .filter(|f| !f.ends_with("turbonnx-cpu/src/isa.rs"))
+    {
+        let src = std::fs::read_to_string(file).expect("read source");
+        for (at, _) in src.match_indices(attr) {
+            let rest = src[at + attr.len()..].trim_start();
+            if !rest.starts_with('{') {
+                continue;
+            }
+            let mut depth = 0;
+            let end = rest
+                .char_indices()
+                .find_map(|(i, c)| {
+                    depth += match c {
+                        '{' => 1,
+                        '}' => -1,
+                        _ => 0,
+                    };
+                    (depth == 0).then_some(i)
+                })
+                .unwrap_or(rest.len());
+            blocks += 1;
+            let body = &rest[..end];
+            if ["arch::aarch64", "neon", "unsafe"]
+                .iter()
+                .any(|t| body.contains(t))
+            {
+                let line = src[..at].lines().count() + 1;
+                bad.push(format!(
+                    "{file:?}:{line}: an aarch64-only block reaches NEON ungated"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // The scan sees what is there: conv2d's scalar `mul_add` block.
+    assert!(blocks >= 1, "no aarch64-only block seen");
+}

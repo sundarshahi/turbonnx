@@ -159,47 +159,51 @@ const SIGN_PAIRS: [(bool, bool); 4] = [(false, false), (false, true), (true, fal
 #[test]
 fn qgemm_matches_reference_on_every_isa_and_layout() {
     let _serial = serial();
-    let arms = arms();
-    let mut rng = Rng(0x0005_eed0_1234_5678);
-    let mut cases = vec![0usize; arms.len()];
-    for m in [1, 2, 3, 4, 5, 7, 8, 9, 23, 24, 25, 149] {
-        for k in [0, 1, 3, 4, 5, 7, 8, 9, 255, 256, 257, 1023] {
-            for n in [1, 7, 8, 9, 127, 128, 129, 1024] {
-                for (a_signed, b_signed) in SIGN_PAIRS {
-                    let a = Data::random(a_signed, m * k, &mut rng);
-                    let b = Data::random(b_signed, k * n, &mut rng);
-                    let packs = LAYOUTS.map(|l| pack_b_with(b.qa(), k, n, l).unwrap());
-                    for per_column in [false, true] {
-                        // Each of the type's A zero point extremes: its min, max and midpoint.
-                        for (z, az) in a.extremes().into_iter().enumerate() {
-                            let bz: Vec<i32> = if per_column {
-                                (0..n).map(|j| b.extremes()[(z + j) % 3]).collect()
-                            } else {
-                                vec![b.extremes()[(z + 1) % 3]]
-                            };
-                            let want = reference(m, k, n, &a, az, &b, &bz);
-                            for (count, &(isa, layout)) in cases.iter_mut().zip(&arms) {
-                                let packed = &packs[usize::from(layout == Layout::Dot4)];
-                                assert_eq!(packed.layout(), layout);
-                                let mut got = vec![i32::MIN; m * n];
-                                qgemm(isa, m, a.qa(), az, packed, &bz, &mut got).unwrap();
-                                assert!(
-                                    got == want,
-                                    "{isa:?} {layout:?} m={m} k={k} n={n} a_signed={a_signed} \
+    // Also under the scalar level, where the epilogue is the portable one.
+    for forced in [None, Some(Level::Scalar)] {
+        let _forced = forced.map(Forced::new);
+        let arms = arms();
+        let mut rng = Rng(0x0005_eed0_1234_5678);
+        let mut cases = vec![0usize; arms.len()];
+        for m in [1, 2, 3, 4, 5, 7, 8, 9, 23, 24, 25, 149] {
+            for k in [0, 1, 3, 4, 5, 7, 8, 9, 255, 256, 257, 1023] {
+                for n in [1, 7, 8, 9, 127, 128, 129, 1024] {
+                    for (a_signed, b_signed) in SIGN_PAIRS {
+                        let a = Data::random(a_signed, m * k, &mut rng);
+                        let b = Data::random(b_signed, k * n, &mut rng);
+                        let packs = LAYOUTS.map(|l| pack_b_with(b.qa(), k, n, l).unwrap());
+                        for per_column in [false, true] {
+                            // Each of the type's A zero point extremes: its min, max and midpoint.
+                            for (z, az) in a.extremes().into_iter().enumerate() {
+                                let bz: Vec<i32> = if per_column {
+                                    (0..n).map(|j| b.extremes()[(z + j) % 3]).collect()
+                                } else {
+                                    vec![b.extremes()[(z + 1) % 3]]
+                                };
+                                let want = reference(m, k, n, &a, az, &b, &bz);
+                                for (count, &(isa, layout)) in cases.iter_mut().zip(&arms) {
+                                    let packed = &packs[usize::from(layout == Layout::Dot4)];
+                                    assert_eq!(packed.layout(), layout);
+                                    let mut got = vec![i32::MIN; m * n];
+                                    qgemm(isa, m, a.qa(), az, packed, &bz, &mut got).unwrap();
+                                    assert!(
+                                        got == want,
+                                        "{isa:?} {layout:?} m={m} k={k} n={n} a_signed={a_signed} \
                                      b_signed={b_signed} per_column={per_column} az={az}: \
                                      first mismatch (index, got, want) {:?}",
-                                    first_mismatch(&got, &want)
-                                );
-                                *count += 1;
+                                        first_mismatch(&got, &want)
+                                    );
+                                    *count += 1;
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    for (count, arm) in cases.iter().zip(&arms) {
-        assert!(*count >= 10_000, "{arm:?}: {count} cases");
+        for (count, arm) in cases.iter().zip(&arms) {
+            assert!(*count >= 10_000, "{arm:?}: {count} cases");
+        }
     }
 }
 
@@ -583,49 +587,53 @@ fn quantize_pack_a_matches_dql_then_pack() {
 #[test]
 fn qgemm_f32_equals_cast_mul_add() {
     let _serial = serial();
-    let mut rng = Rng(0xf32e_0000_0000_0004);
-    for (m, k, n) in [
-        (1, 1, 1),
-        (7, 17, 9),
-        (25, 257, 129),
-        (149, 1023, 40),
-        (3, 0, 5),
-    ] {
-        for (a_signed, b_signed) in SIGN_PAIRS {
-            let a = Data::random(a_signed, m * k, &mut rng);
-            let b = Data::random(b_signed, k * n, &mut rng);
-            let (az, bz) = (a.extremes()[2] + 3, vec![b.extremes()[0]]);
-            let per_col: Vec<f32> = (0..n).map(|j| 0.0123 * (j as f32 - 3.5)).collect();
-            let bias: Vec<f32> = (0..n).map(|j| (j as f32 - 4.0) * 0.37).collect();
-            for (isa, layout) in arms() {
-                let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
-                let pa = pack_a(a.qa(), m, k, layout).unwrap();
-                let mut acc = vec![i32::MIN; m * n];
-                qgemm(isa, m, a.qa(), az, &packed, &bz, &mut acc).unwrap();
-                for scale in [vec![0.0123f32 * 0.0371], per_col.clone(), vec![1e30]] {
-                    for bias in [None, Some(&bias[..])] {
-                        let want: Vec<f32> = acc
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &v)| {
-                                let j = i % n;
-                                let y = v as f32 * scale[if scale.len() == 1 { 0 } else { j }];
-                                bias.map_or(y, |b| b[j] + y)
-                            })
-                            .collect();
-                        let mut got = vec![f32::NAN; m * n];
-                        qgemm_f32(isa, &pa, az, &packed, &bz, &scale, bias, &mut got).unwrap();
-                        let diff = got
-                            .iter()
-                            .zip(&want)
-                            .position(|(g, w)| g.to_bits() != w.to_bits());
-                        assert!(
-                            diff.is_none(),
-                            "{isa:?} {layout:?} m={m} k={k} n={n} scales={} bias={}: first \
+    // Also under the scalar level, where the epilogue is the portable one.
+    for forced in [None, Some(Level::Scalar)] {
+        let _forced = forced.map(Forced::new);
+        let mut rng = Rng(0xf32e_0000_0000_0004);
+        for (m, k, n) in [
+            (1, 1, 1),
+            (7, 17, 9),
+            (25, 257, 129),
+            (149, 1023, 40),
+            (3, 0, 5),
+        ] {
+            for (a_signed, b_signed) in SIGN_PAIRS {
+                let a = Data::random(a_signed, m * k, &mut rng);
+                let b = Data::random(b_signed, k * n, &mut rng);
+                let (az, bz) = (a.extremes()[2] + 3, vec![b.extremes()[0]]);
+                let per_col: Vec<f32> = (0..n).map(|j| 0.0123 * (j as f32 - 3.5)).collect();
+                let bias: Vec<f32> = (0..n).map(|j| (j as f32 - 4.0) * 0.37).collect();
+                for (isa, layout) in arms() {
+                    let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
+                    let pa = pack_a(a.qa(), m, k, layout).unwrap();
+                    let mut acc = vec![i32::MIN; m * n];
+                    qgemm(isa, m, a.qa(), az, &packed, &bz, &mut acc).unwrap();
+                    for scale in [vec![0.0123f32 * 0.0371], per_col.clone(), vec![1e30]] {
+                        for bias in [None, Some(&bias[..])] {
+                            let want: Vec<f32> = acc
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &v)| {
+                                    let j = i % n;
+                                    let y = v as f32 * scale[if scale.len() == 1 { 0 } else { j }];
+                                    bias.map_or(y, |b| b[j] + y)
+                                })
+                                .collect();
+                            let mut got = vec![f32::NAN; m * n];
+                            qgemm_f32(isa, &pa, az, &packed, &bz, &scale, bias, &mut got).unwrap();
+                            let diff = got
+                                .iter()
+                                .zip(&want)
+                                .position(|(g, w)| g.to_bits() != w.to_bits());
+                            assert!(
+                                diff.is_none(),
+                                "{isa:?} {layout:?} m={m} k={k} n={n} scales={} bias={}: first \
                              differing index {diff:?}",
-                            scale.len(),
-                            bias.is_some()
-                        );
+                                scale.len(),
+                                bias.is_some()
+                            );
+                        }
                     }
                 }
             }

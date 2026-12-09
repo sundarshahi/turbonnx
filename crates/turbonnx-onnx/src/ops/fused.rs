@@ -379,9 +379,11 @@ fn shared_a(
         return Ok(a);
     }
     let a = Rc::new(quantize()?);
+    // A reader the shared A doesn't fit keeps its own and leaves the entry to the others.
     let _ = SHARED_A.try_with(|s| {
         if let Some(map) = s.borrow_mut().as_mut() {
-            map.insert(name.to_string(), (readers - 1, Rc::clone(&a)));
+            map.entry(name.to_string())
+                .or_insert_with(|| (readers - 1, Rc::clone(&a)));
         }
     });
     Ok(a)
@@ -443,8 +445,29 @@ mod tests {
     use ndarray::{ArrayD, IxDyn};
     use turbonnx_cpu::BinOp;
 
-    use super::{Node, binary, proto};
+    use super::{Node, SharedAScope, binary, proto, shared_a};
     use crate::tensor::Tensor;
+
+    /// A reader whose packed A doesn't fit quantises its own and leaves
+    /// the shared entry to the readers it fits.
+    #[test]
+    fn shared_a_miss_keeps_the_entry() {
+        let _scope = SharedAScope::enter();
+        let pack = |v: f32| {
+            move || {
+                turbonnx_cpu::quantize_pack_a(&[v; 8], 1, 8, turbonnx_cpu::Layout::Dot4)
+                    .map_err(crate::ops::quant::cpu_err)
+            }
+        };
+        let first = shared_a("x", 3, |_| true, pack(1.0)).unwrap();
+        let miss = shared_a("x", 3, |_| false, pack(2.0)).unwrap();
+        let last = shared_a("x", 3, |_| true, pack(3.0)).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&first, &miss));
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &last),
+            "the miss replaced the shared A"
+        );
+    }
 
     /// Only Add and Mul have an unfused step; anything else is refused, not
     /// run as one of them.
