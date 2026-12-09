@@ -458,3 +458,225 @@ fn tiled_paths_do_not_change_bits() {
     let from_thread = std::thread::scope(|s| s.spawn(run).join()).expect("thread");
     assert!(from_thread == want, "outputs differ from a fresh thread");
 }
+
+/// `w` as three factors, as even as its primes allow, largest first.
+fn three_factors(mut w: usize) -> [usize; 3] {
+    let mut primes = Vec::new();
+    let mut p = 2;
+    while p * p <= w {
+        while w.is_multiple_of(p) {
+            primes.push(p);
+            w /= p;
+        }
+        p += 1;
+    }
+    if w > 1 {
+        primes.push(w);
+    }
+    let mut bins = [1usize; 3];
+    for &p in primes.iter().rev() {
+        *bins.iter_mut().min().expect("three bins") *= p;
+    }
+    bins.sort_unstable_by(|a, b| b.cmp(a));
+    bins
+}
+
+/// Work just below, at and above `floor`, and two sizes that split.
+fn boundary(floor: usize) -> [usize; 5] {
+    [floor - 1, floor, floor + 1, 2 * floor, 4 * floor + 1]
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// `f`'s result on a 1-thread pool and on an 8-thread pool, which must be equal.
+fn same_at_1_and_8<T: PartialEq + std::fmt::Debug + Send>(what: &str, f: impl Fn() -> T + Sync) {
+    let one = pool(1).install(&f);
+    let eight = pool(8).install(&f);
+    assert!(one == eight, "{what}: 1 and 8 threads differ");
+}
+
+/// Every kernel the floor gates, at work just below, at and above its kind's floor (and at
+/// two sizes that split): the same bits at 1 and 8 threads.
+#[test]
+fn floor_boundary_bits_identical() {
+    use turbonnx_cpu::par::{Work, floor};
+    use turbonnx_cpu::{
+        BinOp, Conv2dGeom, Epilogue, MatA, MatB, QA, Sgemm, best_isa, binary_f32,
+        classify_broadcast, depthwise_conv2d_f32, layer_norm_welford, pack_b, qgemm,
+    };
+    let _serial = serial();
+    for w in boundary(floor(Work::Macs)) {
+        let [m, n, k] = three_factors(w);
+        let (a, b) = (values(m * k, 1), values(k * n, 2));
+        same_at_1_and_8(&format!("Sgemm {m}x{n}x{k}"), || {
+            let mut c = vec![0.0f32; m * n];
+            Sgemm {
+                m,
+                n,
+                k,
+                alpha: 1.0,
+                a: MatA {
+                    data: &a,
+                    ld: k,
+                    trans: false,
+                },
+                b: MatB::Plain {
+                    data: &b,
+                    ld: n,
+                    trans: false,
+                },
+                beta: 0.0,
+                epilogue: None,
+                parallel: true,
+            }
+            .run(&mut c, n)
+            .expect("sgemm");
+            bits(&c)
+        });
+        let qa: Vec<u8> = (0..m * k).map(|i| (i * 37 % 251) as u8).collect();
+        let qb: Vec<i8> = (0..k * n).map(|i| (i * 53 % 255) as u8 as i8).collect();
+        let packed = pack_b(QA::I8(&qb), k, n).expect("pack");
+        same_at_1_and_8(&format!("qgemm {m}x{n}x{k}"), || {
+            let mut out = vec![0i32; m * n];
+            qgemm(best_isa(), m, QA::U8(&qa), 3, &packed, &[-2], &mut out).expect("qgemm");
+            out
+        });
+        let [c, h, wd] = three_factors(w);
+        let g = Conv2dGeom {
+            n: 1,
+            c,
+            h,
+            w: wd,
+            kh: 1,
+            kw: 1,
+            sh: 1,
+            sw: 1,
+            dh: 1,
+            dw: 1,
+            pad_top: 0,
+            pad_left: 0,
+            oh: h,
+            ow: wd,
+        };
+        let (x, wt, bias) = (values(w, 3), values(c, 4), values(c, 5));
+        same_at_1_and_8(&format!("depthwise {c}x{h}x{wd}"), || {
+            let mut y = vec![0.0f32; w];
+            depthwise_conv2d_f32(&x, &wt, Some(&bias), None, &g, Epilogue::Relu, &mut y)
+                .expect("depthwise");
+            bits(&y)
+        });
+    }
+    // The broadcast Add (a byte-bound pass): the floor in f32 elements.
+    let fb = floor(Work::Bytes) / 4;
+    for len in boundary(fb) {
+        let (a, b) = (values(len, 6), [0.25f32]);
+        let bc = classify_broadcast(&[len], &[1], &[len]).expect("broadcast");
+        same_at_1_and_8(&format!("Add of {len}"), || {
+            let mut out = vec![0.0f32; len];
+            binary_f32(BinOp::Add, &a, &b, &bc, &mut out).expect("add");
+            bits(&out)
+        });
+    }
+    for w in boundary(floor(Work::Elements)) {
+        let [rows, r1, r2] = three_factors(w);
+        let row_len = r1 * r2;
+        let x = values(w, 7);
+        let (scale, bias) = (values(row_len, 8), values(row_len, 9));
+        same_at_1_and_8(&format!("LayerNorm {rows}x{row_len}"), || {
+            let (mut out, mut mean, mut inv) =
+                (vec![0.0f32; w], vec![0.0f32; rows], vec![0.0f32; rows]);
+            layer_norm_welford(&x, &scale, Some(&bias), 1e-5, &mut out, &mut mean, &mut inv)
+                .expect("layer norm");
+            (bits(&out), bits(&mean), bits(&inv))
+        });
+        let session = softmax_session();
+        let feed = Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[rows, row_len]), x.clone()).unwrap());
+        same_at_1_and_8(&format!("Softmax {rows}x{row_len}"), || {
+            let out = session
+                .run(vec![("x".to_string(), feed.clone())])
+                .expect("softmax");
+            out[0].1.to_pb_bytes("y")
+        });
+    }
+}
+
+/// One Softmax over the last axis (opset 13) of `x` into `y`.
+fn softmax_session() -> Session {
+    let vi = |name: &str| ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node("Softmax", &["x"], &["y"], vec![])],
+        input: vec![vi("x")],
+        output: vec![vi("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    Session::new(model).expect("valid model")
+}
+
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{dir:?}: {e}")) {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Every split floor lives in `turbonnx_cpu::par`: no other source declares a const named
+/// like one (`*PAR_MIN*`, `*SERIAL_*`, `*THREAD_MACS*`, `*TASK_MIN*`, `*_MIN_MACS*`,
+/// `PAR_WORK`).
+#[test]
+fn no_split_constant_outside_par() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for dir in ["turbonnx-cpu/src", "turbonnx-onnx/src", "turbonnx-llm/src"] {
+        rust_files(&crates.join(dir), &mut files);
+    }
+    let par_rs = crates.join("turbonnx-cpu/src/par.rs");
+    assert!(par_rs.is_file(), "{par_rs:?}");
+    assert!(files.len() > 20, "scanned only {} files", files.len());
+    let mut bad = Vec::new();
+    for file in files
+        .iter()
+        .filter(|f| !f.ends_with("turbonnx-cpu/src/par.rs"))
+    {
+        let src = std::fs::read_to_string(file).expect("read source");
+        for (i, line) in src.lines().enumerate() {
+            let mut l = line.trim_start();
+            for vis in ["pub(crate) ", "pub(super) ", "pub "] {
+                l = l.strip_prefix(vis).unwrap_or(l);
+            }
+            let Some(rest) = l.strip_prefix("const ") else {
+                continue;
+            };
+            let name = rest.split(':').next().unwrap_or("").trim();
+            let floor_like = ["PAR_MIN", "SERIAL_", "THREAD_MACS", "TASK_MIN", "_MIN_MACS"]
+                .iter()
+                .any(|p| name.contains(p))
+                || name == "PAR_WORK";
+            if floor_like {
+                bad.push(format!("{file:?}:{}: const {name}", i + 1));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "split floors outside par.rs:\n{}",
+        bad.join("\n")
+    );
+}

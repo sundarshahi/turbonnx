@@ -13,10 +13,6 @@ use super::{Node, arena, norm_axis, take_input};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
-/// Fewest values per rayon task in `softmax_rows_f32` (~3 ns each, libm's
-/// `expf`), so a task is worth the 10-30 us a parallel region costs to start.
-const PAR_MIN: usize = 16 * 1024;
-
 /// `softmax_lane_f32` on one contiguous row, value for value: the maximum in
 /// four lanes (a maximum is exact in any order, and both forms skip NaN; a
 /// zero's sign may differ, which no `x - max` can tell apart), `exp(x - max)`,
@@ -47,9 +43,12 @@ fn softmax_row_f32(row: &mut [f32]) {
 /// argmax bar, so the arithmetic stays as it was.
 fn softmax_rows_f32(x: &mut [f32], row_len: usize) {
     let row = softmax_row_f32;
-    if x.len() >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+    // ~3 ns a value: libm's `expf`.
+    let rows = x.len() / row_len;
+    let parts = turbonnx_cpu::par::parts(x.len(), turbonnx_cpu::par::Work::Elements, rows);
+    if parts > 1 {
         x.par_chunks_mut(row_len)
-            .with_min_len(PAR_MIN.div_ceil(row_len))
+            .with_min_len(rows.div_ceil(parts))
             .for_each(row);
     } else {
         x.chunks_mut(row_len).for_each(row);

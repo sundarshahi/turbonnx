@@ -186,17 +186,12 @@ pub(crate) fn taps(base: isize, d: usize, kn: usize, len: usize) -> (usize, usiz
     (lo, hi.clamp(lo, kn))
 }
 
-/// Fewest multiply-adds (or window reads) per rayon task: waking the pool
-/// for less costs more than the split saves. A job under four times this
-/// runs on the calling thread: waking rayon's sleeping workers costs
-/// 10-30 us on this Mac, which a job that small does not win back.
-const PAR_WORK: usize = 64 * 1024;
-
 /// Runs `f(scratch, plane_index, oy0, band, tile)` over `out`'s `(n, c)`
 /// planes of `g`, where `tile` is output rows `oy0..` of plane
 /// `plane_index` and `band` their geometry (`g` itself for a whole plane).
-/// The job goes to rayon threads when it is worth it: by whole planes when
-/// there are plenty, else by bands of rows, about four tasks per thread.
+/// The job goes to rayon threads in `par::parts` parts of its multiply-adds
+/// (or window reads): by whole planes when there are as many, else by bands
+/// of rows.
 /// One scratch buffer per worker. Each output is computed by one call, so
 /// the split never changes a value. The first `Err` of `f` is returned.
 pub(crate) fn for_tiles(
@@ -210,23 +205,21 @@ pub(crate) fn for_tiles(
         return Ok(());
     }
     let (planes, row) = (out.len() / plane, work_per_row.max(1));
-    let threads = rayon::current_num_threads();
-    if threads == 1 || row.saturating_mul(g.oh).saturating_mul(planes) < 4 * PAR_WORK {
+    let rows = g.oh.saturating_mul(planes);
+    let parts = crate::par::parts(row.saturating_mul(rows), crate::par::Work::Macs, rows);
+    if parts <= 1 {
         let mut buf = Vec::new();
         for (p, o) in out.chunks_mut(plane).enumerate() {
             f(&mut buf, p, 0, g, o)?;
         }
         Ok(())
-    } else if planes >= 4 * threads || g.oh == 1 {
+    } else if planes >= parts || g.oh == 1 {
         out.par_chunks_mut(plane)
-            .with_min_len(PAR_WORK.div_ceil(row.saturating_mul(g.oh)))
+            .with_min_len(planes.div_ceil(parts))
             .enumerate()
             .try_for_each_init(Vec::new, |buf, (p, o)| f(buf, p, 0, g, o))
     } else {
-        let band = (g.oh * planes)
-            .div_ceil(4 * threads)
-            .max(PAR_WORK.div_ceil(row))
-            .min(g.oh);
+        let band = rows.div_ceil(parts).min(g.oh);
         out.par_chunks_mut(plane)
             .enumerate()
             .try_for_each(|(p, o)| {

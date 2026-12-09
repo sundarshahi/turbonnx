@@ -358,11 +358,6 @@ macro_rules! batch_norm_fn {
 batch_norm_fn!(batch_norm_f32, f32);
 batch_norm_fn!(batch_norm_f64, f64);
 
-/// Elements per rayon task in the inference fast path: a multiply-add per
-/// element runs at memory speed, so smaller tasks cost more to start than
-/// they save.
-const BN_TASK_MIN: usize = 256 * 1024;
-
 /// BatchNormalization, in inference mode on a contiguous F32 `X` of rank >= 2:
 /// one pass `y = x * s[c] + t[c]` with the general kernel's own per-channel
 /// `s = (1 / sqrt(var + epsilon)) * scale` and `t = B - mean * s`, so every
@@ -423,13 +418,18 @@ pub(crate) fn batch_normalization_owned(
             rest = tail;
         }
     };
-    // Rank 2 tasks hold whole rows.
-    let task = if plane == 1 {
-        BN_TASK_MIN.next_multiple_of(c)
-    } else {
-        BN_TASK_MIN
-    };
-    if xs.len() >= 2 * BN_TASK_MIN && rayon::current_num_threads() > 1 {
+    // A multiply-add per element runs at memory speed. Rank 2 tasks hold
+    // whole rows.
+    let parts = turbonnx_cpu::par::parts(
+        xs.len().saturating_mul(4),
+        turbonnx_cpu::par::Work::Bytes,
+        xs.len() / 64,
+    );
+    let task = xs
+        .len()
+        .div_ceil(parts)
+        .next_multiple_of(if plane == 1 { c } else { 64 });
+    if parts > 1 {
         use rayon::prelude::*;
         xs.par_chunks_mut(task)
             .enumerate()

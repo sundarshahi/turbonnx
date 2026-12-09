@@ -45,9 +45,6 @@ pub(crate) const CONV_WHOLE_MAX: usize = 8 << 20;
 /// over the whole conv. A floor of 256 measured no faster (inside the
 /// noise) and held ~25 MiB more run RSS on PP-OCRv6 det.
 const MIN_TILE_COLS: usize = 130;
-/// Units run as rayon tasks only for a conv with at least this many
-/// multiply-adds (~0.5 ms on one core).
-const PAR_UNITS_MIN_MACS: usize = 1 << 24;
 
 /// The output columns `0..cols` cut into `count` tiles as even as can be:
 /// the first `cols % count` are one column wider. The cut depends on the
@@ -427,9 +424,13 @@ fn conv_with_budget(
             unit(u, &mut col.spare_capacity_mut()[..col_len])?;
         }
     };
-    let threads = rayon::current_num_threads();
-    if threads > 1 && units >= 2 && y_len.saturating_mul(kernel_dim) >= PAR_UNITS_MIN_MACS {
-        let tasks = units.min(threads);
+    // At most one task per thread: each holds a column buffer.
+    let tasks = turbonnx_cpu::par::parts(
+        y_len.saturating_mul(kernel_dim),
+        turbonnx_cpu::par::Work::Macs,
+        units.min(rayon::current_num_threads()),
+    );
+    if tasks > 1 {
         (0..tasks)
             .into_par_iter()
             .try_for_each(|_| run_units(false))?;

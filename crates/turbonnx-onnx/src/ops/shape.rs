@@ -365,9 +365,6 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
     Ok(vec![out])
 }
 
-/// Output elements per rayon task in `strided_copy`: a copy runs at memory
-/// speed, so smaller tasks cost more to start than they save.
-const TRANSPOSE_TASK_MIN: usize = 256 * 1024;
 /// Rows (and columns) per cache tile when the output's last axis is strided
 /// in the input.
 const TRANSPOSE_TILE: usize = 16;
@@ -496,10 +493,15 @@ pub(crate) fn strided_copy<T: Copy + Send + Sync + 'static>(
     };
     let mut out = super::arena::alloc(total).unwrap_or_else(|| Vec::with_capacity(total));
     let dst = &mut out.spare_capacity_mut()[..total];
-    let rows_per_task = TRANSPOSE_TASK_MIN
-        .div_ceil(row_len)
-        .next_multiple_of(TRANSPOSE_TILE);
-    if total >= 2 * TRANSPOSE_TASK_MIN && rayon::current_num_threads() > 1 {
+    // A copy runs at memory speed; tasks hold whole tiles of rows.
+    let rows = total / row_len;
+    let parts = turbonnx_cpu::par::parts(
+        total.saturating_mul(size_of::<T>()),
+        turbonnx_cpu::par::Work::Bytes,
+        rows.div_ceil(TRANSPOSE_TILE),
+    );
+    let rows_per_task = rows.div_ceil(parts).next_multiple_of(TRANSPOSE_TILE);
+    if parts > 1 {
         use rayon::prelude::*;
         dst.par_chunks_mut(rows_per_task * row_len)
             .enumerate()

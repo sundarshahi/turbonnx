@@ -321,9 +321,20 @@ pub(super) fn im2col_cols<T: Copy + Send + Sync>(
             }
         };
     let scratch = || (vec![0usize; rank], vec![0usize; last], vec![0usize; last]);
-    if threaded && dst.len() >= 2 * IM2COL_PAR_MIN && rayon::current_num_threads() > 1 {
+    // A copy: memory speed.
+    let rows = dst.len() / width.max(1);
+    let parts = if threaded {
+        turbonnx_cpu::par::parts(
+            dst.len().saturating_mul(4),
+            turbonnx_cpu::par::Work::Bytes,
+            rows,
+        )
+    } else {
+        1
+    };
+    if parts > 1 {
         dst.par_chunks_mut(width)
-            .with_min_len(IM2COL_PAR_MIN.div_ceil(width))
+            .with_min_len(rows.div_ceil(parts))
             .enumerate()
             .for_each_init(scratch, |s, (r, row)| fill_row(r, row, s));
     } else {
@@ -337,10 +348,6 @@ pub(super) fn im2col_cols<T: Copy + Send + Sync>(
 /// One row's kernel position, outer output position and `window_step`
 /// scratch.
 type RowScratch = (Vec<usize>, Vec<usize>, Vec<usize>);
-
-/// Fewest column-matrix elements per rayon task in `im2col_into`: a copy
-/// this size takes ~20 us, about what a parallel region costs to start.
-const IM2COL_PAR_MIN: usize = 64 * 1024;
 
 /// Scatter-adds `col` (shape `[channels * kernel_size, free_spatial]`,
 /// `sgemm`'s weight-term output) into `dst` (zeroed first, shape

@@ -1,0 +1,58 @@
+//! The one work floor every kernel split goes through (G-R7). A kernel says how much work a
+//! call holds and of which kind, and `parts` says into how many parts to split it: one below
+//! the kind's floor, else about one part per floor of work, at most `PARTS_PER_THREAD` per
+//! pool thread. Every split is over outputs, so the part count never changes a bit.
+
+/// What a kernel counts its work in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    /// Multiply-adds (or window reads): GEMMs, convolutions, pools, matrix-vector products.
+    Macs,
+    /// Values that each cost a libm call or a divide: Softmax, LayerNorm, Sigmoid, Erf, Exp,
+    /// Tanh, Pow, the resize blends and GridSample.
+    Elements,
+    /// Bytes of a pass that runs at memory speed (the larger of what it reads and writes):
+    /// the vectorised elementwise ops, BatchNormalization, Transpose, im2col, nearest
+    /// Resize, ReduceSum, DynamicQuantizeLinear and the int8 packing.
+    Bytes,
+}
+
+/// Parts per pool thread at most: rayon evens out cores of unequal speed by handing the
+/// parts out. On Apple M2 Pro (6 performance, 4 efficiency cores) at 10 threads, one part
+/// per thread ran STT's and RF-DETR int8's int8 shapes 1.0-1.4x slower than a split per
+/// tile; 8 parts per thread ran them 0.59-1.02x of it (O2 Task 8e report). G1 Task 5: 4, 8
+/// and 16 summed within 0.5% on the five calibration models; 1 and 2 were slower.
+pub const PARTS_PER_THREAD: usize = 8;
+
+/// The fewest units of `kind` worth a part of its own: waking a rayon worker costs 10-30 us,
+/// which a smaller part does not win back.
+///
+/// Calibrated on an M2 Pro (G1 Task 5) over 16 Ki, 64 Ki, 256 Ki, 1 Mi and 4 Mi of each kind,
+/// on MiniFASNet, RTMPose, PP-OCRv5 det and rec and RF-DETR fp32 at 2 and default threads.
+/// Elements and Bytes are clear minima. Macs from 16 Ki to 1 Mi summed within 1%; 64 Ki is
+/// best at 2 threads (MiniFASNet 0.87x, RTMPose 0.95x of the old floors) but splits
+/// MiniFASNet's sub-1 Mi GEMMs at 10 threads, where its default run is ~8% slower.
+pub fn floor(kind: Work) -> usize {
+    match kind {
+        Work::Macs => 64 * 1024,
+        Work::Elements => 16 * 1024,
+        Work::Bytes => 64 * 1024,
+    }
+}
+
+/// 1 below `floor(kind)`; else min(max_parts, work / floor(kind), current_num_threads() *
+/// PARTS_PER_THREAD), and never below 1.
+pub fn parts(work: usize, kind: Work, max_parts: usize) -> usize {
+    parts_for(work, kind, max_parts, rayon::current_num_threads())
+}
+
+/// `parts` for a pool of `threads`.
+pub(crate) fn parts_for(work: usize, kind: Work, max_parts: usize, threads: usize) -> usize {
+    if threads <= 1 {
+        return 1;
+    }
+    (work / floor(kind))
+        .min(max_parts)
+        .min(threads.saturating_mul(PARTS_PER_THREAD))
+        .max(1)
+}

@@ -2,7 +2,7 @@
 //! most three runs, and unary activations, in place.
 //!
 //! Every element is the same f32 expression turbonnx-onnx's ndarray path computes, so the
-//! results are bit-identical to it. Large outputs (`PAR_MIN`, `PAR_MIN_CHEAP`) are split into
+//! results are bit-identical to it. Large outputs (`par::parts`) are split into
 //! chunks of independent elements for rayon, so the thread count never changes a bit.
 //!
 //! A slice length that does not match its `Broadcast` is an `Err`, as elsewhere in the crate.
@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use turbonnx_core::{Result, TurbonnxError};
 
 use crate::mlas_math::{erf_in_place, exp_f32, sigmoid_f32, tanh_f32};
+use crate::par::Work;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
@@ -77,14 +78,6 @@ pub enum UnaryOp {
     /// `x * sigmoid(x)`.
     QuickGelu,
 }
-
-/// Outputs at least this long are split across rayon threads, for an op that costs a libm
-/// call or more per element (Pow, Sigmoid, Exp, Erf, Tanh): 64 Ki of those is ~150 us.
-pub(crate) const PAR_MIN: usize = 64 * 1024;
-/// The same for an op the compiler vectorises, which runs at memory speed (~0.1 ns per
-/// element on one core). Measured on an M2 Pro: below about 1 Mi elements, waking the pool
-/// costs more than the split saves, and a 1-thread run beats the default one.
-pub(crate) const PAR_MIN_CHEAP: usize = 1024 * 1024;
 
 /// The pattern that broadcasts `a` and `b` to `out`, or `None` when the general path must
 /// run: a shape that does not broadcast to `out`, or one that needs more than three runs
@@ -224,12 +217,19 @@ impl Plan {
     }
 }
 
-/// Runs `f(start, chunk)` over `out`, on rayon threads when it has at least `par_min`
-/// elements, in chunks of `par_min / 4`. Every chunk owns its elements, so the split never
+/// Runs `f(start, chunk)` over `out`, in `par::parts` chunks (of whole 64-element blocks) on
+/// rayon threads. `kind` is `Work::Elements` for an op that costs a libm call or more per
+/// element (Pow, Sigmoid, Exp, Erf, Tanh), `Work::Bytes` (the output's) for one the compiler
+/// vectorises, which runs at memory speed. Every chunk owns its elements, so the split never
 /// changes a value.
-pub(crate) fn for_chunks(out: &mut [f32], par_min: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
-    if out.len() >= par_min && rayon::current_num_threads() > 1 {
-        let chunk = par_min / 4;
+pub(crate) fn for_chunks(out: &mut [f32], kind: Work, f: impl Fn(usize, &mut [f32]) + Sync) {
+    let work = match kind {
+        Work::Bytes => out.len().saturating_mul(4),
+        _ => out.len(),
+    };
+    let parts = crate::par::parts(work, kind, out.len() / 64);
+    if parts > 1 {
+        let chunk = out.len().div_ceil(parts).next_multiple_of(64);
         out.par_chunks_mut(chunk)
             .enumerate()
             .for_each(|(i, c)| f(i * chunk, c));
@@ -304,8 +304,8 @@ pub fn binary_f32(op: BinOp, a: &[f32], b: &[f32], bc: &Broadcast, out: &mut [f3
         return Ok(());
     }
     let square = is_two(b);
-    let par_min = binary_par_min(op, square);
-    with_op!(op, square, |f| for_chunks(out, par_min, |start, dst| {
+    let kind = binary_kind(op, square);
+    with_op!(op, square, |f| for_chunks(out, kind, |start, dst| {
         p.walk(start, dst.len(), |o, m, c, at, n| {
             let dst = &mut dst[at..at + n];
             match (p.a.src(a, o, m, c, n), p.b.src(b, o, m, c, n)) {
@@ -354,33 +354,27 @@ pub fn binary_f32_in_place(
         return Ok(());
     }
     let square = a_is_lhs && is_two(b);
-    let par_min = binary_par_min(op, square);
+    let kind = binary_kind(op, square);
     with_op!(op, square, |f| {
         if a_is_lhs {
-            in_place(f, &p, a_out, b, par_min);
+            in_place(f, &p, a_out, b, kind);
         } else {
-            in_place(move |x, y| f(y, x), &p, a_out, b, par_min);
+            in_place(move |x, y| f(y, x), &p, a_out, b, kind);
         }
     });
     Ok(())
 }
 
-fn binary_par_min(op: BinOp, square: bool) -> usize {
+fn binary_kind(op: BinOp, square: bool) -> Work {
     if op == BinOp::Pow && !square {
-        PAR_MIN
+        Work::Elements
     } else {
-        PAR_MIN_CHEAP
+        Work::Bytes
     }
 }
 
-fn in_place(
-    f: impl Fn(f32, f32) -> f32 + Sync,
-    p: &Plan,
-    out: &mut [f32],
-    b: &[f32],
-    par_min: usize,
-) {
-    for_chunks(out, par_min, |start, dst| {
+fn in_place(f: impl Fn(f32, f32) -> f32 + Sync, p: &Plan, out: &mut [f32], b: &[f32], kind: Work) {
+    for_chunks(out, kind, |start, dst| {
         p.walk(start, dst.len(), |o, m, c, at, n| {
             let dst = &mut dst[at..at + n];
             match p.b.src(b, o, m, c, n) {
@@ -421,13 +415,13 @@ pub fn unary_f32_in_place(op: UnaryOp, x: &mut [f32]) {
         UnaryOp::Exp => map_costly(x, exp_f32),
         UnaryOp::Neg => map(x, |v| -v),
         UnaryOp::Abs => map(x, f32::abs),
-        UnaryOp::Erf => for_chunks(x, PAR_MIN, |_, c| erf_in_place(c)),
+        UnaryOp::Erf => for_chunks(x, Work::Elements, |_, c| erf_in_place(c)),
         UnaryOp::Tanh => map_costly(x, tanh_f32),
         UnaryOp::Gelu {
             c,
             divide,
             half_first,
-        } => for_chunks(x, PAR_MIN, |_, chunk| {
+        } => for_chunks(x, Work::Elements, |_, chunk| {
             // Erf's own loop between two plain passes, a cache-hot block at a time: measured
             // faster than one loop doing all three, which the compiler leaves scalar.
             let mut buf = [0.0f32; 256];
@@ -455,14 +449,14 @@ pub fn unary_f32_in_place(op: UnaryOp, x: &mut [f32]) {
 }
 
 fn map(x: &mut [f32], f: impl Fn(f32) -> f32 + Sync) {
-    map_from(x, PAR_MIN_CHEAP, f);
+    map_from(x, Work::Bytes, f);
 }
 
 /// `map` for an op that costs a libm call or more per element.
 fn map_costly(x: &mut [f32], f: impl Fn(f32) -> f32 + Sync) {
-    map_from(x, PAR_MIN, f);
+    map_from(x, Work::Elements, f);
 }
 
-fn map_from(x: &mut [f32], par_min: usize, f: impl Fn(f32) -> f32 + Sync) {
-    for_chunks(x, par_min, |_, c| c.iter_mut().for_each(|v| *v = f(*v)));
+fn map_from(x: &mut [f32], kind: Work, f: impl Fn(f32) -> f32 + Sync) {
+    for_chunks(x, kind, |_, c| c.iter_mut().for_each(|v| *v = f(*v)));
 }

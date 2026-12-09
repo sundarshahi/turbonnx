@@ -203,10 +203,6 @@ fn block_sums<const N: usize>(blocks: [&[f32]; N], h: usize, w: usize) -> [f32; 
     out
 }
 
-/// Fewest input values per rayon task in `reduce_trailing_f32` (~0.3 ns a
-/// value with four chains in flight), so a task is worth waking a thread.
-const REDUCE_PAR_MIN: usize = 64 * 1024;
-
 /// F32 ReduceSum/ReduceMean (`mean`) over the last one or two axes of a
 /// standard-layout non-empty input: each output is one contiguous block of the
 /// input, summed by `block_sums` in `reduce_core`'s order, four outputs at a
@@ -245,10 +241,17 @@ fn reduce_trailing_f32(
             }
         }
     };
-    if data.len() >= 2 * REDUCE_PAR_MIN && rayon::current_num_threads() > 1 {
+    // ~0.3 ns a value with four chains in flight: memory speed.
+    let groups = out.len().div_ceil(4);
+    let parts = turbonnx_cpu::par::parts(
+        data.len().saturating_mul(4),
+        turbonnx_cpu::par::Work::Bytes,
+        groups,
+    );
+    if parts > 1 {
         out.par_chunks_mut(4)
             .zip(data.par_chunks(4 * block))
-            .with_min_len(REDUCE_PAR_MIN.div_ceil(4 * block))
+            .with_min_len(groups.div_ceil(parts))
             .for_each(group);
     } else {
         out.chunks_mut(4)

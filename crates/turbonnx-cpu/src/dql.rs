@@ -8,9 +8,12 @@
 use rayon::prelude::*;
 use turbonnx_core::{Result, TurbonnxError};
 
-/// Fewest elements per rayon task in the two passes (a multiple of 8, so every block but the
-/// last is whole NEON vectors).
-const PAR_MIN: usize = 64 * 1024;
+/// Elements per block of a split pass, `par::parts` blocks of `x`: a multiple of 64, so every
+/// block but the last is whole NEON vectors.
+fn block_len(len: usize) -> Option<usize> {
+    let parts = crate::par::parts(len.saturating_mul(4), crate::par::Work::Bytes, len / 64);
+    (parts > 1).then(|| len.div_ceil(parts).next_multiple_of(64))
+}
 
 /// C++ `std::min(a, b)`: `b < a ? b : a`, so a NaN `b` is skipped and a NaN `a` sticks.
 fn cpp_min(a: f32, b: f32) -> f32 {
@@ -40,9 +43,9 @@ fn cpp_max(a: f32, b: f32) -> f32 {
 /// NaN. Port the block split if a real model ever feeds DynamicQuantizeLinear a NaN.
 pub(crate) fn params(x: &[f32], neon: bool) -> (f32, u8) {
     let (lanes, tail) = x.split_at(x.len() - x.len() % 4);
-    let (min, max) = if lanes.len() >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+    let (min, max) = if let Some(block) = block_len(lanes.len()) {
         lanes
-            .par_chunks(PAR_MIN)
+            .par_chunks(block)
             .map(|b| lanes_min_max(b, neon))
             .reduce(|| (f32::MAX, f32::MIN), merge_min_max)
     } else {
@@ -205,9 +208,9 @@ pub fn dynamic_quantize_linear(x: &[f32], y: &mut [u8]) -> Result<(f32, u8)> {
     }
     let neon = crate::isa::caps().neon;
     let (scale, zero_point) = params(x, neon);
-    if x.len() >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
-        y.par_chunks_mut(PAR_MIN)
-            .zip(x.par_chunks(PAR_MIN))
+    if let Some(block) = block_len(x.len()) {
+        y.par_chunks_mut(block)
+            .zip(x.par_chunks(block))
             .for_each(|(y, x)| quantize(x, scale, zero_point, y, neon));
     } else {
         quantize(x, scale, zero_point, y, neon);

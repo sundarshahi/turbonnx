@@ -111,9 +111,6 @@ fn layout(g: &Geometry) -> Result<Option<Layout>> {
     })
 }
 
-/// Fewest output values per rayon task in `bilinear` (~1 ns each).
-const PAR_MIN: usize = 64 * 1024;
-
 /// Images are independent outputs, so they run on rayon threads; each
 /// output keeps its blend.
 fn bilinear<T: Elem>(
@@ -161,10 +158,13 @@ fn bilinear<T: Elem>(
             }
         }
     };
-    if out_len >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+    // ~1 ns an output value.
+    let images = out_len / out_image.max(1);
+    let parts = turbonnx_cpu::par::parts(out_len, turbonnx_cpu::par::Work::Elements, images);
+    if parts > 1 {
         y.par_chunks_mut(out_image)
             .zip(x.par_chunks_exact(in_image))
-            .with_min_len(PAR_MIN.div_ceil(out_image))
+            .with_min_len(images.div_ceil(parts))
             .for_each(|(dst, image)| one(image, dst));
     } else {
         y.chunks_mut(out_image)

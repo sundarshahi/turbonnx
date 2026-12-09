@@ -13,6 +13,7 @@ mod elementwise;
 mod epilogue;
 pub mod isa;
 mod mlas_math;
+pub mod par;
 mod pool2d;
 mod qgemm;
 mod rope;
@@ -52,10 +53,10 @@ fn expect_len(what: &str, got: usize, want: usize) -> Result<()> {
     }
 }
 
-/// Fewest output columns per thread for a single row. gemm sends a product of at most 256
-/// outputs to a small-matrix kernel that sums in another order, so every block stays well
-/// above that and takes the same matrix-vector path as the whole row would.
-const MIN_COLUMNS_PER_THREAD: usize = 512;
+/// Fewest output columns per block of a split row, for the bits: gemm sends a product of at
+/// most 256 outputs to a small-matrix kernel that sums in another order, so every block stays
+/// well above that and takes the same matrix-vector path as the whole row would.
+const MIN_BLOCK_COLUMNS: usize = 512;
 
 /// `out[m, n] = a[m, k] . b_t[n, k]^T`: weights stay in HF Linear's `[out, in]` layout.
 ///
@@ -81,7 +82,7 @@ pub fn matmul_f32(
         return Ok(());
     }
     let blocks = if m == 1 {
-        rayon::current_num_threads().min(n / MIN_COLUMNS_PER_THREAD)
+        par::parts(n.saturating_mul(k), par::Work::Macs, n / MIN_BLOCK_COLUMNS)
     } else {
         1
     };
@@ -128,10 +129,6 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         .fold(acc[0], |s, (&x, &y)| mlas_math::fmadd(x, y, s))
 }
 
-/// Fewest multiply-adds per rayon task in `gemv_f32`: about 0.13 ns each on one core, so a
-/// task is worth the 10-30 us a parallel region costs to start.
-const GEMV_PAR_MIN: usize = 256 * 1024;
-
 /// `out[n] = a[k] . b_t[n, k]^T`, a matrix-vector product with the weights in `[out, in]`
 /// layout: one dot product per output, threaded over blocks of outputs. Each output is
 /// summed whole on one thread in `dot_f32`'s order, so the split never changes a value.
@@ -143,10 +140,12 @@ pub fn gemv_f32(a: &[f32], b_t: &[f32], out: &mut [f32]) -> Result<()> {
         out.fill(0.0);
         return Ok(());
     }
-    if b_t.len() >= 2 * GEMV_PAR_MIN && rayon::current_num_threads() > 1 {
+    let n = out.len();
+    let parts = par::parts(b_t.len(), par::Work::Macs, n);
+    if parts > 1 {
         out.par_iter_mut()
             .zip(b_t.par_chunks(k))
-            .with_min_len(GEMV_PAR_MIN.div_ceil(k))
+            .with_min_len(n.div_ceil(parts))
             .for_each(|(o, row)| *o = dot_f32(a, row));
     } else {
         out.iter_mut()
@@ -255,10 +254,6 @@ pub fn layer_norm(
     Ok(())
 }
 
-/// Fewest values per rayon task in `layer_norm_welford` (~16 cycles each, Welford's divide
-/// sits on its carried chain), so waking the pool costs less than the split saves.
-const WELFORD_PAR_MIN: usize = 16 * 1024;
-
 /// ONNX LayerNormalization over rows of `scale.len()`, as ORT's `ComputeJob`
 /// (`layer_norm_impl.cc`): Welford's single pass, `std_dev = sqrt(M2 / n + eps)`, then
 /// `(x - mean) / std_dev * scale + bias`, with the multiply-adds fused where ORT's build
@@ -330,11 +325,14 @@ pub fn layer_norm_welford(
             (*m, *r) = (mu, 1.0 / std_dev);
         }
     };
-    if x.len() >= 2 * WELFORD_PAR_MIN && rayon::current_num_threads() > 1 {
+    // ~16 cycles a value: Welford's divide sits on its carried chain.
+    let groups = mean.len().div_ceil(4);
+    let parts = par::parts(x.len(), par::Work::Elements, groups);
+    if parts > 1 {
         x.par_chunks(4 * n)
             .zip(out.par_chunks_mut(4 * n))
             .zip(mean.par_chunks_mut(4).zip(inv_std.par_chunks_mut(4)))
-            .with_min_len(WELFORD_PAR_MIN.div_ceil(4 * n))
+            .with_min_len(groups.div_ceil(parts))
             .for_each(|((xg, og), (mg, rg))| group(xg, og, mg, rg));
     } else {
         x.chunks(4 * n)

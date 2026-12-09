@@ -2,7 +2,8 @@
 
 use turbonnx_core::{Result, TurbonnxError};
 
-use crate::elementwise::{PAR_MIN, PAR_MIN_CHEAP, UnaryOp, for_chunks, unary_f32_in_place};
+use crate::elementwise::{UnaryOp, for_chunks, unary_f32_in_place};
+use crate::par::Work;
 
 /// An activation fused into the op that produces its input. Each variant
 /// computes the same f32 expression as the standalone ONNX op, so fusing it
@@ -81,12 +82,12 @@ impl Epilogue {
                 y.len()
             )));
         }
-        let par_min = if *self == Epilogue::Sigmoid {
-            PAR_MIN
+        let kind = if *self == Epilogue::Sigmoid {
+            Work::Elements
         } else {
-            PAR_MIN_CHEAP
+            Work::Bytes
         };
-        for_chunks(y, par_min, |start, chunk| {
+        for_chunks(y, kind, |start, chunk| {
             let (mut pos, mut rest) = (start, chunk);
             while !rest.is_empty() {
                 let n = (row_len - pos % row_len).min(rest.len());

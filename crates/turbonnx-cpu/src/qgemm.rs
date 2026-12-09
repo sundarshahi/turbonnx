@@ -57,19 +57,8 @@ const DOT_BLOCKS_K: usize = 256 / KB;
 /// 1.006-1.02x the unblocked loop; 32 KB is a quarter of its L1D and half a Neoverse V1's.
 const A_BLOCK: usize = 32 * 1024;
 
-/// Below this many multiply-adds a call runs on the calling thread only.
-const PAR_MIN_MACS: usize = 1 << 18;
-/// Below this many packed bytes a packing runs on the calling thread only (about 15 us at the
-/// packer's 4-6 GB/s on an M2 core).
-const PAR_MIN_PACK: usize = 1 << 16;
-/// Multiply-adds per thread a call is split for (`MLAS_QGEMM_THREAD_COMPLEXITY`).
-const THREAD_MACS: usize = 64 * 1024;
 /// Column panels per block a thread takes (`MLAS_QGEMM_STRIDEN_THREAD_ALIGN`, 16 columns).
 const COL_ALIGN: usize = 16 / NR;
-/// Parts per pool thread at most. On Apple M2 Pro (6 performance, 4 efficiency cores) at 10
-/// threads, MLAS's one part per thread ran STT's and RF-DETR int8's shapes 1.0-1.4x slower than
-/// a split per tile; 8 parts per thread ran them 0.59-1.02x of it (Task 8e report).
-const PARTS_PER_THREAD: usize = 8;
 /// Up to this many rows, a product whose 1-D split leaves fewer than `MIN_PARTS_PER_THREAD`
 /// parts per thread is split on its other axis too.
 const SMALL_M: usize = 300;
@@ -466,15 +455,19 @@ fn pack_panels(
                 }
             }
         };
-        // Handing work to the pool costs microseconds: worth it only for a large operand.
-        if data.len() < PAR_MIN_PACK || rayon::current_num_threads() == 1 {
-            data.chunks_mut(panel_len)
-                .zip(sums.chunks_mut(MR))
-                .enumerate()
-                .for_each(pack_panel);
-        } else {
+        // The bytes written, or the f32s read when the packing quantises.
+        let work = data.len() * if matches!(src, Src::Dql { .. }) { 4 } else { 1 };
+        let panels = sums.len() / MR;
+        let parts = crate::par::parts(work, crate::par::Work::Bytes, panels);
+        if parts > 1 {
             data.par_chunks_mut(panel_len)
                 .zip(sums.par_chunks_mut(MR))
+                .enumerate()
+                .with_min_len(panels.div_ceil(parts))
+                .for_each(pack_panel);
+        } else {
+            data.chunks_mut(panel_len)
+                .zip(sums.chunks_mut(MR))
                 .enumerate()
                 .for_each(pack_panel);
         }
@@ -1030,18 +1023,18 @@ fn gemm(
 /// column parts)`, rows in whole row panels and columns in `COL_ALIGN`-panel blocks; `(1, 1)`
 /// runs it on the calling thread.
 ///
-/// `MlasGemmBatch`'s 1-D split: about one part per 64 K multiply-adds, over 16-column blocks
-/// when C is wider than tall, else over its rows. Up to `PARTS_PER_THREAD` parts per thread
-/// rather than MLAS's one, so rayon can even out cores of unequal speed. Up to `SMALL_M` rows,
-/// when that split leaves fewer than `MIN_PARTS_PER_THREAD` parts per thread (a short, narrow
-/// C), the other axis is split too.
+/// `MlasGemmBatch`'s 1-D split: `par::parts_for` parts (about one per floor of multiply-adds,
+/// up to `PARTS_PER_THREAD` per thread rather than MLAS's one, so rayon can even out cores of
+/// unequal speed), over 16-column blocks when C is wider than tall, else over its rows. Up to
+/// `SMALL_M` rows, when that split leaves fewer than `MIN_PARTS_PER_THREAD` parts per thread
+/// (a short, narrow C), the other axis is split too.
 fn grid(m: usize, k: usize, n: usize, threads: usize) -> (usize, usize) {
     let macs = m.saturating_mul(n).saturating_mul(k);
-    if macs < PAR_MIN_MACS || threads <= 1 {
+    let target = crate::par::parts_for(macs, crate::par::Work::Macs, usize::MAX, threads);
+    if target <= 1 {
         return (1, 1);
     }
     let (mp, blocks) = (m.div_ceil(MR), n.div_ceil(NR).div_ceil(COL_ALIGN));
-    let target = (macs / THREAD_MACS + 1).min(threads.saturating_mul(PARTS_PER_THREAD));
     let (mut rows, mut cols) = if n > m {
         (1, target.min(blocks))
     } else {
@@ -1093,9 +1086,8 @@ fn kernel(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        COL_ALIGN, Isa, MR, NR, PAR_MIN_MACS, PARTS_PER_THREAD, THREAD_MACS, grid, runnable,
-    };
+    use super::{COL_ALIGN, Isa, MR, NR, grid, runnable};
+    use crate::par::{PARTS_PER_THREAD, Work, floor};
 
     /// A host missing an ISA runs the scalar kernel instead of it.
     #[test]
@@ -1118,11 +1110,11 @@ mod tests {
                     let label = format!("m={m} k={k} n={n} {threads} threads: {rows} x {cols}");
                     assert!(rows <= mp && cols <= blocks, "{label}");
                     let macs = m * k * n;
-                    if macs < PAR_MIN_MACS {
+                    if macs < 2 * floor(Work::Macs) {
                         assert_eq!((rows, cols), (1, 1), "{label}");
                         continue;
                     }
-                    let target = (macs / THREAD_MACS + 1).min(threads * PARTS_PER_THREAD);
+                    let target = (macs / floor(Work::Macs)).min(threads * PARTS_PER_THREAD);
                     let want = target.min(2 * threads).min(mp * blocks);
                     assert!(rows * cols >= want, "{label}: want {want}");
                 }

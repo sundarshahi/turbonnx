@@ -47,14 +47,6 @@ const STRIDE: usize = 128;
 /// `MLAS_SGEMM_PACKED_STRIDEN` and `MLAS_SGEMM_PACKED_STRIDEK`, for a B packed once.
 const PACKED_STRIDE_N: usize = 128;
 const PACKED_STRIDE_K: usize = 256;
-/// A call with fewer multiply-adds than this runs on the calling thread
-/// (`MLAS_SGEMM_THREAD_COMPLEXITY`).
-const THREAD_MACS: usize = 64 * 1024;
-/// A call with fewer multiply-adds than this runs on the calling thread whatever the pool: a
-/// departure from MLAS, whose pool hands out work for less than rayon's. Measured on Apple M2
-/// Pro at 10 threads, calls under about 0.4 M multiply-adds lost 1.3-2x to the gemm crate
-/// split up, and ran as fast as it whole (Task 8e report).
-const SERIAL_MACS: usize = 1 << 20;
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -358,18 +350,17 @@ impl Sgemm<'_> {
         Ok(())
     }
 
-    /// `(row parts, column parts)`: `MlasGemmBatch`'s 1-D split. None under `SERIAL_MACS`,
-    /// else about one thread per 64 K multiply-adds, at most the pool's threads, over the columns (whole 16-column blocks)
-    /// when C is wider than tall, else over the rows (whole 4-row groups).
+    /// `(row parts, column parts)`: `MlasGemmBatch`'s 1-D split into `par::parts`, at most one
+    /// per pool thread as MLAS (each part packs its own panels of B), over the columns (whole
+    /// 16-column blocks) when C is wider than tall, else over the rows (whole 4-row groups).
     fn partition(&self) -> (usize, usize) {
         let (m, n, k) = (self.m, self.n, self.k);
         if !self.parallel {
             return (1, 1);
         }
-        let threads = rayon::current_num_threads();
         let macs = m.saturating_mul(n).saturating_mul(k);
-        let target = (macs / THREAD_MACS + 1).min(threads);
-        if target <= 1 || macs < SERIAL_MACS {
+        let target = crate::par::parts(macs, crate::par::Work::Macs, rayon::current_num_threads());
+        if target <= 1 {
             (1, 1)
         } else if n > m {
             (1, target.min(n.div_ceil(NR)))

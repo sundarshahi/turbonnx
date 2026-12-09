@@ -163,9 +163,6 @@ struct Params {
     align_corners: bool,
 }
 
-/// Fewest output values per rayon task in `sample` (~5-10 ns each).
-const PAR_MIN: usize = 16 * 1024;
-
 /// Every `(n, c)` plane is an independent output, so planes run on rayon
 /// threads. An image's grid points are mapped to coordinates once and
 /// shared by its channels; each output keeps its arithmetic.
@@ -227,11 +224,14 @@ fn sample<T: GsFloat + Send + Sync>(
         }
     };
     let mut y = try_filled_vec("GridSample", out_len, T::ZERO)?;
-    if out_len >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+    // ~5-10 ns an output value.
+    let planes = out_len / points.max(1);
+    let parts = turbonnx_cpu::par::parts(out_len, turbonnx_cpu::par::Work::Elements, planes);
+    if parts > 1 {
         y.par_chunks_mut(points)
             .zip(x.par_chunks_exact(in_plane))
             .enumerate()
-            .with_min_len(PAR_MIN.div_ceil(points))
+            .with_min_len(planes.div_ceil(parts))
             .for_each(|(i, pair)| one(i, pair));
     } else {
         y.chunks_mut(points)
