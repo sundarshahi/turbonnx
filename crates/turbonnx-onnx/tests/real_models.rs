@@ -607,9 +607,18 @@ fn real_models_match_ort() {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let i32_before = turbonnx_onnx::ops::i32_intermediates();
         let (row, model_failures) = check_model(&name, &model_dir);
         println!("{row}");
         failures.extend(model_failures);
+        // The fused int8 ops write f32 straight from the GEMM on the real models: no
+        // MatMulInteger result tensor (only their `to_float` fallback builds one).
+        let built = turbonnx_onnx::ops::i32_intermediates() - i32_before;
+        if built != 0 {
+            failures.push(format!(
+                "{name}: the fused int8 ops built {built} i32 tensors"
+            ));
+        }
         ran += 1;
         sets += try_subdirs(&model_dir, |n| n.starts_with("test_data_set_")).map_or(0, |s| s.len());
         match fs::read_to_string(model_dir.join("meta.json")) {

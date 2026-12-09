@@ -224,6 +224,33 @@ fn dynamic_quantize_inf_and_zero_scale() {
     assert_dql(&[-3e38, 3e38], &[0, 0], INF, 0);
 }
 
+/// A strided x (a channels-last view, as RF-DETR int8 feeds one) gives its
+/// row-major copy's outputs.
+#[test]
+fn dynamic_quantize_strided_view_matches_row_major() {
+    let v = (0..2 * 24 * 3 * 5)
+        .map(|i| ((i * 37) % 101) as f32 * 0.25 - 9.0)
+        .collect();
+    let Tensor::F32(a) = t_f32(&[2, 24, 3, 5], v) else {
+        unreachable!()
+    };
+    let view = a.permuted_axes(vec![0, 2, 3, 1]);
+    assert!(!view.is_standard_layout());
+    let copy = view.as_standard_layout().into_owned();
+    let proto = NodeProto {
+        input: vec!["x".to_string()],
+        output: ["y", "s", "z"].map(String::from).to_vec(),
+        op_type: "DynamicQuantizeLinear".to_string(),
+        ..Default::default()
+    };
+    let node = ops::Node::new("DynamicQuantizeLinear", 11, &proto);
+    let run = |x: Tensor| {
+        let out = ops::run_op(&node, vec![Some(std::borrow::Cow::Owned(x))]);
+        format!("{:?}", out.expect("DynamicQuantizeLinear"))
+    };
+    assert_eq!(run(Tensor::F32(view)), run(Tensor::F32(copy)));
+}
+
 #[test]
 fn dynamic_quantize_rejects_non_f32() {
     let r = run_op(

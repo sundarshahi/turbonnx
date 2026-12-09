@@ -3,154 +3,12 @@
 //! where onnxruntime's would, and never on a near miss.
 
 mod common;
+mod opt_models;
 
-use std::sync::Mutex;
-
-use common::{assert_close, t_f32, t_i8, t_i64, t_u8};
-use turbonnx_onnx::onnx::{
-    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
-    ValueInfoProto,
-};
-use turbonnx_onnx::{DISABLE_OPT_ENV, Session, Tensor};
-
-/// Every test here sets `DISABLE_OPT_ENV` and builds a session under this
-/// lock, so no two touch the environment at once.
-static ENV: Mutex<()> = Mutex::new(());
-
-fn session(model: &ModelProto, disabled: Option<&str>) -> Session {
-    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the environment is only read or written under `ENV` in this
-    // test binary, and `Session::new` reads it on this thread.
-    unsafe {
-        match disabled {
-            Some(v) => std::env::set_var(DISABLE_OPT_ENV, v),
-            None => std::env::remove_var(DISABLE_OPT_ENV),
-        }
-    }
-    let s = Session::new(model.clone());
-    unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
-    s.expect("session")
-}
-
-fn node(op: &str, inputs: &[&str], outputs: &[&str], attribute: Vec<AttributeProto>) -> NodeProto {
-    NodeProto {
-        op_type: op.to_string(),
-        input: inputs.iter().map(|s| s.to_string()).collect(),
-        output: outputs.iter().map(|s| s.to_string()).collect(),
-        attribute,
-        ..Default::default()
-    }
-}
-
-fn ints(name: &str, v: &[i64]) -> AttributeProto {
-    AttributeProto {
-        name: name.to_string(),
-        ints: v.to_vec(),
-        r#type: 7, // INTS
-        ..Default::default()
-    }
-}
-
-fn int(name: &str, v: i64) -> AttributeProto {
-    AttributeProto {
-        name: name.to_string(),
-        i: v,
-        r#type: 2, // INT
-        ..Default::default()
-    }
-}
-
-/// Deterministic values in [-scale, scale).
-fn noise(n: usize, seed: u32, scale: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
-    (0..n)
-        .map(|_| {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((s >> 8) as f32 / (1u32 << 23) as f32 - 1.0) * scale
-        })
-        .collect()
-}
-
-fn scalar(name: &str, v: f32) -> TensorProto {
-    t_f32(&[], vec![v]).to_proto(name)
-}
-
-fn model(
-    opset: i64,
-    nodes: Vec<NodeProto>,
-    init: Vec<TensorProto>,
-    inputs: &[&str],
-    outputs: &[&str],
-) -> ModelProto {
-    let vi = |n: &&str| ValueInfoProto {
-        name: n.to_string(),
-        ..Default::default()
-    };
-    ModelProto {
-        ir_version: 8,
-        opset_import: vec![OperatorSetIdProto {
-            domain: String::new(),
-            version: opset,
-        }],
-        graph: Some(GraphProto {
-            node: nodes,
-            initializer: init,
-            input: inputs.iter().map(vi).collect(),
-            output: outputs.iter().map(vi).collect(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
-fn feed(shape: &[usize], scale: f32) -> Vec<(String, Tensor)> {
-    let n = shape.iter().product();
-    vec![("x".to_string(), t_f32(shape, noise(n, 9, scale)))]
-}
-
-fn run(s: &Session, feed: Vec<(String, Tensor)>) -> Vec<(String, Tensor)> {
-    s.run(feed).expect("run")
-}
-
-fn count(s: &Session, pass: &str) -> usize {
-    s.opt_stats().0.get(pass).copied().unwrap_or(0)
-}
-
-/// Every output equal bit for bit.
-fn assert_bits(label: &str, got: &[(String, Tensor)], want: &[(String, Tensor)]) {
-    assert_eq!(got.len(), want.len(), "{label}: output count");
-    for ((gn, g), (wn, w)) in got.iter().zip(want) {
-        assert_eq!(gn, wn, "{label}: output order");
-        let (Tensor::F32(g), Tensor::F32(w)) = (g, w) else {
-            panic!("{label}: F32 outputs expected");
-        };
-        assert_eq!(g.shape(), w.shape(), "{label} {gn}: shape");
-        let diff = g
-            .iter()
-            .zip(w.iter())
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        assert_eq!(diff, 0, "{label} {gn}: {diff} elements differ");
-    }
-}
-
-/// Builds the session with `pass` on and off; checks it fired `fires`
-/// times and that the outputs agree (bit for bit, or within rtol for
-/// `rtol > 0`).
-fn check(label: &str, m: &ModelProto, pass: &str, fires: usize, x: &[usize], rtol: f64) {
-    let off = session(m, Some(pass));
-    let on = session(m, None);
-    assert_eq!(count(&off, pass), 0, "{label}: {pass} is off");
-    assert_eq!(count(&on, pass), fires, "{label}: {pass} rewrites");
-    let (want, got) = (run(&off, feed(x, 3.0)), run(&on, feed(x, 3.0)));
-    if rtol == 0.0 {
-        assert_bits(label, &got, &want);
-    } else {
-        for ((n, g), (_, w)) in got.iter().zip(&want) {
-            assert_close(&format!("{label} {n}"), g, w, rtol, 1e-6);
-        }
-    }
-}
+use common::{t_f32, t_i64, t_u8};
+use opt_models::*;
+use turbonnx_onnx::onnx::{ModelProto, ValueInfoProto};
+use turbonnx_onnx::{Session, Tensor};
 
 // ---------------------------------------------------------------------------
 // GELU
@@ -214,56 +72,6 @@ fn ln_model(opset: i64, axes: &[i64]) -> ModelProto {
 
 // ---------------------------------------------------------------------------
 // Dynamic int8 MatMul
-
-const K: usize = 24;
-const N: usize = 10;
-
-/// A weight of `[K, N]` as U8 (`signed` false) or I8, with its zero point.
-fn weight(signed: bool) -> Vec<TensorProto> {
-    let raw = noise(K * N, 5, 127.0);
-    if signed {
-        vec![
-            t_i8(&[K, N], raw.iter().map(|&v| v as i8).collect()).to_proto("B"),
-            t_i8(&[], vec![0]).to_proto("bzp"),
-        ]
-    } else {
-        vec![
-            t_u8(&[K, N], raw.iter().map(|&v| (v + 128.0) as u8).collect()).to_proto("B"),
-            t_u8(&[], vec![131]).to_proto("bzp"),
-        ]
-    }
-}
-
-/// `x` -> DynamicQuantizeLinear -> one MatMulInteger per entry of `outs`
-/// (all reading B) -> Cast -> Mul(Mul(x_scale, b_scale)) -> Add(bias) when
-/// `bias`, writing that entry.
-fn dq_model(signed: bool, bias: bool, outs: &[&str]) -> ModelProto {
-    let mut nodes = vec![node(
-        "DynamicQuantizeLinear",
-        &["x"],
-        &["q", "qs", "qz"],
-        vec![],
-    )];
-    for (k, out) in outs.iter().enumerate() {
-        let v = |s: &str| format!("{s}{k}");
-        let (acc, f, s, m) = (v("acc"), v("f"), v("s"), v("m"));
-        let (acc, f, s, m) = (acc.as_str(), f.as_str(), s.as_str(), m.as_str());
-        let mul_out = if bias { m } else { out };
-        nodes.extend([
-            node("MatMulInteger", &["q", "B", "qz", "bzp"], &[acc], vec![]),
-            node("Cast", &[acc], &[f], vec![int("to", 1)]),
-            node("Mul", &["qs", "bs"], &[s], vec![]),
-            node("Mul", &[f, s], &[mul_out], vec![]),
-        ]);
-        if bias {
-            nodes.push(node("Add", &["bias", m], &[out], vec![]));
-        }
-    }
-    let mut init = weight(signed);
-    init.push(scalar("bs", 0.0123));
-    init.push(t_f32(&[N], noise(N, 6, 1.0)).to_proto("bias"));
-    model(14, nodes, init, &["x"], outs)
-}
 
 /// The rounded sqrt(2) some BERT exports divide by.
 #[allow(clippy::excessive_precision)]
@@ -336,8 +144,8 @@ fn fusion_matches_unfused() {
             );
         }
     }
-    // One DynamicQuantizeLinear feeding three MatMulIntegers: each becomes
-    // a MatMulIntegerToFloat, the DynamicQuantizeLinear stays.
+    // One DynamicQuantizeLinear feeding three MatMulIntegers: each becomes a
+    // DynamicQuantizeMatMul of x, the DynamicQuantizeLinear goes.
     let shared = dq_model(true, true, &["y0", "y1", "y2"]);
     check("dq_matmul shared", &shared, "dq_matmul", 3, &[4, K], 0.0);
 }
@@ -509,15 +317,6 @@ fn malformed_neighbours_are_left_alone() {
     }
 }
 
-/// A copy of `m` with initializer `name` replaced by `t`.
-fn with_init(m: &ModelProto, name: &str, t: Tensor) -> ModelProto {
-    let mut m = m.clone();
-    let g = m.graph.as_mut().unwrap();
-    let i = g.initializer.iter().position(|t| t.name == name).unwrap();
-    g.initializer[i] = t.to_proto(name);
-    m
-}
-
 /// A copy of `m` where node `k`'s inputs are swapped.
 fn swapped(m: &ModelProto, k: usize) -> ModelProto {
     let mut m = m.clone();
@@ -637,55 +436,98 @@ fn degenerate_layer_norm_shapes_err_once_fused() {
     }
 }
 
-/// The fused int8 ops write their f32 result straight from the GEMM: a DynamicQuantizeMatMul
-/// (one reader of its DynamicQuantizeLinear) and MatMulIntegerToFloats (three readers share
-/// it), U8 and I8 weights, with and without bias, one scale or one per column, B's zero point
-/// per tensor or per column, build no i32 tensor and give the unfused graph's bits.
+/// Operands `qgemm_f32` doesn't take go through `to_float`'s unfused steps,
+/// and give the unfused graph's bits: a per-row A zero point or scale, an A
+/// that is a strided view, and a bias of a higher rank than the output (ORT's
+/// `CheckBiasShape` fuses it), for MatMulIntegerToFloat and, after its own
+/// DynamicQuantizeLinear, for DynamicQuantizeMatMul. A scalar bias fails
+/// `CheckBiasShape`, so its Add stays outside the fused op.
 #[test]
-fn fused_int8_ops_build_no_i32_tensor() {
-    let per_column_scale = |m: ModelProto| with_init(&m, "bs", t_f32(&[N], noise(N, 8, 0.02)));
-    let per_column_zp = |m: ModelProto| {
-        with_init(
-            &m,
-            "bzp",
-            t_u8(&[N], (0..N).map(|j| 120 + j as u8).collect()),
-        )
-    };
-    for signed in [false, true] {
-        for bias in [false, true] {
-            for (op, outs, x) in [
-                ("DynamicQuantizeMatMul", &["y"][..], &[2, 150, K][..]),
-                ("MatMulIntegerToFloat", &["y0", "y1", "y2"][..], &[4, K][..]),
-            ] {
-                let m = dq_model(signed, bias, outs);
-                let mut cases = vec![
-                    ("", m.clone()),
-                    (" per-column scale", per_column_scale(m.clone())),
-                ];
-                if !signed {
-                    cases.push((" per-column zero point", per_column_zp(m)));
-                }
-                for (what, m) in cases {
-                    let label = format!("{op} signed {signed} bias {bias}{what}");
-                    check(&label, &m, "dq_matmul", outs.len(), x, 0.0);
-                }
-            }
-        }
+fn fused_int8_fallbacks_match_unfused() {
+    const M: usize = 5;
+    let scale = || t_f32(&[], vec![0.031]);
+    let zero = || t_u8(&[], vec![126]);
+    let per_row_zero = t_u8(&[M], (0..M).map(|i| 120 + i as u8).collect());
+    let deep_bias = |m: &ModelProto| with_init(m, "bias", t_f32(&[1, 1, N], noise(N, 6, 1.0)));
+    let plain = mitf_model(true, zero());
+    for (label, m, strided, a_scale) in [
+        (
+            "per-row A zero point",
+            mitf_model(true, per_row_zero),
+            false,
+            scale(),
+        ),
+        (
+            "per-row A scale",
+            plain.clone(),
+            false,
+            t_f32(&[M, 1], noise(M, 12, 0.05)),
+        ),
+        ("strided A", plain.clone(), true, scale()),
+        ("bias [1, 1, N]", deep_bias(&plain), false, scale()),
+    ] {
+        check_fed(&format!("MatMulIntegerToFloat {label}"), &m, 1, || {
+            feed_a(&[M, K], strided, a_scale.clone())
+        });
     }
-    // A strided x (here a feed in another layout) is copied to row-major, not sent to the
-    // unfused path.
-    let m = dq_model(false, true, &["y"]);
-    let strided = || {
-        let Tensor::F32(a) = t_f32(&[K, 150, 2], noise(2 * 150 * K, 9, 3.0)) else {
-            unreachable!()
-        };
-        vec![("x".to_string(), Tensor::F32(a.reversed_axes()))]
-    };
-    let (off, on) = (session(&m, Some("dq_matmul")), session(&m, None));
-    assert_bits("strided x", &run(&on, strided()), &run(&off, strided()));
-    assert_eq!(
-        turbonnx_onnx::ops::i32_intermediates(),
-        0,
-        "a fused int8 op built an i32 tensor"
+    let dq = dq_model(false, true, &["y"]);
+    check(
+        "DynamicQuantizeMatMul bias [1, 1, N]",
+        &deep_bias(&dq),
+        "dq_matmul",
+        1,
+        &[M, K],
+        0.0,
     );
+    let scalar_bias = with_init(&dq, "bias", t_f32(&[], vec![0.5]));
+    check(
+        "scalar bias stays an Add",
+        &scalar_bias,
+        "dq_matmul",
+        1,
+        &[2, 3, K],
+        0.0,
+    );
+}
+
+/// The DynamicQuantizeMatMuls sharing one x share its packed A within a run
+/// only: a second run of other values gives the unfused graph's bits too.
+#[test]
+fn shared_a_is_per_run() {
+    let m = dq_model(true, true, &["y0", "y1", "y2"]);
+    let (off, on) = (session(&m, Some("dq_matmul")), session(&m, None));
+    assert_eq!(count(&on, "dq_matmul"), 3);
+    for scale in [3.0, 0.5] {
+        let label = format!("x scale {scale}");
+        assert_bits(
+            &label,
+            &run(&on, feed(&[4, K], scale)),
+            &run(&off, feed(&[4, K], scale)),
+        );
+    }
+}
+
+/// A DynamicQuantizeLinear whose A or zero point another node reads too
+/// stays (were it folded, the Cast would read a value nothing writes), and
+/// its readers stay MatMulIntegerToFloats.
+#[test]
+fn dql_read_elsewhere_is_not_folded() {
+    for value in ["q", "qz"] {
+        let mut m = dq_model(false, true, &["y0", "y1"]);
+        let g = m.graph.as_mut().unwrap();
+        g.node
+            .push(node("Cast", &[value], &["qf"], vec![int("to", 1)]));
+        g.output.push(ValueInfoProto {
+            name: "qf".to_string(),
+            ..Default::default()
+        });
+        check(
+            &format!("{value} read by a Cast"),
+            &m,
+            "dq_matmul",
+            2,
+            &[4, K],
+            0.0,
+        );
+    }
 }
