@@ -2437,6 +2437,99 @@ fn fetch_is_refused_on_unsupported_architectures() {
 
 // ------------------------------------------------------------ real hub
 
+// ------------------------------------------------------------ nested JSON
+
+/// Each JSON document a fetch parses (the listing, `config.json`, the index, a shard header and
+/// the local fetch record) refuses 100 000 levels of nesting with a clean `Err`. Each fetch runs
+/// on a 512 KiB stack, so a parser that recursed once per level would abort the test binary.
+#[test]
+fn deeply_nested_json_is_refused_by_every_fetch_parse() {
+    const DEPTH: usize = 100_000;
+    let docs = [
+        format!("{{\"a\":{}{}}}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+        format!("{}1{}", "{\"a\":".repeat(DEPTH), "}".repeat(DEPTH)),
+    ];
+    for doc in docs {
+        let deep = doc.into_bytes();
+        let layer = || safetensors_bytes(&[("model.layers.0.w", 0.0, 4)]);
+        let listing = deep.clone();
+        let cases: Vec<(&str, Server, FetchSelect, Option<Vec<u8>>)> = vec![
+            (
+                "file listing",
+                Server::start(move |_: &Req| Reply::new(200, listing.clone())),
+                FetchSelect::NoWeights,
+                None,
+            ),
+            (
+                "config.json",
+                Server::start(hub(
+                    vec![
+                        ("config.json", deep.clone()),
+                        ("model.safetensors", layer()),
+                    ],
+                    HubOpts::default(),
+                )),
+                FetchSelect::Layers(0..1),
+                None,
+            ),
+            (
+                "index",
+                Server::start(hub(
+                    vec![
+                        ("config.json", qwen_like_config(3)),
+                        ("model.safetensors.index.json", deep.clone()),
+                    ],
+                    HubOpts::default(),
+                )),
+                FetchSelect::Layers(0..1),
+                None,
+            ),
+            (
+                "shard header",
+                Server::start(hub(
+                    vec![
+                        ("config.json", qwen_like_config(3)),
+                        (
+                            "model.safetensors",
+                            raw_safetensors(std::str::from_utf8(&deep).unwrap(), 0),
+                        ),
+                    ],
+                    HubOpts::default(),
+                )),
+                FetchSelect::Layers(0..1),
+                None,
+            ),
+            (
+                "fetch record",
+                Server::start(hub(
+                    vec![("config.json", qwen_like_config(3))],
+                    HubOpts::default(),
+                )),
+                FetchSelect::NoWeights,
+                Some(deep.clone()),
+            ),
+        ];
+        for (label, server, select, record) in cases {
+            let out = TempDir::new("deep-json");
+            if let Some(record) = record {
+                std::fs::write(out.path().join(".turbonnx-fetch.json"), record).unwrap();
+            }
+            let dest = out.path().to_path_buf();
+            let err = std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    fetch(REPO, "main", &dest, select, &client(&server.url))
+                        .unwrap_err()
+                        .to_string()
+                })
+                .unwrap()
+                .join()
+                .unwrap_or_else(|_| panic!("{label}: fetch panicked"));
+            assert!(err.contains("recursion limit"), "{label}: {err}");
+        }
+    }
+}
+
 /// Run with `cargo test -p turbonnx-llm --test fetch -- --ignored`; fetches
 /// Qwen3-0.6B's config and tokenizer files (about 10 MB) under `$TMPDIR`
 /// and removes them afterwards.
