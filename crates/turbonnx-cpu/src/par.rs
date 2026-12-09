@@ -63,4 +63,8 @@ pub(crate) fn parts_for(work: usize, kind: Work, max_parts: usize, threads: usiz
 /// as rayon tasks even when there are fewer entries than threads: gemm's own threading
 /// (its threshold is 48 x 48 x 256) does not pay off below it. Not a floor: it picks which
 /// level splits, once `parts` has said the batch splits at all.
+///
+/// Hidden, not crate-private: `turbonnx-onnx`'s batched MatMul reads it, and split policy stays
+/// in this module. It is not part of the supported API.
+#[doc(hidden)]
 pub const SMALL_GEMM_MACS: usize = 1 << 23;
