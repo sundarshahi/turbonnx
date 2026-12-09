@@ -4,10 +4,11 @@
 //! with the blocks of each element type apart. Per input-shape key there are
 //! three phases:
 //! - **learn**, the key's first run: each request takes a free slot by
-//!   bounded best fit (at least the request, at most twice it), else a new
-//!   slot. No slot is freed during the run, so no block goes back to the
-//!   allocator mid-run. Each request's size, birth and death (in requests
-//!   made so far, at its allocation and when its block comes back) is kept.
+//!   bounded best fit (at least the request, at most `LEARN_FIT` times
+//!   it), else a new slot. No slot is freed during the run, so no block
+//!   goes back to the allocator mid-run. Each request's size, birth and
+//!   death (in requests made so far, at its allocation and when its block
+//!   comes back) is kept.
 //! - **plan**, at the end of that run: greedy-by-size interval packing of
 //!   the values that came back, largest first, each into the smallest slot
 //!   large enough that holds no value alive with it: the slots the other
@@ -24,7 +25,7 @@
 //!   handed out.
 //!
 //! The spec packed the plan into the learned slots (first-fit decreasing).
-//! The 2x rule sizes those slots for the run's first requests, so on the
+//! The learn rule sizes those slots for the run's first requests, so on the
 //! fixtures that plan held up to 2.2x the run's peak of live values
 //! (PP-OCRv5 det: 48 MiB of slots against 22 MiB); packing afresh holds
 //! 1.07-1.54x it.
@@ -70,6 +71,16 @@ use crate::tensor::Tensor;
 /// fixture model within 1 MiB of plain allocation (STT int8 missed at all of
 /// them). The larger values moved the misses rather than removing them.
 pub(crate) const SLOT_MIN_BYTES: usize = 64 << 10;
+
+/// How much larger than a request a free slot may be and still serve it in
+/// a learn run. The learn run frees nothing, so its slots, not the plan, set
+/// a key's first-run RSS. At 2x a value missing every free slot's window
+/// made a new slot: STT int8 learned 76 MiB of slots for 37.5 MiB alive at
+/// once (its 9.4/18.8 MiB pairs against 4.7 and 2.3 MiB values), 10-16 MiB
+/// over plain allocation, which reuses those regions. 4x learns 52 MiB
+/// there and less than 2x on every fixture (YuNet -15%, PP-OCRv5 det -14%);
+/// the plan repacks either way.
+const LEARN_FIT: usize = 4;
 
 /// Input-shape keys a session keeps a plan for; the least recent goes.
 pub(crate) const MAX_KEYS: usize = 4;
@@ -245,6 +256,9 @@ pub struct ArenaStats {
     pub learned_bytes: usize,
     /// Bytes of the slots its plan uses.
     pub planned_bytes: usize,
+    /// Bytes of the slots the packing used, before the plan kept the
+    /// learned assignment instead (when the packing was no smaller).
+    pub packed_bytes: usize,
     /// Runs that followed their key's plan throughout.
     pub replays: u64,
     /// Runs that strayed from their key's plan, which was then made again.
@@ -492,6 +506,7 @@ impl Arena {
             }
         }
         let mut planned_bytes = bytes_of(self.all(), &plan);
+        self.stats.packed_bytes = planned_bytes;
         if planned_bytes >= learned_bytes {
             // The learned assignment is itself a plan: keep it, and drop the
             // new slots (pushed after every existing one).
@@ -585,14 +600,16 @@ impl Arena {
         };
         let strayed = planned.is_none() || planned.is_some_and(|p| p.is_some() && took.is_none());
         // Learning: a free held slot by bounded best fit (at least `len`, at
-        // most twice it), else a new slot while under the cap.
+        // most `LEARN_FIT` times it), else a new slot while under the cap.
         if took.is_none() && planned != Some(None) {
             took = slots
                 .0
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| {
-                    !s.out && s.buf.is_some() && (len..=len.saturating_mul(2)).contains(&s.cap)
+                    !s.out
+                        && s.buf.is_some()
+                        && (len..=len.saturating_mul(LEARN_FIT)).contains(&s.cap)
                 })
                 .min_by_key(|(_, s)| s.cap)
                 .map(|(i, _)| i);

@@ -89,6 +89,18 @@ impl Drop for Unbusy<'_> {
     }
 }
 
+/// `Session::hold_slots`: puts the slots back when dropped.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct SlotsHeld<'a>(&'a Session, Parked);
+
+#[cfg(feature = "test-hooks")]
+impl Drop for SlotsHeld<'_> {
+    fn drop(&mut self) {
+        *self.0.lock_arena() = std::mem::take(&mut self.1);
+    }
+}
+
 /// The `opset_import` version for `domain`, treating an empty domain and
 /// `"ai.onnx"` as the same domain. An exact string match on `domain` wins
 /// over an ONNX-domain-equivalence match (so an import list carrying both
@@ -515,6 +527,15 @@ impl Session {
             Parked::Idle(a) => Some(a.stats()),
             _ => None,
         }
+    }
+
+    /// Takes this session's slots out as a running run does, until the
+    /// guard drops: a run meanwhile finds them out.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn hold_slots(&self) -> SlotsHeld<'_> {
+        let p = std::mem::replace(&mut *self.lock_arena(), Parked::Busy);
+        SlotsHeld(self, p)
     }
 
     fn lock_arena(&self) -> std::sync::MutexGuard<'_, Parked> {
