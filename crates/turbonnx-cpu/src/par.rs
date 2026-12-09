@@ -1,7 +1,7 @@
 //! The one work floor every kernel split goes through (G-R7). A kernel says how much work a
-//! call holds and of which kind, and `parts` says into how many parts to split it: one below
-//! the kind's floor, else about one part per floor of work, at most `PARTS_PER_THREAD` per
-//! pool thread. Every split is over outputs, so the part count never changes a bit.
+//! call holds and of which kind, and `parts` says into how many parts to split it: one part
+//! per whole floor of work (so one below twice the kind's floor), at most `PARTS_PER_THREAD`
+//! per pool thread. Every split is over outputs, so the part count never changes a bit.
 
 /// What a kernel counts its work in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,9 +11,10 @@ pub enum Work {
     /// Values that each cost a libm call or a divide: Softmax, LayerNorm, Sigmoid, Erf, Exp,
     /// Tanh, Pow, the resize blends and GridSample.
     Elements,
-    /// Bytes of a pass that runs at memory speed (the larger of what it reads and writes):
-    /// the vectorised elementwise ops, BatchNormalization, Transpose, im2col, nearest
-    /// Resize, ReduceSum, DynamicQuantizeLinear and the int8 packing.
+    /// Bytes of the largest single buffer a memory-speed pass streams through, counted once
+    /// (not reads plus writes): the output of the vectorised elementwise ops,
+    /// BatchNormalization, Transpose, im2col and nearest Resize; the input of ReduceSum,
+    /// DynamicQuantizeLinear and the int8 packing.
     Bytes,
 }
 
@@ -40,8 +41,9 @@ pub fn floor(kind: Work) -> usize {
     }
 }
 
-/// 1 below `floor(kind)`; else min(max_parts, work / floor(kind), current_num_threads() *
-/// PARTS_PER_THREAD), and never below 1.
+/// min(max_parts, work / floor(kind), current_num_threads() * PARTS_PER_THREAD), never below
+/// 1; 1 on a 1-thread pool. The quotient rounds down, so a call first splits (into 2) at
+/// `2 * floor(kind)`: anything below that, the floor itself included, runs as one part.
 pub fn parts(work: usize, kind: Work, max_parts: usize) -> usize {
     parts_for(work, kind, max_parts, rayon::current_num_threads())
 }
@@ -56,3 +58,9 @@ pub(crate) fn parts_for(work: usize, kind: Work, max_parts: usize, threads: usiz
         .min(threads.saturating_mul(PARTS_PER_THREAD))
         .max(1)
 }
+
+/// A batched MatMul whose entries each hold fewer multiply-adds than this runs its entries
+/// as rayon tasks even when there are fewer entries than threads: gemm's own threading
+/// (its threshold is 48 x 48 x 256) does not pay off below it. Not a floor: it picks which
+/// level splits, once `parts` has said the batch splits at all.
+pub const SMALL_GEMM_MACS: usize = 1 << 23;

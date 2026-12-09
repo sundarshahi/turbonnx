@@ -414,19 +414,14 @@ where
     Ok((out, out_shape))
 }
 
-/// A matrix product with fewer multiply-adds than this is too small for gemm
-/// to thread well (its own threshold is 48 x 48 x 256), so a batch of them
-/// runs as rayon tasks even when there are fewer entries than threads.
-const SMALL_GEMM_MACS: usize = 1 << 23;
-
 /// Whether a batched F32 MatMul runs its entries as rayon tasks: when
 /// `par::parts` splits the whole product over its entries and either every
-/// thread gets an entry or each entry is too small for gemm's own threading.
+/// thread gets an entry or each entry is under `par::SMALL_GEMM_MACS`.
 fn batch_tasks(batch: usize, m: usize, n: usize, k: usize) -> bool {
     let per = m.saturating_mul(n).saturating_mul(k);
     let work = batch.saturating_mul(per);
     turbonnx_cpu::par::parts(work, turbonnx_cpu::par::Work::Macs, batch) > 1
-        && (batch >= rayon::current_num_threads() || per < SMALL_GEMM_MACS)
+        && (batch >= rayon::current_num_threads() || per < turbonnx_cpu::par::SMALL_GEMM_MACS)
 }
 
 /// MatMul (`matmul_helper.h`): a 1-D `A` gets a 1 prepended (removed from the

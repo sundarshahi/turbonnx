@@ -16,3 +16,9 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 
 [patch.crates-io]
 minijinja = { path = "vendor/minijinja" }
+
+# Build scripts never ship; leave them unstripped. Some rustup toolchains for macOS ship a
+# `rust-objcopy` that cannot find its own libLLVM, so Cargo's default debuginfo strip of a
+# release build script fails with a warning on every build.
+[profile.release.build-override]
+strip = false

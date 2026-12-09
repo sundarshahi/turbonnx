@@ -481,9 +481,17 @@ fn three_factors(mut w: usize) -> [usize; 3] {
     bins
 }
 
-/// Work just below, at and above `floor`, and two sizes that split.
-fn boundary(floor: usize) -> [usize; 5] {
-    [floor - 1, floor, floor + 1, 2 * floor, 4 * floor + 1]
+/// Work just below, at and above `floor`, either side of the first split (`2 * floor`: 1 part
+/// below it, 2 at it) and a size that splits in 4.
+fn boundary(floor: usize) -> [usize; 6] {
+    [
+        floor - 1,
+        floor,
+        floor + 1,
+        2 * floor - 1,
+        2 * floor,
+        4 * floor + 1,
+    ]
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -504,7 +512,8 @@ fn floor_boundary_bits_identical() {
     use turbonnx_cpu::par::{Work, floor};
     use turbonnx_cpu::{
         BinOp, Conv2dGeom, Epilogue, MatA, MatB, QA, Sgemm, best_isa, binary_f32,
-        classify_broadcast, depthwise_conv2d_f32, layer_norm_welford, pack_b, qgemm,
+        classify_broadcast, depthwise_conv2d_f32, dynamic_quantize_linear, layer_norm_welford,
+        matmul_f32, pack_b, qgemm,
     };
     let _serial = serial();
     for w in boundary(floor(Work::Macs)) {
@@ -579,6 +588,27 @@ fn floor_boundary_bits_identical() {
             bits(&out)
         });
     }
+    // The one-row MatMul (decode): column blocks of at least 512, one per floor of n * k.
+    for w in boundary(floor(Work::Macs)) {
+        for k in [1, 64] {
+            let n = w / k;
+            let (a, b_t) = (values(k, 10), values(n * k, 11));
+            same_at_1_and_8(&format!("matmul 1x{n}x{k}"), || {
+                let mut out = vec![0.0f32; n];
+                matmul_f32(&a, &b_t, 1, k, n, &mut out).expect("matmul");
+                bits(&out)
+            });
+        }
+    }
+    // DynamicQuantizeLinear: its min/max is a reduction over thread-dependent blocks.
+    for len in boundary(fb) {
+        let x = values(len, 12);
+        same_at_1_and_8(&format!("DynamicQuantizeLinear of {len}"), || {
+            let mut y = vec![0u8; len];
+            let (scale, zero) = dynamic_quantize_linear(&x, &mut y).expect("dql");
+            (y, scale.to_bits(), zero)
+        });
+    }
     for w in boundary(floor(Work::Elements)) {
         let [rows, r1, r2] = three_factors(w);
         let row_len = r1 * r2;
@@ -638,8 +668,8 @@ fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 /// Every split floor lives in `turbonnx_cpu::par`: no other source declares a const named
-/// like one (`*PAR_MIN*`, `*SERIAL_*`, `*THREAD_MACS*`, `*TASK_MIN*`, `*_MIN_MACS*`,
-/// `PAR_WORK`).
+/// like one (`*PAR_MIN*`, `*SERIAL_*`, `*MACS*`, `*TASK_MIN*`, `PAR_WORK`): a threshold
+/// counted in multiply-adds is split policy wherever it sits.
 #[test]
 fn no_split_constant_outside_par() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -665,7 +695,7 @@ fn no_split_constant_outside_par() {
                 continue;
             };
             let name = rest.split(':').next().unwrap_or("").trim();
-            let floor_like = ["PAR_MIN", "SERIAL_", "THREAD_MACS", "TASK_MIN", "_MIN_MACS"]
+            let floor_like = ["PAR_MIN", "SERIAL_", "MACS", "TASK_MIN"]
                 .iter()
                 .any(|p| name.contains(p))
                 || name == "PAR_WORK";
