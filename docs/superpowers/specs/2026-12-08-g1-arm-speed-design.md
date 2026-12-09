@@ -15,7 +15,7 @@
 
 ## Intent
 
-The user's AI runs in production on AWS Graviton2 `t4g.medium` hosts: 2 vCPU, 4 GB, about 1 GB free. These are
+A primary deployment target is AWS Graviton2 `t4g.medium` hosts: 2 vCPU, 4 GB, about 1 GB free. These are
 the OCR and face/vision worker hosts.
 Graviton2 is a Neoverse N1: NEON and dotprod, with **no** i8mm, bf16, SVE or SME. The dev Mac (M2 Pro) has
 i8mm, bf16 and dotprod.

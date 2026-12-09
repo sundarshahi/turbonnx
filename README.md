@@ -42,14 +42,16 @@ hard part.
   `bindgen`, `openssl-sys`, `ring` or `aws-lc-sys` enters the dependency graph.
 - **One executable.** The `turbonnx` CLI is a single binary. It needs no runtime library besides
   the system C library.
-- **Predictable memory.** Every tensor the ONNX runtime allocates passes one size check first
-  (4 GiB per tensor by default). `Session::from_path` reads the model through a memory map, so loading peaks near the
-  weight size, not twice it. Peak RSS is measured against ONNX Runtime for each release (see
-  [Memory](#memory)).
-- **Model files are untrusted input.** A malformed or hostile `.onnx` file, safetensors file,
-  tokenizer or chat template should produce an error, not a crash or an unbounded allocation.
-  External-data paths cannot leave the model's directory. Pickle checkpoints are refused.
-  [docs/security.md](docs/security.md) says what is defended and what is not.
+- **Measured memory.** `Session::from_path` reads the model through a memory map, so loading
+  peaks near the weight size, not twice it. Peak RSS is measured against ONNX Runtime for each
+  release (see [Memory](#memory)). Each tensor the ONNX runtime allocates is checked against a
+  per-tensor cap (4 GiB by default). There is no per-session memory budget yet.
+- **Model files are treated as untrusted input.** The goal is that a malformed or hostile `.onnx`
+  file, safetensors file, tokenizer or chat template produces an error, never a crash. Today
+  sizes are checked arithmetic, external-data paths cannot leave the model's directory, and
+  pickle checkpoints are refused. Not yet done: a per-session memory budget, a bound on the work
+  constant folding does at load, a panic boundary, and fuzzing.
+  [docs/security.md](docs/security.md) says what is defended today and what is not.
 - **ARM first.** Apple Silicon and Graviton-class (Neoverse N1) CPUs are the primary targets. The
   NEON f32 SGEMM and the SDOT int8 GEMM are ports of ONNX Runtime's MLAS kernels, and an I8MM
   int8 kernel runs where the CPU has it. Kernels are picked at run time, so one binary runs on
@@ -90,13 +92,15 @@ turbonnx **is not**, today:
 | API stability | None yet. Public APIs may change in any 0.x release. |
 | Packaging | Not on crates.io. Build from source. `turbonnx-llm` needs this workspace's patched MiniJinja (see [docs/llm.md](docs/llm.md#using-turbonnx-llm-as-a-library)). |
 | Releases | Tags `v0.1.0`, `v0.2.0`, `v0.3.0`. See [CHANGELOG.md](CHANGELOG.md). |
+| CI | `cargo fmt`, `clippy` and debug-mode `cargo test` on `ubuntu-latest` (x86_64) and `macos-latest` (Apple Silicon), plus `cargo deny`. Not yet in CI: Linux aarch64, release-mode tests, runs at each `TURBONNX_ISA` level, the declared minimum Rust version, and fuzzing. The real-model gate needs model files that are not in the repository, so it runs only on a maintainer's machine. |
+| Hardening | No per-session memory budget, no bound on constant-folding work at load, no panic boundary, no fuzzing yet. See [docs/security.md](docs/security.md#hardening-status). |
 
 ## Quick start
 
 ### Build
 
 You need a Rust toolchain and nothing else. The workspace uses edition 2024 and declares
-`rust-version = 1.89`; CI uses the latest stable.
+`rust-version = 1.89`, but CI tests only the latest stable, so 1.89 itself is not checked.
 
 ```sh
 git clone https://github.com/sundarshahi/turbonnx
@@ -282,8 +286,12 @@ How memory behaves:
 - **Run.** A value's buffer is freed or reused at its last use. The session keeps large
   activation buffers between runs and reuses them (`TURBONNX_ARENA_BYTES=0` turns this off;
   `Session::trim()` frees them to the allocator).
-- **Limits.** Every tensor allocation is checked against `TURBONNX_MAX_TENSOR_BYTES` (default
-  4 GiB) before it happens, so a tiny model that asks for a huge tensor fails with an error.
+- **Limits.** Each tensor allocation is checked against `TURBONNX_MAX_TENSOR_BYTES` (default
+  4 GiB) before it happens, so a tiny model that asks for one tensor over the cap fails with an
+  error. The cap is per tensor only. There is no budget for a whole session: a hostile model can
+  hold several tensors just under the cap at once (for example zero-filled sparse initializers,
+  or `ConstantOfShape`, `Expand` and `Tile` outputs) and exhaust memory. Run untrusted models
+  under an OS memory limit. A per-session budget is planned.
 
 ## LLMs
 
@@ -343,7 +351,7 @@ More in [docs/architecture.md](docs/architecture.md).
 | Platform | State |
 |---|---|
 | macOS, Apple Silicon | Primary development and benchmark platform. CI runs the test suite on `macos-latest`. |
-| Linux aarch64 (for example AWS Graviton2, Neoverse N1) | Same kernels as Apple Silicon, at the `dotprod` level. Correctness is checked on a Mac with the higher features turned off (`TURBONNX_ISA=dotprod`). No measurements on real hardware yet. |
+| Linux aarch64 (for example AWS Graviton2, Neoverse N1) | Same kernels as Apple Silicon, at the `dotprod` level. Correctness is checked on a Mac with the higher features turned off (`TURBONNX_ISA=dotprod`). Not in CI, and no measurements on real hardware yet. |
 | Linux x86_64 | The unit suite passes (checked on a 4-vCPU x86_64 VM); CI runs it on `ubuntu-latest`. Speed is not tuned. One real-model check (the int8 speech model) misses its aarch64-derived bar on x86, as ONNX Runtime x86 itself does. |
 | Windows | Not tested. |
 
