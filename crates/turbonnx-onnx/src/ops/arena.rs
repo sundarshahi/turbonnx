@@ -9,6 +9,11 @@
 //!   goes back to the allocator mid-run. Each request's size, birth and
 //!   death (in requests made so far, at its allocation and when its block
 //!   comes back) is kept.
+//!
+//!   G-R6 set the learn bound at 2x; it is 4x by the 2026-12-09 ruling on
+//!   Task 4 (I2): at 2x the learn run made a new slot whenever a value
+//!   missed every free slot's window, and held more than plain allocation
+//!   (see `LEARN_FIT`).
 //! - **plan**, at the end of that run: greedy-by-size interval packing of
 //!   the values that came back, largest first, each into the smallest slot
 //!   large enough that holds no value alive with it: the slots the other
@@ -29,6 +34,13 @@
 //! fixtures that plan held up to 2.2x the run's peak of live values
 //! (PP-OCRv5 det: 48 MiB of slots against 22 MiB); packing afresh holds
 //! 1.07-1.54x it.
+//!
+//! The spec also took each value's death from the session's drop plan
+//! (`compute_drop_plan`). Deaths here are recorded where the block really
+//! comes back (`put`, `give_back`), deliberately: that is when the slot is
+//! free, and it covers the kernel buffers the drop plan does not know of.
+//! The spec's per-worker conv scratch (`turbonnx_cpu::scratch`) was not
+//! built: it measured more RSS (see `ops::conv::conv`).
 
 //! Why: macOS libmalloc keeps freed blocks resident and hands them only to
 //! later requests that fit, so a run whose buffers come and go at many sizes
@@ -67,9 +79,9 @@ use crate::tensor::Tensor;
 
 /// The smallest request, in bytes, that takes a slot. Smaller ones go to
 /// libmalloc's tiny and small zones, which reuse a freed block for any later
-/// request. G1 Task 4 Step 6 searched 64 KiB to 8 MiB: no value held every
-/// fixture model within 1 MiB of plain allocation (STT int8 missed at all of
-/// them). The larger values moved the misses rather than removing them.
+/// request. G1 Task 4 searched 64 KiB to 8 MiB, last with the 4x learn rule:
+/// no value held every fixture model within 1 MiB of plain allocation in
+/// every cell, and 64 KiB missed fewest (2 cells, both within 1.3 MiB).
 pub(crate) const SLOT_MIN_BYTES: usize = 64 << 10;
 
 /// How much larger than a request a free slot may be and still serve it in
@@ -469,6 +481,8 @@ impl Arena {
                     .sum::<usize>()
             })
             .sum();
+        // Counted into the stats only if the packing becomes the plan.
+        let mut over_cap = 0;
         for kind in 0..KINDS as u8 {
             let k = kind as usize;
             // (slot, its bytes, the values placed in it)
@@ -497,7 +511,7 @@ impl Arena {
                         bins.last_mut().expect("just pushed")
                     }
                     None => {
-                        self.stats.over_cap += 1;
+                        over_cap += 1;
                         continue;
                     }
                 };
@@ -517,6 +531,7 @@ impl Arena {
             plan = learned;
             planned_bytes = learned_bytes;
         } else {
+            self.stats.over_cap += over_cap;
             // A new slot takes the block of a learned slot of its size that
             // no plan uses, so the next run makes fewer.
             for (k, s) in self.all_mut().into_iter().enumerate() {

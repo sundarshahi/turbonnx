@@ -292,6 +292,7 @@ fn arena_child() {
     let st = s.arena_stats().unwrap_or_default();
     println!("REPLANS={}", st.replans);
     println!("HELD={}", st.held);
+    println!("SLOT_BYTES={}", st.slot_bytes);
     println!("OVER_CAP={}", st.over_cap);
     println!("REUSED={}", st.reused);
     println!("FOREIGN={}", st.foreign);
@@ -306,6 +307,7 @@ fn arena_child() {
 struct Child {
     bytes: Vec<u8>,
     held: usize,
+    slot_bytes: usize,
     over_cap: u64,
     reused: u64,
     foreign: u64,
@@ -361,6 +363,7 @@ fn child_on(model: &str, cap: &str, threads: Option<usize>) -> Child {
     Child {
         bytes,
         held: field("HELD=") as usize,
+        slot_bytes: field("SLOT_BYTES=") as usize,
         over_cap: field("OVER_CAP="),
         reused: field("REUSED="),
         foreign: field("FOREIGN="),
@@ -477,9 +480,9 @@ fn arena_capped_and_trim_releases() {
     let capped = child("conv", &(12 * MIB).to_string());
     assert!(capped.bytes == want, "a capped arena changed the outputs");
     assert!(
-        capped.held <= 12 * MIB,
-        "held {} B over the 12 MiB cap",
-        capped.held
+        capped.slot_bytes <= 12 * MIB,
+        "slots of {} B over the 12 MiB cap",
+        capped.slot_bytes
     );
     assert!(capped.held > 0, "the capped arena kept a block");
     assert!(capped.over_cap > 0, "no block met the cap");
@@ -948,7 +951,7 @@ fn lifetimes_session(values: &[(usize, usize)]) -> Session {
 }
 
 /// Lifetimes where packing afresh takes more than the learned assignment (packed 56 units,
-/// learned 44: the 2x rule lets value 3 reuse value 0's larger slot, which largest-first
+/// learned 44: the learn rule lets value 3 reuse value 0's larger slot, which largest-first
 /// packing has given to value 4). The plan keeps the learned assignment, and run 2 replays it.
 #[test]
 fn plan_keeps_learned_assignment_when_packing_is_larger() {
@@ -1195,7 +1198,7 @@ fn concurrent_runs_get_plain_allocation_and_same_bits() {
     let st = s.arena_stats().expect("slots");
     assert_eq!(st.replans, 0, "{st:?}");
     // Each run that held the slots took 3 slot requests; at most all 80 did.
-    assert!(st.reused + st.fresh <= 4 * 80, "{st:?}");
+    assert!(st.reused + st.fresh <= 3 * 80, "{st:?}");
     assert!(run_bytes(&s) == want);
 }
 
@@ -1274,6 +1277,7 @@ fn yunet_load_plus_one_mib() -> f64 {
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn yunet_load_plus_one_run_within_bar() {
+    let _serial = serial();
     if !cfg!(target_os = "macos") || std::env::var_os(TARGETS_ENV).is_none() {
         println!("skipped: a target, run with {TARGETS_ENV}=1");
         return;
@@ -1282,14 +1286,16 @@ fn yunet_load_plus_one_run_within_bar() {
     assert!(mib <= 29.0, "YuNet load + 1 run: {mib:.1} MiB, bar 29 MiB");
 }
 
-/// YuNet's measured load + 1 run (G1 Task 4 round 0, 2T, over the child's start: 32.6, 32.8
-/// and 33.1 MiB) plus 1 MiB on the median: what the gate holds until the 29 MiB bar is met.
-/// macOS only (G-R10).
-const YUNET_PINNED_MIB: f64 = 33.8;
+/// YuNet's measured load + 1 run (G1 Task 4 fix round 1, 2T, over the child's start, 8 samples
+/// at load 3.0: 32.5-32.6 MiB) plus 2 MiB on the largest: what the gate holds until the 29 MiB
+/// bar is met. The 2x learn rule measured 35.3-36.9 MiB here. The RSS tests take `serial()`:
+/// beside the other fixture tests the same child measured up to 34.6. macOS only (G-R10).
+const YUNET_PINNED_MIB: f64 = 34.6;
 
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn yunet_load_plus_one_run_does_not_regress() {
+    let _serial = serial();
     if !cfg!(target_os = "macos") {
         return;
     }
@@ -1311,6 +1317,7 @@ fn yunet_load_plus_one_run_does_not_regress() {
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn rss_plateaus_by_ten_runs() {
+    let _serial = serial();
     if !cfg!(target_os = "macos") {
         return;
     }

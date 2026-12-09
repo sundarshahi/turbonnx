@@ -76,15 +76,44 @@ enum Parked {
     Busy,
 }
 
-/// Puts `Parked::Empty` back when a run that took the slots unwinds
-/// without returning them.
-struct Unbusy<'a>(&'a Session);
+fn lock(slots: &Mutex<Parked>) -> std::sync::MutexGuard<'_, Parked> {
+    // The slots only hold free blocks: ones a panicking run left are fine.
+    slots.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes the slots out for a run (a new set when there are none), with the
+/// guard that gives them back; `None` while another run has them.
+fn take_slots(slots: &Mutex<Parked>, cap: usize) -> Option<(Arena, Unbusy<'_>)> {
+    let mine = match std::mem::replace(&mut *lock(slots), Parked::Busy) {
+        Parked::Idle(a) => *a,
+        Parked::Empty => Arena::new(cap),
+        Parked::Busy => return None,
+    };
+    Some((mine, Unbusy { slots, armed: true }))
+}
+
+/// A run's hold on the slots. `park` gives them back; dropped still armed
+/// (the run unwound), it puts `Parked::Empty` back.
+struct Unbusy<'a> {
+    slots: &'a Mutex<Parked>,
+    armed: bool,
+}
+
+impl Unbusy<'_> {
+    /// Parks `mine`, or `Empty` when the run lost it, and disarms under the
+    /// same lock: once the slots are parked another run may take them, and a
+    /// later drop must not undo that run's `Busy`.
+    fn park(&mut self, mine: Option<Arena>) {
+        let mut p = lock(self.slots);
+        *p = mine.map_or(Parked::Empty, |a| Parked::Idle(Box::new(a)));
+        self.armed = false;
+    }
+}
 
 impl Drop for Unbusy<'_> {
     fn drop(&mut self) {
-        let mut p = self.0.lock_arena();
-        if matches!(*p, Parked::Busy) {
-            *p = Parked::Empty;
+        if self.armed {
+            *lock(self.slots) = Parked::Empty;
         }
     }
 }
@@ -539,8 +568,7 @@ impl Session {
     }
 
     fn lock_arena(&self) -> std::sync::MutexGuard<'_, Parked> {
-        // The slots only hold free blocks: ones a panicking run left are fine.
-        self.arena.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.arena)
     }
 
     /// What the load-time optimiser rewrote, per pass.
@@ -719,17 +747,11 @@ impl Session {
             // Off: no slots at all, so every allocation is plain.
             return self.run_nodes_in(values, timings);
         }
-        let mine = match std::mem::replace(&mut *self.lock_arena(), Parked::Busy) {
-            Parked::Idle(a) => Some(*a),
-            Parked::Empty => Some(Arena::new(cap)),
-            Parked::Busy => None,
-        };
-        let Some(mut mine) = mine else {
+        let Some((mut mine, mut unbusy)) = take_slots(&self.arena, cap) else {
             // Another run has the slots. None installed here, so a run nested
             // on a worker inside one with slots does not take from them.
             return arena::scoped(None, || self.run_nodes_in(values, timings)).0;
         };
-        let unbusy = Unbusy(self);
         let key = self
             .graph
             .input
@@ -738,12 +760,11 @@ impl Session {
             .map(|t| (t.dtype().onnx_code(), t.shape().to_vec()))
             .collect();
         mine.begin_run(key);
-        let (outputs, mine) = arena::scoped(Some(mine), || self.run_nodes_in(values, timings));
-        if let Some(mut mine) = mine {
+        let (outputs, mut mine) = arena::scoped(Some(mine), || self.run_nodes_in(values, timings));
+        if let Some(mine) = &mut mine {
             mine.end_run(outputs.is_ok());
-            *self.lock_arena() = Parked::Idle(Box::new(mine));
         }
-        drop(unbusy);
+        unbusy.park(mine);
         outputs
     }
 
@@ -1255,5 +1276,36 @@ mod tests {
             ),
             other => panic!("expected Model, got {other:?}"),
         }
+    }
+
+    /// Run A parks its slots and run B takes them before A's guard drops.
+    /// The drop must leave B's `Busy`, so a run C meanwhile allocates
+    /// plainly instead of building a second set of slots.
+    #[test]
+    fn a_parked_runs_guard_leaves_the_next_runs_busy() {
+        let slots = Mutex::new(Parked::Empty);
+        let (a_slots, mut a) = take_slots(&slots, 1 << 20).expect("A takes the slots");
+        a.park(Some(a_slots));
+        let (b_slots, mut b) = take_slots(&slots, 1 << 20).expect("B takes A's slots");
+        drop(a);
+        assert!(
+            matches!(*lock(&slots), Parked::Busy),
+            "A's guard undid B's Busy"
+        );
+        assert!(
+            take_slots(&slots, 1 << 20).is_none(),
+            "C got slots while B has them"
+        );
+        b.park(Some(b_slots));
+        assert!(matches!(*lock(&slots), Parked::Idle(_)));
+    }
+
+    /// A run that unwinds holding the slots leaves `Empty`, not `Busy`.
+    #[test]
+    fn an_unwound_runs_guard_frees_the_slots() {
+        let slots = Mutex::new(Parked::Empty);
+        let (_mine, guard) = take_slots(&slots, 1 << 20).expect("takes the slots");
+        drop(guard);
+        assert!(matches!(*lock(&slots), Parked::Empty));
     }
 }
