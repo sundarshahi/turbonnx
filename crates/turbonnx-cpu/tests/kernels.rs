@@ -7,8 +7,8 @@
 use safetensors::{Dtype, SafeTensors};
 use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
-    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, layer_norm,
-    layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
+    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_in_place, gelu_erf,
+    gelu_tanh, layer_norm, layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
 };
 
 const EPS: f32 = f32::EPSILON;
@@ -861,4 +861,73 @@ fn layer_norm_welford_is_ort_row_by_row() {
         &mut m,
         &mut r
     )));
+}
+
+/// xorshift64 in [0, 1).
+fn unit_rng(mut seed: u64) -> impl FnMut() -> f32 {
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+/// The NEON body gives `erf_f32`'s bits for every value: small and large halves mixed within a
+/// vector, the specials, the subnormals and the split boundary's neighbours, at every offset
+/// and tail length.
+#[test]
+fn erf_neon_bits_equal_scalar() {
+    let mut rand = unit_rng(0x2545_f491_4f6c_dd1d);
+    let mut x: Vec<f32> = (0..100_000)
+        .map(|i| {
+            let u = rand();
+            match i % 5 {
+                0 => u * 2.0 - 1.0,
+                1 => (u * 2.0 - 1.0) * 5.0,
+                2 => (u * 2.0 - 1.0) * 1e4,
+                3 => 0.921875 + (u - 0.5) * 1e-3,
+                _ => (u * 2.0 - 1.0) * 1e-30,
+            }
+        })
+        .collect();
+    let b = 0.921875f32;
+    x.extend([
+        f32::NAN,
+        -f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        -0.0,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007f_ffff),
+        f32::from_bits(0x807f_ffff),
+        3.925,
+        -3.925,
+        f32::MAX,
+        f32::MIN,
+    ]);
+    for v in [b, -b] {
+        x.extend([
+            f32::from_bits(v.to_bits() - 1),
+            v,
+            f32::from_bits(v.to_bits() + 1),
+        ]);
+    }
+    let want: Vec<u32> = x.iter().map(|&v| erf_f32(v).to_bits()).collect();
+    let mut got = x.clone();
+    erf_in_place(&mut got);
+    assert_eq!(bits(&got), want, "whole slice");
+    for start in 0..8 {
+        for len in [0, 1, 3, 4, 5, 7, 8, 9, 31] {
+            let end = (x.len() - 32 + start + len).min(x.len());
+            let from = x.len() - 32 + start;
+            let mut got = x[from..end].to_vec();
+            erf_in_place(&mut got);
+            assert_eq!(bits(&got), want[from..end], "offset {start} len {len}");
+        }
+    }
 }
