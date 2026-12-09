@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 0.3.0 — unreleased
+## 0.3.0 — 2026-12-08
 
 O2: CPU speed and memory for the ONNX runtime, measured against ONNX Runtime 1.32
 (`CPUExecutionProvider`) on the ten real models. The results, per model and per op, are in
@@ -97,7 +97,7 @@ O2's bars are not loosened. These misses are measured, and each one's next kerne
 - **x86 speed** is untuned (0.6–19× ORT on a Kaggle Broadwell Xeon, measured at 8ac4b74); milestone
   X1.
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-07
 
 L1: decoder-only LLMs from Hugging Face safetensors checkpoints, on the CPU in f32, matching
 transformers 5.26 layer by layer.
@@ -141,7 +141,7 @@ transformers 5.26 layer by layer.
   pressure from other processes; its reference is dumped this way.
 - `docs/bench/l1.md`: measured decode speed at Qwen3-0.6B's shapes on an M2 Pro.
 
-## 0.1.0 — 2026-12-05
+## 0.1.0 — 2026-12-06
 
 M1: a CPU-only pure-Rust ONNX runtime over a fixed 61-op set, plus the
 `turbonnx` CLI.
