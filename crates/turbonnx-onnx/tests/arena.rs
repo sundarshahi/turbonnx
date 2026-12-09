@@ -33,7 +33,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 const CHILD_OUT: &str = "TURBONNX_ARENA_CHILD_OUT";
 /// Set with `CHILD_OUT`: the child's model, `conv` (`session`), `foreign` (`foreign_session`),
 /// `mixed` (`mixed_session`), `range` (`range_session`, two runs of different lengths) or
-/// `fixture:<dir>` (a fixture model, twenty runs).
+/// `fixture:<dir>` (a fixture model, thirty runs).
 const CHILD_MODEL: &str = "TURBONNX_ARENA_CHILD_MODEL";
 
 /// One activation of the model, `[1, 16, 384, 384]` f32: 9.4 MiB.
@@ -261,13 +261,13 @@ fn arena_child() {
             let dir = Path::new(&m["fixture:".len()..]);
             let s = Session::from_path(&dir.join("model.onnx")).expect("load");
             let feeds = fixture_feeds(&s, dir);
-            (s, vec![feeds], 20)
+            (s, vec![feeds], 30)
         }
         _ => (session(), vec![vec![("x".to_string(), f32s(&SHAPE, 1))]], 6),
     };
     let mut out = Vec::new();
     let mut bytes = Vec::new();
-    let (mut rss1, mut rss10) = (0, 0);
+    let (mut rss1, mut rss10, mut rss20) = (0, 0, 0);
     for run in 0..runs {
         drop(out);
         out = s.run(feeds[run % feeds.len()].clone()).expect("run");
@@ -276,6 +276,9 @@ fn arena_child() {
         }
         if run == 9 {
             rss10 = max_rss();
+        }
+        if run == 19 {
+            rss20 = max_rss();
         }
         if model == "range" {
             bytes.extend(out.iter().flat_map(|(n, t)| t.to_pb_bytes(n)));
@@ -301,6 +304,7 @@ fn arena_child() {
     println!("MAXRSS={rss}");
     println!("MAXRSS1={rss1}");
     println!("MAXRSS10={rss10}");
+    println!("MAXRSS20={rss20}");
 }
 
 /// What a child reported.
@@ -313,11 +317,12 @@ struct Child {
     foreign: u64,
     foreign_held: u64,
     calls: u64,
-    /// Peak RSS when the child started, after run 1, after run 10 (0 for a child of fewer
-    /// runs), and after all its runs.
+    /// Peak RSS when the child started, after run 1, after runs 10 and 20 (0 for a child of
+    /// fewer runs), and after all its runs.
     max_rss0: u64,
     max_rss1: u64,
     max_rss10: u64,
+    max_rss20: u64,
     max_rss: u64,
     /// No slots were parked (`arena_stats()` is `None`).
     none: bool,
@@ -372,6 +377,7 @@ fn child_on(model: &str, cap: &str, threads: Option<usize>) -> Child {
         max_rss0: field("MAXRSS0="),
         max_rss1: field("MAXRSS1="),
         max_rss10: field("MAXRSS10="),
+        max_rss20: field("MAXRSS20="),
         max_rss: field("MAXRSS="),
         none: field("NONE=") == 1,
         replans: field("REPLANS="),
@@ -1307,13 +1313,15 @@ fn yunet_load_plus_one_run_does_not_regress() {
 }
 
 /// Every fixture model, in a fresh child on 1 rayon thread: RSS reaches its plateau by run
-/// 10, so twenty runs end at most 1 MiB above ten. A slot block lost every run, or a plan that
-/// keeps changing, climbs here. One thread, so every run makes the same allocations in the same
-/// order: on more, the workers' own buffers (sgemm packing, depthwise planes) land on whichever
-/// thread runs them and lift the high-water mark between runs 10 and 20 with no slots at all
-/// (G1 Task 4 round 0, default threads: PP-OCRv5 det plain +3.0 MiB, BASE +5.1; 2 threads:
-/// up to +1.8 with slots; 1 thread: +0.5 at most). macOS only, where the memory bars are
-/// measured (G-R10).
+/// 10. Peak RSS is read after runs 10, 20 and 30, and a model fails when both windows grow by
+/// more than 0.5 MiB, or when run 30 ends more than 3 MiB above run 10. Memory lost every run,
+/// or a plan that keeps changing, grows steadily and fails; a one-off step (the allocator or
+/// the page cache, seen up to +1.7 MiB in one window at load 3-5) shows in one window only and
+/// passes. One thread, so every run makes the same allocations in the same order: on more, the
+/// workers' own buffers (sgemm packing, depthwise planes) land on whichever thread runs them and
+/// lift the high-water mark between runs 10 and 20 with no slots at all (G1 Task 4 round 0,
+/// default threads: PP-OCRv5 det plain +3.0 MiB, BASE +5.1; 2 threads: up to +1.8 with slots;
+/// 1 thread: +0.5 at most). macOS only, where the memory bars are measured (G-R10).
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn rss_plateaus_by_ten_runs() {
@@ -1321,6 +1329,8 @@ fn rss_plateaus_by_ten_runs() {
     if !cfg!(target_os = "macos") {
         return;
     }
+    let mib = |b: u64| b as f64 / MIB as f64;
+    let (half, three) = (MIB as u64 / 2, 3 * MIB as u64);
     let mut bad = Vec::new();
     for m in fixture_models() {
         let c = child_on(
@@ -1328,22 +1338,19 @@ fn rss_plateaus_by_ten_runs() {
             &DEFAULT_CAP.to_string(),
             Some(1),
         );
-        let mib = |b: u64| b as f64 / MIB as f64;
-        println!(
-            "{}: load + 1 run {:.1} MiB, 10 runs {:.1} MiB, 20 runs {:.1} MiB, replans {}",
+        let [a, b, z] = [c.max_rss10, c.max_rss20, c.max_rss];
+        let line = format!(
+            "{}: load + 1 run {:.1} MiB, after runs 10, 20, 30: {:.1} {:.1} {:.1}, replans {}",
             m.display(),
             mib(c.max_rss1),
-            mib(c.max_rss10),
-            mib(c.max_rss),
+            mib(a),
+            mib(b),
+            mib(z),
             c.replans
         );
-        if c.max_rss > c.max_rss10 + MIB as u64 {
-            bad.push(format!(
-                "{}: {:.1} -> {:.1} MiB",
-                m.display(),
-                mib(c.max_rss10),
-                mib(c.max_rss)
-            ));
+        println!("{line}");
+        if (b > a + half && z > b + half) || z > a + three {
+            bad.push(line);
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
