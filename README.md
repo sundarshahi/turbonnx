@@ -380,7 +380,7 @@ detection and ignores the cap.
 |---|---|---|
 | `RAYON_NUM_THREADS` | one per logical CPU | Thread pool size. `1` makes everything single-threaded. |
 | `TURBONNX_ISA` | detected level | Caps the ISA level (`scalar`, `neon`, `dotprod`, `i8mm` on aarch64). An unknown value is an error when an ONNX session is built. |
-| `TURBONNX_MAX_TENSOR_BYTES` | 4 GiB | Per-tensor allocation limit. |
+| `TURBONNX_MAX_TENSOR_BYTES` | 4 GiB | Allocation limit for each tensor. Not a budget for the whole session. |
 | `TURBONNX_ARENA_BYTES` | 1 GiB | Cap on the bytes a session keeps to reuse activations. `0` turns reuse off. |
 | `TURBONNX_DISABLE_OPT` | unset | Turns optimiser passes off: `all`, or a comma list of pass names. |
 | `TURBONNX_HOME` | `~/.turbonnx/home` | Where `fetch` stores models. |

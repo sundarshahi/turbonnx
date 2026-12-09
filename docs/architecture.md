@@ -66,7 +66,9 @@ Runtime's own rewrite rules and levels:
   QuickGelu;
 - level 3: Conv + residual Add + activation.
 
-Fused nodes live in the `turbonnx.internal` domain. `TURBONNX_DISABLE_OPT` turns passes off,
+Constant folding keeps a folded result only up to 64 MiB; the work it does at load is not
+bounded yet (see [security.md](security.md#known-gaps)). Fused nodes live in the
+`turbonnx.internal` domain. `TURBONNX_DISABLE_OPT` turns passes off,
 which is how the test suite proves the optimiser does not change correctness.
 
 ### Run
@@ -82,7 +84,8 @@ which is how the test suite proves the optimiser does not change correctness.
   and lifetime, a plan packs buffers whose lifetimes do not overlap into shared slots, and later
   runs of that shape replay the plan. A mismatch falls back to plain allocation, never to a
   wrong-sized buffer. `TURBONNX_ARENA_BYTES` caps it; `Session::trim()` frees it.
-- **Concurrency.** `Session` is `Sync`. Many threads may call `run` on one session at once.
+- **Concurrency.** `Session` is `Sync`. Many threads may call `run` on one session at once. Only
+  one run at a time uses the session's reused buffers; a run that overlaps it allocates plainly.
 - **Profiling.** `Session::run_profiled` returns per-node kernel times; `turbonnx bench --profile`
   uses it.
 
@@ -120,7 +123,9 @@ x86_64 kernels (AVX2, AVX-512, VNNI) are milestone X1. Today x86 runs correct bu
   `Type` (plus `Network` on the LLM side).
 - Every size computed from a model goes through checked arithmetic, and every tensor-sized
   allocation through one gate (`ops::check_tensor_bytes`) that enforces
-  `TURBONNX_MAX_TENSOR_BYTES`.
+  `TURBONNX_MAX_TENSOR_BYTES` per tensor. There is no per-session budget yet.
+- There is no `catch_unwind` boundary: errors are returned as `Err`, but a panic, if one were
+  reachable, would unwind into the caller.
 - CPU kernels return an error, not a panic, for a wrong buffer length or an overflowing
   geometry.
 - The CLI maps `Unsupported` to exit code 3 and everything else to 1.

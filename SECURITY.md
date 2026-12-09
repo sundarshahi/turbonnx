@@ -63,5 +63,12 @@ Out of scope:
 - The Python tools in `tools/`, which run only on trusted models to make test references.
 - Vulnerabilities in dependencies with no turbonnx-specific impact. Report those upstream.
 
-[docs/security.md](docs/security.md) describes the threat model, what is defended today and the
-known limits.
+## Known gaps
+
+Some protections are not built yet: there is no per-session memory budget (only a 4 GiB cap per
+tensor), constant folding at load is bounded by output size but not by work, there is no panic
+boundary, and there is no fuzzing. Until these land, run untrusted models under an OS memory limit
+and a timeout. Reports that show a concrete way to exploit these gaps are still welcome.
+
+[docs/security.md](docs/security.md) describes the threat model, what is defended today, the
+known gaps and the planned hardening.
