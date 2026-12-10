@@ -287,8 +287,9 @@ const CTC_MIN_AGREEMENT: f64 = 0.99;
 /// frames. So (a) every frame where ORT's best logit leads its second by at least
 /// `CTC_NEAR_TIE` must take ORT's token, and (b) at least `CTC_MIN_AGREEMENT` of all frames
 /// must. Only near-tie frames are exempt from (a); the exempted frames that differ are named
-/// with ORT's margin. Whether the CTC sequences match is reported, not required: an exempted
-/// frame can change a token.
+/// with ORT's margin. (c) Per row, the decoded CTC sequence may differ from ORT's by at most one
+/// token edit (Levenshtein over token IDs) per exempted frame of that row: an exempted frame can
+/// change a token, nothing else may.
 fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String> {
     if got.shape() != want.shape() {
         return Err(format!(
@@ -303,9 +304,9 @@ fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String
         return Err(format!("CTC logits have an empty axis: {:?}", got.shape()));
     }
     let (mut same, mut missed, mut exempt) = (0usize, Vec::new(), Vec::new());
-    let mut sequences_equal = true;
+    let (mut edits, mut over) = (0usize, Vec::new());
     for row in 0..rows {
-        let (mut gt, mut wt) = (Vec::new(), Vec::new());
+        let (mut gt, mut wt, row_exempt) = (Vec::new(), Vec::new(), exempt.len());
         for f in 0..frames {
             let at = (row * frames + f) * vocab;
             let (gf, wf) = (&g[at..at + vocab], &w[at..at + vocab]);
@@ -324,7 +325,15 @@ fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String
                 }
             }
         }
-        sequences_equal &= ctc_collapse(&gt, blank) == ctc_collapse(&wt, blank);
+        let (gs, ws) = (ctc_collapse(&gt, blank), ctc_collapse(&wt, blank));
+        let (d, allowed) = (edit_distance(&gs, &ws), exempt.len() - row_exempt);
+        edits += d;
+        if d > allowed {
+            over.push(format!(
+                "row {row}: CTC sequence {d} token edits from ORT's, over the {allowed} \
+                 near-tie frames: got {gs:?}, ORT {ws:?}"
+            ));
+        }
     }
     let agreement = same as f64 / (rows * frames) as f64;
     let exempt = if exempt.is_empty() {
@@ -333,8 +342,7 @@ fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String
         exempt.join("; ")
     };
     let report = format!(
-        "argmax agreement {agreement:.4}, near-ties exempted: {exempt}, CTC sequence {}",
-        if sequences_equal { "equal" } else { "differs" }
+        "argmax agreement {agreement:.4}, near-ties exempted: {exempt}, CTC edit distance {edits}"
     );
     if !missed.is_empty() {
         return Err(format!(
@@ -347,7 +355,25 @@ fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String
             "per-frame argmax agreement {agreement:.4} is below {CTC_MIN_AGREEMENT}; {report}"
         ));
     }
+    if !over.is_empty() {
+        return Err(format!("{}; {report}", over.join("; ")));
+    }
     Ok(report)
+}
+
+/// Levenshtein distance between two token sequences: insertions, deletions and substitutions.
+fn edit_distance(a: &[usize], b: &[usize]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, y) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(x != y))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 /// One query that passed the score threshold: batch row, class, and its
@@ -971,7 +997,8 @@ fn check_detection_also_enforces_orts_own_self_agreement_floor() {
 }
 
 /// The CTC bar: a flip on a near-tie frame passes and is named, a flip where ORT's margin is
-/// at least `CTC_NEAR_TIE` fails, and so does agreement under `CTC_MIN_AGREEMENT`.
+/// at least `CTC_NEAR_TIE` fails, and so does agreement under `CTC_MIN_AGREEMENT`; a decoded
+/// sequence as many token edits from ORT's as there are exempt frames passes, one more fails.
 #[test]
 fn ctc_bar_exempts_only_near_ties() {
     let logits = |frames: &[[f32; 3]]| {
@@ -989,6 +1016,21 @@ fn ctc_bar_exempts_only_near_ties() {
     assert!(
         ok.contains("frame 100: got 2, ORT 1 (ORT margin 0.100)"),
         "{ok}"
+    );
+    // ORT decodes [1], ours [1, 2]: 1 token edit for 1 exempt frame.
+    assert!(ok.contains("CTC edit distance 1"), "{ok}");
+
+    // Blanks, then 1, a near-tie 2, 1: ORT decodes [1, 2, 1]. Our one near-tie flip of the 2 to
+    // a 1 merges the run into [1]: 2 token edits for 1 exempt frame.
+    let mut merge = vec![[2.0, 0.0, 0.0]; 100];
+    merge.extend([[0.0, 2.0, 0.0], [0.0, 0.9, 1.0], [0.0, 2.0, 0.0]]);
+    let mut merged = merge.clone();
+    merged[101] = [0.0, 1.0, 0.9];
+    let err = check_ctc(&logits(&merged), &logits(&merge), 0)
+        .expect_err("2 token edits for 1 near-tie frame fail");
+    assert!(
+        err.contains("2 token edits from ORT's, over the 1"),
+        "{err}"
     );
 
     let mut sure = ort.clone();
