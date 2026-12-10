@@ -14,8 +14,8 @@
 //! - Blocks hold `block_tiles` tiles. A worker's whole working set (the 16 products' inputs
 //!   and outputs, the four padded input rows a block row reads, and the B panel `Sgemm` copies
 //!   for a product: `winograd_working_set`) is at most 256 KiB per thread: G-R8's N1-sized
-//!   blocking, a quarter of Neoverse N1's private 1 MiB L2. A conv whose blocks would hold fewer than
-//!   `MIN_TILES` tiles is outside the class and takes im2col: the census's 256-channel classes
+//!   blocking, a quarter of Neoverse N1's private 1 MiB L2. A conv whose blocks would hold fewer
+//!   than `MIN_TILES` tiles is outside the class and takes im2col: the census's 256-channel classes
 //!   (5 to 8 tiles) measured 0.78-1.07x of im2col at 1 thread, under G-R13's 1.15x.
 //!   Rejected: 32 KiB (N1's L1 share), 1 to 7 tiles a block, measured 0.13-0.60x of im2col at
 //!   1 thread on every census class (G1 Task 7 fix round 1).
@@ -177,11 +177,11 @@ pub fn winograd_working_set(c_in: usize, c_out: usize) -> Option<usize> {
 /// (G1 Task 7 fix round 1): each of the 16 products is then too narrow an `Sgemm`.
 const MIN_TILES: usize = 10;
 
-/// Tiles per block: the most whose buffers (`buffers`) and `Sgemm` panel fit 256 KiB, with one product's
-/// `c_in x tiles` inputs within 8 KiB, at most 256, a multiple of 16 (`Sgemm`'s panel) from 16
-/// up; 0 below `MIN_TILES`. The shape alone sets it, never the thread count. (512 KiB measured
-/// 1.3-1.8x slower on 32-channel convs and AuraFace's 64- and 128-channel ones at 1 thread, and
-/// no faster elsewhere; 32 KiB 2-7x slower than im2col: G1 Task 7.)
+/// Tiles per block: the most whose buffers (`buffers`) and `Sgemm` panel fit 256 KiB, with one
+/// product's `c_in x tiles` inputs within 8 KiB, at most 256, a multiple of 16 (`Sgemm`'s panel)
+/// from 16 up; 0 below `MIN_TILES`. The shape alone sets it, never the thread count. (512 KiB
+/// measured 1.3-1.8x slower on 32-channel convs and AuraFace's 64- and 128-channel ones at 1
+/// thread, and no faster elsewhere; 32 KiB 2-7x slower than im2col: G1 Task 7.)
 fn block_tiles(c_in: usize, c_out: usize) -> usize {
     const VALUES: usize = (256 << 10) / size_of::<f32>();
     // `buffers` is `per_tile * tb + 8` values.
@@ -459,7 +459,10 @@ fn fill_rows(
     // Padded column `2a + k` is input column `2a + k - pad_left`: `k` in `lo..hi` is inside.
     let first = (2 * a) as isize - g.pad_left;
     let lo = (-first).clamp(0, len as isize) as usize;
-    let hi = (g.w as isize - first).clamp(lo as isize, len as isize) as usize;
+    // Saturating: a public caller's `pad_left` near `isize::MAX` makes `w - first` overflow.
+    let hi = (g.w as isize)
+        .saturating_sub(first)
+        .clamp(lo as isize, len as isize) as usize;
     for (r, dst) in rows.chunks_exact_mut(len).enumerate() {
         let iy = (2 * row + r) as isize - g.pad_top;
         if !(0..g.h as isize).contains(&iy) {

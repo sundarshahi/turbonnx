@@ -734,6 +734,30 @@ fn winograd_refuses_outside_its_class() {
     assert!(winograd_pack(&[0.0; 10], 32, 32).is_err());
 }
 
+/// A left pad near `isize::MAX` through the public API (ONNX caps pads below the kernel): every
+/// tile reads the pad, so each output is its bias, with no overflow in a debug build.
+#[test]
+fn winograd_left_pad_near_isize_max_reads_zeros() {
+    let g = Conv2dGeom {
+        pad_left: isize::MAX - 2,
+        ..dense3(1, 32, 8, 8, (1, 1, 1, 1))
+    };
+    assert!(winograd_applies(&g, 32, 1));
+    let packed = winograd_pack(&conv_w(32, 32, 4), 32, 32).unwrap();
+    let b = noise(32, 5);
+    let y = run_winograd(
+        &noise(32 * 64, 6),
+        &packed,
+        Some(&b),
+        None,
+        &g,
+        &Epilogue::None,
+    );
+    for (co, plane) in y.chunks(64).enumerate() {
+        assert!(plane.iter().all(|&v| v == b[co]), "channel {co}");
+    }
+}
+
 /// 1, 3 and 8 threads, and every ISA level (the NEON transforms against the portable ones),
 /// give the same bits, NaN and infinite inputs included.
 #[test]
