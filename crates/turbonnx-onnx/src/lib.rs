@@ -1,4 +1,6 @@
 pub mod error;
+#[doc(hidden)]
+pub mod fuzz;
 pub mod onnx;
 pub mod ops;
 mod optimize;

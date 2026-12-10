@@ -1,0 +1,33 @@
+# cargo-fuzz targets for turbonnx-onnx (`cargo +nightly fuzz run load_and_run`). Not a member of
+# the turbonnx workspace: cargo fuzz builds it on its own. The targets' bodies live in
+# `turbonnx_onnx::fuzz`, which the regular test suite also runs (`tests/fuzz_smoke.rs`).
+[package]
+name = "turbonnx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+turbonnx-onnx = { path = "../crates/turbonnx-onnx" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "load_and_run"
+path = "fuzz_targets/load_and_run.rs"
+test = false
+doc = false
+bench = false
