@@ -53,15 +53,15 @@ pub(crate) struct NodeCache {
     /// reads it (`conv_transpose::pack_conv_transpose_w`), transposed once at
     /// load; shared as `packed_b` is. The session then drops W, so one copy is held.
     pub(crate) conv_t: Option<Arc<Vec<f32>>>,
-    /// The node's f32 products run on the gemm crate, never `Sgemm`: a layer
-    /// with a constant weight (input 1) whose output a dynamic quantize reads,
-    /// directly or through other nodes (`Session::new`). The quantize's
-    /// rounding turns last-bit differences into whole levels, so such a node
-    /// keeps the summation order it had before Task 8e. A measured choice,
-    /// not a derived one (Task 8e fix round 1): stt_int8's eight convs on
-    /// `Sgemm` flip one frame's argmax of 149 (ONNX Runtime's own 2-thread
-    /// run flips two), while its 48 attention products of two activations,
-    /// and rfdetr_nano_int8's 28, pass on `Sgemm`.
+    /// The node's f32 products run on the gemm crate, never `Sgemm`: a MatMul,
+    /// Gemm or ConvTranspose layer with a constant weight (input 1) whose
+    /// output a dynamic quantize reads, directly or through other nodes
+    /// (`Session::new`). The quantize's rounding turns last-bit differences
+    /// into whole levels, so such a node keeps the summation order it had
+    /// before Task 8e. A Conv or FusedConv never is: the gemm crate sizes its
+    /// blocks from the host's caches, so its bits, and stt_int8's argmax, moved
+    /// with the host (G1 Task 9c: 0.9799 on a glibc VM, 1.0000 on macOS); on
+    /// `Sgemm` stt_int8's logits are the same bits on every host.
     pub(crate) gemm_crate: bool,
     /// A DynamicQuantizeMatMul's count of DynamicQuantizeMatMuls (itself
     /// included) quantising the same input: from 2 they quantise and pack it
@@ -165,7 +165,8 @@ pub(crate) fn node_cache<'t>(
         "FusedConv" | "MatMulBias" => internal,
         _ => false,
     };
-    let gemm_crate = feeds_quantize && sgemm_op;
+    let conv = matches!(proto.op_type.as_str(), "Conv" | "FusedConv");
+    let gemm_crate = feeds_quantize && sgemm_op && !conv;
     let trans_b = proto
         .attribute
         .iter()
