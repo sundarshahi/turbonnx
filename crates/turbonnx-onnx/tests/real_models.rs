@@ -1104,8 +1104,7 @@ fn f32_weights_are_held_once() {
     );
 }
 
-/// AuraFace's convs Winograd may take: 3x3 Convs, both sides at least 32 channels, one group,
-/// stride and dilation 1 (G-R13's class, `conv::winograd_fits`), counted from the file. Its
+/// AuraFace's convs Winograd may take (`common::winograd_eligible_convs`), counted from the file. Its
 /// input is 112x112, so none has a static output under 7x7, no weight is shared, and no dynamic
 /// quantize reads any. `prefer_speed(true)` holds U for every one of them and none beside W;
 /// the default budget holds fewer. Both sessions match ORT.
@@ -1115,31 +1114,7 @@ fn f32_weights_are_held_once() {
 fn prefer_speed_stores_every_eligible_conv() {
     let dir = fixtures_root().join("auraface");
     let path = dir.join("model.onnx");
-    let model = load_model(&path).expect("load auraface");
-    let graph = model.graph.as_ref().expect("graph");
-    let ints = |n: &NodeProto, name: &str| {
-        n.attribute
-            .iter()
-            .find(|a| a.name == name)
-            .map(|a| (a.i, a.ints.clone()))
-    };
-    let eligible = graph
-        .node
-        .iter()
-        .filter(|n| n.op_type == "Conv")
-        .filter(|n| {
-            let dims = n
-                .input
-                .get(1)
-                .and_then(|w| graph.initializer.iter().find(|t| &t.name == w))
-                .map_or(&[][..], |t| &t.dims[..]);
-            let ones = |name| ints(n, name).is_none_or(|(_, v)| v.iter().all(|&x| x == 1));
-            matches!(dims, &[m, c, 3, 3] if m >= 32 && c >= 32)
-                && ints(n, "group").is_none_or(|(g, _)| g == 1)
-                && ones("strides")
-                && ones("dilations")
-        })
-        .count();
+    let (eligible, _) = common::winograd_eligible_convs(&load_model(&path).expect("load auraface"));
     let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
     let fast = SessionOptions::default().prefer_speed(true);
     let speed = Session::from_path_with_options(&path, fast).expect("load prefer_speed");

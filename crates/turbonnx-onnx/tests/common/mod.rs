@@ -497,3 +497,40 @@ pub fn run_node_tests_in(
 
     summary
 }
+
+/// The Conv nodes of `model` whose weight Winograd may take, counted from the file: an f32
+/// initializer of shape `[m, c, 3, 3]` with both sides at least 32 channels, one group, stride
+/// and dilation 1 (G-R13's class, `conv::winograd_fits`). Returns their count and their weights'
+/// f32 bytes. It does not check output sizes, dynamic quantizes or shared weights.
+pub fn winograd_eligible_convs(model: &ModelProto) -> (usize, u64) {
+    let Some(graph) = model.graph.as_ref() else {
+        return (0, 0);
+    };
+    let ints = |n: &NodeProto, name: &str| {
+        n.attribute
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| (a.i, a.ints.clone()))
+    };
+    let mut found = (0, 0);
+    for n in graph.node.iter().filter(|n| n.op_type == "Conv") {
+        let Some(w) = n
+            .input
+            .get(1)
+            .and_then(|w| graph.initializer.iter().find(|t| &t.name == w))
+        else {
+            continue;
+        };
+        let ones = |name| ints(n, name).is_none_or(|(_, v)| v.iter().all(|&x| x == 1));
+        if w.data_type == 1
+            && matches!(w.dims[..], [m, c, 3, 3] if m >= 32 && c >= 32)
+            && ints(n, "group").is_none_or(|(g, _)| g == 1)
+            && ones("strides")
+            && ones("dilations")
+        {
+            found.0 += 1;
+            found.1 += w.dims.iter().product::<i64>() as u64 * 4;
+        }
+    }
+    found
+}
