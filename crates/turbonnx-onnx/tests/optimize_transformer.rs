@@ -531,3 +531,41 @@ fn dql_read_elsewhere_is_not_folded() {
         );
     }
 }
+
+/// LayerNorm over a non-last axis: x `[2, C, C]` normalised over axis 1 (or -2), gamma and beta
+/// rank-1 `[C]` as in the fusable form, so only the axis differs. A valid graph that is not
+/// `LayerNormalization(axis -1)`: it must not fuse, and the outputs stay the unfused bits.
+#[test]
+fn layer_norm_non_last_axis_does_not_fuse() {
+    for axis in [1, -2] {
+        for opset in [13, 17, 18] {
+            let label = format!("axis {axis} opset {opset}");
+            let m = ln_model(opset, &[axis]);
+            check(&label, &m, "layer_norm", 0, &[2, LN_C, LN_C], 0.0);
+        }
+    }
+}
+
+/// PP-OCRv5 rec's five decomposed LayerNorms (`x - ReduceMean(x)`, `Pow 2`, `ReduceMean`,
+/// `Add eps`, `Sqrt`, `Div`, `Mul gamma`, `Add beta`, each between Identity nodes) all fuse:
+/// 5 rewrites, the count of the Pow-form patterns onnxruntime 1.32's `LayerNormFusion` matches
+/// in this model. ORT's optimised graph holds 3 `LayerNormalization` and 1
+/// `SkipLayerNormalization` for them (its TransposeOptimizer first pushes the encoder's input
+/// Transpose through the first pattern's ReduceMean and Sub, so that one no longer matches; the
+/// last becomes SkipLayerNormalization with its residual Add). turbonnx emits a standard
+/// `LayerNormalization` for each and leaves every residual Add separate (G-R15). The outputs
+/// meet the f32 bars (rtol 1e-3, atol 1e-4) against the fixture's ORT outputs.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn ppocr_rec_layer_norms_fuse() {
+    let root = std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES is unset");
+    let dir = std::path::Path::new(&root).join("ppocr_v5_rec_deva");
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let s = Session::from_path(&dir.join("model.onnx")).expect("session");
+    assert_eq!(count(&s, "layer_norm"), 5, "layer_norm rewrites");
+    let set = dir.join("test_data_set_0");
+    let x = common::read_pb(set.join("input_0.pb"));
+    let got = s.run(vec![(s.input_names()[0].clone(), x)]).expect("run");
+    let want = common::read_pb(set.join("output_0.pb"));
+    common::assert_close("ppocr_v5_rec_deva", &got[0].1, &want, 1e-3, 1e-4);
+}
