@@ -78,7 +78,7 @@ fn reference(op: UnaryOp) -> Box<dyn Fn(f32) -> f32> {
         UnaryOp::HardSigmoid { alpha, beta } => {
             Box::new(move |v: f32| (alpha * v + beta).clamp(0.0, 1.0))
         }
-        UnaryOp::HardSwish => Box::new(|v: f32| v * (v / 6.0 + 0.5).clamp(0.0, 1.0)),
+        UnaryOp::HardSwish => Box::new(|v: f32| v * (v * (1.0 / 6.0) + 0.5).clamp(0.0, 1.0)),
         UnaryOp::Clip { min, max } => Box::new(move |v| clamp(v, Some(min), Some(max))),
         UnaryOp::Sqrt => Box::new(f32::sqrt),
         UnaryOp::Exp => Box::new(turbonnx_cpu::exp_f32),

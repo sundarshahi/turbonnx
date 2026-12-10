@@ -602,15 +602,16 @@ pub(crate) fn hard_sigmoid(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Ve
 }
 
 /// HardSwish: `x * HardSigmoid(x; alpha=1/6, beta=1/2)`. Not an ORT CPU
-/// kernel (only its CUDA/JS/WebGPU/QNN providers have one); this is the
-/// plain ONNX operator-spec formula.
+/// kernel (only its CUDA/JS/WebGPU/QNN providers have one): ORT runs the
+/// spec's function body, HardSigmoid with `alpha` the float 1/6 and then a
+/// Mul, so `x * 1/6` is a multiply here too, rounded on its own.
 pub(crate) fn hard_swish(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
     Ok(vec![unary_float(
         "HardSwish",
         x,
-        |v: f32| v * (v / 6.0 + 0.5).clamp(0.0, 1.0),
-        |v: f64| v * (v / 6.0 + 0.5).clamp(0.0, 1.0),
+        |v: f32| v * (v * (1.0 / 6.0) + 0.5).clamp(0.0, 1.0),
+        |v: f64| v * (v * (1.0 / 6.0) + 0.5).clamp(0.0, 1.0),
     )?])
 }
 

@@ -343,7 +343,7 @@ fn unary_ops_match_general_through_run_op() {
             |v| (0.3 * v + 0.4).clamp(0.0, 1.0),
         ),
         ("HardSwish", 14, vec![], vec![], |v| {
-            v * (v / 6.0 + 0.5).clamp(0.0, 1.0)
+            v * (v * (1.0 / 6.0) + 0.5).clamp(0.0, 1.0)
         }),
         ("Sqrt", 13, vec![], vec![], f32::sqrt),
         ("Exp", 13, vec![], vec![], turbonnx_cpu::exp_f32),

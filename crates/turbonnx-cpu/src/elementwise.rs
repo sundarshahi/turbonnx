@@ -406,7 +406,8 @@ pub fn unary_f32_in_place(op: UnaryOp, x: &mut [f32]) {
         UnaryOp::Relu => map(x, relu),
         UnaryOp::Sigmoid => map_costly(x, sigmoid_f32),
         UnaryOp::HardSigmoid { alpha, beta } => map(x, |v| (alpha * v + beta).clamp(0.0, 1.0)),
-        UnaryOp::HardSwish => map(x, |v| v * (v / 6.0 + 0.5).clamp(0.0, 1.0)),
+        // ORT's HardSigmoid with alpha 1/6, then the Mul: a multiply, not a divide.
+        UnaryOp::HardSwish => map(x, |v| v * (v * (1.0 / 6.0) + 0.5).clamp(0.0, 1.0)),
         UnaryOp::Clip { min, max } => map(x, |v| {
             let v = if v < min { min } else { v };
             if v > max { max } else { v }
