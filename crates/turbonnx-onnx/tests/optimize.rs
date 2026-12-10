@@ -984,3 +984,104 @@ fn near_miss_epilogues_do_not_fuse() {
         assert_same(label, &run(&fused, x_feed(&shape)), &want);
     }
 }
+
+/// MatMul + bias Add (`matmul_bias_add`): a constant 2-D B and a constant finite `[n]` bias,
+/// on either side of the Add, fuse for a 2-D and a 3-D A and give the unfused pair's bytes
+/// (with B packed, the bias is added in Sgemm's epilogue); one whose output reaches a
+/// DynamicQuantizeLinear fuses, keeps the gemm crate (B unpacked) and its bytes. Near misses
+/// stay unfused, outputs unchanged: a `[1, n]` bias, a non-finite one, a second reader of the
+/// MatMul, the MatMul a graph output.
+#[test]
+fn matmul_bias_add_fuses_with_the_pairs_bytes() {
+    let (k, n) = (40, 24);
+    let mut inf = noise(n, 5);
+    inf[3] = f32::INFINITY;
+    let init = || {
+        vec![
+            f32_init("w", &[k, n], noise(k * n, 3)),
+            f32_init("b", &[n], noise(n, 4)),
+            f32_init("b2", &[1, n], noise(n, 4)),
+            f32_init("bi", &[n], inf.clone()),
+        ]
+    };
+    let mm = || node("MatMul", &["x", "w"], &["y"], vec![]);
+    let add = |l: &str, r: &str| node("Add", &[l, r], &["z"], vec![]);
+    let dql = node("DynamicQuantizeLinear", &["z"], &["q", "s", "zp"], vec![]);
+    let relu = node("Relu", &["y"], &["r"], vec![]);
+    type Case<'a> = (&'a str, Vec<NodeProto>, Vec<&'a str>, usize, Vec<usize>);
+    let cases: Vec<Case> = vec![
+        (
+            "bias second, 3-D A",
+            vec![mm(), add("y", "b")],
+            vec!["z"],
+            1,
+            vec![2, 7, k],
+        ),
+        (
+            "bias first, 3-D A",
+            vec![mm(), add("b", "y")],
+            vec!["z"],
+            1,
+            vec![3, 5, k],
+        ),
+        (
+            "bias second, 2-D A",
+            vec![mm(), add("y", "b")],
+            vec!["z"],
+            1,
+            vec![9, k],
+        ),
+        (
+            "feeds a DQL",
+            vec![mm(), add("y", "b"), dql],
+            vec!["q", "s", "zp"],
+            1,
+            vec![2, 7, k],
+        ),
+        (
+            "[1, n] bias",
+            vec![mm(), add("y", "b2")],
+            vec!["z"],
+            0,
+            vec![2, 7, k],
+        ),
+        (
+            "non-finite bias",
+            vec![mm(), add("y", "bi")],
+            vec!["z"],
+            0,
+            vec![2, 7, k],
+        ),
+        (
+            "second reader",
+            vec![mm(), add("y", "b"), relu],
+            vec!["z", "r"],
+            0,
+            vec![2, 7, k],
+        ),
+        (
+            "MatMul output",
+            vec![mm(), add("y", "b")],
+            vec!["z", "y"],
+            0,
+            vec![2, 7, k],
+        ),
+    ];
+    let bytes = |out: Vec<(String, Tensor)>| -> Vec<Vec<u8>> {
+        out.iter().map(|(n, t)| t.to_pb_bytes(n)).collect()
+    };
+    for (label, nodes, outputs, fuses, xshape) in cases {
+        let m = model(nodes, init(), &["x"], &outputs);
+        let on = session(&m, None).expect("session");
+        let off = session(&m, Some("matmul_bias_add")).expect("session");
+        assert_eq!(on.opt_stats().0["matmul_bias_add"], fuses, "{label}");
+        if label == "feeds a DQL" {
+            assert_eq!(on.gemm_crate_nodes(), 1, "{label}");
+            assert_eq!(on.prepacked_f32_weights().0, 0, "{label}");
+        } else if fuses == 1 && cfg!(target_arch = "aarch64") {
+            assert_eq!(on.prepacked_f32_weights(), (1, 0), "{label}");
+        }
+        let (got, want) = (run(&on, x_feed(&xshape)), run(&off, x_feed(&xshape)));
+        assert!(bytes(got) == bytes(want), "{label}: fused bytes differ");
+    }
+}

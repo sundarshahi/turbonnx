@@ -202,7 +202,8 @@ pub struct GemmEpilogue<'a> {
     pub act: Epilogue,
     /// One value per row of C.
     pub bias: Option<&'a [f32]>,
-    /// `z[i * ldz + j]` is added to C's row `i`, column `j`.
+    /// `z[i * ldz + j]` is added to C's row `i`, column `j`; `ldz` 0 adds one row of `n` to
+    /// every row (a per-column bias).
     pub z: Option<&'a [f32]>,
     pub ldz: usize,
 }
@@ -343,7 +344,11 @@ impl Sgemm<'_> {
             if e.bias.is_some_and(|b| b.len() < m) {
                 return Err(shape_err(format!("bias has fewer than {m} values")));
             }
-            if e.z.is_some_and(|z| !fits(z.len(), m, n, e.ldz)) {
+            let z_ok = |z: &[f32]| match e.ldz {
+                0 => z.len() >= n,
+                ld => fits(z.len(), m, n, ld),
+            };
+            if e.z.is_some_and(|z| !z_ok(z)) {
                 return Err(shape_err(format!(
                     "z is too small for {m} x {n} with row stride {}",
                     e.ldz

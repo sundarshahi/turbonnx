@@ -13,7 +13,7 @@ use std::mem::MaybeUninit;
 
 use ndarray::{ArrayD, ArrayViewD, Axis, CowArray, IxDyn};
 use rayon::prelude::*;
-use turbonnx_cpu::{MatA, MatB, PackedF32, Sgemm, gemv_f32};
+use turbonnx_cpu::{Epilogue, GemmEpilogue, MatA, MatB, PackedF32, Sgemm, gemv_f32};
 
 use super::elementwise::broadcast_shape;
 use super::quant::cpu_err;
@@ -526,7 +526,7 @@ pub(crate) fn matmul(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
     let a = Node::input(inputs, 0)?;
     if let Some(packed) = &node.cache.packed_f32 {
         return match a {
-            Tensor::F32(aa) => matmul_packed(aa, packed),
+            Tensor::F32(aa) => matmul_packed(aa, packed, None),
             _ => Err(TurbonnxError::Type(format!(
                 "MatMul: 'A' must be F32 against its F32 'B', got {:?}",
                 a.dtype()
@@ -601,7 +601,11 @@ pub(crate) fn matmul(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
 /// MatMul against the B the session packed at load (and may have dropped
 /// since): B is 2-D, so every row of A, whatever its batch, is one row of a
 /// single product.
-fn matmul_packed(aa: &ArrayD<f32>, packed: &PackedF32) -> Result<Vec<Tensor>> {
+fn matmul_packed(
+    aa: &ArrayD<f32>,
+    packed: &PackedF32,
+    bias: Option<&[f32]>,
+) -> Result<Vec<Tensor>> {
     let (k, n) = (packed.k(), packed.n());
     let shape = aa.shape();
     let Some((&ka, batch)) = shape.split_last() else {
@@ -636,7 +640,13 @@ fn matmul_packed(aa: &ArrayD<f32>, packed: &PackedF32) -> Result<Vec<Tensor>> {
         },
         b: MatB::Packed(packed),
         beta: 0.0,
-        epilogue: None,
+        // The bias as `z` with row stride 0: one row added to every row of C.
+        epilogue: bias.map(|b| GemmEpilogue {
+            act: Epilogue::None,
+            bias: None,
+            z: Some(b),
+            ldz: 0,
+        }),
         parallel: true,
     };
     // SAFETY: `out` has room for the `rows x n` C (row stride n); beta 0, so it is written
@@ -647,6 +657,53 @@ fn matmul_packed(aa: &ArrayD<f32>, packed: &PackedF32) -> Result<Vec<Tensor>> {
     Ok(vec![Tensor::F32(
         ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
     )])
+}
+
+/// `MatMulBias` (the `matmul_bias_add` pass): MatMul, then the constant `[n]` bias (input 2)
+/// added to each output row. With B packed the add runs in Sgemm's epilogue after each
+/// output's whole sum, `y + b` once, so the bits are the separate Add's; otherwise MatMul runs
+/// as it would alone and the add follows.
+pub(crate) fn matmul_bias(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let bias = match Node::input(inputs, 2)? {
+        Tensor::F32(b) if b.ndim() == 1 => b.as_slice().expect("a 1-D array is contiguous"),
+        b => {
+            return Err(TurbonnxError::Type(format!(
+                "MatMulBias: the bias must be 1-D F32, got {:?} {:?}",
+                b.dtype(),
+                b.shape()
+            )));
+        }
+    };
+    let n = bias.len();
+    let a = Node::input(inputs, 0)?;
+    if let (Some(packed), Tensor::F32(aa)) = (&node.cache.packed_f32, a) {
+        if packed.n() != n {
+            return Err(TurbonnxError::Shape(format!(
+                "MatMulBias: {n} bias values for {} columns",
+                packed.n()
+            )));
+        }
+        return matmul_packed(aa, packed, Some(bias));
+    }
+    let mut out = matmul(node, &inputs[..2])?;
+    let Some(Tensor::F32(y)) = out.first_mut() else {
+        return Err(TurbonnxError::Type("MatMulBias: F32 only".to_string()));
+    };
+    if y.ndim() == 0 || y.shape().last() != Some(&n) {
+        return Err(TurbonnxError::Shape(format!(
+            "MatMulBias: {n} bias values for output {:?}",
+            y.shape()
+        )));
+    }
+    let y = y
+        .as_slice_mut()
+        .expect("MatMul's output is standard layout");
+    for row in y.chunks_exact_mut(n.max(1)) {
+        for (v, &b) in row.iter_mut().zip(bias) {
+            *v += b;
+        }
+    }
+    Ok(out)
 }
 
 /// MatMul's B packed once at load for `Sgemm`: a 2-D F32 tensor in standard

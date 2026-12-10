@@ -162,7 +162,7 @@ pub(crate) fn node_cache<'t>(
     // Only the ops whose f32 products `matmul::own_sgemm` places carry it.
     let sgemm_op = match proto.op_type.as_str() {
         "Conv" | "ConvTranspose" | "MatMul" | "Gemm" => onnx,
-        "FusedConv" => internal,
+        "FusedConv" | "MatMulBias" => internal,
         _ => false,
     };
     let gemm_crate = feeds_quantize && sgemm_op;
@@ -213,11 +213,14 @@ pub(crate) fn node_cache<'t>(
         None => fixed(name),
     };
     let packed_f32 = match proto.op_type.as_str() {
-        _ if gemm_crate || !onnx => None,
-        "MatMul" => shared(&mut packings.f32, f32_key, || {
+        _ if gemm_crate => None,
+        "MatMul" if onnx => shared(&mut packings.f32, f32_key, || {
             matmul::pack_matmul_b_f32(weight?)
         }),
-        "Gemm" => shared(&mut packings.f32, f32_key, || {
+        "MatMulBias" if internal => shared(&mut packings.f32, f32_key, || {
+            matmul::pack_matmul_b_f32(weight?)
+        }),
+        "Gemm" if onnx => shared(&mut packings.f32, f32_key, || {
             matmul::pack_gemm_b(weight?, trans_b)
         }),
         _ => None,
@@ -440,6 +443,7 @@ const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
     ("", "ConvTranspose"),
     ("", "Conv"),
     (INTERNAL_DOMAIN, "FusedConv"),
+    (INTERNAL_DOMAIN, "MatMulBias"),
     (INTERNAL_DOMAIN, "MatMulIntegerToFloat"),
     (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
 ];
@@ -949,6 +953,7 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         let lend = elementwise::lend;
         return match node.op_type {
             "FusedConv" => fused_conv::fused_conv(node, inputs),
+            "MatMulBias" => matmul::matmul_bias(node, &elementwise::lend(&inputs)),
             "Gelu" => fused::gelu(node, inputs),
             "QuickGelu" => fused::quick_gelu(node, inputs),
             "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" => {

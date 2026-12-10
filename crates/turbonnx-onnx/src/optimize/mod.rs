@@ -9,7 +9,7 @@
 //! Order, as ORT's levels: constant folding, Identity removal, Conv+BN and
 //! Conv+Add (level 1, repeated until a round changes nothing, at most 10
 //! rounds); then dynamic-int8 MatMul, Conv+activation, Conv+PRelu,
-//! Conv+Swish, GELU, LayerNorm and QuickGelu (level 2); then
+//! MatMul+bias, Conv+Swish, GELU, LayerNorm and QuickGelu (level 2); then
 //! Conv+Add+activation (level 3). Conv+PRelu and Conv+Swish are turbonnx's
 //! own (ORT's CPU fusions take neither).
 
@@ -18,6 +18,7 @@ mod dq_matmul;
 mod fold;
 mod gelu;
 mod layer_norm;
+mod matmul_bias;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -33,12 +34,13 @@ pub const DISABLE_OPT_ENV: &str = "TURBONNX_DISABLE_OPT";
 /// Every pass, in the order they run, then `winograd`, which is no graph rewrite: it lets
 /// `Session::new` pack Conv weights for Winograd (`NodeCache::winograd`), and its count is the
 /// nodes it packed.
-const PASSES: [&str; 13] = [
+const PASSES: [&str; 14] = [
     "const_fold",
     "identity",
     "bn_into_conv",
     "conv_bias_add",
     "dq_matmul",
+    "matmul_bias_add",
     "conv_activation",
     "conv_prelu",
     "conv_swish",
@@ -95,6 +97,7 @@ pub(crate) fn optimize(
         }
     }
     run(&mut cx, "dq_matmul", dq_matmul::dq_matmul)?;
+    run(&mut cx, "matmul_bias_add", matmul_bias::matmul_bias_add)?;
     run(&mut cx, "conv_activation", conv::conv_activation)?;
     run(&mut cx, "conv_prelu", conv::conv_prelu)?;
     run(&mut cx, "conv_swish", conv::conv_swish)?;
