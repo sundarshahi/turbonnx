@@ -12,6 +12,7 @@ ConvInteger
 ConvTranspose
 Cos
 Div
+Dropout
 DynamicQuantizeLinear
 Equal
 Erf

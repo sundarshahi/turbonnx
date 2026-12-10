@@ -674,6 +674,7 @@ impl<'a> Node<'a> {
 /// Ops with a working implementation; equal to `tools/m1_ops.txt`.
 pub const SUPPORTED: &[&str] = &[
     "Identity",
+    "Dropout",
     "Constant",
     "Clip",
     "Add",
@@ -996,6 +997,7 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
     }
     match node.op_type {
         "Identity" => return Ok(vec![into_owned(take_input(&mut inputs, 0)?)]),
+        "Dropout" => return dropout(node, inputs),
         "Reshape" => return shape::reshape(node, inputs),
         "Flatten" => return shape::flatten(node, inputs),
         "Squeeze" => return shape::squeeze(node, inputs),
@@ -1076,6 +1078,58 @@ fn run_lent(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
             opset: node.opset,
         }),
     }
+}
+
+/// Dropout at inference: Y is X, moved when the node owns it. A mask output,
+/// when the node names one, is what onnxruntime 1.32.0 writes: zeros of X's
+/// type before opset 10, false at 10 and 11, true from 12. Training mode
+/// with a nonzero ratio drops at random: `Err(Unsupported)`, never X.
+fn dropout(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
+    let given = |i: usize| inputs.get(i).and_then(Option::as_deref);
+    let training = match given(2) {
+        None => false,
+        Some(Tensor::Bool(t)) => t.iter().any(|&b| b),
+        Some(t) => {
+            return Err(TurbonnxError::Type(format!(
+                "Dropout: 'training_mode' must be bool, got {:?}",
+                t.dtype()
+            )));
+        }
+    };
+    let ratio = match given(1) {
+        Some(Tensor::F32(r)) => r.iter().next().map(|&v| f64::from(v)),
+        Some(Tensor::F64(r)) => r.iter().next().copied(),
+        _ => None,
+    };
+    if training && ratio.unwrap_or(0.5) != 0.0 {
+        return Err(TurbonnxError::Unsupported {
+            op: "Dropout (training_mode)".to_string(),
+            domain: node.proto.domain.clone(),
+            opset: node.opset,
+        });
+    }
+    let y = into_owned(take_input(&mut inputs, 0)?);
+    arena::recycle_owned(inputs);
+    if node.proto.output.get(1).is_none_or(String::is_empty) {
+        return Ok(vec![y]);
+    }
+    fn filled<T: Clone + 'static>(like: &Tensor, v: T) -> Result<ArrayD<T>> {
+        let v = try_filled_vec("Dropout", like.len(), v)?;
+        Ok(ArrayD::from_shape_vec(IxDyn(like.shape()), v).expect("length matches shape"))
+    }
+    let mask = match (node.opset, &y) {
+        (12.., _) => Tensor::Bool(filled(&y, true)?),
+        (10 | 11, _) => Tensor::Bool(filled(&y, false)?),
+        (_, Tensor::F32(_)) => Tensor::F32(filled(&y, 0.0)?),
+        (_, Tensor::F64(_)) => Tensor::F64(filled(&y, 0.0)?),
+        (_, t) => {
+            return Err(TurbonnxError::Type(format!(
+                "Dropout: no mask of {:?} before opset 10",
+                t.dtype()
+            )));
+        }
+    };
+    Ok(vec![y, mask])
 }
 
 fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {

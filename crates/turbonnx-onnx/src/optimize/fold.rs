@@ -1,5 +1,5 @@
 // Ported from onnxruntime v1.32.0 onnxruntime/core/optimizer/constant_folding.cc and
-// onnxruntime/core/optimizer/identity_elimination.cc. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+// onnxruntime/core/optimizer/{identity_elimination.cc,dropout_elimination.cc}. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
 //! Constant folding and Identity removal.
 
@@ -271,7 +271,8 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
     Ok(folded)
 }
 
-/// ORT's `EliminateIdentity`. An Identity whose output is not a graph
+/// ORT's `EliminateIdentity` and `EliminateDropout`. An Identity, or a
+/// Dropout that is one (`dropout_is_identity`), whose output is not a graph
 /// output goes, its readers reading its input instead. One whose output is
 /// a graph output, read by no node, goes when its input comes from a node,
 /// is not itself a graph output and has no other reader: that node then
@@ -279,11 +280,15 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
 pub(super) fn identity(cx: &mut Ctx) -> Result<usize> {
     let mut removed = 0;
     for i in 0..cx.graph.node.len() {
-        if !cx.is_op(i, "Identity", 1) {
-            continue;
-        }
         let node = cx.node(i);
-        let ([src], [dst]) = (node.input.as_slice(), node.output.as_slice()) else {
+        let (src, dst) = if cx.is_op(i, "Identity", 1) {
+            let ([src], [dst]) = (node.input.as_slice(), node.output.as_slice()) else {
+                continue;
+            };
+            (src, dst)
+        } else if dropout_is_identity(cx, i) {
+            (&node.input[0], &node.output[0])
+        } else {
             continue;
         };
         if src.is_empty() || dst.is_empty() {
@@ -306,6 +311,22 @@ pub(super) fn identity(cx: &mut Ctx) -> Result<usize> {
         removed += 1;
     }
     Ok(removed)
+}
+
+/// A Dropout whose Y is its X at every run: it has an X and a Y, no node or
+/// graph output reads its mask, and its `training_mode`, if any, is a
+/// constant false. ORT's non-training build drops a Dropout whatever its
+/// `training_mode`; one in training mode stays here, and fails to run.
+fn dropout_is_identity(cx: &Ctx, i: usize) -> bool {
+    let node = cx.node(i);
+    let unread = |m: &String| m.is_empty() || (cx.readers(m).is_empty() && !cx.is_output(m));
+    cx.is_op(i, "Dropout", 1)
+        && !node.input.is_empty()
+        && !node.output.is_empty()
+        && node.output[1..].iter().all(unread)
+        && node.input.get(2).is_none_or(|t| {
+            t.is_empty() || matches!(cx.constant(t), Some(Tensor::Bool(a)) if a.iter().all(|&b| !b))
+        })
 }
 
 #[cfg(test)]

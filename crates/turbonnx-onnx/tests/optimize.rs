@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{assert_close, t_f32, t_i64};
+use common::{assert_close, t_bool, t_f32, t_i64};
 use turbonnx_onnx::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
@@ -1084,4 +1084,80 @@ fn matmul_bias_add_fuses_with_the_pairs_bytes() {
         let (got, want) = (run(&on, x_feed(&xshape)), run(&off, x_feed(&xshape)));
         assert!(bytes(got) == bytes(want), "{label}: fused bytes differ");
     }
+}
+
+/// ORT's `EliminateDropout`, in the `identity` pass: a Dropout whose mask no
+/// node or graph output reads goes, as an Identity does, so it never copies
+/// at run time. One whose mask is read stays, and so does one in training
+/// mode, which then fails to run rather than pass X through.
+#[test]
+fn dropout_goes_when_its_mask_is_unused() {
+    let graph = |dropout: NodeProto, init: Vec<TensorProto>, outputs: &[&str]| {
+        model(
+            vec![
+                node("Relu", &["x"], &["r"], vec![]),
+                dropout,
+                node("Sigmoid", &["d"], &["y"], vec![]),
+            ],
+            init,
+            &["x"],
+            outputs,
+        )
+    };
+    let flag = |v: bool| vec![t_bool(&[], vec![v]).to_proto("tm")];
+    let cases = [
+        (
+            "no mask",
+            graph(node("Dropout", &["r"], &["d"], vec![]), vec![], &["y"]),
+            1,
+        ),
+        (
+            "mask nothing reads",
+            graph(node("Dropout", &["r"], &["d", "m"], vec![]), vec![], &["y"]),
+            1,
+        ),
+        (
+            "training_mode a constant false",
+            graph(
+                node("Dropout", &["r", "", "tm"], &["d"], vec![]),
+                flag(false),
+                &["y"],
+            ),
+            1,
+        ),
+        (
+            // As for an Identity: Relu can't write `d` while Sigmoid reads it.
+            "Y a graph output a node reads",
+            graph(node("Dropout", &["r"], &["d"], vec![]), vec![], &["d", "y"]),
+            0,
+        ),
+        (
+            "mask a graph output",
+            graph(
+                node("Dropout", &["r"], &["d", "m"], vec![]),
+                vec![],
+                &["y", "m"],
+            ),
+            0,
+        ),
+    ];
+    let feed = || x_feed(&[1, C, 6, 6]);
+    for (label, m, removed) in cases {
+        let want = run(&session(&m, Some("all")).expect(label), feed());
+        let s = session(&m, None).expect(label);
+        assert_eq!(s.opt_stats().0.get("identity"), Some(&removed), "{label}");
+        assert_same(label, &run(&s, feed()), &want);
+    }
+
+    let training = graph(
+        node("Dropout", &["r", "", "tm"], &["d"], vec![]),
+        flag(true),
+        &["y"],
+    );
+    let s = session(&training, None).expect("training-mode session");
+    assert_eq!(s.opt_stats().0.get("identity"), Some(&0), "training mode");
+    assert!(
+        matches!(s.run(feed()), Err(TurbonnxError::Unsupported { .. })),
+        "training mode must not run as an identity"
+    );
 }
