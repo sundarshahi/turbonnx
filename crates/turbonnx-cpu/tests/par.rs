@@ -50,3 +50,22 @@ fn one_thread_means_one_part() {
         }
     });
 }
+
+/// `rows_indexed` hands each row its own index, split or not: rows of 2048
+/// f32 make 512 KiB, past the `Work::Bytes` floor, so 8 threads split them.
+#[test]
+fn rows_indexed_passes_each_row_its_index() {
+    let (rows, len) = (64, 2048);
+    for threads in [1, 8] {
+        let mut x = vec![-1.0f32; rows * len];
+        pool(threads).install(|| {
+            par::rows_indexed(&mut x, len, Work::Bytes, |r, row| row.fill(r as f32));
+        });
+        for (r, row) in x.chunks(len).enumerate() {
+            assert!(
+                row.iter().all(|&v| v == r as f32),
+                "row {r} at {threads} threads"
+            );
+        }
+    }
+}

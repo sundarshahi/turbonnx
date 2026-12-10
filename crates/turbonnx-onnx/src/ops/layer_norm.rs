@@ -674,22 +674,6 @@ pub(crate) fn instance_normalization(
         }
     };
     // Three passes over memory and a square root a row: memory speed.
-    let rows = ys.len() / w;
-    let parts = turbonnx_cpu::par::parts(
-        ys.len().saturating_mul(4),
-        turbonnx_cpu::par::Work::Bytes,
-        rows,
-    );
-    if parts > 1 {
-        use rayon::prelude::*;
-        ys.par_chunks_mut(w)
-            .with_min_len(rows.div_ceil(parts))
-            .enumerate()
-            .for_each(|(r, row)| norm(r, row));
-    } else {
-        ys.chunks_mut(w)
-            .enumerate()
-            .for_each(|(r, row)| norm(r, row));
-    }
+    turbonnx_cpu::par::rows_indexed(ys, w, turbonnx_cpu::par::Work::Bytes, norm);
     Ok(vec![Tensor::F32(x)])
 }

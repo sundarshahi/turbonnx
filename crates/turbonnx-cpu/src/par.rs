@@ -63,15 +63,33 @@ pub(crate) fn parts_for(work: usize, kind: Work, max_parts: usize, threads: usiz
 /// not 0), rows split over threads by `parts(x.len(), Elements, rows)`, each row whole on one
 /// thread, so the split never changes a value.
 pub fn rows(x: &mut [f32], row_len: usize, row: impl Fn(&mut [f32]) + Sync + Send) {
+    rows_indexed(x, row_len, Work::Elements, |_, r| row(r));
+}
+
+/// `rows`, with each row's index passed to `row` beside it, and `x` counted as `kind` of work:
+/// its bytes for `Work::Bytes`, else its elements.
+pub fn rows_indexed(
+    x: &mut [f32],
+    row_len: usize,
+    kind: Work,
+    row: impl Fn(usize, &mut [f32]) + Sync + Send,
+) {
     use rayon::prelude::*;
     let rows = x.len() / row_len;
-    let parts = parts(x.len(), Work::Elements, rows);
+    let work = match kind {
+        Work::Bytes => size_of_val(x),
+        Work::Macs | Work::Elements => x.len(),
+    };
+    let parts = parts(work, kind, rows);
     if parts > 1 {
         x.par_chunks_mut(row_len)
             .with_min_len(rows.div_ceil(parts))
-            .for_each(row);
+            .enumerate()
+            .for_each(|(i, r)| row(i, r));
     } else {
-        x.chunks_mut(row_len).for_each(row);
+        x.chunks_mut(row_len)
+            .enumerate()
+            .for_each(|(i, r)| row(i, r));
     }
 }
 
