@@ -1418,3 +1418,50 @@ fn a_panic_while_loading_is_an_error() {
     let msg = got.expect_err("the forced panic").to_string();
     assert!(msg.contains("loading the model panicked"), "{msg}");
 }
+
+/// Two initializers of one name, dense or sparse, are a model error: neither silently wins
+/// (ORT refuses such a file too).
+#[test]
+fn a_duplicate_initializer_name_is_a_model_error() {
+    let dense = |v: f32| t_f32(&[2, 2], vec![v; 4]).to_proto("w");
+    let sparse = || sparse_w(vec![2], vec![1, 2]);
+    let cases: [(&str, Vec<TensorProto>, Vec<SparseTensorProto>); 3] = [
+        ("dense twice", vec![dense(1.0), dense(2.0)], vec![]),
+        ("dense and sparse", vec![dense(1.0)], vec![sparse()]),
+        ("sparse twice", vec![], vec![sparse(), sparse()]),
+    ];
+    for (label, initializer, sparse_initializer) in cases {
+        let graph = GraphProto {
+            node: vec![NodeProto {
+                input: vec!["x".to_string(), "w".to_string()],
+                output: vec!["y".to_string()],
+                op_type: "Add".to_string(),
+                ..Default::default()
+            }],
+            initializer,
+            sparse_initializer,
+            input: vec![value_info("x")],
+            output: vec![value_info("y")],
+            ..Default::default()
+        };
+        let model = ModelProto {
+            ir_version: 10,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 14,
+            }],
+            graph: Some(graph),
+            ..Default::default()
+        };
+        match Session::new(model) {
+            Err(TurbonnxError::Model(msg)) => {
+                assert!(
+                    msg.contains("'w'") && msg.contains("more than once"),
+                    "{label}: {msg}"
+                )
+            }
+            Err(other) => panic!("{label}: expected Model, got {other:?}"),
+            Ok(_) => panic!("{label}: loaded"),
+        }
+    }
+}

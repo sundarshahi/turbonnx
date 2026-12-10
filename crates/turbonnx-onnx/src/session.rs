@@ -530,8 +530,9 @@ impl Session {
     /// and with `Err(Model)` when a node reads a value that no input,
     /// initializer, or any node produces, when a node output reuses the
     /// name of another node's output, an initializer or a graph input (the
-    /// graph must be SSA, as ORT requires), when the graph has a cycle, or
-    /// when an initializer's `TensorProto` itself fails to decode. A node in
+    /// graph must be SSA, as ORT requires), when two initializers (dense or
+    /// sparse) share a name, when the graph has a cycle, or when an
+    /// initializer's `TensorProto` itself fails to decode. A node in
     /// the `turbonnx.internal` domain is refused as `Unsupported`: only the
     /// load-time optimiser, which runs after these checks, may create one.
     /// `TURBONNX_DISABLE_OPT` switches its passes off (see `OptStats`); a
@@ -570,13 +571,22 @@ impl Session {
         }
 
         let mut known: HashSet<&str> = HashSet::new();
-        known.extend(graph.initializer.iter().map(|t| t.name.as_str()));
-        known.extend(
-            graph
-                .sparse_initializer
-                .iter()
-                .filter_map(|s| s.values.as_ref().map(|v| v.name.as_str())),
-        );
+        let sparse_names = graph
+            .sparse_initializer
+            .iter()
+            .filter_map(|s| s.values.as_ref().map(|v| v.name.as_str()));
+        for name in graph
+            .initializer
+            .iter()
+            .map(|t| t.name.as_str())
+            .chain(sparse_names)
+        {
+            if !known.insert(name) {
+                return Err(TurbonnxError::Model(format!(
+                    "initializer '{name}' is defined more than once"
+                )));
+            }
+        }
         known.extend(graph.input.iter().map(|vi| vi.name.as_str()));
         let mut seen_outputs: HashSet<&str> = HashSet::new();
         for node in &graph.node {
