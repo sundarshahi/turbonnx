@@ -260,6 +260,7 @@ INT8_NOTE = "ORT keeps SMMLA: pessimistic"
 ORT_OP_MAP = {
     "FusedConv": "Conv",
     "FusedMatMul": "MatMul",
+    "MatMulBias": "MatMul",
     "FusedGemm": "Gemm",
     "MatMulIntegerToFloat": "MatMulInteger",
     "DynamicQuantizeMatMul": "MatMulInteger",
