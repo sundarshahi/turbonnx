@@ -1192,8 +1192,10 @@ fn concurrent_runs_get_plain_allocation_and_same_bits() {
     });
     let st = s.arena_stats().expect("slots");
     assert_eq!(st.replans, 0, "{st:?}");
-    // Each run that held the slots took 3 slot requests; at most all 80 did.
-    assert!(st.reused + st.fresh <= 3 * 80, "{st:?}");
+    // Each run that held the slots took 4 slot requests (c, t, d and y, as in
+    // `arena_reuses_buffers`); at most all 80 did. On 2 CPUs up to 64 of the 80
+    // held them (G1 Task 9c), past the 3 a run this bound once allowed.
+    assert!(st.reused + st.fresh <= 4 * 80, "{st:?}");
     assert!(run_bytes(&s) == want);
 }
 
