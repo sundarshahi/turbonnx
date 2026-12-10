@@ -321,7 +321,36 @@ fn rejects_a_hard_link_as_external_data() {
     std::fs::write(&model_path, model.encode_to_vec()).unwrap();
     let err = load_model(&model_path).expect_err("a hard-linked external file");
     assert!(
-        matches!(&err, TurbonnxError::Model(m) if m.contains("hard link")),
+        matches!(&err, TurbonnxError::Model(m) if m.contains("hard link")
+            && m.contains("copy the file into the model directory")),
+        "{err:?}"
+    );
+}
+
+/// A symlink to a file outside the model's directory is refused before that file is opened:
+/// the outside file here cannot be opened at all, and the error is still the directory check's,
+/// not the open's.
+#[cfg(unix)]
+#[test]
+fn an_outside_symlink_is_refused_before_it_is_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("secret.bin");
+    std::fs::write(&outside, [0u8; 16]).unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&outside).is_ok() {
+        eprintln!("running with rights past file modes; skipping");
+        return;
+    }
+    let dir = root.path().join("model");
+    std::fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("weights.bin")).unwrap();
+    let model = model_with_one_external_initializer("weights.bin");
+    let model_path = dir.join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    let err = load_model(&model_path).expect_err("a symlink out of the model directory");
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("outside the model directory")),
         "{err:?}"
     );
 }

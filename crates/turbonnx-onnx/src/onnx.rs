@@ -226,11 +226,14 @@ fn inline_external_data_in_tensor(
     Ok(())
 }
 
-/// Opens `location`, relative to `model_dir`, and checks the opened file: a
-/// regular file, with no other hard link, whose canonical path lies inside
-/// `canonical_model_dir` and still names this same file (device and inode).
-/// Returns that path and the open file, which is what is read or mapped, so
-/// nothing can be swapped in between the check and the read.
+/// Opens `location`, relative to `model_dir`, once its canonical path lies
+/// inside `canonical_model_dir` and names a regular file, and then checks the
+/// opened file again: a regular file, with no other hard link, whose canonical
+/// path still lies inside the directory and names this same file (device and
+/// inode). Returns that path and the open file, which is what is read or
+/// mapped, so nothing can be swapped in between the check and the read.
+/// Off Unix there is no hard-link or device-and-inode check: only the path
+/// checks before and after the open.
 fn open_external_data(
     location: &str,
     model_dir: &Path,
@@ -252,19 +255,30 @@ fn open_external_data(
     }
 
     let resolved = model_dir.join(rel_path);
+    let not_a_file = || {
+        TurbonnxError::Model(format!(
+            "external_data location '{location}' is not a regular file"
+        ))
+    };
+    // Nothing outside the directory, and no device or FIFO, is opened at all.
+    let canonical_target = resolved.canonicalize()?;
+    if !canonical_target.starts_with(canonical_model_dir) {
+        return Err(outside());
+    }
+    if !std::fs::metadata(&canonical_target)?.is_file() {
+        return Err(not_a_file());
+    }
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
-    // Opening a FIFO for reading would block until a writer comes; non-blocking, the open
-    // returns, and the check below refuses it.
+    // Opening a FIFO swapped in since the check would block until a writer comes;
+    // non-blocking, the open returns, and the check below refuses it.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
     let file = open.open(&resolved)?;
     let meta = file.metadata()?;
     // A directory or device is never tensor data either.
     if !meta.is_file() {
-        return Err(TurbonnxError::Model(format!(
-            "external_data location '{location}' is not a regular file"
-        )));
+        return Err(not_a_file());
     }
     let canonical_target = resolved.canonicalize()?;
     if !canonical_target.starts_with(canonical_model_dir) {
@@ -276,7 +290,8 @@ fn open_external_data(
         if meta.nlink() > 1 {
             return Err(TurbonnxError::Model(format!(
                 "external_data location '{location}' has another hard link, which may lie \
-                 outside the model directory"
+                 outside the model directory; copy the file into the model directory (`cp`, \
+                 not `ln`) so it has a single link"
             )));
         }
         let named = std::fs::metadata(&canonical_target)?;
