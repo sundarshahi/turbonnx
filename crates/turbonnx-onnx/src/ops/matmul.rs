@@ -17,7 +17,9 @@ use turbonnx_cpu::{Epilogue, GemmEpilogue, MatA, MatB, PackedF32, Sgemm, gemv_f3
 
 use super::elementwise::broadcast_shape;
 use super::quant::cpu_err;
-use super::{Node, checked_product, count_copy, try_filled_vec, try_reserved_vec};
+use super::{
+    Node, broadcast_strides, checked_product, count_copy, try_filled_vec, try_reserved_vec,
+};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -187,8 +189,8 @@ pub(crate) unsafe fn sgemm_raw(
     } else {
         gemm::Parallelism::None
     };
-    // SAFETY: the assert above keeps every element the strides address
-    // inside `a`, `b` and `c`; `c` is borrowed mutably for the call.
+    // SAFETY: the assert above keeps every element the strides address inside `a` and `b`;
+    // the caller's `# Safety` contract gives `c` as `m * n` writable values, written only here.
     unsafe {
         gemm::gemm(
             m,
@@ -322,16 +324,6 @@ fn standard<T: Clone>(v: ArrayViewD<'_, T>) -> CowArray<'_, T, IxDyn> {
     }
 }
 
-/// Row-major strides for `shape`, in units of whatever the caller treats as
-/// one element -- here, whole `[m,k]`/`[k,n]` matrices, never raw floats.
-fn row_major_strides(shape: &[usize]) -> Vec<usize> {
-    let mut strides = vec![1usize; shape.len()];
-    for i in (0..shape.len().saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1] * shape[i + 1];
-    }
-    strides
-}
-
 /// Decomposes a flat row-major index into per-axis coordinates for `shape`.
 fn unravel(mut idx: usize, shape: &[usize]) -> Vec<usize> {
     let mut coords = vec![0usize; shape.len()];
@@ -343,31 +335,11 @@ fn unravel(mut idx: usize, shape: &[usize]) -> Vec<usize> {
     coords
 }
 
-/// The per-axis stride (in matrix-count units) that maps an output batch
-/// coordinate back to one of an operand's own matrices, given the
-/// operand's own (unbroadcast) batch dims `own_batch` -- right-aligned
-/// against `batch_rank`, per numpy broadcasting. A batch dim of size 1 (or
-/// a leading dim `own_batch` doesn't reach at all) gets stride 0: every
-/// output coordinate along that axis maps back to matrix index 0, i.e. the
-/// operand's one matrix is reused for the whole axis, broadcast without
-/// ever being copied. A real dim keeps its normal row-major stride.
-fn broadcast_batch_strides(own_batch: &[usize], batch_rank: usize) -> Vec<usize> {
-    let own_strides = row_major_strides(own_batch);
-    let offset = batch_rank - own_batch.len();
-    let mut strides = vec![0usize; batch_rank];
-    for (i, &dim) in own_batch.iter().enumerate() {
-        if dim != 1 {
-            strides[offset + i] = own_strides[i];
-        }
-    }
-    strides
-}
-
 /// The shared `matmul_helper.h` machinery: 1-D promotion/removal, numpy
 /// batch broadcasting, and per-batch-entry dispatch to `kernel` -- without
 /// ever materializing a broadcast operand. Each operand is made
 /// standard-layout and contiguous exactly once, at its own (unbroadcast)
-/// size; for every output batch entry, `broadcast_batch_strides` maps the
+/// size; for every output batch entry, `broadcast_strides` maps the
 /// batch coordinate straight to that operand's one real backing matrix
 /// (reused, never copied, along any axis where it's size 1), and a plain
 /// slice of that matrix goes straight to `kernel`. Memory and copying are
@@ -439,8 +411,8 @@ where
     let b_data = b_eff
         .as_slice()
         .expect("a standard-layout array is contiguous");
-    let a_strides = broadcast_batch_strides(a_batch, batch_shape.len());
-    let b_strides = broadcast_batch_strides(b_batch, batch_shape.len());
+    let a_strides = broadcast_strides(a_batch, batch_shape.len());
+    let b_strides = broadcast_strides(b_batch, batch_shape.len());
 
     // Bounded: `m * k` and `k * n` are each a factor of a real operand's
     // element count, which ndarray keeps within `isize::MAX`; every

@@ -14,7 +14,9 @@ use std::borrow::Cow;
 
 use crate::error::{Result, TurbonnxError};
 use crate::ops::quant::cpu_err;
-use crate::ops::{Node, arena, check_out, checked_alloc, take_input, try_filled_vec};
+use crate::ops::{
+    Node, arena, broadcast_strides, check_out, checked_alloc, take_input, try_filled_vec,
+};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{
@@ -839,22 +841,6 @@ comparison_op!(equal, "Equal", ==, bool: ==);
 comparison_op!(greater, "Greater", >);
 comparison_op!(less, "Less", <);
 
-/// Where: `condition` is always Bool; `x`/`y` share any one M1 dtype. All
-/// three operands broadcast together (numpy multidirectional).
-/// `shape`'s row-major strides for an operand of shape `own`, right-aligned, 0 on each axis it
-/// broadcasts along.
-fn broadcast_strides(own: &[usize], shape: &[usize]) -> Vec<usize> {
-    let mut strides = vec![0usize; shape.len()];
-    let mut step = 1;
-    for (d, &n) in own.iter().enumerate().rev() {
-        if n != 1 {
-            strides[shape.len() - own.len() + d] = step;
-        }
-        step *= n;
-    }
-    strides
-}
-
 /// A row-major operand: its values and its own shape.
 type Operand<'a, T> = (&'a [T], &'a [usize]);
 
@@ -874,7 +860,7 @@ fn where_rows<T: Copy + 'static>(
         // Empty (the caller sends a scalar output to the general path).
         return Ok(out);
     };
-    let st = [c.1, x.1, y.1].map(|own| broadcast_strides(own, shape));
+    let st = [c.1, x.1, y.1].map(|own| broadcast_strides(own, shape.len()));
     let mut pos = vec![0usize; outer.len()];
     for _ in 0..total / row {
         let [cb, xb, yb] = st
@@ -906,6 +892,8 @@ fn where_rows<T: Copy + 'static>(
     Ok(out)
 }
 
+/// Where: `condition` is always Bool; `x`/`y` share any one M1 dtype. All
+/// three operands broadcast together (numpy multidirectional).
 pub(crate) fn where_op(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let cond = Node::input(inputs, 0)?;
     let x = Node::input(inputs, 1)?;

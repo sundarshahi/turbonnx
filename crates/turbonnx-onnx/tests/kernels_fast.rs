@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use ndarray::{ArrayD, IxDyn};
+use ndarray::{ArrayD, IxDyn, ShapeBuilder};
 use turbonnx_cpu::{UnaryOp, unary_f32_in_place};
 use turbonnx_onnx::onnx::{AttributeProto, NodeProto, OperatorSetIdProto};
 use turbonnx_onnx::onnx::{GraphProto, ModelProto, ValueInfoProto};
@@ -2316,14 +2316,50 @@ fn matmul_gemm_crate(a: &ArrayD<f32>, b: &ArrayD<f32>) -> Vec<f32> {
     out
 }
 
+/// `a @ b` (`[batch, m, k]` by `[batch, k, n]`) through the own Sgemm, an entry at a time, one
+/// thread: the bits MatMul gives when it routes there (Sgemm's bits never depend on the split).
+fn matmul_own_sgemm(a: &ArrayD<f32>, b: &ArrayD<f32>) -> Vec<f32> {
+    let (batch, m, k, n) = (a.shape()[0], a.shape()[1], a.shape()[2], b.shape()[2]);
+    let (a, b) = (a.as_slice().unwrap(), b.as_slice().unwrap());
+    let mut out = vec![0.0f32; batch * m * n];
+    for i in 0..batch {
+        turbonnx_cpu::Sgemm {
+            m,
+            n,
+            k,
+            alpha: 1.0,
+            a: turbonnx_cpu::MatA {
+                data: &a[i * m * k..(i + 1) * m * k],
+                ld: k,
+                trans: false,
+            },
+            b: turbonnx_cpu::MatB::Plain {
+                data: &b[i * k * n..(i + 1) * k * n],
+                ld: n,
+                trans: false,
+            },
+            beta: 0.0,
+            epilogue: None,
+            parallel: false,
+        }
+        .run(&mut out[i * m * n..(i + 1) * m * n], n)
+        .unwrap();
+    }
+    out
+}
+
 /// A MatMul of two activations (no constant B, nothing packed at load) runs on the own Sgemm
 /// on aarch64: batched as rfdetr_nano's (6 and 24 entries) and stt_int8's (16) attention
 /// products, and odd ones. Small-integer inputs (exact sums) give the gemm crate's bits; noise
 /// is within the dot-product bound `k eps sum |a b|` of it. 1, 8 and 3 threads give one set of
-/// bits: on 8 threads the 6, 7 and 24 entries also split their own rows.
+/// bits: on 8 threads the 6, 7 and 24 entries also split their own rows. The route is read
+/// from the bits, not a process-wide call counter other tests also move: on aarch64 the noise
+/// output equals a direct Sgemm's bit for bit and, for at least one shape, differs from the
+/// gemm crate's.
 #[test]
 fn activation_matmul_routes_to_own_sgemm() {
     let mut rng = Rng(81);
+    let mut differs_from_gemm_crate = false;
     for (batch, m, k, n) in [
         (6, 145, 64, 145),
         (24, 37, 29, 64),
@@ -2343,16 +2379,21 @@ fn activation_matmul_routes_to_own_sgemm() {
                 )
             };
             let (ta, tb) = (f32t(&a), f32t(&b));
-            let before = turbonnx_cpu::sgemm_calls();
             let got = run("MatMul", 13, vec![], &[Some(&ta), Some(&tb)], false);
-            if cfg!(target_arch = "aarch64") && m > 0 {
-                assert!(
-                    turbonnx_cpu::sgemm_calls() > before,
-                    "{label}: no Sgemm call"
-                );
-            }
             let want = matmul_gemm_crate(&a, &b);
             let got = got.as_slice().unwrap();
+            if cfg!(target_arch = "aarch64") && !exact {
+                assert_within(
+                    &format!("{label} against Sgemm"),
+                    got,
+                    &matmul_own_sgemm(&a, &b),
+                    |_| 0.0,
+                );
+                differs_from_gemm_crate |= got
+                    .iter()
+                    .zip(&want)
+                    .any(|(g, w)| g.to_bits() != w.to_bits());
+            }
             if exact {
                 assert_within(&label, got, &want, |_| 0.0);
                 continue;
@@ -2364,6 +2405,50 @@ fn activation_matmul_routes_to_own_sgemm() {
             });
         }
     }
+    if cfg!(target_arch = "aarch64") {
+        assert!(
+            differs_from_gemm_crate,
+            "every noise product gave the gemm crate's bits: the Sgemm check proves nothing"
+        );
+    }
+}
+
+/// A one-node Concat session on `parts` fed as they are (layout included), so the op runs
+/// with the session's arena active.
+fn concat_in_session(parts: &[Tensor], axis: usize) -> ArrayD<f32> {
+    let names: Vec<String> = (0..parts.len()).map(|i| format!("x{i}")).collect();
+    let vi = |name: &str| ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![NodeProto {
+            input: names.clone(),
+            output: vec!["y".into()],
+            op_type: "Concat".into(),
+            attribute: vec![attr_i("axis", axis as i64)],
+            ..Default::default()
+        }],
+        input: names.iter().map(|n| vi(n)).collect(),
+        output: vec![vi("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let session = Session::new(model).expect("valid model");
+    let feeds = names.into_iter().zip(parts.iter().cloned()).collect();
+    let out = session.run(feeds).expect("run");
+    let Some((_, Tensor::F32(y))) = out.into_iter().next() else {
+        panic!("no F32 y")
+    };
+    y
 }
 
 /// Tile before Task 8: every output index through `ndarray::indices`, each axis modulo the input's.
@@ -2411,6 +2496,7 @@ fn where_previous(
 /// paths) and from transposed ones (the general paths), on 1, 8 and 3 threads.
 #[test]
 fn tile_where_concat_fast_paths_bit_identical() {
+    let mut strided_parts = 0usize;
     let mut rng = Rng(88);
     let values = |rng: &mut Rng, shape: &[usize]| -> ArrayD<f32> {
         let mut t = rng.tensor(shape, 4.0);
@@ -2546,10 +2632,16 @@ fn tile_where_concat_fast_paths_bit_identical() {
             let got = || run("Concat", 13, attrs.clone(), &inputs, false);
             assert_bits(&label, &got(), &want);
             same_bits_on_any_pool(&label, got);
-            // A transposed input takes the general path.
+            // The same values in column-major order: off the row path, so `concatenate` on a
+            // node alone and the arena's re-laid rows inside a session.
             let tt: Vec<Tensor> = parts
                 .iter()
-                .map(|p| Tensor::F32(p.t().to_owned().reversed_axes()))
+                .map(|p| {
+                    let mut f = ArrayD::zeros(IxDyn(p.shape()).f());
+                    f.assign(p);
+                    strided_parts += usize::from(!f.is_standard_layout());
+                    Tensor::F32(f)
+                })
                 .collect();
             let inputs_t: Vec<Option<&Tensor>> = tt.iter().map(Some).collect();
             assert_bits(
@@ -2557,8 +2649,17 @@ fn tile_where_concat_fast_paths_bit_identical() {
                 &run("Concat", 13, attrs.clone(), &inputs_t, false),
                 &want,
             );
+            assert_bits(
+                &format!("{label} strided, in a session"),
+                &concat_in_session(&tt, axis),
+                &want,
+            );
         }
     }
+    assert!(
+        strided_parts > 20,
+        "{strided_parts} column-major Concat inputs"
+    );
     // rfdetr_nano's Where: a `[1, 576, 1]` condition, a scalar X, a `[1, 576, 256]` Y.
     let c = ArrayD::from_shape_vec(IxDyn(&[1, 576, 1]), (0..576).map(|i| i % 3 == 0).collect())
         .unwrap();
@@ -2578,12 +2679,22 @@ fn tile_where_concat_fast_paths_bit_identical() {
 /// Transpose (`strided_copy`: contiguous rows, scalar tiles and NEON 16 x 16 tiles) gives
 /// ndarray's permuted copy bit for bit: every permutation of seeded shapes of rank 2-4, with
 /// sides around the 16-value tile (1, 15, 16, 17, 33) and stt_int8's `[1, 512, 600]` and
-/// `[1, 149, 16, 64]`; NaNs and signed zeros kept; on 1, 8 and 3 threads.
+/// `[1, 149, 16, 64]`, plus rank 1, rank 5 and zero-size dims (the empty early return and the
+/// merged-axis collapse); NaNs and signed zeros kept; on 1, 8 and 3 threads.
 #[test]
 fn transpose_tiles_bit_identical() {
     let mut rng = Rng(91);
     let sides = [1usize, 2, 15, 16, 17, 33, 48];
-    let mut shapes: Vec<Vec<usize>> = vec![vec![1, 512, 600], vec![1, 149, 16, 64], vec![32, 48]];
+    let mut shapes: Vec<Vec<usize>> = vec![
+        vec![1, 512, 600],
+        vec![1, 149, 16, 64],
+        vec![32, 48],
+        vec![48],
+        vec![17, 0, 33],
+        vec![2, 17, 1, 3, 16],
+        vec![2, 3, 2, 17, 4],
+        vec![3, 0, 2, 1, 17],
+    ];
     for _ in 0..24 {
         let rank = 2 + (rng.next() % 3) as usize;
         shapes.push(

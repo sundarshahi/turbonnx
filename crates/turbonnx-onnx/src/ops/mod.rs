@@ -851,6 +851,21 @@ pub(crate) fn try_filled_vec<T: Clone + 'static>(op: &str, len: usize, val: T) -
     Ok(v)
 }
 
+/// Row-major strides of an operand of shape `own` inside a broadcast shape of `rank` axes:
+/// right-aligned (numpy), 0 on every axis the operand broadcasts along (its size-1 dims and the
+/// leading dims it does not reach), so each output coordinate maps to the one stored value.
+pub(crate) fn broadcast_strides(own: &[usize], rank: usize) -> Vec<usize> {
+    let mut strides = vec![0usize; rank];
+    let mut step = 1;
+    for (d, &n) in own.iter().enumerate().rev() {
+        if n != 1 {
+            strides[rank - own.len() + d] = step;
+        }
+        step *= n;
+    }
+    strides
+}
+
 /// Like `try_filled_vec`, but reserves capacity without writing any
 /// element: for a buffer the caller is about to fill itself (e.g. by
 /// `push`ing), where pre-filling would mean every element is written
