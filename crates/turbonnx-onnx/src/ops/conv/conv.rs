@@ -10,8 +10,8 @@ use std::ops::Range;
 use ndarray::{ArrayD, IxDyn};
 use rayon::prelude::*;
 use turbonnx_cpu::{
-    Epilogue, GemmEpilogue, MatA, MatB, Sgemm, WinogradWeights, depthwise_conv2d_f32_uninit,
-    winograd_3x3_f32_uninit, winograd_applies, winograd_pack,
+    Epilogue, GemmEpilogue, MatA, MatB, Sgemm, WinogradFilters, WinogradWeights,
+    depthwise_conv2d_f32_uninit, winograd_3x3_f32_uninit, winograd_applies, winograd_pack,
 };
 
 use super::geometry::{
@@ -283,9 +283,19 @@ fn conv_with_budget(
             &out_dims,
         )
         && winograd_applies(&g, m, group)
+        && g.oh >= 8
+        && g.ow >= 8
     {
-        winograd_3x3_f32_uninit(x_data, wg, b_data, z_data, &g, &act, spare(&mut y, y_len))
-            .map_err(cpu_err)?;
+        winograd_3x3_f32_uninit(
+            x_data,
+            WinogradFilters::Packed(wg),
+            b_data,
+            z_data,
+            &g,
+            &act,
+            spare(&mut y, y_len),
+        )
+        .map_err(cpu_err)?;
         // SAFETY: on `Ok` the kernel has written all `y_len` values.
         unsafe { y.set_len(y_len) };
         crate::ops::count_winograd();

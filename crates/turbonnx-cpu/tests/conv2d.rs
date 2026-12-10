@@ -3,8 +3,9 @@
 //! never changing a bit.
 
 use turbonnx_cpu::{
-    Conv2dGeom, Epilogue, MatA, MatB, Sgemm, WinogradWeights, avg_pool2d_f32, depthwise_conv2d_f32,
-    max_pool2d_f32, winograd_3x3_f32, winograd_applies, winograd_pack, winograd_working_set,
+    Conv2dGeom, Epilogue, MatA, MatB, Sgemm, WinogradFilters, WinogradWeights, avg_pool2d_f32,
+    depthwise_conv2d_f32, max_pool2d_f32, winograd_3x3_f32, winograd_applies, winograd_pack,
+    winograd_working_set,
 };
 
 /// Deterministic values in [-1, 1).
@@ -627,17 +628,49 @@ fn run_winograd(
     g: &Conv2dGeom,
     ep: &Epilogue,
 ) -> Vec<f32> {
+    run_filters(x, WinogradFilters::Packed(w), b, z, g, ep)
+}
+
+fn run_filters(
+    x: &[f32],
+    w: WinogradFilters,
+    b: Option<&[f32]>,
+    z: Option<&[f32]>,
+    g: &Conv2dGeom,
+    ep: &Epilogue,
+) -> Vec<f32> {
     let mut y = vec![f32::NAN; g.n * w.c_out() * g.oh * g.ow];
     winograd_3x3_f32(x, w, b, z, g, ep, &mut y).unwrap();
     y
 }
 
+/// The precompute strategy's output (U packed at load), after checking that the compute
+/// strategy (W transformed a block at a time in the run) gives the same bits.
+fn run_both(
+    x: &[f32],
+    (w, packed, m): (&[f32], &WinogradWeights, usize),
+    b: Option<&[f32]>,
+    z: Option<&[f32]>,
+    g: &Conv2dGeom,
+    ep: &Epilogue,
+) -> Vec<f32> {
+    let pre = run_winograd(x, packed, b, z, g, ep);
+    let raw = WinogradFilters::Raw { w, c_out: m };
+    let label = format!("{} -> {m} {}x{}", g.c, g.oh, g.ow);
+    assert!(
+        bits(&run_filters(x, raw, b, z, g, ep)) == bits(&pre),
+        "compute != precompute: {label}"
+    );
+    pre
+}
+
 /// Winograd against im2col + Sgemm at rtol 1e-5 / atol 1e-6: seeded channel counts and sizes
-/// (32, 33, 64, 128 channels; 8, 9, 15, 16, 57 rows and columns), valid, SAME and uneven pads,
-/// every epilogue, with and without a residual, a batch of two.
+/// (32, 33, 64, 128 channels, and wide ones whose products block both channel counts; 8, 9, 15,
+/// 16, 57 rows and columns), valid, SAME and uneven pads, every epilogue, with and without a
+/// residual, a batch of two. The compute strategy gives the precompute one's bits on each.
 #[test]
 fn winograd_matches_direct_conv() {
-    let cases: [(usize, usize, usize, usize, Pads); 12] = [
+    let cases: [(usize, usize, usize, usize, Pads); 16] = [
         (32, 32, 8, 8, (1, 1, 1, 1)),
         (33, 64, 9, 15, (1, 1, 1, 1)),
         (64, 33, 15, 16, (0, 0, 0, 0)),
@@ -651,6 +684,11 @@ fn winograd_matches_direct_conv() {
         // Pads wider than the input: whole tile segments lie in the pad.
         (32, 32, 8, 8, (1, 1, 1, 100)),
         (32, 32, 8, 8, (1, 100, 1, 1)),
+        // Blocks of output channels, input channels, or both.
+        (128, 256, 14, 14, (1, 1, 1, 1)),
+        (256, 64, 12, 12, (1, 1, 1, 1)),
+        (256, 256, 9, 14, (1, 1, 1, 1)),
+        (200, 300, 10, 11, (0, 1, 2, 1)),
     ];
     for (i, &(c, m, h, wd, pads)) in cases.iter().enumerate() {
         let seed = 100 * i as u32;
@@ -665,20 +703,42 @@ fn winograd_matches_direct_conv() {
             for with_z in [false, true] {
                 let z = with_z.then_some(z.as_slice());
                 let want = im2col_conv(&x, &w, m, Some(&b), z, &g, &ep);
-                let got = run_winograd(&x, &packed, Some(&b), z, &g, &ep);
+                let got = run_both(&x, (&w, &packed, m), Some(&b), z, &g, &ep);
                 let label = format!("case {i} {c}->{m} {h}x{wd} {pads:?} {ep:?} z={with_z}");
                 assert_close(&label, &got, &want, 1e-5, 1e-6);
             }
         }
         // No bias.
         let want = im2col_conv(&x, &w, m, None, None, &g, &Epilogue::None);
-        let got = run_winograd(&x, &packed, None, None, &g, &Epilogue::None);
+        let got = run_both(&x, (&w, &packed, m), None, None, &g, &Epilogue::None);
         assert_close(&format!("case {i} no bias"), &got, &want, 1e-5, 1e-6);
     }
 }
 
-/// Stride 2, dilation 2, two groups, 31 input channels, 31 output channels and a 7x7 output
-/// each take a conv out of Winograd's class:
+/// Outputs that end in partial tiles, down to 1x1, take Winograd too (a node that drops W has
+/// no other path): odd sizes 1x1, 3x5, 7x7 and 13x13 against im2col, with and without
+/// channel blocks, both strategies with the same bits.
+#[test]
+fn winograd_partial_tiles_match_im2col() {
+    for (c, m) in [(32, 40), (256, 256)] {
+        for (oh, ow) in [(1, 1), (3, 5), (7, 7), (13, 13)] {
+            let g = dense3(2, c, oh, ow, (1, 1, 1, 1));
+            assert!(winograd_applies(&g, m, 1), "{c} -> {m} {oh}x{ow}");
+            let seed = (oh * 31 + ow) as u32;
+            let x = noise(g.n * c * oh * ow, seed);
+            let w = conv_w(m, c, seed + 1);
+            let b = noise(m, seed + 2);
+            let packed = winograd_pack(&w, m, c).unwrap();
+            let ep = Epilogue::Relu;
+            let want = im2col_conv(&x, &w, m, Some(&b), None, &g, &ep);
+            let got = run_both(&x, (&w, &packed, m), Some(&b), None, &g, &ep);
+            assert_close(&format!("{c} -> {m} {oh}x{ow}"), &got, &want, 1e-5, 1e-6);
+        }
+    }
+}
+
+/// Stride 2, dilation 2, two groups, 31 input channels and 31 output channels each take a conv
+/// out of Winograd's class:
 /// `winograd_applies` is false and the kernel refuses it with `Err` (never a panic). That the
 /// general conv still computes them is `conv_fast.rs`'s `winograd_conv_matches_im2col`.
 #[test]
@@ -700,14 +760,12 @@ fn winograd_refuses_outside_its_class() {
         ..base
     };
     let c31 = dense3(1, 31, 16, 16, (1, 1, 1, 1));
-    let out7 = dense3(1, 32, 7, 7, (1, 1, 1, 1));
-    let refused: [(&str, Conv2dGeom, usize, usize); 6] = [
+    let refused: [(&str, Conv2dGeom, usize, usize); 5] = [
         ("stride 2", stride2, 32, 1),
         ("dilation 2", dil2, 32, 1),
         ("group 2", base, 32, 2),
         ("C_in 31", c31, 32, 1),
         ("C_out 31", base, 31, 1),
-        ("output 7x7", out7, 32, 1),
     ];
     for (label, g, m, group) in refused {
         assert!(!winograd_applies(&g, m, group), "{label}");
@@ -718,7 +776,15 @@ fn winograd_refuses_outside_its_class() {
         let packed = winograd_pack(&conv_w(m, g.c, 1), m, g.c).unwrap();
         let x = noise(g.n * g.c * g.h * g.w, 2);
         let mut y = vec![0.0; g.n * m * g.oh * g.ow];
-        let got = winograd_3x3_f32(&x, &packed, None, None, &g, &Epilogue::None, &mut y);
+        let got = winograd_3x3_f32(
+            &x,
+            WinogradFilters::Packed(&packed),
+            None,
+            None,
+            &g,
+            &Epilogue::None,
+            &mut y,
+        );
         assert!(got.is_err(), "{label}: the kernel ran outside its class");
     }
     // Wrong lengths are `Err` too.
@@ -726,12 +792,65 @@ fn winograd_refuses_outside_its_class() {
     let x = noise(32 * 16 * 16, 3);
     let mut y = vec![0.0; 32 * 16 * 16];
     let ep = Epilogue::None;
-    assert!(winograd_3x3_f32(&x[1..], &packed, None, None, &base, &ep, &mut y).is_err());
-    assert!(winograd_3x3_f32(&x, &packed, None, None, &base, &ep, &mut y[1..]).is_err());
-    assert!(winograd_3x3_f32(&x, &packed, Some(&[0.0; 31]), None, &base, &ep, &mut y).is_err());
+    assert!(
+        winograd_3x3_f32(
+            &x[1..],
+            WinogradFilters::Packed(&packed),
+            None,
+            None,
+            &base,
+            &ep,
+            &mut y
+        )
+        .is_err()
+    );
+    assert!(
+        winograd_3x3_f32(
+            &x,
+            WinogradFilters::Packed(&packed),
+            None,
+            None,
+            &base,
+            &ep,
+            &mut y[1..]
+        )
+        .is_err()
+    );
+    assert!(
+        winograd_3x3_f32(
+            &x,
+            WinogradFilters::Packed(&packed),
+            Some(&[0.0; 31]),
+            None,
+            &base,
+            &ep,
+            &mut y
+        )
+        .is_err()
+    );
     let short = Epilogue::PRelu(vec![0.1; 31].into());
-    assert!(winograd_3x3_f32(&x, &packed, None, None, &base, &short, &mut y).is_err());
+    assert!(
+        winograd_3x3_f32(
+            &x,
+            WinogradFilters::Packed(&packed),
+            None,
+            None,
+            &base,
+            &short,
+            &mut y
+        )
+        .is_err()
+    );
     assert!(winograd_pack(&[0.0; 10], 32, 32).is_err());
+    // A W of the wrong length for the compute strategy.
+    let w = conv_w(32, 32, 1);
+    let raw = WinogradFilters::Raw {
+        w: &w[1..],
+        c_out: 32,
+    };
+    assert!(winograd_3x3_f32(&x, raw, None, None, &base, &ep, &mut y).is_err());
+    let raw = WinogradFilters::Raw { w: &w, c_out: 33 };
+    assert!(winograd_3x3_f32(&x, raw, None, None, &base, &ep, &mut y).is_err());
 }
 
 /// A left pad near `isize::MAX` through the public API (ONNX caps pads below the kernel): every
@@ -759,17 +878,19 @@ fn winograd_left_pad_near_isize_max_reads_zeros() {
 }
 
 /// 1, 3 and 8 threads, and every ISA level (the NEON transforms against the portable ones),
-/// give the same bits, NaN and infinite inputs included.
+/// give the same bits, NaN and infinite inputs included, in both strategies.
 #[test]
 fn winograd_threads_do_not_change_bits() {
     for (c, m, h, wd, pads) in [
         (64, 64, 57, 57, (1, 1, 1, 1)),
         (128, 256, 14, 14, (1, 1, 1, 1)),
         (32, 48, 9, 31, (0, 1, 2, 0)),
+        (256, 256, 7, 13, (1, 1, 1, 1)),
     ] {
         let g = dense3(2, c, h, wd, pads);
         let x = awkward(g.n * c * h * wd, 21);
-        let packed = winograd_pack(&conv_w(m, c, 22), m, c).unwrap();
+        let w = conv_w(m, c, 22);
+        let packed = winograd_pack(&w, m, c).unwrap();
         let b = noise(m, 23);
         let z = noise(g.n * m * g.oh * g.ow, 24);
         let ep = Epilogue::PRelu(noise(m, 25).into());
@@ -778,7 +899,8 @@ fn winograd_threads_do_not_change_bits() {
                 .num_threads(threads)
                 .build()
                 .unwrap();
-            bits(&pool.install(|| run_winograd(&x, &packed, Some(&b), Some(&z), &g, &ep)))
+            let w = (&w[..], &packed, m);
+            bits(&pool.install(|| run_both(&x, w, Some(&b), Some(&z), &g, &ep)))
         };
         let mut want = None;
         at_levels(|level| {
@@ -850,37 +972,24 @@ fn max_pool_windows_bit_identical_with_nan() {
     }
 }
 
-/// A Winograd worker's whole working set, `Sgemm`'s B panel included, is at most 256 KiB per
-/// thread (G-R8, a quarter of N1's L2) for every eligible class: every `c_in` and `c_out` up to
-/// 600, the census's (to 128 -> 256) and the largest (10 tiles: 32 -> 373, 200 -> 189). The
-/// census's 256-channel classes (256 -> 512 was 768 KiB before the bound) and one channel past
-/// the largest leave blocks under 10 tiles: outside the class.
+/// A Winograd worker's whole working set (`Sgemm`'s B panel and the compute strategy's filter
+/// block included) is at most 256 KiB per thread (G-R8, a quarter of N1's L2) in both
+/// strategies, for every `c_in` and `c_out` from 32 to 600 and the widest real nets' 2048:
+/// wide convs block their channels instead of leaving the class (256 -> 512 was 768 KiB before
+/// the bound).
 #[test]
 fn winograd_working_set_is_at_most_256_kib() {
-    for c_in in 32..=600 {
-        for c_out in 32..=600 {
-            if let Some(bytes) = winograd_working_set(c_in, c_out) {
-                assert!(bytes <= 256 << 10, "{c_in} -> {c_out}: {bytes} bytes");
+    let chans = (32..=600).chain([1024, 2048]);
+    for c_in in chans.clone() {
+        for c_out in chans.clone() {
+            for (s, bytes) in winograd_working_set(c_in, c_out).into_iter().enumerate() {
+                assert!(
+                    bytes <= 256 << 10,
+                    "{c_in} -> {c_out} strategy {s}: {bytes} bytes"
+                );
             }
+            let g = dense3(1, c_in, 8, 8, (1, 1, 1, 1));
+            assert!(winograd_applies(&g, c_out, 1), "{c_in} -> {c_out}");
         }
-    }
-    for (c_in, c_out) in [
-        (32, 32),
-        (64, 64),
-        (128, 128),
-        (128, 256),
-        (200, 189),
-        (32, 373),
-    ] {
-        assert!(
-            winograd_working_set(c_in, c_out).is_some(),
-            "{c_in} -> {c_out}"
-        );
-    }
-    for (c_in, c_out) in [(200, 190), (32, 374), (256, 64), (256, 256), (256, 512)] {
-        assert_eq!(winograd_working_set(c_in, c_out), None, "{c_in} -> {c_out}");
-        let g = dense3(1, c_in, 8, 8, (1, 1, 1, 1));
-        assert!(!winograd_applies(&g, c_out, 1), "{c_in} -> {c_out}");
-        assert!(winograd_pack(&conv_w(c_out, c_in, 1), c_out, c_in).is_err());
     }
 }
