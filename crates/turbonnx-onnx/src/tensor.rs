@@ -120,7 +120,8 @@ impl Tensor {
     /// little-endian) when present, otherwise falls back to the dtype's
     /// typed field (per `onnx.proto3`: FLOAT -> `float_data`, DOUBLE ->
     /// `double_data`, INT64 -> `int64_data`, everything 8-bit-or-narrower
-    /// -- INT32, INT8, UINT8, BOOL -- -> `int32_data`).
+    /// -- INT32, INT8, UINT8, BOOL -- -> `int32_data`). An INT8 or UINT8
+    /// value there outside its type's range is `Err(Model)`.
     pub fn from_proto(p: &TensorProto) -> Result<Tensor> {
         let dtype = DType::from_onnx(p.data_type)?;
         let shape = to_usize_dims(&p.dims)?;
@@ -165,7 +166,7 @@ impl Tensor {
             }
             DType::I8 => {
                 let data = if raw.is_empty() {
-                    p.int32_data.iter().map(|&v| v as i8).collect()
+                    narrow(&p.int32_data, "INT8")?
                 } else {
                     decode_raw(raw, i8::from_le_bytes)?
                 };
@@ -173,7 +174,7 @@ impl Tensor {
             }
             DType::U8 => {
                 let data = if raw.is_empty() {
-                    p.int32_data.iter().map(|&v| v as u8).collect()
+                    narrow(&p.int32_data, "UINT8")?
                 } else {
                     decode_raw(raw, u8::from_le_bytes)?
                 };
@@ -261,6 +262,19 @@ impl Tensor {
             ))),
         }
     }
+}
+
+/// `int32_data` as an 8-bit type, every value of which must fit it.
+fn narrow<T: TryFrom<i32>>(data: &[i32], name: &str) -> Result<Vec<T>> {
+    data.iter()
+        .map(|&v| {
+            T::try_from(v).map_err(|_| {
+                TurbonnxError::Model(format!(
+                    "{name} tensor holds {v} in int32_data, out of range"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn to_usize_dims(dims: &[i64]) -> Result<Vec<usize>> {

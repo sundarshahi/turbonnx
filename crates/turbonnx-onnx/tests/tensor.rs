@@ -198,3 +198,27 @@ fn collect_pb_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
+
+/// INT8 and UINT8 values stored in `int32_data` must fit their type: one that does not is an
+/// error, not a value wrapped into range.
+#[test]
+fn int32_data_out_of_range_for_8_bit_is_an_error() {
+    let proto = |data_type: i32, v: Vec<i32>| TensorProto {
+        dims: vec![v.len() as i64],
+        data_type,
+        int32_data: v,
+        ..Default::default()
+    };
+    for (label, p) in [
+        ("i8 200", proto(3, vec![1, 200])),
+        ("i8 -129", proto(3, vec![-129])),
+        ("u8 -1", proto(2, vec![-1])),
+        ("u8 256", proto(2, vec![256])),
+    ] {
+        assert!(Tensor::from_proto(&p).is_err(), "{label} decoded");
+    }
+    let edges = Tensor::from_proto(&proto(3, vec![-128, 127])).expect("i8 edges");
+    assert!(matches!(&edges, Tensor::I8(a) if a.iter().copied().eq([-128i8, 127])));
+    let edges = Tensor::from_proto(&proto(2, vec![0, 255])).expect("u8 edges");
+    assert!(matches!(&edges, Tensor::U8(a) if a.iter().copied().eq([0u8, 255])));
+}
