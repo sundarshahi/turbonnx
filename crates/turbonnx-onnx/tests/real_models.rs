@@ -20,7 +20,7 @@ use prost::Message;
 use turbonnx_onnx::onnx::{
     GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto, load_model,
 };
-use turbonnx_onnx::{Session, Tensor};
+use turbonnx_onnx::{Session, SessionOptions, Tensor};
 
 const EXPECTED_MODELS: usize = 10;
 const EXPECTED_SETS: usize = 12;
@@ -496,7 +496,7 @@ fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
         Err(e) => return failed(format!("read {meta_path:?}: {e}")),
     };
     // The CLI's path: the file mapped, not read onto the heap.
-    let session = match Session::from_path(&model_dir.join("model.onnx"))
+    let session = match Session::from_path_with_options(&model_dir.join("model.onnx"), options())
         .map_err(|e| format!("Session::from_path: {e}"))
     {
         Ok(s) => s,
@@ -675,6 +675,39 @@ fn real_models_match_ort_optimiser_off() {
     );
 }
 
+/// Set by the `_prefer_speed` tests in the children they spawn: those children build every
+/// session with `SessionOptions::prefer_speed(true)`.
+const PREFER_SPEED_CHILD_ENV: &str = "TURBONNX_TEST_PREFER_SPEED";
+
+/// The options this process builds the fixtures' sessions with (`PREFER_SPEED_CHILD_ENV`).
+fn options() -> SessionOptions {
+    SessionOptions::default().prefer_speed(std::env::var_os(PREFER_SPEED_CHILD_ENV).is_some())
+}
+
+/// `real_models_match_ort` again with `prefer_speed(true)`, in a child process: holding U for
+/// every eligible conv, the models meet the same bars.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn real_models_match_ort_prefer_speed() {
+    let out = Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "real_models_match_ort",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TURBONNX_FIXTURES", fixtures_root())
+        .env(PREFER_SPEED_CHILD_ENV, "1")
+        .output()
+        .expect("spawn child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "real_models_match_ort with prefer_speed failed:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Set by `real_models_thread_invariant` in the children it spawns: the directory the child
 /// writes every output's bytes into.
 const THREADS_CHILD_ENV: &str = "TURBONNX_THREAD_INVARIANT_OUT";
@@ -702,7 +735,7 @@ fn thread_invariant_child() {
         let name = model_dir.file_name().expect("model dir name");
         let dest = out.join(name);
         fs::create_dir_all(&dest).expect("create output dir");
-        let session = Session::from_path(&model_dir.join("model.onnx"))
+        let session = Session::from_path_with_options(&model_dir.join("model.onnx"), options())
             .unwrap_or_else(|e| panic!("{name:?}: Session::from_path: {e}"));
         let mut sets = subdirs(&model_dir, |n| n.starts_with("test_data_set_"));
         sets.sort_by_key(|p| data_set_number(p));
@@ -733,10 +766,25 @@ fn thread_invariant_child() {
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn real_models_thread_invariant() {
+    thread_invariant(None);
+}
+
+/// `real_models_thread_invariant` with `prefer_speed(true)`.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn real_models_thread_invariant_prefer_speed() {
+    thread_invariant(Some("1"));
+}
+
+/// `real_models_thread_invariant`, with `PREFER_SPEED_CHILD_ENV` set to `prefer_speed`.
+fn thread_invariant(prefer_speed: Option<&str>) {
     let root = fixtures_root();
     let dir = tempfile::tempdir().expect("tempdir");
     for threads in ["1", "8"] {
-        let env = [("RAYON_NUM_THREADS", Some(threads))];
+        let env = [
+            ("RAYON_NUM_THREADS", Some(threads)),
+            (PREFER_SPEED_CHILD_ENV, prefer_speed),
+        ];
         run_outputs_child(&root, &dir.path().join(threads), &env);
     }
     let (one, eight) = (dir.path().join("1"), dir.path().join("8"));
@@ -749,13 +797,26 @@ fn real_models_thread_invariant() {
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn real_models_isa_invariant() {
+    isa_invariant(None);
+}
+
+/// `real_models_isa_invariant` with `prefer_speed(true)`.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn real_models_isa_invariant_prefer_speed() {
+    isa_invariant(Some("1"));
+}
+
+/// `real_models_isa_invariant`, with `PREFER_SPEED_CHILD_ENV` set to `prefer_speed`.
+fn isa_invariant(prefer_speed: Option<&str>) {
     let root = fixtures_root();
     let dir = tempfile::tempdir().expect("tempdir");
     let native = dir.path().join("native");
-    run_outputs_child(&root, &native, &[("TURBONNX_ISA", None)]);
+    let speed = (PREFER_SPEED_CHILD_ENV, prefer_speed);
+    run_outputs_child(&root, &native, &[("TURBONNX_ISA", None), speed]);
     for level in turbonnx_cpu::isa::levels_available() {
         let out = dir.path().join(level.name());
-        run_outputs_child(&root, &out, &[("TURBONNX_ISA", Some(level.name()))]);
+        run_outputs_child(&root, &out, &[("TURBONNX_ISA", Some(level.name())), speed]);
         assert_same_outputs(&native, &out, &format!("native and {}", level.name()));
     }
 }
@@ -1041,6 +1102,62 @@ fn f32_weights_are_held_once() {
         wino > 0 && wino_held == 0,
         "ppocr_v6_det: {wino_held} of {wino} held twice"
     );
+}
+
+/// AuraFace's convs Winograd may take: 3x3 Convs, both sides at least 32 channels, one group,
+/// stride and dilation 1 (G-R13's class, `conv::winograd_fits`), counted from the file. Its
+/// input is 112x112, so none has a static output under 7x7, no weight is shared, and no dynamic
+/// quantize reads any. `prefer_speed(true)` holds U for every one of them and none beside W;
+/// the default budget holds fewer. Both sessions match ORT.
+#[test]
+#[cfg(target_arch = "aarch64")]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn prefer_speed_stores_every_eligible_conv() {
+    let dir = fixtures_root().join("auraface");
+    let path = dir.join("model.onnx");
+    let model = load_model(&path).expect("load auraface");
+    let graph = model.graph.as_ref().expect("graph");
+    let ints = |n: &NodeProto, name: &str| {
+        n.attribute
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| (a.i, a.ints.clone()))
+    };
+    let eligible = graph
+        .node
+        .iter()
+        .filter(|n| n.op_type == "Conv")
+        .filter(|n| {
+            let dims = n
+                .input
+                .get(1)
+                .and_then(|w| graph.initializer.iter().find(|t| &t.name == w))
+                .map_or(&[][..], |t| &t.dims[..]);
+            let ones = |name| ints(n, name).is_none_or(|(_, v)| v.iter().all(|&x| x == 1));
+            matches!(dims, &[m, c, 3, 3] if m >= 32 && c >= 32)
+                && ints(n, "group").is_none_or(|(g, _)| g == 1)
+                && ones("strides")
+                && ones("dilations")
+        })
+        .count();
+    let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
+    let fast = SessionOptions::default().prefer_speed(true);
+    let speed = Session::from_path_with_options(&path, fast).expect("load prefer_speed");
+    let plain = Session::from_path(&path).expect("load");
+    let (stored, held) = speed.prepacked_winograd_weights();
+    let default = plain.winograd_outputs().len();
+    println!("auraface: {eligible} eligible convs; prefer_speed holds {stored}, default {default}");
+    assert!(eligible > 0);
+    assert_eq!((stored, held), (eligible, 0), "prefer_speed");
+    assert!(default < eligible, "the default budget holds every conv");
+    for (what, session) in [("prefer_speed", &speed), ("default", &plain)] {
+        let (row, failures) = check_session("auraface", &dir, &meta, session);
+        assert!(
+            failures.is_empty(),
+            "{what}: {row}\n{}",
+            failures.join("\n")
+        );
+    }
 }
 
 /// The f32 conv models run their convs on `turbonnx_cpu::Sgemm` on aarch64:

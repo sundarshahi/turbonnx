@@ -34,6 +34,30 @@ pub struct NodeTiming {
     pub nanos: u64,
 }
 
+/// How `Session::with_options` builds a session. `Default` is what `Session::new` uses:
+/// memory first.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct SessionOptions {
+    prefer_speed: bool,
+}
+
+impl SessionOptions {
+    /// Faster convolutions for more resident memory. On, the session holds every eligible
+    /// 3x3 convolution's weight in Winograd's form, not only those within the default budget
+    /// (what they add may reach 3/10 of the model's f32 weights). A weight in that form takes
+    /// roughly 16/9 of its size, so each conv this adds costs about 7/9 of its weight in
+    /// memory. Off by default. AuraFace: 1.15x faster at 1 thread and 1.37x at 10 (M2 Pro)
+    /// than with it off, for a load peak of 408 MiB instead of 334 MiB. Every other rule that
+    /// picks a conv for Winograd still holds, and the outputs are the same bits at any thread
+    /// count. Winograd runs on aarch64 only: elsewhere this changes nothing.
+    #[must_use]
+    pub fn prefer_speed(mut self, on: bool) -> Self {
+        self.prefer_speed = on;
+        self
+    }
+}
+
 /// A validated, ready-to-run graph: node domains/ops are all supported,
 /// every input resolves to an initializer/graph input/earlier node output,
 /// and the execution order and per-position eviction plan are both fixed.
@@ -399,7 +423,13 @@ impl Session {
     /// value naming no pass is `Err(Model)`. So is a `TURBONNX_ISA` that is
     /// empty, unknown or of the other arch, with the text of
     /// `turbonnx_cpu::isa::check_env`'s refusal, which names this arch's levels.
-    pub fn new(mut model: ModelProto) -> Result<Session> {
+    pub fn new(model: ModelProto) -> Result<Session> {
+        Session::with_options(model, SessionOptions::default())
+    }
+
+    /// `new`, built as `opts` asks: `new(model)` is
+    /// `with_options(model, SessionOptions::default())`.
+    pub fn with_options(mut model: ModelProto, opts: SessionOptions) -> Result<Session> {
         turbonnx_cpu::isa::check_env().map_err(|e| TurbonnxError::Model(e.to_string()))?;
         let mut graph = model
             .graph
@@ -520,7 +550,11 @@ impl Session {
         // it first (`ops::winograd_stored`); the rest take im2col.
         // ponytail: graph order stands in for output size; rank by `ops::static_hw` if a model
         // puts its large outputs late.
+        // `prefer_speed` lifts the budget only: every other rule of `winograd_stored` holds.
         let winograd = crate::optimize::enabled("winograd")?.then(|| {
+            if opts.prefer_speed {
+                return usize::MAX;
+            }
             let f32_values: usize = initializers
                 .values()
                 .filter_map(|t| match t {
@@ -609,7 +643,12 @@ impl Session {
     /// decoded). The mapping is closed before this returns; the session
     /// never reads the file again.
     pub fn from_path(path: &Path) -> Result<Session> {
-        Session::new(onnx::load_model_mapped(path)?)
+        Session::from_path_with_options(path, SessionOptions::default())
+    }
+
+    /// `from_path`, built as `opts` asks (`with_options`).
+    pub fn from_path_with_options(path: &Path, opts: SessionOptions) -> Result<Session> {
+        Session::with_options(onnx::load_model_mapped(path)?, opts)
     }
 
     /// The graph's declared inputs, initializer-backed ones included.
@@ -635,6 +674,15 @@ impl Session {
     #[doc(hidden)]
     pub fn prepacked_winograd_weights(&self) -> (usize, usize) {
         self.held_packed(|c| c.winograd.is_some())
+    }
+
+    /// The first output of each node that holds its weight in Winograd's form, in graph order.
+    #[doc(hidden)]
+    pub fn winograd_outputs(&self) -> Vec<String> {
+        let held = self.graph.node.iter().zip(&self.caches);
+        held.filter(|(_, c)| c.winograd.is_some())
+            .filter_map(|(n, _)| n.output.first().cloned())
+            .collect()
     }
 
     /// `prepacked_weights` for the ConvTranspose weights transposed at load.

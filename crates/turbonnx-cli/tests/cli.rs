@@ -224,6 +224,20 @@ fn bench_json(args: &[&str]) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("invalid JSON ({e}): {:?}", stdout(&output)))
 }
 
+/// `--prefer-speed` builds the session with `SessionOptions::prefer_speed(true)` and times it.
+#[test]
+fn bench_prefer_speed_runs() {
+    let json = bench_json(&[
+        "bench",
+        TEST_ADD_MODEL,
+        "--iters",
+        "2",
+        "--prefer-speed",
+        "--json",
+    ]);
+    assert!(json["median_ms"].as_f64().expect("median_ms") >= 0.0);
+}
+
 #[test]
 fn bench_profile_json_has_op_table_and_rss() {
     let json = bench_json(&[

@@ -93,6 +93,10 @@ enum Command {
         /// models); time a tiny model without `--profile` for an exact total.
         #[arg(long)]
         profile: bool,
+        /// Build the session with `SessionOptions::prefer_speed(true)`:
+        /// faster convolutions for more resident memory.
+        #[arg(long)]
+        prefer_speed: bool,
     },
     /// Download a safetensors model from the Hugging Face hub into
     /// `$TURBONNX_HOME/models/<repo>`, or `<repo>-L<N>` with `--layers`.
@@ -245,6 +249,7 @@ fn main() {
             json,
             inputs,
             profile,
+            prefer_speed,
         } => bench::bench_cmd(
             &model,
             bench::BenchArgs {
@@ -255,6 +260,7 @@ fn main() {
                 json,
                 inputs,
                 profile,
+                prefer_speed,
             },
         ),
         Command::Fetch {

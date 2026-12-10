@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use turbonnx_onnx::onnx::{self, tensor_shape_proto, type_proto};
-use turbonnx_onnx::{DType, NodeTiming, Session, Tensor};
+use turbonnx_onnx::{DType, NodeTiming, Session, SessionOptions, Tensor};
 
 use crate::CliError;
 
@@ -21,6 +21,7 @@ pub(crate) struct BenchArgs {
     /// graph input (the order `real_models.rs` and the oracle use).
     pub(crate) inputs: Option<PathBuf>,
     pub(crate) profile: bool,
+    pub(crate) prefer_speed: bool,
 }
 
 pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliError> {
@@ -32,8 +33,10 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
         json,
         inputs,
         profile,
+        prefer_speed,
     } = args;
-    let session = Session::from_path(model_path)?;
+    let opts = SessionOptions::default().prefer_speed(prefer_speed);
+    let session = Session::from_path_with_options(model_path, opts)?;
     let load_max_rss_bytes = max_rss_bytes();
 
     let base_inputs = match &inputs {

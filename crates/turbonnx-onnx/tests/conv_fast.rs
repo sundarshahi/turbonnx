@@ -16,7 +16,7 @@ use turbonnx_onnx::onnx::{
     ValueInfoProto,
 };
 use turbonnx_onnx::ops::{direct_window_runs, winograd_packed_in_w, winograd_runs};
-use turbonnx_onnx::{DISABLE_OPT_ENV, Session, Tensor};
+use turbonnx_onnx::{DISABLE_OPT_ENV, Session, SessionOptions, Tensor};
 
 thread_local! {
     static HITS: Cell<u64> = const { Cell::new(0) };
@@ -849,17 +849,10 @@ fn conv_outside_winograd_class_runs_general_conv() {
     }
 }
 
-/// The Winograd budget is first-fit in graph order and counts what holding U instead of W adds
-/// (7 values a filter), and a weight two convs share is packed once and charged a full U (16
-/// values a filter): its first reader packs a copy, so W and U are both held until its last
-/// reader. Five 256 -> 512 convs (917,504 values each, 2,097,152 for the shared first) over the
-/// floor budget of 4 Mi values: the first three fit (3,932,160) and drop W, and run Winograd at
-/// 8x8 and at 5x5; the fourth and fifth do not, keep W and take im2col. A sixth conv reading
-/// the first's weight shares its packing and gives the first's bits on the same input. Every
-/// output is within rtol 1e-5 / atol 1e-6 of im2col's.
-#[test]
-fn winograd_budget_is_first_fit_and_the_rest_im2col() {
-    let (c, m, hw) = (256usize, 512usize, 8usize);
+/// `winograd_budget_is_first_fit_and_the_rest_im2col`'s graph: five 256 -> 512 3x3 convs of
+/// `x` (weights `w0`..`w4`) and a sixth of `x2` reading `w0`, outputs `y0`..`y5`, all 8x8.
+fn budget_model() -> ModelProto {
+    let (c, m, hw) = (BUDGET_C, 512usize, BUDGET_HW);
     let mut nodes = Vec::new();
     let mut initializer = Vec::new();
     for k in 0..5 {
@@ -884,7 +877,7 @@ fn winograd_budget_is_first_fit_and_the_rest_im2col() {
         "y5",
         vec![ints("pads", &[1, 1, 1, 1])],
     ));
-    let model = ModelProto {
+    ModelProto {
         ir_version: 8,
         opset_import: vec![OperatorSetIdProto {
             domain: String::new(),
@@ -901,7 +894,24 @@ fn winograd_budget_is_first_fit_and_the_rest_im2col() {
             ..Default::default()
         }),
         ..Default::default()
-    };
+    }
+}
+
+const BUDGET_C: usize = 256;
+const BUDGET_HW: usize = 8;
+
+/// The Winograd budget is first-fit in graph order and counts what holding U instead of W adds
+/// (7 values a filter), and a weight two convs share is packed once and charged a full U (16
+/// values a filter): its first reader packs a copy, so W and U are both held until its last
+/// reader. Five 256 -> 512 convs (917,504 values each, 2,097,152 for the shared first) over the
+/// floor budget of 4 Mi values: the first three fit (3,932,160) and drop W, and run Winograd at
+/// 8x8 and at 5x5; the fourth and fifth do not, keep W and take im2col. A sixth conv reading
+/// the first's weight shares its packing and gives the first's bits on the same input. Every
+/// output is within rtol 1e-5 / atol 1e-6 of im2col's.
+#[test]
+fn winograd_budget_is_first_fit_and_the_rest_im2col() {
+    let (c, hw) = (BUDGET_C, BUDGET_HW);
+    let model = budget_model();
     let session = |disabled: Option<&str>| {
         let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: as in `fused_depthwise_matches_unfused`.
@@ -952,5 +962,101 @@ fn winograd_budget_is_first_fit_and_the_rest_im2col() {
     let want = off.run(feed()).expect("run");
     for k in 0..6 {
         assert_close(&format!("5x5 y{k}"), &y(&out, k), &y(&want, k), 1e-5, 1e-6);
+    }
+}
+
+/// A session of `model` with `opts`, the optimiser on.
+fn session_with(model: &ModelProto, opts: SessionOptions) -> Session {
+    let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: as in `fused_depthwise_matches_unfused`.
+    unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
+    Session::with_options(model.clone(), opts).expect("session")
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+/// With default options, a session holds U for the same convs as `Session::new`: the four
+/// within the budget (`winograd_budget_is_first_fit_and_the_rest_im2col`), on aarch64.
+#[test]
+fn prefer_speed_off_is_default_plan() {
+    let model = budget_model();
+    let new = session_with(&model, SessionOptions::default());
+    let plain = {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
+        Session::new(model.clone()).expect("session")
+    };
+    let want: Vec<String> = if cfg!(target_arch = "aarch64") {
+        ["y0", "y1", "y2", "y5"].map(String::from).to_vec()
+    } else {
+        Vec::new()
+    };
+    assert_eq!(sorted(plain.winograd_outputs()), want, "Session::new");
+    assert_eq!(sorted(new.winograd_outputs()), want, "default options");
+    let off = SessionOptions::default().prefer_speed(false);
+    assert_eq!(sorted(session_with(&model, off).winograd_outputs()), want);
+}
+
+/// `prefer_speed(true)` holds U for every conv Winograd may take, past the budget: all five
+/// weights, read by six convs, none held beside its packing. Its other rules still hold: a
+/// seventh conv whose static output is 5x5 (7x7 input, no pads) keeps W and takes im2col.
+/// Every output is within rtol 1e-5 / atol 1e-6 of im2col's and the same bits on 1 thread as
+/// on 8.
+#[test]
+fn prefer_speed_stores_every_eligible_conv_past_the_budget() {
+    let (c, hw) = (BUDGET_C, BUDGET_HW);
+    let mut model = budget_model();
+    let graph = model.graph.as_mut().expect("graph");
+    let w6 = noise(512 * c * 9, 16).iter().map(|v| v / 48.0).collect();
+    graph
+        .initializer
+        .push(t_f32(&[512, c, 3, 3], w6).to_proto("w6"));
+    graph
+        .node
+        .push(node("Conv", &["x3", "w6", "b4"], "y6", vec![]));
+    graph.input.push(vi_dims("x3", 1, &[1, c, 7, 7]));
+    graph.output.push(vi("y6"));
+    let s = session_with(&model, SessionOptions::default().prefer_speed(true));
+    let aarch64 = cfg!(target_arch = "aarch64");
+    let want: Vec<String> = if aarch64 {
+        (0..6).map(|k| format!("y{k}")).collect()
+    } else {
+        Vec::new()
+    };
+    assert_eq!(sorted(s.winograd_outputs()), want);
+    assert_eq!(
+        s.prepacked_winograd_weights(),
+        (6 * usize::from(aarch64), 0)
+    );
+    let off = {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var(DISABLE_OPT_ENV, "winograd") };
+        let s = Session::new(model.clone()).expect("session");
+        unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
+        s
+    };
+    let feed = || {
+        let x = t_f32(&[1, c, hw, hw], noise(c * hw * hw, 30));
+        vec![
+            ("x".to_string(), x.clone()),
+            ("x2".to_string(), x),
+            ("x3".to_string(), t_f32(&[1, c, 7, 7], noise(c * 49, 32))),
+        ]
+    };
+    let in_pool = |threads: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("pool")
+            .install(|| s.run(feed()).expect("run"))
+    };
+    let (one, eight) = (in_pool(1), in_pool(8));
+    let want = off.run(feed()).expect("run");
+    for (k, ((name, got), (_, w))) in one.iter().zip(&want).enumerate() {
+        assert_close(name, got, w, 1e-5, 1e-6);
+        assert_eq!(bits(got), bits(&eight[k].1), "{name}: 1 and 8 threads");
     }
 }
