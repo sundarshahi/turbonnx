@@ -674,6 +674,31 @@ impl<'a> Node<'a> {
     }
 }
 
+/// Test probe, compiled only with the `test-hooks` feature: a forced panic inside an op.
+#[cfg(feature = "test-hooks")]
+mod panic_hook {
+    use std::sync::Mutex;
+
+    static NODE: Mutex<Option<String>> = Mutex::new(None);
+
+    /// From now on `run_op` panics, on a pool worker, in every node named `name` (`None`:
+    /// never), as a bug in an op's code would.
+    pub fn set_panic_node(name: Option<&str>) {
+        *NODE.lock().unwrap_or_else(|e| e.into_inner()) = name.map(str::to_string);
+    }
+
+    pub(super) fn maybe_panic(name: &str) {
+        let armed = NODE.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(name);
+        if armed {
+            rayon::scope(|s| s.spawn(|_| panic!("forced panic in node '{name}'")));
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use panic_hook::set_panic_node;
+
 /// Ops with a working implementation; equal to `tools/m1_ops.txt`.
 pub const SUPPORTED: &[&str] = &[
     "Identity",
@@ -970,6 +995,8 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
 /// moves a value into its last reader, never an initializer or a graph
 /// output), so an op may reuse that buffer; every other op just borrows.
 pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
+    #[cfg(feature = "test-hooks")]
+    panic_hook::maybe_panic(&node.proto.name);
     if node.proto.domain == INTERNAL_DOMAIN {
         let lend = elementwise::lend;
         return match node.op_type {

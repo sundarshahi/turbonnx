@@ -544,7 +544,14 @@ impl Session {
 
     /// `new`, built as `opts` asks: `new(model)` is
     /// `with_options(model, SessionOptions::default())`.
-    pub fn with_options(mut model: ModelProto, opts: SessionOptions) -> Result<Session> {
+    ///
+    /// A panic inside turbonnx while it loads (an op run by constant folding, say) is returned
+    /// as `Err(Model)` naming the panic, as `run` does; see there.
+    pub fn with_options(model: ModelProto, opts: SessionOptions) -> Result<Session> {
+        catch_panic("loading the model", || Session::build(model, opts))
+    }
+
+    fn build(mut model: ModelProto, opts: SessionOptions) -> Result<Session> {
         turbonnx_cpu::isa::check_env().map_err(|e| TurbonnxError::Model(e.to_string()))?;
         let mut graph = model
             .graph
@@ -948,6 +955,13 @@ impl Session {
     ///
     /// `Session` is `Sync`: any number of threads may call `run` on one
     /// session, or on several, at once.
+    ///
+    /// A panic inside an op (a bug, which a hostile model might reach), on this thread or on a
+    /// pool worker, is returned as `Err(Model)` naming the panic, and the session stays
+    /// usable: the run's activation slots are freed (the next run makes new ones) and what it
+    /// held against the memory budget is released. The panic message still goes to the panic
+    /// hook (stderr by default). A build with `panic = "abort"` has no such boundary: the
+    /// panic ends the process.
     pub fn run(&self, inputs: NamedTensors) -> Result<NamedTensors> {
         self.run_inner(inputs, None)
     }
@@ -962,6 +976,14 @@ impl Session {
     }
 
     fn run_inner(
+        &self,
+        inputs: NamedTensors,
+        timings: Option<&mut Vec<NodeTiming>>,
+    ) -> Result<NamedTensors> {
+        catch_panic("the run", || self.run_unguarded(inputs, timings))
+    }
+
+    fn run_unguarded(
         &self,
         inputs: NamedTensors,
         timings: Option<&mut Vec<NodeTiming>>,
@@ -1161,6 +1183,20 @@ impl Session {
         }
         Ok(result)
     }
+}
+
+/// `f()`, with a panic inside it returned as `Err(Model)`. What `f` had taken is put back as
+/// it unwinds: the slots go back as `Parked::Empty` (`Unbusy`), the thread's arena and budget
+/// meter as they were (`arena::scoped`, `budget::Metered`), the budget's charge (`Held`).
+fn catch_panic<T>(during: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic with no message".to_string());
+        Err(TurbonnxError::Model(format!("{during} panicked: {msg}")))
+    })
 }
 
 /// Kahn's algorithm with a min-heap on file position: of the nodes ready

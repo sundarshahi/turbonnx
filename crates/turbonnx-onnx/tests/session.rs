@@ -1316,3 +1316,105 @@ fn conv_transpose_holds_w_transposed_once() {
         assert_close(&name, &y, &fed, 0.0, 0.0);
     }
 }
+
+/// x -> Relu -> Mul(2) named `name` -> Add(x) -> y, on 256 KiB values (so the arena holds
+/// slots), and a constant `c = Add(k, k)` that the optimiser folds at load.
+fn panic_model(name: &str, fold_name: &str) -> ModelProto {
+    let node = |op: &str, ins: &[&str], out: &str, node_name: &str| NodeProto {
+        op_type: op.to_string(),
+        input: ins.iter().map(|s| s.to_string()).collect(),
+        output: vec![out.to_string()],
+        name: node_name.to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            node("Add", &["k", "k"], "c", fold_name),
+            node("Relu", &["x"], "r", "relu"),
+            node("Mul", &["r", "c"], "m", name),
+            node("Add", &["m", "x"], "y", "add"),
+        ],
+        initializer: vec![t_f32(&[1], vec![1.0]).to_proto("k")],
+        input: vec![value_info("x")],
+        output: vec![value_info("y")],
+        ..Default::default()
+    };
+    ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    }
+}
+
+fn panic_feed() -> Vec<(String, Tensor)> {
+    let n = 64 * 32 * 32;
+    let x = (0..n).map(|i| (i % 97) as f32 - 48.0).collect();
+    vec![("x".to_string(), t_f32(&[1, 64, 32, 32], x))]
+}
+
+fn f32_bits(t: &Tensor) -> Vec<u32> {
+    match t {
+        Tensor::F32(a) => a.iter().map(|v| v.to_bits()).collect(),
+        other => panic!("expected F32, got {other:?}"),
+    }
+}
+
+/// A panic inside an op, on a pool worker, is an `Err` from `run`; the same session's next run
+/// gives a fresh session's bits, its slots and budget charge are back as they were, and `trim`
+/// still works.
+#[test]
+fn a_panic_inside_an_op_is_an_error_and_the_session_recovers() {
+    const NODE: &str = "forced_panic_in_a_run";
+    let s = Session::new(panic_model(NODE, "fold")).expect("load");
+    let want = f32_bits(
+        &Session::new(panic_model(NODE, "fold"))
+            .unwrap()
+            .run(panic_feed())
+            .unwrap()[0]
+            .1,
+    );
+    s.run(panic_feed()).expect("a run before the panic");
+    assert!(s.arena_stats().is_some(), "the slots are parked");
+    let held = s.budget_used();
+
+    turbonnx_onnx::ops::set_panic_node(Some(NODE));
+    let got = s.run(panic_feed());
+    turbonnx_onnx::ops::set_panic_node(None);
+    let msg = got.expect_err("the forced panic").to_string();
+    assert!(
+        msg.contains("panicked") && msg.contains("forced panic in node"),
+        "{msg}"
+    );
+    assert!(
+        s.arena_stats().is_none(),
+        "the panicked run's slots were not freed"
+    );
+    assert_eq!(s.budget_used(), held, "the panicked run left bytes charged");
+
+    for round in ["after the panic", "again"] {
+        let out = s
+            .run(panic_feed())
+            .unwrap_or_else(|e| panic!("{round}: {e}"));
+        assert_eq!(f32_bits(&out[0].1), want, "{round}");
+    }
+    assert!(s.arena_stats().is_some());
+    s.trim();
+    assert!(s.arena_stats().is_none(), "trim freed the slots");
+    let out = s.run(panic_feed()).expect("after trim");
+    assert_eq!(f32_bits(&out[0].1), want, "after trim");
+}
+
+/// A panic in an op constant folding runs at load is an `Err` from `Session::new`.
+#[test]
+fn a_panic_while_loading_is_an_error() {
+    const NODE: &str = "forced_panic_at_load";
+    turbonnx_onnx::ops::set_panic_node(Some(NODE));
+    let got = Session::new(panic_model("mul", NODE));
+    turbonnx_onnx::ops::set_panic_node(None);
+    let msg = got.expect_err("the forced panic").to_string();
+    assert!(msg.contains("loading the model panicked"), "{msg}");
+}
