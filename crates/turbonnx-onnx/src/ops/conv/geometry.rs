@@ -952,34 +952,6 @@ pub(super) fn check_conv_channels(
     Ok(())
 }
 
-/// `sgemm`'s own doc says every caller validates `a`/`b`/`c` lengths
-/// against `m`/`n`/`k` before calling it, returning `Err(Shape)` instead
-/// of reaching its internal `assert!`: Conv's and ConvTranspose's
-/// call sites didn't, relying only on the buffer sizes being correct by
-/// construction. This makes that check explicit and checked, so a future
-/// change to either call site's buffer-size arithmetic fails safely
-/// (`Err`) instead of either panicking inside `sgemm` or (if the checked
-/// multiply itself were skipped) silently reading/writing out of bounds.
-pub(super) fn check_sgemm_dims(
-    op: &str,
-    m: usize,
-    n: usize,
-    k: usize,
-    a: &[f32],
-    b: &[f32],
-    c: &[f32],
-) -> Result<()> {
-    let mk = m.checked_mul(k).ok_or_else(|| shape_overflow(op))?;
-    let kn = k.checked_mul(n).ok_or_else(|| shape_overflow(op))?;
-    let mn = m.checked_mul(n).ok_or_else(|| shape_overflow(op))?;
-    if a.len() < mk || b.len() < kn || c.len() < mn {
-        return Err(TurbonnxError::Shape(format!(
-            "{op}: sgemm operand too small for m={m}, n={n}, k={k}"
-        )));
-    }
-    Ok(())
-}
-
 /// Conv and ConvTranspose share the same bias-shape rule: an optional
 /// 1-D tensor of exactly `m` (output channels) elements. Checked once
 /// here instead of once per op.
@@ -1022,27 +994,7 @@ pub(super) fn add_bias(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        check_sgemm_dims, column_major_flat_signed, pool_output_size, row_major_flat_signed,
-    };
-
-    /// Every `sgemm` call site must reject an undersized operand before
-    /// reaching `sgemm`'s own internal `assert!`.
-    #[test]
-    fn check_sgemm_dims_rejects_undersized_buffers() {
-        let a = vec![0.0f32; 6]; // needs m*k = 2*3 = 6: exactly enough.
-        let b = vec![0.0f32; 3]; // needs k*n = 3*4 = 12: too small.
-        let c = vec![0.0f32; 8]; // needs m*n = 2*4 = 8: exactly enough.
-        assert!(check_sgemm_dims("Test", 2, 4, 3, &a, &b, &c).is_err());
-    }
-
-    #[test]
-    fn check_sgemm_dims_accepts_exact_buffers() {
-        let a = vec![0.0f32; 6];
-        let b = vec![0.0f32; 12];
-        let c = vec![0.0f32; 8];
-        assert!(check_sgemm_dims("Test", 2, 4, 3, &a, &b, &c).is_ok());
-    }
+    use super::{column_major_flat_signed, pool_output_size, row_major_flat_signed};
 
     /// The not-found `-1` terms add up across axes, so the flat index can
     /// pass `i64::MIN` even when `product(dims)` (2^62 here) fits; that

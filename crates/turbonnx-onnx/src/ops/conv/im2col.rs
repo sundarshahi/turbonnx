@@ -350,7 +350,7 @@ pub(super) fn im2col_cols<T: Copy + Send + Sync>(
 type RowScratch = (Vec<usize>, Vec<usize>, Vec<usize>);
 
 /// Scatter-adds `col` (shape `[channels * kernel_size, free_spatial]`,
-/// `sgemm`'s weight-term output) into `dst` (zeroed first, shape
+/// `sgemm`'s weight-term output) into `dst` (zeros, from the caller, shape
 /// `[channels, out_dims...]`) -- the transpose of `im2col`, used by
 /// `ConvTranspose` (ORT's `Col2imNd`, generalized to N-d directly here
 /// instead of its fast/slow-path split; see the module `ponytail` note).
@@ -372,7 +372,6 @@ pub(super) fn col2im_into(
     dilations: &[usize],
     free_dims: &[usize],
 ) {
-    dst.fill(0.0);
     let rank = out_dims.len();
     let last = rank - 1;
     // Bounded: ConvTranspose has already taken `checked_product` of
