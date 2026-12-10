@@ -2099,3 +2099,20 @@ fn resize_to_a_terabyte_is_refused_by_the_byte_cap() {
     );
     assert!(start.elapsed().as_secs() < 2, "took {:?}", start.elapsed());
 }
+
+/// Found by the fuzz smoke test: scales that make an output of no elements whose other dims
+/// multiply past `isize::MAX` (`[0, 1, 2^32, 2^32]`) are an error, not ndarray's panic.
+#[test]
+fn an_empty_output_with_huge_dims_is_an_error_not_a_panic() {
+    let x = t_f32(&[1, 1, 2, 2], vec![1.0; 4]);
+    let roi = t_f32(&[0], vec![]);
+    let big = (1u64 << 31) as f32;
+    let scales = t_f32(&[4], vec![0.5, 1.0, big, big]);
+    let err = run_node("Resize", 13, vec![], vec![x, roi, scales], 1)
+        .expect_err("an output of 2^64 non-zero elements");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("overflow") && !msg.contains("panicked"),
+        "{msg}"
+    );
+}

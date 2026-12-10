@@ -789,13 +789,22 @@ pub(crate) fn shape_overflow(op: &str) -> TurbonnxError {
 
 /// Checked total element count of `dims`: guards the `usize` multiply
 /// itself against overflow (`Err(Shape)` instead of silently wrapping),
-/// nothing more. An element count that fits `usize` can still be far too
+/// and the product of the non-zero dims against `isize::MAX`, which
+/// ndarray refuses (with a panic, at an `expect`) even for an empty array,
+/// such as `[0, 2^40, 2^40]`. An element count that fits `usize` can still be far too
 /// large to allocate, so a buffer sized from a model goes through
 /// `checked_alloc` (or `try_filled_vec`/`try_reserved_vec`) instead.
 pub(crate) fn checked_product(op: &str, dims: &[usize]) -> Result<usize> {
     dims.iter()
+        .filter(|&&d| d != 0)
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| shape_overflow(op))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| shape_overflow(op))?;
+    Ok(if dims.contains(&0) {
+        0
+    } else {
+        dims.iter().product()
+    })
 }
 
 /// The environment variable that overrides the per-tensor byte cap.
