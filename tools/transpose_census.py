@@ -52,6 +52,9 @@ def find_pairs(model):
     consts = {t.name for t in g.initializer} - {i.name for i in g.input}
     consts |= {o for n in g.node if n.op_type == "Constant" for o in n.output}
     const_val = {t.name: numpy_helper.to_array(t) for t in g.initializer}
+    for n in g.node:
+        if n.op_type == "Constant" and attr(n, "value") is not None:
+            const_val[n.output[0]] = numpy_helper.to_array(attr(n, "value"))
     outputs = {o.name for o in g.output}
     readers = {}
     for n in g.node:
@@ -104,20 +107,42 @@ def find_pairs(model):
             yield t1, closing, region
 
 
+def node_ms(rows):
+    """Each node name's median ms, from `node_profile` rows. An empty or repeated name can't be
+    matched to one node, so it is left out (the census then counts it as missing)."""
+    seen = {}
+    for row in rows:
+        seen.setdefault(row["name"], []).append(row["median_ms"])
+    return {k: v[0] for k, v in seen.items() if k and len(v) == 1}
+
+
 def self_check() -> None:
-    """A cancelable pair is found; a non-inverse perm, a second reader and a graph output are not."""
+    """A cancelable pair is found (also with Constant-node axes); a non-inverse perm, a second
+    reader, a graph output, a non-constant outside operand and a Transpose already in a pair are
+    not; empty and repeated profile names are left out."""
     import numpy as np
 
-    def model(perm2, extra_reader=False, mid_output=False):
+    def model(perm2, extra_reader=False, mid_output=False, outside=False, chain=False,
+              axes_node=False):
+        mean = (
+            [helper.make_node("Constant", [], ["ax"], value=numpy_helper.from_array(
+                np.array([-1], np.int64))),
+             helper.make_node("ReduceMean", ["c", "ax"], ["m"])]
+            if axes_node else [helper.make_node("ReduceMean", ["c"], ["m"], axes=[-1])]
+        )
         nodes = [
             helper.make_node("Transpose", ["x"], ["t"], name="t1", perm=[0, 2, 1]),
             helper.make_node("Cast", ["t"], ["c"], to=1),
-            helper.make_node("ReduceMean", ["c"], ["m"], axes=[-1]),
+            *mean,
             helper.make_node("Sub", ["c", "m"], ["s"]),
-            helper.make_node("Mul", ["s", "g"], ["u"]),
+            helper.make_node("Mul", ["s", "x2" if outside else "g"], ["u"]),
             helper.make_node("Transpose", ["u"], ["y"], name="t2", perm=perm2),
         ]
         outs = ["y"]
+        if chain:
+            # t3 undoes t2 as t2 undoes t1; t2 is already in t1's pair.
+            nodes.append(helper.make_node("Transpose", ["y"], ["y3"], name="t3", perm=[0, 2, 1]))
+            outs = ["y3"]
         if extra_reader:
             nodes.append(helper.make_node("Relu", ["s"], ["r"]))
             nodes.append(helper.make_node("Reshape", ["r", "shape"], ["z"]))
@@ -126,7 +151,7 @@ def self_check() -> None:
             outs.append("s")
         g = helper.make_graph(
             nodes, "g",
-            [helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, None)],
+            [helper.make_tensor_value_info(i, onnx.TensorProto.FLOAT, None) for i in ["x", "x2"]],
             [helper.make_tensor_value_info(o, onnx.TensorProto.FLOAT, None) for o in outs],
             [numpy_helper.from_array(np.ones(4, np.float32), "g"),
              numpy_helper.from_array(np.array([-1], np.int64), "shape")],
@@ -140,6 +165,11 @@ def self_check() -> None:
     assert names(model([1, 0, 2])) == []
     assert names(model([0, 2, 1], extra_reader=True)) == []
     assert names(model([0, 2, 1], mid_output=True)) == []
+    assert names(model([0, 2, 1], outside=True)) == []
+    assert names(model([0, 2, 1], chain=True)) == [("t1", ["t2"])], names(model([0, 2, 1], chain=True))
+    assert names(model([0, 2, 1], axes_node=True)) == [("t1", ["t2"])]
+    rows = [{"name": n, "median_ms": 1.0} for n in ["a", "", "", "b", "b"]]
+    assert node_ms(rows) == {"a": 1.0}, node_ms(rows)
     print("self-check ok")
 
 
@@ -160,9 +190,7 @@ def main() -> int:
         bench = json.load(f)
     if "node_profile" not in bench:
         sys.exit("the bench JSON has no node_profile: run `turbonnx bench --profile --json`")
-    ms = {}
-    for row in bench["node_profile"]:
-        ms[row["name"]] = ms.get(row["name"], 0.0) + row["median_ms"]
+    ms = node_ms(bench["node_profile"])
     all_transposes = sum(r["median_ms"] for r in bench["node_profile"] if r["op_type"] == "Transpose")
 
     total, missing, pairs = 0.0, 0, 0
@@ -181,7 +209,7 @@ def main() -> int:
     print(f"pairs: {pairs}  removable Transpose ms: {total:.3f}  all Transpose ms: {all_transposes:.3f}")
     print(f"bench median ms: {bench['median_ms']:.3f}")
     if missing:
-        print(f"warning: {missing} Transpose(s) not in the profile (renamed or folded); counted as 0")
+        print(f"warning: {missing} Transpose(s) not in the profile (unnamed, repeated name, renamed or folded); counted as 0")
     return 0
 
 

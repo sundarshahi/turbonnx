@@ -548,11 +548,11 @@ fn layer_norm_non_last_axis_does_not_fuse() {
 
 /// PP-OCRv5 rec's five decomposed LayerNorms (`x - ReduceMean(x)`, `Pow 2`, `ReduceMean`,
 /// `Add eps`, `Sqrt`, `Div`, `Mul gamma`, `Add beta`, each between Identity nodes) all fuse:
-/// 5 rewrites, the count of the Pow-form patterns onnxruntime 1.32's `LayerNormFusion` matches
-/// in this model. ORT's optimised graph holds 3 `LayerNormalization` and 1
-/// `SkipLayerNormalization` for them (its TransposeOptimizer first pushes the encoder's input
-/// Transpose through the first pattern's ReduceMean and Sub, so that one no longer matches; the
-/// last becomes SkipLayerNormalization with its residual Add). turbonnx emits a standard
+/// 5 rewrites, one per Pow-form pattern in the model. onnxruntime 1.32's `LayerNormFusion`
+/// matches 4 of them, because its TransposeOptimizer first pushes the encoder's input Transpose
+/// through the first pattern's ReduceMean and Sub, leaving a mean over axis 1. ORT's optimised
+/// graph holds 3 `LayerNormalization` and 1 `SkipLayerNormalization` (the last pattern with its
+/// residual Add) for those 4. turbonnx emits a standard
 /// `LayerNormalization` for each and leaves every residual Add separate (G-R15). The outputs
 /// meet the f32 bars (rtol 1e-3, atol 1e-4) against the fixture's ORT outputs.
 #[test]
