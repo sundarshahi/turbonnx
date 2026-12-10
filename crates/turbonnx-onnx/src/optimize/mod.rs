@@ -147,6 +147,8 @@ pub(crate) struct Ctx<'a> {
     readers: HashMap<String, Vec<(usize, usize)>>,
     /// Each value's live producing node.
     producer: HashMap<String, usize>,
+    /// The multiply-adds constant folding has spent on this load, across its passes.
+    fold_muladds: usize,
 }
 
 impl<'a> Ctx<'a> {
@@ -162,6 +164,7 @@ impl<'a> Ctx<'a> {
             outputs,
             readers: HashMap::new(),
             producer: HashMap::new(),
+            fold_muladds: 0,
         };
         cx.compact();
         cx

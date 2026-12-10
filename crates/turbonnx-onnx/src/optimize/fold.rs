@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 
 use super::Ctx;
-use crate::error::Result;
+use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
 use crate::ops::{self, Node, budget, elementwise::lend, resize};
 use crate::session::{feeds_dynamic_quantize, topological_order};
@@ -273,6 +273,9 @@ fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>])
 /// The most multiply-adds one node may fold with: 2^28, under a second on one core.
 const FOLD_MAX_MULADDS: usize = 1 << 28;
 
+/// The most multiply-adds all folding in one load may spend: 2^30. Past it, no node folds.
+const FOLD_LOAD_MAX_MULADDS: usize = 1 << 30;
+
 /// The multiply-adds (an upper bound) of a constant MatMul, Gemm or convolution; 0 for any
 /// other op, whose work `estimate_bytes` bounds through its output. `usize::MAX` when the
 /// inputs can't be read.
@@ -309,12 +312,16 @@ fn fold_macs(node: &NodeProto, ins: &[Option<Cow<'_, Tensor>>]) -> usize {
 /// its outputs come to more than 64 MiB or its product to more than
 /// `FOLD_MAX_MULADDS` multiply-adds, both worked out before it runs
 /// (`estimate_bytes`, `fold_macs`; an op with no estimate is never folded),
-/// when it fails to run, or when what it allocates as it runs, or what it
+/// once the load's folds would come to more than `FOLD_LOAD_MAX_MULADDS`
+/// (from then on no node folds, so a chain of nodes each under the per-node
+/// bound cannot add up),
+/// when it fails to run or panics, or when what it allocates as it runs, or what it
 /// makes, does not fit the session's memory budget.
 /// A Softmax a dynamic quantize reads keeps its libm arithmetic here too, as
 /// the session's cache does (`NodeCache::reaches_quantize`).
 pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
     let mut folded = 0;
+    let mut spent = cx.fold_muladds;
     let feeds_quantize = feeds_dynamic_quantize(cx.graph);
     let guarded = ops::NodeCache {
         reaches_quantize: true,
@@ -338,16 +345,25 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
             .iter()
             .map(|n| cx.constant(n).map(Cow::Borrowed))
             .collect();
+        let macs = fold_macs(node, &ins);
         if estimate_bytes(node, cx.opset, &ins).is_none_or(|b| b > FOLD_MAX_BYTES)
-            || fold_macs(node, &ins) > FOLD_MAX_MULADDS
+            || macs > FOLD_MAX_MULADDS
         {
             continue;
         }
+        if spent.saturating_add(macs) > FOLD_LOAD_MAX_MULADDS {
+            spent = usize::MAX;
+            continue;
+        }
+        spent += macs;
         let mut run = Node::new(&node.op_type, cx.opset, node);
         if feeds_quantize[i] && node.op_type == "Softmax" {
             run.cache = &guarded;
         }
-        let outs = ops::run_op(&run, ins);
+        // A panic in the op's code leaves the node to run with the graph, like an error.
+        let outs =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ops::run_op(&run, ins)))
+                .unwrap_or_else(|_| Err(TurbonnxError::Model("the fold panicked".to_string())));
         // What the op allocated as it ran was charged to the session's budget; what it made
         // is charged again below if the session keeps it.
         budget::settle();
@@ -378,6 +394,7 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
         cx.remove(i);
         folded += 1;
     }
+    cx.fold_muladds = spent;
     Ok(folded)
 }
 

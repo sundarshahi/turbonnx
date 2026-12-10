@@ -725,6 +725,36 @@ fn const_fold_bounds_its_work() {
     assert!(took.as_secs_f64() < 1.0, "load took {took:?}");
 }
 
+/// Sixteen constant 512 x 512 MatMuls, each 2^27 multiply-adds (under the per-node bound),
+/// come to 2^31 together: the first eight fold (2^30, the bound for a whole load), the rest
+/// stay nodes, and the model still runs.
+#[test]
+fn const_fold_bounds_its_work_across_nodes() {
+    let mut nodes = vec![
+        node("ConstantOfShape", &["s"], &["a"], vec![]),
+        node("ConstantOfShape", &["s"], &["b"], vec![]),
+    ];
+    let names: Vec<(String, String)> = (0..16)
+        .map(|i| (format!("k{i}"), format!("y{i}")))
+        .collect();
+    for (k, _) in &names {
+        nodes.push(node("MatMul", &["a", "b"], &[k], vec![]));
+    }
+    for (k, y) in &names {
+        nodes.push(node("Add", &["x", k], &[y], vec![]));
+    }
+    let outputs: Vec<&str> = names.iter().map(|(_, y)| y.as_str()).collect();
+    let shape = t_i64(&[2], vec![512, 512]);
+    let m = model(nodes, vec![shape.to_proto("s")], &["x"], &outputs);
+    let s = session(&m, None).expect("session");
+    assert_eq!(
+        s.opt_stats().0["const_fold"],
+        2 + 8,
+        "the two fills and eight MatMuls fold, the other eight do not"
+    );
+    assert_eq!(run(&s, x_feed(&[512, 512])).len(), 16);
+}
+
 /// `(conv_activation, conv_residual_add)` counts and exact outputs against the unfused graph.
 fn check_exact(label: &str, m: &ModelProto, fuses: (usize, usize)) {
     let fused = session(m, None).expect(label);
