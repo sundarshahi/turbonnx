@@ -469,6 +469,32 @@ fn load_peak_rss_is_near_weight_size() {
     assert!(over.is_empty(), "{over:?}");
 }
 
+/// AuraFace with `prefer_speed` loads and runs under a memory budget of 1.2x its own load peak
+/// (`SessionOptions::max_session_bytes`).
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES (auraface); run with --release"]
+fn auraface_prefer_speed_fits_a_budget_of_its_load_peak() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = fixtures_root().join("auraface");
+    let model = dir.join("model.onnx");
+    let peak = child_load_peak(&model, true);
+    let limit = peak * 12 / 10;
+    let opts = SessionOptions::default()
+        .prefer_speed(true)
+        .max_session_bytes(Some(limit));
+    let s = Session::from_path_with_options(&model, opts).expect("load within the budget");
+    let held = s.budget_used().expect("a budget");
+    let input = common::read_pb(dir.join("test_data_set_0").join("input_0.pb"));
+    let name = s.input_names().remove(0);
+    s.run(vec![(name, input)]).expect("run within the budget");
+    println!(
+        "auraface prefer_speed: load peak {:.1} MiB, budget {:.1} MiB, held after load {:.1} MiB",
+        mib(peak),
+        mib(limit),
+        mib(held as u64)
+    );
+}
+
 /// AuraFace with `prefer_speed(true)` loads within `load_peak_rss_is_near_weight_size`'s bar
 /// plus what prefer_speed adds over the default plan: 7/9 of the f32 weight bytes of the convs
 /// it holds in Winograd's form and the default plan does not (both sets from the real plans,

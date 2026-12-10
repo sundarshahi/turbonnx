@@ -207,6 +207,11 @@ impl PackedB {
     pub fn layout(&self) -> Layout {
         self.layout
     }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        self.data.len() + self.colsum.len() * 4
+    }
 }
 
 /// A (`[m, k]`) packed in one `Layout`, with its row sums: `pack_a` or `quantize_pack_a`.

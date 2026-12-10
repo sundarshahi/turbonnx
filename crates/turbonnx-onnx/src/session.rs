@@ -19,6 +19,7 @@ use crate::onnx::{
     self, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto, ValueInfoProto,
 };
 use crate::ops::arena::{self, Arena};
+use crate::ops::budget::{self, Budget};
 use crate::ops::{self, ArenaStats, Node, NodeCache};
 use crate::optimize::{OptStats, optimize};
 use crate::tensor::Tensor;
@@ -35,14 +36,53 @@ pub struct NodeTiming {
 }
 
 /// How `Session::with_options` builds a session. `Default` is what `Session::new` uses:
-/// memory first.
-#[derive(Debug, Clone, Default)]
+/// memory first, within the host's memory (`max_session_bytes`).
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SessionOptions {
     prefer_speed: bool,
+    max_session_bytes: Option<u64>,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        SessionOptions {
+            prefer_speed: false,
+            max_session_bytes: budget::default_session_bytes(),
+        }
+    }
 }
 
 impl SessionOptions {
+    /// The most memory, in bytes, the session may hold at once; `None` sets no limit beyond
+    /// the per-tensor cap (`TURBONNX_MAX_TENSOR_BYTES`).
+    ///
+    /// What counts against it: the weights the session keeps (each initializer as decoded, the
+    /// constants folded at load, and the packed and Winograd forms built from them), and, while
+    /// a run is in progress, the run's inputs, each value a node computes until its last reader
+    /// has run, and the buffers an op allocates as it runs. Runs in progress at once share the
+    /// one budget. Not counted: the activation slots a session keeps between runs (at most
+    /// `TURBONNX_ARENA_BYTES`; `Session::trim` frees them), what the allocator keeps after a
+    /// free, and the scratch a kernel takes on a pool worker, which the per-tensor cap bounds.
+    ///
+    /// Going over is an error, raised before the memory is allocated: `Session::with_options`,
+    /// `from_path_with_options` or `run` returns `Err(TurbonnxError::Shape)` naming the
+    /// initializer, node or op, the bytes it asked for and the budget, as in `initializer 'w':
+    /// 4294967296 bytes more would take this session past its memory budget of 1073741824
+    /// bytes (0 in use; raise it with SessionOptions::max_session_bytes or
+    /// TURBONNX_MAX_SESSION_BYTES)`. A constant that would go over when folded at load is not
+    /// folded (it runs with the graph). A run that fails this way leaves the session as it was.
+    ///
+    /// The default is `TURBONNX_MAX_SESSION_BYTES` when that is set to a byte count (`0`: no
+    /// budget), else the host's memory limit: physical RAM, and on Linux the smaller of that
+    /// and the process's cgroup limit (v2 `memory.max`, v1 `memory.limit_in_bytes`); none where
+    /// neither can be read.
+    #[must_use]
+    pub fn max_session_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_session_bytes = bytes;
+        self
+    }
+
     /// Faster convolutions for more resident memory. On, the session holds every eligible
     /// 3x3 convolution's weight in Winograd's form, not only those within the default budget
     /// (what they add may reach 3/10 of the model's f32 weights). A weight in that form takes
@@ -83,6 +123,8 @@ pub struct Session {
     /// value (see `compute_owned_plan`).
     owned_at: Vec<Vec<usize>>,
     opt_stats: OptStats,
+    /// `SessionOptions::max_session_bytes`, charged with what the session holds after load.
+    budget: Option<Arc<Budget>>,
     /// The activation slots and their plans (see `ops::arena`). A run takes
     /// them out for itself and puts them back when it ends, so two runs at
     /// once never share them: a run that finds them out allocates plainly.
@@ -365,6 +407,79 @@ fn densify_sparse_initializer(sparse: &SparseTensorProto) -> Result<(String, Ten
     Ok((name, dense))
 }
 
+/// The bytes a tensor of ONNX type `data_type` and shape `dims` decodes to; `None` for a type,
+/// dim or size the decode refuses anyway, with its own error.
+fn decoded_bytes(data_type: i32, dims: &[i64]) -> Option<usize> {
+    let size = crate::tensor::DType::from_onnx(data_type).ok()?.size();
+    dims.iter()
+        .try_fold(size, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
+}
+
+/// What a session holds once loaded: its initializers and each packing once.
+fn held_bytes(initializers: &HashMap<String, Tensor>, caches: &[NodeCache]) -> usize {
+    let mut seen = HashSet::new();
+    let mut packed = 0usize;
+    for c in caches {
+        let mut add = |ptr: usize, bytes: usize| {
+            if seen.insert(ptr) {
+                packed = packed.saturating_add(bytes);
+            }
+        };
+        if let Some(p) = &c.packed_b {
+            add(Arc::as_ptr(p) as usize, p.bytes());
+        }
+        if let Some(p) = &c.packed_f32 {
+            add(Arc::as_ptr(p) as usize, p.bytes());
+        }
+        if let Some(p) = &c.conv_t {
+            add(Arc::as_ptr(p) as usize, p.len() * 4);
+        }
+        if let Some(p) = &c.winograd {
+            add(Arc::as_ptr(p) as usize, p.bytes());
+        }
+    }
+    let weights: usize = initializers.values().map(Tensor::nbytes).sum();
+    weights.saturating_add(packed)
+}
+
+/// What a run holds against its session's budget: released as values go, and all of it when
+/// dropped (the run returned its outputs, failed, or unwound).
+struct Held<'b> {
+    budget: Option<&'b Budget>,
+    bytes: usize,
+}
+
+impl Held<'_> {
+    fn add(&mut self, bytes: usize) {
+        if let Some(b) = self.budget {
+            b.add(bytes);
+            self.bytes += bytes;
+        }
+    }
+
+    fn charge(&mut self, bytes: usize, what: impl FnOnce() -> String) -> Result<()> {
+        if let Some(b) = self.budget {
+            b.charge_with(bytes, what)?;
+            self.bytes += bytes;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: usize) {
+        if let Some(b) = self.budget {
+            let bytes = bytes.min(self.bytes);
+            b.release(bytes);
+            self.bytes -= bytes;
+        }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.release(self.bytes);
+    }
+}
+
 /// Every node of `model` that `Session::new` would refuse as unsupported
 /// (`ops::check_node`), in file order, so a tool can list them all instead
 /// of stopping at the first. A node whose domain has no opset import is
@@ -490,6 +605,24 @@ impl Session {
         // A cycle in the file is an error before anything is decoded.
         topological_order(&graph)?;
 
+        // Every initializer is charged before any is decoded, so a file whose weights would go
+        // over the budget allocates none of them.
+        let budget = opts.max_session_bytes.map(Budget::new);
+        if let Some(b) = &budget {
+            for t in &graph.initializer {
+                if let Some(bytes) = decoded_bytes(t.data_type, &t.dims) {
+                    b.charge_with(bytes, || format!("initializer '{}'", t.name))?;
+                }
+            }
+            for s in &graph.sparse_initializer {
+                if let Some(v) = &s.values
+                    && let Some(bytes) = decoded_bytes(v.data_type, &s.dims)
+                {
+                    b.charge_with(bytes, || format!("sparse initializer '{}'", v.name))?;
+                }
+            }
+        }
+
         // Decode initializers once, here, instead of on every `run`, one at
         // a time: each raw TensorProto is dropped, and its pages of a
         // mapped model file released, right after its own decode, so the
@@ -521,10 +654,16 @@ impl Session {
             .filter(|(n, _)| ops::is_onnx_domain(&n.domain))
             .map(|(_, &v)| v)
             .collect();
+        // Constant folding runs ops: what they allocate is charged as at run time.
+        let metered = budget::meter(budget.as_ref());
         let opt_stats = match onnx_opsets.iter().collect::<Vec<_>>()[..] {
             [&opset] => optimize(&mut graph, &mut initializers, opset)?,
             _ => OptStats::default(),
         };
+        drop(metered);
+        if let Some(b) = &budget {
+            b.set(initializers.values().map(Tensor::nbytes).sum());
+        }
         // Internal nodes run at the model's ONNX opset, so any ONNX op
         // they fall back on (FusedConv's Add) behaves as in the file.
         let onnx_opset = onnx_opsets.iter().next().copied().unwrap_or(1);
@@ -564,7 +703,10 @@ impl Session {
                 .sum();
             (f32_values / 10 * 3).max(4 << 20)
         });
-        let caches = prepare_nodes(&graph, &mut initializers, winograd)?;
+        let caches = prepare_nodes(&graph, &mut initializers, winograd, budget.as_deref())?;
+        if let Some(b) = &budget {
+            b.set(held_bytes(&initializers, &caches));
+        }
         let mut opt_stats = opt_stats;
         opt_stats.0.insert(
             "winograd",
@@ -580,6 +722,7 @@ impl Session {
             drop_at,
             owned_at,
             opt_stats,
+            budget,
             arena: Mutex::new(Parked::Empty),
         })
     }
@@ -653,6 +796,13 @@ impl Session {
 
     fn lock_arena(&self) -> std::sync::MutexGuard<'_, Parked> {
         lock(&self.arena)
+    }
+
+    /// The bytes charged to this session's memory budget right now, `None` without one
+    /// (`SessionOptions::max_session_bytes`).
+    #[doc(hidden)]
+    pub fn budget_used(&self) -> Option<usize> {
+        self.budget.as_ref().map(|b| b.used())
     }
 
     /// What the load-time optimiser rewrote, per pass.
@@ -914,6 +1064,12 @@ impl Session {
     ) -> Result<NamedTensors> {
         arena::note_inputs(values.values());
         let _shared = ops::SharedAScope::enter();
+        let _metered = budget::meter(self.budget.as_ref());
+        let mut held = Held {
+            budget: self.budget.as_deref(),
+            bytes: 0,
+        };
+        held.add(values.values().map(Tensor::nbytes).sum());
         for (pos, &idx) in self.order.iter().enumerate() {
             let node_proto = &self.graph.node[idx];
             let node = Node {
@@ -925,10 +1081,12 @@ impl Session {
             // This node is the last reader of these: move them in. Most
             // nodes take none, and then no `moved` is allocated.
             let mut moved: Vec<Option<Tensor>> = Vec::new();
+            let mut moved_bytes = 0;
             if !self.owned_at[pos].is_empty() {
                 moved.resize_with(node_proto.input.len(), || None);
                 for &i in &self.owned_at[pos] {
                     moved[i] = values.remove(&node_proto.input[i]);
+                    moved_bytes += moved[i].as_ref().map_or(0, Tensor::nbytes);
                 }
             }
             let ins: Vec<Option<Cow<'_, Tensor>>> = node_proto
@@ -961,6 +1119,13 @@ impl Session {
                 }
             };
 
+            // What the op charged as it ran gives way to what it returned.
+            budget::settle();
+            held.release(moved_bytes);
+            held.charge(outputs.iter().map(Tensor::nbytes).sum(), || {
+                format!("{} node '{}'", node_proto.op_type, node_proto.name)
+            })?;
+
             arena::note_outputs(&outputs);
             for (name, tensor) in node_proto.output.iter().zip(outputs) {
                 if !name.is_empty() {
@@ -970,6 +1135,7 @@ impl Session {
 
             for name in &self.drop_at[pos] {
                 if let Some(t) = values.remove(name) {
+                    held.release(t.nbytes());
                     arena::recycle(t);
                 }
             }
@@ -1053,6 +1219,7 @@ fn prepare_nodes(
     graph: &GraphProto,
     initializers: &mut HashMap<String, Tensor>,
     winograd: Option<usize>,
+    budget: Option<&Budget>,
 ) -> Result<Vec<NodeCache>> {
     let in_graph_io = |name: &str| {
         graph.input.iter().any(|vi| vi.name == name)
@@ -1088,6 +1255,7 @@ fn prepare_nodes(
     };
     let mut packings = ops::Packings::default();
     let mut caches = Vec::with_capacity(graph.node.len());
+    let mut charged: HashSet<&str> = HashSet::new();
     for (node, &feeds) in graph.node.iter().zip(&feeds_dql) {
         // Input 1's initializer, when this node is its last reader, every
         // earlier one held it packed, and the session may drop it: the
@@ -1096,6 +1264,17 @@ fn prepare_nodes(
         let owned = weight
             .filter(|&w| readers.get(w) == Some(&(1, true)) && !in_graph_io(w))
             .and_then(|w| initializers.remove(w));
+        // The first reader of a weight held in Winograd's form packs U: 16 values a 3x3
+        // filter, of which the first 9 are W's own buffer when this node owns W.
+        if let (Some(b), Some(held), Some(w)) = (budget, stored.as_ref(), weight)
+            && held.contains(w)
+            && charged.insert(w)
+        {
+            let w_bytes = owned.as_ref().or_else(|| initializers.get(w));
+            let w_bytes = w_bytes.map_or(0, Tensor::nbytes);
+            let grows = w_bytes / 9 * if owned.is_some() { 7 } else { 16 };
+            b.charge_with(grows, || format!("the Winograd form of weight '{w}'"))?;
+        }
         let fixed = |name: &str| (!fed(name)).then(|| initializers.get(name)).flatten();
         let (mut cache, back) =
             ops::node_cache(node, fixed, feeds, stored.as_ref(), &mut packings, owned);

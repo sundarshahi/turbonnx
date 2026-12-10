@@ -1,0 +1,464 @@
+//! `SessionOptions::max_session_bytes`: a model that asks for more memory than its session's
+//! budget gets an error before the memory is allocated, at load and at run time, and the
+//! session stays usable.
+
+mod common;
+
+use std::process::Command;
+
+use common::{t_f32, t_i64, vi_dims};
+use turbonnx_onnx::onnx::{
+    AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
+    TensorProto, ValueInfoProto,
+};
+use turbonnx_onnx::{Session, SessionOptions, Tensor};
+
+const MIB: u64 = 1 << 20;
+
+fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> NodeProto {
+    NodeProto {
+        op_type: op.to_string(),
+        input: inputs.iter().map(|s| s.to_string()).collect(),
+        output: outputs.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+fn vi(name: &str) -> ValueInfoProto {
+    ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    }
+}
+
+fn model(nodes: Vec<NodeProto>, inputs: Vec<ValueInfoProto>, outputs: &[&str]) -> ModelProto {
+    ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(GraphProto {
+            node: nodes,
+            input: inputs,
+            output: outputs.iter().map(|o| vi(o)).collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn budget(bytes: u64) -> SessionOptions {
+    SessionOptions::default().max_session_bytes(Some(bytes))
+}
+
+fn feeds(list: Vec<(&str, Tensor)>) -> Vec<(String, Tensor)> {
+    list.into_iter().map(|(n, t)| (n.to_string(), t)).collect()
+}
+
+fn assert_over_budget(err: turbonnx_onnx::TurbonnxError, names: &str) {
+    let msg = err.to_string();
+    assert!(
+        msg.contains("memory budget") && msg.contains(names),
+        "expected a budget error naming {names:?}, got: {msg}"
+    );
+}
+
+/// A run that goes over the budget fails, leaves the session's charge where it was after load,
+/// and the same session then runs `small` within the budget.
+fn refuses_then_recovers(
+    m: ModelProto,
+    big: Vec<(&str, Tensor)>,
+    small: Vec<(&str, Tensor)>,
+    names: &str,
+) {
+    let s = Session::with_options(m, budget(16 * MIB)).expect("load");
+    let at_load = s.budget_used();
+    let err = s
+        .run(feeds(big))
+        .expect_err("a 64 MiB tensor under a 16 MiB budget");
+    assert_over_budget(err, names);
+    assert_eq!(
+        s.budget_used(),
+        at_load,
+        "the failed run left bytes charged"
+    );
+    s.run(feeds(small))
+        .expect("a small run after the refused one");
+    assert_eq!(s.budget_used(), at_load);
+}
+
+/// 1 << 24 f32 values: 64 MiB, under the 4 GiB per-tensor cap.
+const BIG: i64 = 1 << 24;
+
+#[test]
+fn constant_of_shape_over_the_budget_is_refused() {
+    let m = model(
+        vec![node("ConstantOfShape", &["shape"], &["y"])],
+        vec![vi_dims("shape", 7, &[1])],
+        &["y"],
+    );
+    refuses_then_recovers(
+        m,
+        vec![("shape", t_i64(&[1], vec![BIG]))],
+        vec![("shape", t_i64(&[1], vec![1024]))],
+        "ConstantOfShape",
+    );
+}
+
+#[test]
+fn expand_over_the_budget_is_refused() {
+    let m = model(
+        vec![node("Expand", &["x", "shape"], &["y"])],
+        vec![vi_dims("x", 1, &[1]), vi_dims("shape", 7, &[1])],
+        &["y"],
+    );
+    refuses_then_recovers(
+        m,
+        vec![
+            ("x", t_f32(&[1], vec![1.0])),
+            ("shape", t_i64(&[1], vec![BIG])),
+        ],
+        vec![
+            ("x", t_f32(&[1], vec![1.0])),
+            ("shape", t_i64(&[1], vec![1024])),
+        ],
+        "Expand",
+    );
+}
+
+#[test]
+fn tile_over_the_budget_is_refused() {
+    let m = model(
+        vec![node("Tile", &["x", "reps"], &["y"])],
+        vec![vi_dims("x", 1, &[1]), vi_dims("reps", 7, &[1])],
+        &["y"],
+    );
+    refuses_then_recovers(
+        m,
+        vec![
+            ("x", t_f32(&[1], vec![1.0])),
+            ("reps", t_i64(&[1], vec![BIG])),
+        ],
+        vec![
+            ("x", t_f32(&[1], vec![1.0])),
+            ("reps", t_i64(&[1], vec![1024])),
+        ],
+        "Tile",
+    );
+}
+
+#[test]
+fn range_over_the_budget_is_refused() {
+    let m = model(
+        vec![node("Range", &["start", "limit", "delta"], &["y"])],
+        vec![
+            vi_dims("start", 1, &[]),
+            vi_dims("limit", 1, &[]),
+            vi_dims("delta", 1, &[]),
+        ],
+        &["y"],
+    );
+    let scalars = |limit: f32| {
+        vec![
+            ("start", t_f32(&[], vec![0.0])),
+            ("limit", t_f32(&[], vec![limit])),
+            ("delta", t_f32(&[], vec![1.0])),
+        ]
+    };
+    refuses_then_recovers(m, scalars(BIG as f32), scalars(1024.0), "Range");
+}
+
+#[test]
+fn gather_over_the_budget_is_refused() {
+    // 4096 rows of 4096 f32s gathered from a 2-row table: 64 MiB out of 32 KiB in.
+    let m = model(
+        vec![node("Gather", &["data", "idx"], &["y"])],
+        vec![vi_dims("data", 1, &[2, 4096]), vi_dims("idx", 7, &[4096])],
+        &["y"],
+    );
+    let data = || t_f32(&[2, 4096], vec![0.5; 2 * 4096]);
+    refuses_then_recovers(
+        m,
+        vec![("data", data()), ("idx", t_i64(&[4096], vec![1; 4096]))],
+        vec![("data", data()), ("idx", t_i64(&[4], vec![1; 4]))],
+        "Gather",
+    );
+}
+
+/// Two 10 MiB values alive at once under a 16 MiB budget: each fits alone, the second does not
+/// fit beside the first.
+#[test]
+fn values_alive_at_once_count_together() {
+    let m = model(
+        vec![
+            node("ConstantOfShape", &["shape"], &["a"]),
+            node("ConstantOfShape", &["shape"], &["b"]),
+        ],
+        vec![vi_dims("shape", 7, &[1])],
+        &["a", "b"],
+    );
+    let s = Session::with_options(m, budget(16 * MIB)).expect("load");
+    let ten_mib = vec![("shape", t_i64(&[1], vec![10 << 18]))];
+    let err = s
+        .run(feeds(ten_mib))
+        .expect_err("20 MiB alive under 16 MiB");
+    assert_over_budget(err, "ConstantOfShape");
+    assert_eq!(s.budget_used(), Some(0));
+    let five_mib = vec![("shape", t_i64(&[1], vec![5 << 18]))];
+    let out = s.run(feeds(five_mib)).expect("10 MiB alive under 16 MiB");
+    assert_eq!(out.len(), 2);
+}
+
+/// `None` turns the budget off: the per-tensor cap is the only limit.
+#[test]
+fn no_budget_runs_what_a_budget_refuses() {
+    let m = model(
+        vec![node("ConstantOfShape", &["shape"], &["y"])],
+        vec![vi_dims("shape", 7, &[1])],
+        &["y"],
+    );
+    let s =
+        Session::with_options(m, SessionOptions::default().max_session_bytes(None)).expect("load");
+    assert_eq!(s.budget_used(), None);
+    let out = s
+        .run(feeds(vec![("shape", t_i64(&[1], vec![BIG]))]))
+        .expect("64 MiB without a budget");
+    assert_eq!(out[0].1.len(), BIG as usize);
+}
+
+/// The weights count from load: beside a 1 MiB initializer, a 2.5 MiB budget has room for a
+/// 1 MiB value, not a 2 MiB one.
+#[test]
+fn the_weights_count_against_the_runs() {
+    let w = t_f32(&[1, 1 << 18], vec![1.0; 1 << 18]);
+    let mut m = model(
+        vec![node("Expand", &["w", "shape"], &["y"])],
+        vec![vi_dims("shape", 7, &[2])],
+        &["y"],
+    );
+    m.graph.as_mut().expect("graph").initializer = vec![w.to_proto("w")];
+    let s = Session::with_options(m, budget(5 * MIB / 2)).expect("load");
+    assert_eq!(s.budget_used(), Some(1 << 20));
+    let err = s
+        .run(feeds(vec![("shape", t_i64(&[2], vec![2, 1 << 18]))]))
+        .expect_err("1 MiB of weights + 2 MiB out under 2.5 MiB");
+    assert_over_budget(err, "budget of 2621440 bytes");
+    s.run(feeds(vec![("shape", t_i64(&[2], vec![1, 1 << 18]))]))
+        .expect("1 MiB of weights + 1 MiB out");
+}
+
+/// The audit's ~30-byte sparse initializer: dense shape [1 << 30] of F32 (4 GiB, just within
+/// the per-tensor cap) with no values and no indices.
+fn huge_sparse(name: &str) -> SparseTensorProto {
+    let empty = |name: &str, data_type: i32| TensorProto {
+        name: name.to_string(),
+        dims: vec![0],
+        data_type,
+        ..Default::default()
+    };
+    SparseTensorProto {
+        values: Some(empty(name, 1)),
+        indices: Some(empty("", 7)),
+        dims: vec![1 << 30],
+    }
+}
+
+fn sparse_model(copies: usize) -> ModelProto {
+    let mut m = model(
+        vec![node("Add", &["x", "s0"], &["y"])],
+        vec![vi_dims("x", 1, &[1])],
+        &["y"],
+    );
+    m.graph.as_mut().expect("graph").sparse_initializer =
+        (0..copies).map(|i| huge_sparse(&format!("s{i}"))).collect();
+    m
+}
+
+/// Set by `huge_sparse_initializer_fails_at_load` for the child it spawns: how many copies of
+/// the sparse initializer, and the budget (empty: the default).
+const SPARSE_CHILD_ENV: &str = "TURBONNX_BUDGET_SPARSE_CHILD";
+
+/// The child half: loads the model and prints the error and its peak RSS.
+#[test]
+#[ignore = "spawned by huge_sparse_initializer_fails_at_load"]
+fn huge_sparse_child() {
+    let Ok(spec) = std::env::var(SPARSE_CHILD_ENV) else {
+        return;
+    };
+    let (copies, limit) = spec.split_once(',').expect("copies,budget");
+    let mut opts = SessionOptions::default();
+    if !limit.is_empty() {
+        opts = opts.max_session_bytes(Some(limit.parse().expect("bytes")));
+    }
+    let got = Session::with_options(sparse_model(copies.parse().expect("copies")), opts);
+    println!("LOAD_OK={}", got.is_ok());
+    if let Err(e) = got {
+        println!("LOAD_ERR={e}");
+    }
+    println!("PEAK_RSS={}", common::peak_rss_bytes());
+}
+
+fn sparse_child(copies: usize, budget: Option<u64>) -> (String, u64) {
+    let spec = format!(
+        "{copies},{}",
+        budget.map_or(String::new(), |b| b.to_string())
+    );
+    let out = Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", "huge_sparse_child", "--ignored", "--nocapture"])
+        .env(SPARSE_CHILD_ENV, spec)
+        .env_remove("TURBONNX_MAX_SESSION_BYTES")
+        .output()
+        .expect("spawn child");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "child failed: {stdout}");
+    let peak = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("PEAK_RSS="))
+        .unwrap_or_else(|| panic!("no PEAK_RSS in {stdout}"))
+        .trim()
+        .parse()
+        .expect("integer");
+    (stdout, peak)
+}
+
+fn assert_refused_small(copies: usize, budget: Option<u64>) {
+    let (stdout, peak) = sparse_child(copies, budget);
+    assert!(
+        stdout.contains("LOAD_OK=false")
+            && stdout.contains("sparse initializer 's")
+            && stdout.contains("memory budget"),
+        "{copies} x 4 GiB under {budget:?}: {stdout}"
+    );
+    assert!(
+        peak < 64 * MIB,
+        "{copies} x 4 GiB under {budget:?}: peak RSS {} MiB",
+        peak / MIB
+    );
+}
+
+/// One such initializer under a 1 GiB budget: the load is an error naming the tensor, and the
+/// process never grows past 64 MiB.
+#[test]
+fn huge_sparse_initializer_fails_at_load() {
+    assert_refused_small(1, Some(1 << 30));
+}
+
+/// 64 of them (256 GiB, more than any host) under the default budget, the host's memory: the
+/// same. Each is charged before any is decoded.
+#[test]
+fn huge_sparse_initializers_fail_under_the_default_budget() {
+    assert_refused_small(64, None);
+}
+
+/// Set by `run_time_refusal_comes_before_the_allocation` for the child it spawns.
+const RUN_CHILD_ENV: &str = "TURBONNX_BUDGET_RUN_CHILD";
+
+/// The child half: a 1 GiB ConstantOfShape under a 16 MiB budget; prints the error and the
+/// peak RSS.
+#[test]
+#[ignore = "spawned by run_time_refusal_comes_before_the_allocation"]
+fn big_run_child() {
+    if std::env::var_os(RUN_CHILD_ENV).is_none() {
+        return;
+    }
+    // Filled with ones, so every page would be written.
+    let mut fill = node("ConstantOfShape", &["shape"], &["y"]);
+    fill.attribute = vec![AttributeProto {
+        name: "value".to_string(),
+        t: Some(t_f32(&[1], vec![1.0]).to_proto("")),
+        r#type: 4,
+        ..Default::default()
+    }];
+    let m = model(vec![fill], vec![vi_dims("shape", 7, &[1])], &["y"]);
+    let s = Session::with_options(m, budget(16 * MIB)).expect("load");
+    let got = s.run(feeds(vec![("shape", t_i64(&[1], vec![1 << 28]))]));
+    println!("RUN_OK={}", got.is_ok());
+    println!("PEAK_RSS={}", common::peak_rss_bytes());
+}
+
+/// An op's own allocation is refused before it is made, not found over the budget after: the
+/// run never grows past 64 MiB.
+#[test]
+fn run_time_refusal_comes_before_the_allocation() {
+    let out = Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", "big_run_child", "--ignored", "--nocapture"])
+        .env(RUN_CHILD_ENV, "1")
+        .output()
+        .expect("spawn child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("RUN_OK=false"),
+        "{stdout}"
+    );
+    let peak: u64 = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("PEAK_RSS="))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no PEAK_RSS in {stdout}"));
+    assert!(peak < 64 * MIB, "peak RSS {} MiB", peak / MIB);
+}
+
+/// A constant that does not fit the budget is not folded at load: the load succeeds, and the
+/// node runs (and is refused) at run time.
+#[test]
+fn a_fold_over_the_budget_stays_unfolded() {
+    let mut m = model(
+        vec![
+            node("ConstantOfShape", &["shape"], &["c"]),
+            node("Add", &["x", "c"], &["y"]),
+        ],
+        vec![vi_dims("x", 1, &[1])],
+        &["y"],
+    );
+    m.graph.as_mut().expect("graph").initializer =
+        vec![t_i64(&[1], vec![1 << 21]).to_proto("shape")];
+    let s = Session::with_options(m.clone(), budget(64 * MIB)).expect("8 MiB fits");
+    assert_eq!(s.opt_stats().0["const_fold"], 1);
+    let s = Session::with_options(m, budget(4 * MIB)).expect("load without folding");
+    assert_eq!(s.opt_stats().0["const_fold"], 0);
+    assert_eq!(
+        s.budget_used(),
+        Some(8),
+        "only the shape initializer is held"
+    );
+    let err = s
+        .run(feeds(vec![("x", t_f32(&[1], vec![1.0]))]))
+        .expect_err("8 MiB under 4 MiB");
+    assert_over_budget(err, "ConstantOfShape");
+}
+
+/// A Winograd-held weight's U is charged at load, so a budget the weights fit but U does not
+/// is refused naming the weight (aarch64 only: elsewhere no conv takes Winograd).
+#[test]
+fn winograd_form_is_charged_at_load() {
+    if !cfg!(target_arch = "aarch64") {
+        return;
+    }
+    let (c, side) = (64usize, 16usize);
+    let w = t_f32(&[c, c, 3, 3], vec![0.01; c * c * 9]);
+    let ints = |name: &str, v: &[i64]| AttributeProto {
+        name: name.to_string(),
+        ints: v.to_vec(),
+        r#type: 7,
+        ..Default::default()
+    };
+    let mut conv = node("Conv", &["x", "w"], &["y"]);
+    conv.attribute = vec![ints("pads", &[1, 1, 1, 1]), ints("kernel_shape", &[3, 3])];
+    let mut m = model(
+        vec![conv],
+        vec![vi_dims("x", 1, &[1, c, side, side])],
+        &["y"],
+    );
+    let g = m.graph.as_mut().expect("graph");
+    g.initializer = vec![w.to_proto("w")];
+    g.output = vec![vi_dims("y", 1, &[1, c, side, side])];
+    let w_bytes = (c * c * 9 * 4) as u64;
+    let fast = SessionOptions::default().prefer_speed(true);
+    let s = Session::with_options(m.clone(), fast.clone().max_session_bytes(Some(4 * w_bytes)))
+        .expect("W and U fit");
+    assert_eq!(s.prepacked_winograd_weights().0, 1, "the conv holds U");
+    let err = Session::with_options(m, fast.max_session_bytes(Some(w_bytes + w_bytes / 2)))
+        .expect_err("U grows W by 7/9");
+    assert_over_budget(err, "Winograd form of weight 'w'");
+}

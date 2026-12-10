@@ -2,6 +2,7 @@
 //! `run_op` matches on `op_type` to call the implementation.
 
 pub(crate) mod arena;
+pub(crate) mod budget;
 mod cast;
 mod conv;
 pub(crate) mod elementwise;
@@ -33,6 +34,7 @@ pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use arena::{arena_calls, set_arena_poison};
+pub use budget::MAX_SESSION_BYTES_ENV;
 pub(crate) use fused::SharedAScope;
 #[doc(hidden)]
 pub use fused::i32_intermediates;
@@ -804,14 +806,16 @@ fn max_tensor_bytes() -> Result<usize> {
 /// The one gate every tensor-sized allocation passes: `len` elements of
 /// `elem_size` bytes each must fit both `isize::MAX` bytes and the
 /// per-tensor cap (default 4 GiB, `TURBONNX_MAX_TENSOR_BYTES` overrides
-/// it). Checked before allocating, because the allocator on macOS grants
+/// it), and, on the thread running a session's nodes, that session's
+/// memory budget (`budget`), which the bytes are charged to until the op
+/// returns. Checked before allocating, because the allocator on macOS grants
 /// reservations of many terabytes and the failure only shows up as swap
 /// once the buffer is written.
 pub fn check_tensor_bytes(op: &str, len: usize, elem_size: usize) -> Result<()> {
     let cap = max_tensor_bytes()?;
     let bytes = len.checked_mul(elem_size);
     match bytes {
-        Some(b) if b <= cap && b <= isize::MAX as usize => Ok(()),
+        Some(b) if b <= cap && b <= isize::MAX as usize => budget::charge_pending(op, b),
         _ => {
             let size = match bytes {
                 Some(b) => format!("{b} bytes"),

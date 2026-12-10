@@ -35,6 +35,15 @@ impl DType {
         }
     }
 
+    /// Bytes per element.
+    pub(crate) fn size(self) -> usize {
+        match self {
+            DType::F64 | DType::I64 => 8,
+            DType::F32 | DType::I32 => 4,
+            DType::I8 | DType::U8 | DType::Bool => 1,
+        }
+    }
+
     pub fn onnx_code(self) -> i32 {
         match self {
             DType::F32 => 1,
@@ -100,6 +109,11 @@ impl Tensor {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The bytes of its elements.
+    pub(crate) fn nbytes(&self) -> usize {
+        self.len().saturating_mul(self.dtype().size())
     }
 
     /// Decodes a `TensorProto` into a `Tensor`. Prefers `raw_data` (always

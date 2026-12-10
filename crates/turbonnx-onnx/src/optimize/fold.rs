@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use super::Ctx;
 use crate::error::Result;
 use crate::onnx::{AttributeProto, NodeProto};
-use crate::ops::{self, Node, elementwise::lend, resize};
+use crate::ops::{self, Node, budget, elementwise::lend, resize};
 use crate::session::{feeds_dynamic_quantize, topological_order};
 use crate::tensor::{DType, Tensor};
 
@@ -24,18 +24,6 @@ const NON_DETERMINISTIC: &[&str] = &[
     "Multinomial",
     "Bernoulli",
 ];
-
-fn elem_bytes(d: DType) -> usize {
-    match d {
-        DType::F64 | DType::I64 => 8,
-        DType::F32 | DType::I32 => 4,
-        DType::I8 | DType::U8 | DType::Bool => 1,
-    }
-}
-
-fn bytes(t: &Tensor) -> usize {
-    t.len().saturating_mul(elem_bytes(t.dtype()))
-}
 
 fn product(dims: impl IntoIterator<Item = usize>) -> usize {
     dims.into_iter().fold(1, usize::saturating_mul)
@@ -203,7 +191,7 @@ fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>])
         }
         _ => return None,
     };
-    Some(elems.saturating_mul(elem_bytes(dtype)))
+    Some(elems.saturating_mul(dtype.size()))
 }
 
 /// Runs, once, each node every input of which is a constant (a Constant
@@ -246,7 +234,11 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
         if feeds_quantize[i] && node.op_type == "Softmax" {
             run.cache = &guarded;
         }
-        let Ok(outs) = ops::run_op(&run, ins) else {
+        let outs = ops::run_op(&run, ins);
+        // What the op allocated as it ran was charged to the session's budget; what it made
+        // is charged again below if the session keeps it.
+        budget::settle();
+        let Ok(outs) = outs else {
             continue;
         };
         let named = node
@@ -254,8 +246,13 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
             .iter()
             .enumerate()
             .filter(|(_, n)| !n.is_empty());
+        let out_bytes = outs
+            .iter()
+            .map(Tensor::nbytes)
+            .fold(0usize, usize::saturating_add);
         if named.clone().any(|(k, _)| k >= outs.len())
-            || outs.iter().map(bytes).fold(0usize, usize::saturating_add) > FOLD_MAX_BYTES
+            || out_bytes > FOLD_MAX_BYTES
+            || budget::keep(&node.name, out_bytes).is_err()
         {
             continue;
         }
@@ -344,7 +341,7 @@ mod tests {
 
     use ndarray::{ArrayD, IxDyn};
 
-    use super::{FOLD_MAX_BYTES, bytes, estimate_bytes};
+    use super::{FOLD_MAX_BYTES, estimate_bytes};
     use crate::onnx::{AttributeProto, NodeProto};
     use crate::ops::{self, Node};
     use crate::tensor::Tensor;
@@ -422,7 +419,7 @@ mod tests {
             let ins: Vec<_> = ins.into_iter().map(|t| Some(Cow::Owned(t))).collect();
             let est = estimate_bytes(&node, 19, &ins);
             let outs = ops::run_op(&Node::new(op, 19, &node), ins).expect(op);
-            assert_eq!(est, Some(bytes(&outs[0])), "{op}");
+            assert_eq!(est, Some(outs[0].nbytes()), "{op}");
         }
     }
 
@@ -502,9 +499,13 @@ mod tests {
             let ins: Vec<_> = ins.into_iter().map(|t| Some(Cow::Owned(t))).collect();
             let est = estimate_bytes(&node, 19, &ins).expect(op);
             let outs = ops::run_op(&Node::new(op, 19, &node), ins).expect(op);
-            assert!(est >= bytes(&outs[0]), "{op}: {est} < {}", bytes(&outs[0]));
+            assert!(
+                est >= outs[0].nbytes(),
+                "{op}: {est} < {}",
+                outs[0].nbytes()
+            );
             if op == "Gather" {
-                assert_eq!(est, bytes(&outs[0]));
+                assert_eq!(est, outs[0].nbytes());
             }
         }
         let node = NodeProto {
@@ -541,7 +542,7 @@ mod tests {
             let est = estimate_bytes(&node, 19, &ins).expect("estimated");
             let outs =
                 ops::run_op(&Node::new("ConvTranspose", 19, &node), ins.to_vec()).expect(pad);
-            assert!(est >= 400 && est >= bytes(&outs[0]), "{pad}: {est} < 400");
+            assert!(est >= 400 && est >= outs[0].nbytes(), "{pad}: {est} < 400");
         }
     }
 }
