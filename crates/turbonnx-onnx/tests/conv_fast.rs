@@ -10,12 +10,12 @@ mod common;
 use std::cell::Cell;
 use std::sync::Mutex;
 
-use common::{assert_close, run_node, run_node_with_inits, t_f32};
+use common::{assert_close, run_node, run_node_with_inits, t_f32, vi_dims};
 use turbonnx_onnx::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
 };
-use turbonnx_onnx::ops::{direct_window_runs, winograd_runs};
+use turbonnx_onnx::ops::{direct_window_runs, winograd_packed_in_w, winograd_runs};
 use turbonnx_onnx::{DISABLE_OPT_ENV, Session, Tensor};
 
 thread_local! {
@@ -587,13 +587,13 @@ fn fused_depthwise_matches_unfused() {
     }
 }
 
-/// A dense 3x3 conv with 32 or more channels takes Winograd (`winograd` pass) when its output
-/// is 8x8 or more: as a Conv, a FusedConv with an activation and with a residual, and in a
-/// batch of two, each within rtol 1e-5 / atol 1e-6 of im2col (`TURBONNX_DISABLE_OPT=winograd`).
-/// These models are small enough to keep W beside U, so a 7x7 output takes im2col with its
-/// exact bits; a stride-2 conv and a conv a DynamicQuantizeLinear reads are never packed.
-/// (Winograd runs on aarch64 only.) The one-copy case is
-/// `winograd_budget_is_first_fit_and_the_rest_im2col`.
+/// A dense 3x3 conv with 32 or more channels whose input size the graph declares takes
+/// Winograd (`winograd` pass) from U alone, W dropped (one copy, in W's own buffer), when its
+/// output is 7x7 or more: as a Conv, a FusedConv with an activation and with a residual, in a
+/// batch of two and at 7x7, each within rtol 1e-5 / atol 1e-6 of im2col
+/// (`TURBONNX_DISABLE_OPT=winograd`). A 7x6 output, an undeclared input size, a stride-2 conv
+/// and a conv a DynamicQuantizeLinear reads keep W and take im2col with its exact bits.
+/// (Winograd runs on aarch64 only.)
 #[test]
 fn winograd_conv_matches_im2col() {
     let (c, m) = (32usize, 40usize);
@@ -691,6 +691,13 @@ fn winograd_conv_matches_im2col() {
             model(vec![conv("y")], &["x"], pad1()),
             (1, 7, 7, false),
             1,
+            true,
+        ),
+        (
+            "7x6 output",
+            model(vec![conv("y")], &["x"], pad1()),
+            (1, 7, 6, false),
+            0,
             false,
         ),
         (
@@ -724,7 +731,14 @@ fn winograd_conv_matches_im2col() {
             false,
         ),
     ];
+    // An input of no declared size: the output size is unknown at load, so no U.
+    let undeclared = session(&model(vec![conv("y")], &["x"], pad1()), None);
+    assert_eq!(undeclared.opt_stats().0["winograd"], 0);
     for (label, m, (n, h, w, z), packed, takes_it) in cases {
+        let in_w = winograd_packed_in_w();
+        let mut m = m;
+        let graph = m.graph.as_mut().expect("graph");
+        graph.input[0] = vi_dims("x", 1, &[n, c, h, w]);
         let on = session(&m, None);
         let off = session(&m, Some("winograd"));
         assert_eq!(
@@ -735,8 +749,13 @@ fn winograd_conv_matches_im2col() {
         assert_eq!(off.opt_stats().0["winograd"], 0, "{label}");
         assert_eq!(
             on.prepacked_winograd_weights(),
-            (packed * usize::from(aarch64), packed * usize::from(aarch64)),
-            "{label}: a small model keeps W beside its packing"
+            (packed * usize::from(aarch64), 0),
+            "{label}: W held beside its packing"
+        );
+        assert_eq!(
+            winograd_packed_in_w() - in_w,
+            (packed * usize::from(aarch64)) as u64,
+            "{label}: U not in W's buffer"
         );
         let before = winograd_runs();
         let got = on.run(feed(n, h, w, z)).expect("run");
@@ -867,7 +886,10 @@ fn winograd_budget_is_first_fit_and_the_rest_im2col() {
         graph: Some(GraphProto {
             node: nodes,
             initializer,
-            input: vec![vi("x"), vi("x2")],
+            input: vec![
+                vi_dims("x", 1, &[1, c, hw, hw]),
+                vi_dims("x2", 1, &[1, c, hw, hw]),
+            ],
             output: (0..6).map(|k| vi(&format!("y{k}"))).collect(),
             ..Default::default()
         }),
@@ -886,9 +908,12 @@ fn winograd_budget_is_first_fit_and_the_rest_im2col() {
         unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
         s
     };
+    let in_w = winograd_packed_in_w();
     let (s, off) = (session(None), session(Some("winograd")));
     let aarch64 = cfg!(target_arch = "aarch64");
     assert_eq!(s.opt_stats().0["winograd"], 5 * usize::from(aarch64));
+    // w1-w3 packed in their own buffers; w0, read again later, packed into a new one.
+    assert_eq!(winograd_packed_in_w() - in_w, 3 * u64::from(aarch64));
     // Four packed weights read by five nodes, none held beside its packing; w4 kept.
     assert_eq!(
         s.prepacked_winograd_weights(),

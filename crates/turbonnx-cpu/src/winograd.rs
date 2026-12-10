@@ -1,15 +1,13 @@
 //! Winograd F(2x2, 3x3) for dense 3x3 convolutions over NCHW f32 (G-R13): every 2x2 block of
 //! outputs ("tile") from a 4x4 block of inputs in 16 products instead of 36.
 //!
-//! - The filters go through `G g G^T` into 16 matrices `U[xi][c_out, c_in]`, either once at
-//!   load (`winograd_pack`, the precompute strategy) or a block at a time inside the run from
-//!   W itself (`WinogradFilters::Raw`, the compute strategy: NNPACK's
-//!   `nnp_convolution_transform_strategy_compute`), each worker transforming the blocks of
-//!   output channels it owns, for each block of tiles it takes. Inside the bound below, the
-//!   compute strategy re-transforms each input block once per block of output channels and
-//!   each filter once per block of tiles: AuraFace's 256 -> 256 at 14x14 measured 6.7 ms
-//!   against the precompute strategy's 2.7 and im2col's 4.2 at 1 thread (G1 Task 7b), so
-//!   sessions take precompute or im2col.
+//! - The filters go through `G g G^T` once at load (`winograd_pack`) into 16 matrices
+//!   `U[xi][c_out, c_in]`, nine of them in W's own buffer (`winograd_pack_owned`). Rejected:
+//!   transforming W a block at a time inside each run (NNPACK's
+//!   `nnp_convolution_transform_strategy_compute`), which inside the 256 KiB bound re-transforms
+//!   each input block once per block of output channels and each filter once per block of
+//!   tiles: AuraFace's 256 -> 256 at 14x14 measured 6.7 ms against 2.7 from U and 4.2 on
+//!   im2col at 1 thread (G1 Task 7b).
 //! - A run takes the tiles a block at a time. Each input tile goes through `B^T d B` into 16
 //!   matrices `V[xi][c_in, tiles]`; the 16 products `U[xi] . V[xi]` run on `Sgemm`; each output
 //!   tile is `A^T M A` of its 16 products, then the bias, `z` and the activation, in the order of
@@ -21,9 +19,9 @@
 //!   arm (four tiles per vector, at the `neon` ISA level and above) and the portable one give the
 //!   same bits (X-R4). `Sgemm`'s bits depend on its call's n and k alone, and the tile and input
 //!   channel blocks depend on the conv's shape alone, so neither the thread count, the level nor
-//!   the strategy changes a bit.
-//! - A worker's whole working set (the 16 products' inputs and outputs, the compute strategy's
-//!   transformed filter block, the four padded input rows a block row reads, and the B panel
+//!   the layout of U changes a bit.
+//! - A worker's whole working set (the 16 products' inputs and outputs, the four padded input
+//!   rows a block row reads, and the B panel
 //!   `Sgemm` copies for a product: `winograd_working_set`) is at most 256 KiB per thread (U
 //!   packed at load aside, the operand a product streams from memory, as a GEMM's A): G-R8's
 //!   N1-sized blocking, a quarter of Neoverse N1's private 1 MiB L2. Rejected: 32 KiB (N1's L1
@@ -42,20 +40,22 @@ use turbonnx_core::{Result, TurbonnxError};
 use crate::conv2d::Conv2dGeom;
 use crate::{Epilogue, MatA, MatB, Sgemm};
 
-/// The 16 transformed weight matrices `U[xi] = (G g G^T)[xi]`, each `[c_out, c_in]` row-major:
-/// `Sgemm`'s A, read in place.
+/// The 16 transformed weight matrices `U[xi] = (G g G^T)[xi]`, each `[c_out, c_in]`: `Sgemm`'s
+/// A, read in place.
 ///
-/// Two allocations: planes 0-8 in one exactly W's size, planes 9-15 in another. A session
-/// packs its convs one by one and drops each W after, and the allocator keeps a freed W for a
-/// later request of its size, not a larger one: the next same-size conv's nine planes take
-/// the W just dropped, so it adds 7/9 W. One block of 16/9 W, or 16 of W/9, fit no freed W,
-/// and every dropped W stayed resident (AuraFace's load peaked 125 MiB over its weights where
-/// 62 MiB were planned, G1 Task 7b).
+/// Two allocations, both by blocks of `co_b` output channels (`Plan`'s, the blocks a run's
+/// units take): `head` holds planes 0-8, each block as `[9][co_b][c_in]` over the block's own
+/// W rows, so `head` is exactly W's length and is W's own buffer when the caller gives W up
+/// (`winograd_pack_owned`); `tail` holds planes 9-15 the same way (`[7][co_b][c_in]` a block).
+/// A session that drops W thus grows by 7/9 W per packed conv whatever its allocator does with
+/// freed blocks (a single 16/9 W block left every dropped W resident on macOS: AuraFace's load
+/// peak 412 MiB against a 353.2 MiB bar, G1 Task 7b). Each product reads one contiguous plane
+/// block: rows a channel apart (`[co][9][c_in]`, 9 rows apart) ran AuraFace 6% slower.
 ///
 /// Not a `PackedF32`: that type is a packed B, and `Sgemm` packs B only. U is the A of
-/// `U[xi] . V[xi]`, which `Sgemm` reads row-major in place, so plain rows are already its
-/// fastest form. Making U a B would mean computing `V^T . U^T`, with the block's tiles as the
-/// rows and the output tiles transposed after: more work for no gain.
+/// `U[xi] . V[xi]`, which `Sgemm` reads row-major in place, so plain rows are
+/// already its fastest form. Making U a B would mean computing `V^T . U^T`, with the block's
+/// tiles as the rows and the output tiles transposed after: more work for no gain.
 #[derive(Debug)]
 pub struct WinogradWeights {
     c_out: usize,
@@ -78,31 +78,21 @@ impl WinogradWeights {
         (self.head.len() + self.tail.len()) * 4
     }
 
-    /// The 16 planes.
-    fn planes(&self) -> [&[f32]; 16] {
-        let f = (self.c_out * self.c_in).max(1);
-        let mut planes = self.head.chunks(f);
-        let mut tail = self.tail.chunks(f);
-        std::array::from_fn(|_| planes.next().or_else(|| tail.next()).unwrap_or_default())
+    /// The buffer planes 0-8 live in: the probe tests use to check that `winograd_pack_owned`
+    /// kept W's.
+    #[doc(hidden)]
+    pub fn head_ptr(&self) -> *const f32 {
+        self.head.as_ptr()
     }
-}
 
-/// The filters a Winograd run reads: transformed at load, or W itself, transformed a block at a
-/// time inside the run. Both give the same bits.
-#[derive(Clone, Copy, Debug)]
-pub enum WinogradFilters<'a> {
-    /// `winograd_pack`'s U (the precompute strategy).
-    Packed(&'a WinogradWeights),
-    /// W, `[c_out, c_in, 3, 3]` with `c_in` the geometry's channels (the compute strategy).
-    Raw { w: &'a [f32], c_out: usize },
-}
-
-impl WinogradFilters<'_> {
-    pub fn c_out(&self) -> usize {
-        match self {
-            WinogradFilters::Packed(u) => u.c_out,
-            WinogradFilters::Raw { c_out, .. } => *c_out,
-        }
+    /// Each plane's rows `co0..co0 + len` (one block of `Plan::new(c_in, c_out).co_b`, as packed),
+    /// from column 0, row stride `c_in`.
+    fn planes(&self, co0: usize, len: usize) -> [&[f32]; 16] {
+        let plane = len * self.c_in;
+        std::array::from_fn(|xi| match xi {
+            0..9 => &self.head[co0 * 9 * self.c_in + xi * plane..][..plane],
+            _ => &self.tail[co0 * 7 * self.c_in + (xi - 9) * plane..][..plane],
+        })
     }
 }
 
@@ -173,54 +163,95 @@ fn transform_filters(g: &[[f32; 9]], buf: &mut [[f32; FILTER_BLOCK]; 16]) {
 /// G1 Task 7).
 const FILTER_BLOCK: usize = 64;
 
-/// `U[xi][co][ci]` for output channels `co` and input channels `ci` of W (`[_, c_in, 3, 3]`)
-/// into `u[xi]`, `co.len() x ci.len()` row-major.
-fn transform_block(
-    w: &[f32],
-    c_in: usize,
-    co: std::ops::Range<usize>,
-    ci: std::ops::Range<usize>,
-    u: &mut [&mut [f32]; 16],
-) {
-    let cols = ci.len();
-    let mut buf = [[0.0f32; FILTER_BLOCK]; 16];
-    for (r, o) in co.enumerate() {
-        let filters = &w[(o * c_in + ci.start) * 9..][..cols * 9];
-        for (b, block) in filters.as_chunks::<9>().0.chunks(FILTER_BLOCK).enumerate() {
-            transform_filters(block, &mut buf);
-            let at = r * cols + b * FILTER_BLOCK;
-            for (xi, vals) in buf.iter().enumerate() {
-                u[xi][at..][..block.len()].copy_from_slice(&vals[..block.len()]);
-            }
-        }
-    }
-}
-
-/// `G g G^T` for each `[c_out, c_in, 3, 3]` filter of `w`. `Err` when `w` is not that long or
-/// the packing cannot be allocated.
-pub fn winograd_pack(w: &[f32], c_out: usize, c_in: usize) -> Result<WinogradWeights> {
+/// W's filter count, `c_out x c_in`, when `len` is W's length for it and U's 16 a filter are
+/// addressable.
+fn filters(len: usize, c_out: usize, c_in: usize) -> Result<usize> {
     let filters = c_out
         .checked_mul(c_in)
         .filter(|&f| f.checked_mul(16).is_some())
         .ok_or_else(|| shape_err(format!("{c_out} x {c_in} overflows")))?;
-    if Some(w.len()) != filters.checked_mul(9) {
+    if Some(len) != filters.checked_mul(9) {
         return Err(shape_err(format!(
-            "W has {} values, expected {c_out} x {c_in} x 3 x 3",
-            w.len()
+            "W has {len} values, expected {c_out} x {c_in} x 3 x 3"
         )));
     }
-    let (mut head, mut tail) = (scratch(9 * filters)?, scratch(7 * filters)?);
-    let mut planes = head
-        .chunks_mut(filters.max(1))
-        .chain(tail.chunks_mut(filters.max(1)));
-    let mut u = std::array::from_fn(|_| planes.next().unwrap_or_default());
-    transform_block(w, c_in, 0..c_out, 0..c_in, &mut u);
-    Ok(WinogradWeights {
+    Ok(filters)
+}
+
+/// U from W held in `head` (`[c_out, c_in, 3, 3]`), a block of `co_b` output channels at a
+/// time: the block's filters are copied out to `src` (`9 co_b c_in` values), and its nine head
+/// planes written over them and its seven tail planes into `tail` (`7 c_out c_in`), as
+/// `WinogradWeights` lays them out.
+fn pack_into(
+    mut head: Vec<f32>,
+    mut tail: Vec<f32>,
+    mut src: Vec<f32>,
+    (c_out, c_in, co_b): (usize, usize, usize),
+) -> WinogradWeights {
+    let mut buf = [[0.0f32; FILTER_BLOCK]; 16];
+    for co0 in (0..c_out).step_by(co_b) {
+        let len = co_b.min(c_out - co0);
+        let plane = len * c_in;
+        let (dst, tail) = (
+            &mut head[co0 * 9 * c_in..][..9 * plane],
+            &mut tail[co0 * 7 * c_in..][..7 * plane],
+        );
+        let src = &mut src[..9 * plane];
+        src.copy_from_slice(dst);
+        for (r, filters) in src.chunks(9 * c_in).enumerate() {
+            for (b, block) in filters.as_chunks::<9>().0.chunks(FILTER_BLOCK).enumerate() {
+                transform_filters(block, &mut buf);
+                let at = r * c_in + b * FILTER_BLOCK;
+                for (xi, vals) in buf.iter().enumerate() {
+                    let to = match xi {
+                        0..9 => &mut dst[xi * plane + at..],
+                        _ => &mut tail[(xi - 9) * plane + at..],
+                    };
+                    to[..block.len()].copy_from_slice(&vals[..block.len()]);
+                }
+            }
+        }
+    }
+    WinogradWeights {
         c_out,
         c_in,
         head,
         tail,
-    })
+    }
+}
+
+/// `pack_into`'s buffers for a `c_in -> c_out` conv: the tail, the block scratch, and the
+/// output channel block (`Plan`'s, so each product reads one contiguous plane block).
+fn pack_buffers(c_out: usize, c_in: usize) -> Result<(Vec<f32>, Vec<f32>, usize)> {
+    let co_b = Plan::new(c_in.max(1), c_out.max(1)).co_b;
+    Ok((scratch(7 * c_out * c_in)?, scratch(9 * co_b * c_in)?, co_b))
+}
+
+/// `G g G^T` for each `[c_out, c_in, 3, 3]` filter of `w`, into a buffer of its own. `Err` when
+/// `w` is not that long or the packing cannot be allocated.
+pub fn winograd_pack(w: &[f32], c_out: usize, c_in: usize) -> Result<WinogradWeights> {
+    filters(w.len(), c_out, c_in)?;
+    let mut head = Vec::new();
+    head.try_reserve_exact(w.len())
+        .map_err(|_| shape_err(format!("cannot allocate {} values", w.len())))?;
+    head.extend_from_slice(w);
+    let (tail, src, co_b) = pack_buffers(c_out, c_in)?;
+    Ok(pack_into(head, tail, src, (c_out, c_in, co_b)))
+}
+
+/// `winograd_pack` for a W the caller gives up: planes 0-8 take W's own buffer, so the conv
+/// holds 7/9 W more than W did, never W and U at once. `Err` gives W back (wrong length, or
+/// the other seven planes cannot be allocated).
+pub fn winograd_pack_owned(
+    w: Vec<f32>,
+    c_out: usize,
+    c_in: usize,
+) -> std::result::Result<WinogradWeights, Vec<f32>> {
+    // The other planes are allocated before W is touched, so a failure gives W back unchanged.
+    match filters(w.len(), c_out, c_in).and_then(|_| pack_buffers(c_out, c_in)) {
+        Ok((tail, src, co_b)) => Ok(pack_into(w, tail, src, (c_out, c_in, co_b))),
+        Err(_) => Err(w),
+    }
 }
 
 /// 256 KiB, in values: a worker's whole working set (G-R8).
@@ -229,8 +260,6 @@ const VALUES: usize = (256 << 10) / size_of::<f32>();
 const CI_MAX: usize = 64;
 /// Tiles per block when the channels are blocked: one `Sgemm` panel.
 const TB_BLOCKED: usize = 16;
-/// The compute strategy's most tiles a block.
-const COMPUTE_TB: usize = 24;
 
 /// How a run cuts the work: blocks of `tb` tiles, products over `ci_b` input channels (both
 /// from the shape alone: they set the bits), and `co_b` output channels a unit (the products'
@@ -253,7 +282,10 @@ impl Plan {
     fn new(c_in: usize, c_out: usize) -> Plan {
         let ci_b = c_in.div_ceil(c_in.div_ceil(CI_MAX));
         let room = VALUES - 8 - 16 * ci_b;
-        let full = room / (16 * (ci_b + c_out) + 8);
+        let full = room
+            / 16usize
+                .saturating_mul(ci_b.saturating_add(c_out))
+                .saturating_add(8);
         let tb = full.min(2048 / ci_b).min(256) / 16 * 16;
         let tb = if tb >= 16 { tb } else { TB_BLOCKED };
         let most = room.saturating_sub(16 * ci_b * tb + 8 * tb) / (16 * tb);
@@ -261,40 +293,20 @@ impl Plan {
         Plan { tb, ci_b, co_b }
     }
 
-    /// A precompute worker's buffers, in values: `V` (`16 ci_b tb`), `M` (`16 co_b tb`) and four
+    /// A worker's buffers, in values: `V` (`16 ci_b tb`), `M` (`16 co_b tb`) and four
     /// padded input rows of `2 tb + 2`.
     fn buffers(&self) -> [usize; 3] {
         [
             16 * self.ci_b * self.tb,
-            16 * self.co_b * self.tb,
+            16usize.saturating_mul(self.co_b).saturating_mul(self.tb),
             8 * self.tb + 8,
         ]
     }
 
-    /// The compute strategy's cut of `tiles` tiles, `(tb, co_b)`: the tiles in even blocks of
-    /// at most `COMPUTE_TB`, and the fewest even blocks of output channels whose filter block
-    /// (`16 co_b ci_b`) and `M` (`16 co_b tb`) fit beside `V`, the rows and the B panel. Each
-    /// unit transforms its filters for one tile block and its inputs for one channel block, so
-    /// the two are kept about equal.
-    fn compute(&self, tiles: usize, c_out: usize) -> (usize, usize) {
-        let tb = even(tiles.max(1), COMPUTE_TB);
-        let room = VALUES - 16 * self.ci_b - (8 * tb + 8) - 16 * self.ci_b * tb;
-        (tb, even(c_out, room / (16 * (self.ci_b + tb))))
-    }
-
-    /// The working set in values, `[precompute, compute]`: the buffers and the B panel a
-    /// product's `Sgemm` copies (an untransposed plain B: one panel of 16 columns, at most
-    /// `k` = `ci_b` rows); the compute strategy's at its largest over the tile counts.
-    fn working_sets(&self, c_out: usize) -> [usize; 2] {
-        let panel = 16 * self.ci_b;
-        let compute = (1..=COMPUTE_TB)
-            .map(|tiles| {
-                let (tb, co_b) = self.compute(tiles, c_out);
-                16 * (self.ci_b * tb + co_b * tb + co_b * self.ci_b) + 8 * tb + 8 + panel
-            })
-            .max()
-            .unwrap_or(0);
-        [self.buffers().iter().sum::<usize>() + panel, compute]
+    /// The working set in values: the buffers and the B panel a product's `Sgemm` copies (an
+    /// untransposed plain B: one panel of 16 columns, at most `k` = `ci_b` rows).
+    fn working_set(&self) -> usize {
+        self.buffers().iter().sum::<usize>() + 16 * self.ci_b
     }
 }
 
@@ -303,14 +315,14 @@ fn even(c: usize, most: usize) -> usize {
     c.div_ceil(c.div_ceil(most.clamp(1, c)))
 }
 
-/// The bytes of a worker's working set for a `c_in -> c_out` conv, `[precompute, compute]`
-/// (each worker's own `V` included): the probe tests use to check the 256 KiB bound.
+/// The bytes of a worker's working set for a `c_in -> c_out` conv (saturating for a crafted
+/// count): the probe tests use to check the 256 KiB bound.
 #[doc(hidden)]
-pub fn winograd_working_set(c_in: usize, c_out: usize) -> [usize; 2] {
+pub fn winograd_working_set(c_in: usize, c_out: usize) -> usize {
     let (c_in, c_out) = (c_in.max(1), c_out.max(1));
     Plan::new(c_in, c_out)
-        .working_sets(c_out)
-        .map(|v| v * size_of::<f32>())
+        .working_set()
+        .saturating_mul(size_of::<f32>())
 }
 
 /// The conv's output, a block of tiles at a time.
@@ -328,7 +340,7 @@ unsafe impl Sync for OutPtr {}
 /// `Err` when `g` is outside `winograd_applies` or a length does not match.
 pub fn winograd_3x3_f32(
     x: &[f32],
-    w: WinogradFilters,
+    w: &WinogradWeights,
     bias: Option<&[f32]>,
     z: Option<&[f32]>,
     g: &Conv2dGeom,
@@ -345,21 +357,15 @@ pub fn winograd_3x3_f32(
 /// every element of `out` holds its value, so the caller skips zero-filling it.
 pub fn winograd_3x3_f32_uninit(
     x: &[f32],
-    w: WinogradFilters,
+    w: &WinogradWeights,
     bias: Option<&[f32]>,
     z: Option<&[f32]>,
     g: &Conv2dGeom,
     ep: &Epilogue,
     out: &mut [std::mem::MaybeUninit<f32>],
 ) -> Result<()> {
-    let (c_in, c_out) = (g.c, w.c_out());
-    let w_ok = match w {
-        WinogradFilters::Packed(u) => u.c_in == c_in,
-        WinogradFilters::Raw { w, .. } => c_out
-            .checked_mul(c_in)
-            .and_then(|f| f.checked_mul(16))
-            .is_some_and(|f| f / 16 * 9 == w.len()),
-    };
+    let (c_in, c_out) = (g.c, w.c_out);
+    let w_ok = w.c_in == c_in;
     if !winograd_applies(g, c_out, 1) || !w_ok {
         return Err(shape_err(format!(
             "{g:?} with {c_out} outputs is not its class, or W does not match"
@@ -402,11 +408,7 @@ pub fn winograd_3x3_f32_uninit(
     if ty * tx * g.n == 0 {
         return Ok(());
     }
-    let cut = match w {
-        WinogradFilters::Packed(_) => (job.plan.tb, job.plan.co_b),
-        WinogradFilters::Raw { .. } => job.plan.compute(ty * tx, c_out),
-    };
-    job.units(w, cut)
+    job.units(w)
 }
 
 struct Job<'a> {
@@ -493,12 +495,12 @@ impl Job<'_> {
         }
     }
 
-    /// The 16 products `M[xi] (+)= U[xi] . V[xi]` of one tile block: U's planes from `a[xi]`,
-    /// row stride `lda`; `beta` 0 for the first input channel block, else 1.
+    /// The 16 products `M[xi] (+)= U[xi] . V[xi]` of one tile block: U's planes and their row
+    /// strides in `a`; `beta` 0 for the first input channel block, else 1.
     #[allow(clippy::too_many_arguments)]
     fn products(
         &self,
-        (a, lda): ([&[f32]; 16], usize),
+        a: [(&[f32], usize); 16],
         v: &[f32],
         m: &mut [f32],
         (co_len, ci_len, nb): (usize, usize, usize),
@@ -512,8 +514,8 @@ impl Job<'_> {
                 k: ci_len,
                 alpha: 1.0,
                 a: MatA {
-                    data: a[xi],
-                    ld: lda,
+                    data: a[xi].0,
+                    ld: a[xi].1,
                     trans: false,
                 },
                 b: MatB::Plain {
@@ -574,51 +576,32 @@ impl Job<'_> {
     }
 
     /// Units of (image, block of `tb` tiles, block of `co_b` output channels), each worker with
-    /// its own `V`, `M`, rows and, in the compute strategy (NNPACK's `compute`), filter block,
-    /// all inside the 256 KiB bound. A unit takes the input channels a block (`ci_b`) at a
-    /// time: it transforms their inputs, and in the compute strategy their filters from W, then
-    /// adds the 16 products. An output's bits do not depend on a product's n while k (`ci_b`,
-    /// at most `CI_MAX`) is one `Sgemm` slice (any k up to 128), so the two strategies' tile
-    /// blocks may differ and give the same bits.
-    fn units(&self, w: WinogradFilters, (tb, co_b): (usize, usize)) -> Result<()> {
-        let (g, ci_b) = (self.g, self.plan.ci_b);
+    /// its own `V`, `M` and rows, all inside the 256 KiB bound, reading U in place. A unit takes
+    /// the input channels a block (`ci_b`) at a time: it transforms their inputs, then adds the
+    /// 16 products.
+    fn units(&self, u: &WinogradWeights) -> Result<()> {
+        let (g, p) = (self.g, self.plan);
         let (c_in, c_out) = (g.c, self.c_out);
         let tiles = self.tiles.0 * self.tiles.1;
-        let (blocks, n_co) = (tiles.div_ceil(tb), c_out.div_ceil(co_b));
+        let (blocks, n_co) = (tiles.div_ceil(p.tb), c_out.div_ceil(p.co_b));
         let units = g.n * blocks * n_co;
         let inner = units < rayon::current_num_threads();
-        let uf_len = match w {
-            WinogradFilters::Packed(_) => 0,
-            WinogradFilters::Raw { .. } => 16 * co_b * ci_b,
-        };
         let state = || {
-            let [v, m, rows] = [16 * ci_b * tb, 16 * co_b * tb, 8 * tb + 8];
-            Ok([scratch(v)?, scratch(m)?, scratch(rows)?, scratch(uf_len)?])
+            let [v, m, rows] = p.buffers();
+            Ok([scratch(v)?, scratch(m)?, scratch(rows)?])
         };
-        claim(units, self.macs(), state, |unit, [v, m, rows, uf]| {
+        claim(units, self.macs(), state, |unit, [v, m, rows]| {
             let (img, b, cb) = (unit / (blocks * n_co), unit / n_co % blocks, unit % n_co);
-            let co0 = cb * co_b;
-            let co_len = co_b.min(c_out - co0);
-            let t0 = b * tb;
-            let nb = tb.min(tiles - t0);
+            let co0 = cb * p.co_b;
+            let co_len = p.co_b.min(c_out - co0);
+            let t0 = b * p.tb;
+            let nb = p.tb.min(tiles - t0);
             let mut ci0 = 0;
             while ci0 < c_in {
-                let ci_len = ci_b.min(c_in - ci0);
+                let ci_len = p.ci_b.min(c_in - ci0);
                 let v = &mut v[..16 * ci_len * nb];
                 self.input_block(img, (t0, nb), ci0..ci0 + ci_len, v, rows);
-                let a = match w {
-                    WinogradFilters::Packed(u) => {
-                        (u.planes().map(|p| &p[co0 * c_in + ci0..]), c_in)
-                    }
-                    WinogradFilters::Raw { w, .. } => {
-                        let plane = co_len * ci_len;
-                        let mut planes = uf.chunks_mut(plane);
-                        let mut ufp: [&mut [f32]; 16] =
-                            std::array::from_fn(|_| planes.next().expect("16 planes"));
-                        transform_block(w, c_in, co0..co0 + co_len, ci0..ci0 + ci_len, &mut ufp);
-                        (std::array::from_fn(|xi| &uf[xi * plane..][..plane]), ci_len)
-                    }
-                };
+                let a = u.planes(co0, co_len).map(|plane| (&plane[ci0..], c_in));
                 let beta = if ci0 == 0 { 0.0 } else { 1.0 };
                 self.products(a, v, m, (co_len, ci_len, nb), beta, inner)?;
                 ci0 += ci_len;

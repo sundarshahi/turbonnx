@@ -10,8 +10,8 @@ use std::ops::Range;
 use ndarray::{ArrayD, IxDyn};
 use rayon::prelude::*;
 use turbonnx_cpu::{
-    Epilogue, GemmEpilogue, MatA, MatB, Sgemm, WinogradFilters, WinogradWeights,
-    depthwise_conv2d_f32_uninit, winograd_3x3_f32_uninit, winograd_applies, winograd_pack,
+    Epilogue, GemmEpilogue, MatA, MatB, Sgemm, WinogradWeights, depthwise_conv2d_f32_uninit,
+    winograd_3x3_f32_uninit, winograd_applies, winograd_pack, winograd_pack_owned,
 };
 
 use super::geometry::{
@@ -130,7 +130,8 @@ impl SyncPtr {
 
 /// Whether a Conv's or FusedConv's static attributes and input 1 fit Winograd's class (G-R13):
 /// a `[M, C, 3, 3]` F32 weight with M and C at least 32, one group, strides and dilations of 1.
-/// The output size is checked at run time (`winograd_applies`).
+/// Whether the node's output is large enough to pay is the session's to check
+/// (`ops::winograd_stored`).
 pub(crate) fn winograd_fits(proto: &NodeProto, weight: &Tensor) -> bool {
     let Tensor::F32(w) = weight else {
         return false;
@@ -181,7 +182,7 @@ fn winograd_geom(
 }
 
 /// A `[M, C, 3, 3]` F32 `weight` in Winograd's form, or `None` when `winograd_pack` refuses it
-/// (no tile fits G-R8's working set).
+/// (a wrong length, or no memory).
 pub(crate) fn pack_winograd(weight: &Tensor) -> Option<WinogradWeights> {
     let Tensor::F32(w) = weight else {
         return None;
@@ -191,6 +192,48 @@ pub(crate) fn pack_winograd(weight: &Tensor) -> Option<WinogradWeights> {
     };
     let w = w.as_standard_layout();
     winograd_pack(w.as_slice()?, m, c).ok()
+}
+
+/// `pack_winograd` for a weight the caller gives up: U's first nine planes take W's own buffer
+/// (`winograd_pack_owned`), so the two are never held at once. `Err` gives the weight back.
+pub(crate) fn pack_winograd_owned(
+    w: ArrayD<f32>,
+) -> std::result::Result<WinogradWeights, ArrayD<f32>> {
+    let shape = w.shape().to_vec();
+    let (&[m, c, 3, 3], true) = (&shape[..], w.is_standard_layout()) else {
+        return Err(w);
+    };
+    let (mut v, offset) = w.into_raw_vec_and_offset();
+    if offset.unwrap_or(0) != 0 || v.len() != m * c * 9 {
+        v.drain(..offset.unwrap_or(0));
+        return Err(ArrayD::from_shape_vec(IxDyn(&shape), v).expect("the weight's own values"));
+    }
+    winograd_pack_owned(v, m, c)
+        .map_err(|v| ArrayD::from_shape_vec(IxDyn(&shape), v).expect("the weight's own values"))
+}
+
+/// The `[h, w]` output of 2-D conv `proto` with a `kernel` weight over an `in_hw` input, by the
+/// op's own pad, stride and dilation rules, or `None` when its attributes do not resolve.
+pub(crate) fn conv_output_hw(
+    proto: &NodeProto,
+    in_hw: [usize; 2],
+    kernel: [usize; 2],
+) -> Option<[usize; 2]> {
+    let node = Node::new(&proto.op_type, 0, proto);
+    let ones = |name: &str| -> Option<Vec<usize>> {
+        match proto.attribute.iter().find(|a| a.name == name) {
+            None => Some(vec![1, 1]),
+            Some(a) => a.ints.iter().map(|&v| usize::try_from(v).ok()).collect(),
+        }
+    };
+    let (strides, dilations) = (ones("strides")?, ones("dilations")?);
+    if strides.len() != 2 || dilations.len() != 2 || strides.contains(&0) || dilations.contains(&0)
+    {
+        return None;
+    }
+    let (_, _, out) =
+        conv_pads_and_output_shape("Conv", &node, &in_hw, &kernel, &strides, &dilations).ok()?;
+    out.try_into().ok()
 }
 
 /// The first `len` values of `y`'s spare capacity, which `try_reserved_vec` reserved.
@@ -248,8 +291,11 @@ fn conv_with_budget(
     whole_max: usize,
 ) -> Result<(Tensor, bool)> {
     // A node holding U in Winograd's form dropped W at load: it runs from U alone.
-    let held = (node.cache.winograd.is_some() && !node.cache.winograd_keeps_w)
-        .then_some(&node.cache.weight_shape[..]);
+    let held = node
+        .cache
+        .winograd
+        .as_ref()
+        .map(|_| &node.cache.weight_shape[..]);
     let p = conv_prelude("Conv", node, inputs, held)?;
 
     let x_shape = p.xa.shape().to_vec();
@@ -300,11 +346,9 @@ fn conv_with_budget(
         .as_ref()
         .map(|b| b.as_slice().expect("standard layout is contiguous"));
 
-    // Winograd (G-R13), from U: at every output size when W was dropped, else at 8x8 and more.
-    let small = out_dims.iter().any(|&d| d < 8);
-    if let Some(u) = &node.cache.winograd
-        && !(node.cache.winograd_keeps_w && small)
-    {
+    // Winograd (G-R13), from U at every output size. The session dropped W (it stores U only
+    // where every reader of W runs from U), so a shape U cannot take is an error, not im2col.
+    if let Some(u) = &node.cache.winograd {
         let g = (group == 1 && u.c_in() == c && u.c_out() == m)
             .then(|| winograd_geom(n, c, &p.in_dims, &pad_head, &out_dims))
             .flatten()
@@ -314,16 +358,8 @@ fn conv_with_budget(
                     "Conv: X {x_shape:?} does not fit the weight packed for Winograd"
                 ))
             })?;
-        winograd_3x3_f32_uninit(
-            x_data,
-            WinogradFilters::Packed(u),
-            b_data,
-            z_data,
-            &g,
-            &act,
-            spare(&mut y, y_len),
-        )
-        .map_err(cpu_err)?;
+        winograd_3x3_f32_uninit(x_data, u, b_data, z_data, &g, &act, spare(&mut y, y_len))
+            .map_err(cpu_err)?;
         // SAFETY: on `Ok` the kernel has written all `y_len` values.
         unsafe { y.set_len(y_len) };
         crate::ops::count_winograd();

@@ -15,6 +15,31 @@ use turbonnx_onnx::onnx::{
 };
 use turbonnx_onnx::{Session, Tensor, ops};
 
+/// A graph value declared as a tensor of `elem_type` and static `dims`, so a session knows its
+/// size at load (`Session::new` stores Winograd's U only for a conv whose output size it knows).
+pub fn vi_dims(name: &str, elem_type: i32, dims: &[usize]) -> ValueInfoProto {
+    use turbonnx_onnx::onnx::tensor_shape_proto::{Dimension, dimension::Value};
+    use turbonnx_onnx::onnx::{TensorShapeProto, TypeProto, type_proto};
+    let dim = dims
+        .iter()
+        .map(|&d| Dimension {
+            value: Some(Value::DimValue(d as i64)),
+            ..Default::default()
+        })
+        .collect();
+    ValueInfoProto {
+        name: name.to_string(),
+        r#type: Some(TypeProto {
+            value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                elem_type,
+                shape: Some(TensorShapeProto { dim }),
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 pub fn t_f32(shape: &[usize], data: Vec<f32>) -> Tensor {
     Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
 }
@@ -215,10 +240,7 @@ pub fn run_node_with_inits(
         initializer,
         input: feed
             .iter()
-            .map(|(name, _)| ValueInfoProto {
-                name: name.clone(),
-                ..Default::default()
-            })
+            .map(|(name, t)| vi_dims(name, t.dtype().onnx_code(), t.shape()))
             .collect(),
         output: output_names
             .iter()

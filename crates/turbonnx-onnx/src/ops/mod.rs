@@ -78,13 +78,11 @@ pub(crate) struct NodeCache {
     /// A Conv's or FusedConv's constant 3x3 weight in Winograd's form, when the node's static
     /// attributes and weight fit its class (G-R13: `conv::winograd_fits`), the node is not
     /// `gemm_crate`, the target is aarch64, `TURBONNX_DISABLE_OPT` does not name `winograd`
-    /// and the session's budget holds it (`winograd_stored`). Nodes sharing the weight share
-    /// one packing, charged once.
+    /// and `winograd_stored` holds it (its output's static size and the session's budget).
+    /// The node runs from U at every output size and the session drops W (one copy,
+    /// `holds_packed`); U's first nine planes are W's own buffer where the node was W's last
+    /// reader. Nodes sharing the weight share one packing, charged once.
     pub(crate) winograd: Option<Arc<WinogradWeights>>,
-    /// Whether a node with `winograd` keeps W too (`winograd_stored`'s "both" case): it then
-    /// takes im2col for an output under 8x8. Otherwise it drops W (one copy, `holds_packed`)
-    /// and runs Winograd at every output size.
-    pub(crate) winograd_keeps_w: bool,
 }
 
 impl NodeCache {
@@ -93,7 +91,7 @@ impl NodeCache {
         self.packed_b.is_some()
             || self.packed_f32.is_some()
             || self.conv_t.is_some()
-            || (self.winograd.is_some() && !self.winograd_keeps_w)
+            || self.winograd.is_some()
     }
 }
 
@@ -107,7 +105,6 @@ static EMPTY_CACHE: NodeCache = NodeCache {
     a_readers: 0,
     reaches_quantize: false,
     winograd: None,
-    winograd_keeps_w: false,
 };
 
 /// The weights one `Session::new` has packed so far, by initializer name and
@@ -147,13 +144,13 @@ fn shared<K: Eq + Hash, T>(
 /// 1's initializer when this node is its last reader and the session may
 /// drop it: a packing may then take its buffer. Whatever is not taken comes
 /// back. `winograd`: `None` when Winograd is off, else the weights the session holds in
-/// Winograd's form and whether they keep W too (`winograd_stored`); a node that may take
-/// Winograd and reads one of them packs it, or shares its packing (`NodeCache::winograd`).
+/// Winograd's form (`winograd_stored`); a node that reads one of them packs it, in W's own
+/// buffer when it is W's last reader (`owned`), or shares its packing (`NodeCache::winograd`).
 pub(crate) fn node_cache<'t>(
     proto: &NodeProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
     feeds_quantize: bool,
-    winograd: Option<&(HashSet<String>, bool)>,
+    winograd: Option<&HashSet<String>>,
     packings: &mut Packings,
     mut owned: Option<Tensor>,
 ) -> (NodeCache, Option<Tensor>) {
@@ -188,6 +185,25 @@ pub(crate) fn node_cache<'t>(
         match matmul::pack_gemm_b_owned(w) {
             Ok(p) => {
                 packings.f32.insert(f32_key.clone(), Arc::new(p));
+            }
+            Err(w) => owned = Some(Tensor::F32(w)),
+        }
+    }
+    if winograd.is_some_and(|held| held.contains(name))
+        && !packings.winograd.contains_key(name)
+        && let Some(Tensor::F32(w)) = owned.take()
+    {
+        match conv::pack_winograd_owned(w) {
+            Ok(u) => {
+                WINOGRAD_IN_W.set(WINOGRAD_IN_W.get() + 1);
+                let u = Arc::new(u);
+                packings.winograd.insert(name.clone(), Arc::clone(&u));
+                let cache = NodeCache {
+                    weight_shape: vec![u.c_out(), u.c_in(), 3, 3],
+                    winograd: Some(u),
+                    ..NodeCache::default()
+                };
+                return (cache, None);
             }
             Err(w) => owned = Some(Tensor::F32(w)),
         }
@@ -254,11 +270,8 @@ pub(crate) fn node_cache<'t>(
             )
         })
         .flatten();
-    let winograd_keeps_w = winograd.is_some_and(|(_, both)| *both);
     let winograd = winograd
-        .filter(|(held, _)| {
-            held.contains(&proto.input[1]) && winograd_candidate(proto, weight, feeds_quantize)
-        })
+        .filter(|held| held.contains(&proto.input[1]))
         .and_then(|_| {
             shared(&mut packings.winograd, proto.input[1].clone(), || {
                 conv::pack_winograd(weight)
@@ -276,7 +289,6 @@ pub(crate) fn node_cache<'t>(
         gemm_crate,
         a_readers: 0,
         reaches_quantize: false,
-        winograd_keeps_w: winograd_keeps_w && winograd.is_some(),
         winograd,
     };
     (cache, owned)
@@ -297,49 +309,114 @@ fn winograd_candidate(proto: &NodeProto, weight: &Tensor, feeds_quantize: bool) 
         && conv::winograd_fits(proto, weight)
 }
 
-/// The weights a session holds in Winograd's form, by name, and whether their nodes keep W
-/// too. When every eligible weight's U (16 values a 3x3 filter) fits `budget` beside its W,
-/// all are held and keep W ("both"): a run whose output is under 8x8 takes im2col, which
-/// measured as fast as Winograd there (RTMPose 192 -> 192 at 8x6: 0.95-1.13x, under G-R13's
-/// 1.15x, G1 Task 7b). Otherwise W is dropped (one copy): what holding U instead adds, 7 a
-/// filter, charged once a weight, first-fit within `budget` in graph order, so the early
-/// layers, whose large outputs save the most per value, come first. `fixed` and `feeds` as
-/// `node_cache`'s.
-/// ponytail: a model too big for "both" runs Winograd at every output size; give it the
-/// output sizes (shape inference) if one has a small-output class under 1.15x.
+/// The smallest output side a conv stores U for: 7x7 (16 tiles) measured 1.80x / 1.72x of
+/// im2col at 1 / default threads (512 -> 512), 8x6 (12 tiles) 0.96-1.05x / 0.92-1.13x
+/// (192 -> 192), under G-R13's 1.15x (G1 Task 7b).
+const WINOGRAD_MIN_SIDE: usize = 7;
+
+/// The weights a session holds in Winograd's form, by name: those whose every reader is a
+/// Winograd candidate reading it as W whose output has a static size of at least
+/// `WINOGRAD_MIN_SIDE` a side (`hw`, from `static_hw`), so every reader runs from U and the
+/// session drops W; not a graph output. Each adds what U holds beyond W, 7 values a 3x3
+/// filter, charged once, first-fit within `budget` in graph order, so the early layers, whose
+/// large outputs save the most per value, come first. `fixed` and `feeds` as `node_cache`'s.
 pub(crate) fn winograd_stored<'t>(
     graph: &crate::onnx::GraphProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
     feeds: &[bool],
-    budget: usize,
-) -> (HashSet<String>, bool) {
-    let eligible: Vec<(&String, usize)> = graph
-        .node
-        .iter()
-        .zip(feeds)
-        .filter_map(|(node, &feeds)| {
-            let name = node.input.get(1)?;
-            let weight = fixed(name)?;
-            winograd_candidate(node, weight, feeds).then_some((name, weight.len() / 9))
-        })
-        .collect();
-    let first_fit = |per_filter: usize| {
-        let (mut held, mut left) = (HashSet::new(), budget);
-        for &(name, filters) in &eligible {
-            let cost = filters.saturating_mul(per_filter);
-            if !held.contains(name) && cost <= left {
-                left -= cost;
-                held.insert(name.clone());
-            }
+    hw: &HashMap<String, [usize; 2]>,
+    mut budget: usize,
+) -> HashSet<String> {
+    let mut ok: HashMap<&str, bool> = HashMap::new();
+    for (node, &feeds) in graph.node.iter().zip(feeds) {
+        for (i, name) in node.input.iter().enumerate() {
+            let fits = i == 1
+                && fixed(name).is_some_and(|w| winograd_candidate(node, w, feeds))
+                && node
+                    .output
+                    .first()
+                    .and_then(|y| hw.get(y))
+                    .is_some_and(|&[h, w]| h >= WINOGRAD_MIN_SIDE && w >= WINOGRAD_MIN_SIDE);
+            *ok.entry(name).or_insert(true) &= fits;
         }
-        held
-    };
-    let both = first_fit(16);
-    if eligible.iter().all(|(name, _)| both.contains(*name)) {
-        (both, true)
-    } else {
-        (first_fit(7), false)
     }
+    let mut held = HashSet::new();
+    for node in &graph.node {
+        let Some(name) = node.input.get(1) else {
+            continue;
+        };
+        let growth = fixed(name).map_or(usize::MAX, |w| w.len() / 9 * 7);
+        if ok.get(name.as_str()) == Some(&true)
+            && !held.contains(name)
+            && !graph.output.iter().any(|o| &o.name == name)
+            && growth <= budget
+        {
+            budget -= growth;
+            held.insert(name.clone());
+        }
+    }
+    held
+}
+
+/// The static height and width of the 4-D values whose size the graph fixes: from the graph's
+/// inputs and `value_info`, carried in `order` through convs (`conv::conv_output_hw`), ops
+/// whose output has their input 0's shape, and elementwise ops whose operands all have one
+/// size (or are constants of size 1 in both). Anything else is unknown.
+/// ponytail: no pools, resizes or reshapes; add an op here when a model needs one.
+pub(crate) fn static_hw<'t>(
+    graph: &crate::onnx::GraphProto,
+    order: &[usize],
+    fixed: impl Fn(&str) -> Option<&'t Tensor>,
+) -> HashMap<String, [usize; 2]> {
+    let mut hw = HashMap::new();
+    for vi in graph.input.iter().chain(&graph.value_info) {
+        use crate::onnx::{tensor_shape_proto::dimension::Value::DimValue, type_proto};
+        let Some(type_proto::Value::TensorType(t)) =
+            vi.r#type.as_ref().and_then(|t| t.value.as_ref())
+        else {
+            continue;
+        };
+        let side = |d: &crate::onnx::tensor_shape_proto::Dimension| match d.value {
+            Some(DimValue(v)) => usize::try_from(v).ok().filter(|&v| v > 0),
+            _ => None,
+        };
+        if let Some([_, _, h, w]) = t.shape.as_ref().map(|s| &s.dim[..])
+            && let (Some(h), Some(w)) = (side(h), side(w))
+        {
+            hw.insert(vi.name.clone(), [h, w]);
+        }
+    }
+    for &i in order {
+        let node = &graph.node[i];
+        let Some(y) = node.output.first().filter(|y| !hw.contains_key(*y)) else {
+            continue;
+        };
+        let x = node.input.first().and_then(|x| hw.get(x)).copied();
+        let out = match node.op_type.as_str() {
+            "Conv" | "FusedConv" => x.and_then(|x| {
+                let w = fixed(node.input.get(1)?)?;
+                let &[_, _, kh, kw] = w.shape() else {
+                    return None;
+                };
+                conv::conv_output_hw(node, x, [kh, kw])
+            }),
+            "BatchNormalization" | "PRelu" | "Relu" | "LeakyRelu" | "Sigmoid" | "HardSigmoid"
+            | "HardSwish" | "Clip" | "Identity" | "Erf" | "Tanh" | "Elu" | "Softplus" => x,
+            "Add" | "Sub" | "Mul" | "Div" => {
+                let same = node.input.iter().all(|v| match (hw.get(v), fixed(v)) {
+                    (Some(&s), _) => Some(s) == x,
+                    (None, Some(c)) => c.shape().iter().rev().take(2).all(|&d| d == 1),
+                    (None, None) => false,
+                });
+                x.filter(|_| same)
+            }
+            _ => None,
+        };
+        if let Some(out) = out {
+            hw.insert(y.clone(), out);
+        }
+    }
+    hw
 }
 
 /// The ops that, holding their input 1 packed (`NodeCache::holds_packed`),
@@ -460,6 +537,17 @@ thread_local! {
 #[doc(hidden)]
 pub fn winograd_runs() -> u64 {
     WINOGRAD.get()
+}
+
+thread_local! {
+    static WINOGRAD_IN_W: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Conv weights this thread's sessions have packed for Winograd in W's own buffer
+/// (`conv::pack_winograd_owned`): the probe tests use to prove one copy by construction.
+#[doc(hidden)]
+pub fn winograd_packed_in_w() -> u64 {
+    WINOGRAD_IN_W.get()
 }
 
 pub(crate) fn count_winograd() {

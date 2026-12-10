@@ -510,16 +510,15 @@ impl Session {
 
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
         let owned_at = compute_owned_plan(&graph, &order, &drop_at);
-        // A conv holding Winograd's form (16 values a 3x3 filter) drops its weight (9), so each
-        // grows the session by 7 a filter, and the weights are packed and dropped node by node
-        // (unless every eligible conv fits with W kept: `ops::winograd_stored`).
-        // The growth may reach 7/25 of the f32 weights, or 4 Mi values when that is more: the
-        // largest share that held AuraFace's load peak at most 5% under its bar (1.3x the
-        // weights + 30 MiB = 353.2 MiB; 335.5 MiB), measured in fresh processes (G1 Task 7b:
-        // 1/4 322.7 MiB, 7/25 308.5-333.0 over 15 loads, 0.29 333.3-336.4, 0.30 335.0-341.7,
-        // every eligible conv 420.6). The convs come in graph order, so the early layers, whose
-        // large outputs save the most per packed value, take it first; the rest take im2col.
-        // ponytail: graph order stands in for output size; rank by inferred shapes if a model
+        // A conv holding Winograd's form (16 values a 3x3 filter) drops its weight (9), and U's
+        // first nine planes take W's own buffer, so each grows the session by 7 a filter, packed
+        // node by node. The growth may reach 3/10 of the f32 weights, or 4 Mi values when that
+        // is more: the largest share whose AuraFace load peak stayed at most 5% under its bar
+        // (1.3x the weights + 30 MiB = 353.2 MiB; 335.5 MiB): 330.8-332.6 MiB over 20 fresh
+        // loads of this build (0.305 reached 335.5; G1 Task 7b). The convs come in graph
+        // order, so the early layers, whose large outputs save the most per packed value, take
+        // it first (`ops::winograd_stored`); the rest take im2col.
+        // ponytail: graph order stands in for output size; rank by `ops::static_hw` if a model
         // puts its large outputs late.
         let winograd = crate::optimize::enabled("winograd")?.then(|| {
             let f32_values: usize = initializers
@@ -529,7 +528,7 @@ impl Session {
                     _ => None,
                 })
                 .sum();
-            (f32_values / 25 * 7).max(4 << 20)
+            (f32_values / 10 * 3).max(4 << 20)
         });
         let caches = prepare_nodes(&graph, &mut initializers, winograd)?;
         let mut opt_stats = opt_stats;
@@ -994,10 +993,14 @@ fn prepare_nodes(
     // A value fed by name replaces its initializer, so only an initializer that is not also a
     // graph input is fixed enough to prepare for.
     let fed = |name: &str| graph.input.iter().any(|vi| vi.name == name);
-    let stored = winograd.map(|budget| {
-        let fixed = |name: &str| (!fed(name)).then(|| initializers.get(name)).flatten();
-        ops::winograd_stored(graph, fixed, &feeds_dql, budget)
-    });
+    let stored = match winograd {
+        Some(budget) => {
+            let fixed = |name: &str| (!fed(name)).then(|| initializers.get(name)).flatten();
+            let hw = ops::static_hw(graph, &topological_order(graph)?, fixed);
+            Some(ops::winograd_stored(graph, fixed, &feeds_dql, &hw, budget))
+        }
+        None => None,
+    };
     let mut packings = ops::Packings::default();
     let mut caches = Vec::with_capacity(graph.node.len());
     for (node, &feeds) in graph.node.iter().zip(&feeds_dql) {

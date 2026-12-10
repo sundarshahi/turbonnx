@@ -41,8 +41,8 @@ pub use sgemm::{GemmEpilogue, MatA, MatB, PackedF32, Sgemm, sgemm_calls};
 pub use softmax::softmax_rows_f32;
 use turbonnx_core::{Result, TurbonnxError};
 pub use winograd::{
-    WinogradFilters, WinogradWeights, winograd_3x3_f32, winograd_3x3_f32_uninit, winograd_applies,
-    winograd_pack, winograd_working_set,
+    WinogradWeights, winograd_3x3_f32, winograd_3x3_f32_uninit, winograd_applies, winograd_pack,
+    winograd_pack_owned, winograd_working_set,
 };
 
 fn len_of(what: &str, a: usize, b: usize) -> Result<usize> {
