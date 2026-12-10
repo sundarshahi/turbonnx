@@ -840,7 +840,9 @@ impl Session {
 
     /// `from_path`, built as `opts` asks (`with_options`).
     pub fn from_path_with_options(path: &Path, opts: SessionOptions) -> Result<Session> {
-        Session::with_options(onnx::load_model_mapped(path)?, opts)
+        catch_panic("loading the model", || {
+            Session::with_options(onnx::load_model_mapped(path)?, opts)
+        })
     }
 
     /// The graph's declared inputs, initializer-backed ones included.

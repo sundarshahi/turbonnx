@@ -1381,9 +1381,9 @@ fn a_panic_inside_an_op_is_an_error_and_the_session_recovers() {
     assert!(s.arena_stats().is_some(), "the slots are parked");
     let held = s.budget_used();
 
-    turbonnx_onnx::ops::set_panic_node(Some(NODE));
+    turbonnx_onnx::ops::set_panic_node(NODE, true);
     let got = s.run(panic_feed());
-    turbonnx_onnx::ops::set_panic_node(None);
+    turbonnx_onnx::ops::set_panic_node(NODE, false);
     let msg = got.expect_err("the forced panic").to_string();
     assert!(
         msg.contains("panicked") && msg.contains("forced panic in node"),
@@ -1408,15 +1408,37 @@ fn a_panic_inside_an_op_is_an_error_and_the_session_recovers() {
     assert_eq!(f32_bits(&out[0].1), want, "after trim");
 }
 
-/// A panic in an op constant folding runs at load is an `Err` from `Session::new`.
+/// A panic while the load prepares a node is an `Err` from `Session::new`.
 #[test]
 fn a_panic_while_loading_is_an_error() {
     const NODE: &str = "forced_panic_at_load";
-    turbonnx_onnx::ops::set_panic_node(Some(NODE));
-    let got = Session::new(panic_model("mul", NODE));
-    turbonnx_onnx::ops::set_panic_node(None);
+    const HOOK: &str = "prepare:forced_panic_at_load";
+    turbonnx_onnx::ops::set_panic_node(HOOK, true);
+    let got = Session::new(panic_model(NODE, "fold"));
+    turbonnx_onnx::ops::set_panic_node(HOOK, false);
     let msg = got.expect_err("the forced panic").to_string();
     assert!(msg.contains("loading the model panicked"), "{msg}");
+}
+
+/// A panic in an op constant folding runs at load leaves that node unfolded: the load
+/// succeeds, the node runs with the graph, and the outputs are a fresh session's.
+#[test]
+fn a_panic_while_folding_leaves_the_node_unfolded() {
+    const NODE: &str = "forced_panic_in_a_fold";
+    let want = Session::new(panic_model("mul", NODE)).expect("load");
+    assert_eq!(want.opt_stats().0["const_fold"], 1, "the constant folds");
+    let want = f32_bits(&want.run(panic_feed()).expect("run")[0].1);
+    turbonnx_onnx::ops::set_panic_node(NODE, true);
+    let got = Session::new(panic_model("mul", NODE));
+    turbonnx_onnx::ops::set_panic_node(NODE, false);
+    let s = got.expect("a fold that panics is skipped, not an error");
+    assert_eq!(
+        s.opt_stats().0["const_fold"],
+        0,
+        "the panicking fold stays a node"
+    );
+    let out = s.run(panic_feed()).expect("run");
+    assert_eq!(f32_bits(&out[0].1), want);
 }
 
 /// Two initializers of one name, dense or sparse, are a model error: neither silently wins

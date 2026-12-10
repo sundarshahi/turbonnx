@@ -156,6 +156,8 @@ pub(crate) fn node_cache<'t>(
     packings: &mut Packings,
     mut owned: Option<Tensor>,
 ) -> (NodeCache, Option<Tensor>) {
+    #[cfg(feature = "test-hooks")]
+    panic_hook::maybe_panic(&format!("prepare:{}", proto.name));
     let Some(name) = proto.input.get(1) else {
         return (NodeCache::default(), owned);
     };
@@ -584,11 +586,20 @@ pub(crate) fn add_direct(n: u64) {
 
 /// `f`'s result and the direct-kernel and Winograd runs it counted on this thread,
 /// leaving this thread's own count as it was: a run nested inside another
-/// on one pool worker counts for its own caller only.
+/// on one pool worker counts for its own caller only. Put back also when `f` panics.
 pub(crate) fn counting_direct<R>(f: impl FnOnce() -> R) -> (R, [u64; 2]) {
-    let saved = (DIRECT.replace(0), WINOGRAD.replace(0));
+    struct Restore(u64, u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DIRECT.set(self.0);
+            WINOGRAD.set(self.1);
+        }
+    }
+    let restore = Restore(DIRECT.replace(0), WINOGRAD.replace(0));
     let r = f();
-    (r, [DIRECT.replace(saved.0), WINOGRAD.replace(saved.1)])
+    let counted = [DIRECT.get(), WINOGRAD.get()];
+    drop(restore);
+    (r, counted)
 }
 
 /// The tensor itself when this node owns it, else a counted copy.
@@ -679,16 +690,25 @@ impl<'a> Node<'a> {
 mod panic_hook {
     use std::sync::Mutex;
 
-    static NODE: Mutex<Option<String>> = Mutex::new(None);
+    static NODES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    /// From now on `run_op` panics, on a pool worker, in every node named `name` (`None`:
-    /// never), as a bug in an op's code would.
-    pub fn set_panic_node(name: Option<&str>) {
-        *NODE.lock().unwrap_or_else(|e| e.into_inner()) = name.map(str::to_string);
+    /// While `armed`, `run_op` panics, on a pool worker, in every node named `name`, as a bug
+    /// in an op's code would; `prepare:<node name>` panics as the load prepares that node. Each name is armed and disarmed on its own, so tests that run
+    /// at once, each with its own node name, do not undo each other's.
+    pub fn set_panic_node(name: &str, armed: bool) {
+        let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
+        nodes.retain(|n| n != name);
+        if armed {
+            nodes.push(name.to_string());
+        }
     }
 
     pub(super) fn maybe_panic(name: &str) {
-        let armed = NODE.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(name);
+        let armed = NODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|n| n == name);
         if armed {
             rayon::scope(|s| s.spawn(|_| panic!("forced panic in node '{name}'")));
         }
