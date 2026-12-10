@@ -694,6 +694,37 @@ fn const_fold_estimates_before_running() {
     );
 }
 
+/// A constant MatMul of two 4096 x 4096 matrices (each 64 MiB, the fold limit) is about 7e10
+/// multiply-adds: it stays a node, and the load (on one thread) takes well under a second.
+#[test]
+fn const_fold_bounds_its_work() {
+    let shape = || t_i64(&[2], vec![4096, 4096]);
+    let m = model(
+        vec![
+            node("ConstantOfShape", &["s1"], &["a"], vec![]),
+            node("ConstantOfShape", &["s2"], &["b"], vec![]),
+            node("MatMul", &["a", "b"], &["k"], vec![]),
+            node("Add", &["x", "k"], &["y"], vec![]),
+        ],
+        vec![shape().to_proto("s1"), shape().to_proto("s2")],
+        &["x"],
+        &["y"],
+    );
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("pool");
+    let start = std::time::Instant::now();
+    let s = one.install(|| session(&m, None)).expect("session");
+    let took = start.elapsed();
+    assert_eq!(
+        s.opt_stats().0["const_fold"],
+        2,
+        "the two fills fold, the MatMul does not"
+    );
+    assert!(took.as_secs_f64() < 1.0, "load took {took:?}");
+}
+
 /// `(conv_activation, conv_residual_add)` counts and exact outputs against the unfused graph.
 fn check_exact(label: &str, m: &ModelProto, fuses: (usize, usize)) {
     let fused = session(m, None).expect(label);
