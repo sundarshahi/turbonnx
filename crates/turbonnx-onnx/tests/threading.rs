@@ -572,7 +572,7 @@ fn floor_boundary_bits_identical() {
         let (x, wt, bias) = (values(w, 3), values(c, 4), values(c, 5));
         same_at_1_and_8(&format!("depthwise {c}x{h}x{wd}"), || {
             let mut y = vec![0.0f32; w];
-            depthwise_conv2d_f32(&x, &wt, Some(&bias), None, &g, Epilogue::Relu, &mut y)
+            depthwise_conv2d_f32(&x, &wt, Some(&bias), None, &g, &Epilogue::Relu, &mut y)
                 .expect("depthwise");
             bits(&y)
         });

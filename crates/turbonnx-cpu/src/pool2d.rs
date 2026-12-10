@@ -92,6 +92,9 @@ fn pool2d<const MAX: bool>(
     if in_place {
         IN_PLACE.with(|n| n.set(n.get() + 1));
     }
+    if MAX && window_kernel(g) {
+        WINDOW.with(|n| n.set(n.get() + 1));
+    }
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let plane = &x[p * x_plane..(p + 1) * x_plane];
         let ky = &ky[oy0..oy0 + gb.oh];
@@ -137,6 +140,18 @@ pub fn in_place_max_pools() -> u64 {
     IN_PLACE.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    /// Max pools called on this thread that run the 2x2 or 3x3 stride-2 window kernels.
+    static WINDOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Max pools called on this thread so far that run the NEON 2x2 or 3x3 stride-2 window
+/// kernels: the probe tests use to prove those paths ran.
+#[doc(hidden)]
+pub fn max_pool_window_kernels() -> u64 {
+    WINDOW.with(std::cell::Cell::get)
+}
+
 /// In-bounds taps `[lo, hi)` along one axis of one output row or column.
 type Taps = (usize, usize);
 
@@ -168,12 +183,23 @@ fn max_separable(_: &mut [f32], _: usize, _: &Conv2dGeom, _: &mut [f32]) -> Resu
 }
 
 /// Whether the max takes the separable way (on NEON, at the `neon` ISA level
-/// and above): more taps than `kh + kw`, at a stride NEON runs.
+/// and above): more taps than `kh + kw`, at a stride NEON runs, and not a
+/// window kernel's.
 fn separable(g: &Conv2dGeom) -> bool {
     cfg!(target_arch = "aarch64")
         && crate::isa::caps().neon
         && g.sw <= 2
         && g.kh * g.kw > g.kh + g.kw
+        && !window_kernel(g)
+}
+
+/// Whether the max takes a NEON window kernel (at the `neon` ISA level and
+/// above): a 2x2 or 3x3 window at stride 2, undilated.
+fn window_kernel(g: &Conv2dGeom) -> bool {
+    cfg!(target_arch = "aarch64")
+        && crate::isa::caps().neon
+        && (g.sh, g.sw, g.dh, g.dw) == (2, 2, 1, 1)
+        && matches!((g.kh, g.kw), (2, 2) | (3, 3))
 }
 
 /// One plane's max over the input plane `x` itself (rows of `w`, starting
@@ -419,6 +445,10 @@ mod neon {
         part: (usize, usize),
     ) -> usize {
         unsafe {
+            if MAX && super::window_kernel(g) {
+                window(pad.as_ptr(), pw, g, out.as_mut_ptr(), part);
+                return part.1;
+            }
             match (g.sw, g.kh, g.kw) {
                 (1, 2, 2) => run::<MAX, 1>(pad, pw, g, (2, 2), t, out, part),
                 (1, 3, 3) => run::<MAX, 1>(pad, pw, g, (3, 3), t, out, part),
@@ -429,6 +459,79 @@ mod neon {
             }
         }
         part.1
+    }
+
+    /// The maximum of each lane's 2 (`K == 2`) or 3 taps across one row at stride 2, four
+    /// outputs from `p`: one deinterleaving load gives taps 0 and 1, a second one, two
+    /// columns on, tap 2.
+    #[inline(always)]
+    unsafe fn across<const K: usize>(p: *const f32) -> float32x4_t {
+        unsafe {
+            let a = vld2q_f32(p);
+            let m = vmaxq_f32(a.0, a.1);
+            if K == 3 {
+                vmaxq_f32(m, vld2q_f32(p.add(2)).0)
+            } else {
+                m
+            }
+        }
+    }
+
+    /// Output row `oy`'s vector of four from column `ox`: the maximum over the window's
+    /// `K` rows, NaN lanes as the canonical NaN.
+    #[inline(always)]
+    unsafe fn window_vec<const K: usize>(
+        pad: *const f32,
+        pw: usize,
+        oy: usize,
+        ox: usize,
+    ) -> float32x4_t {
+        unsafe {
+            let p = pad.add(2 * oy * pw + 2 * ox);
+            let mut m = vmaxq_f32(across::<K>(p), across::<K>(p.add(pw)));
+            if K == 3 {
+                m = vmaxq_f32(m, across::<K>(p.add(2 * pw)));
+            }
+            vbslq_f32(vceqq_f32(m, m), m, vdupq_n_f32(f32::NAN))
+        }
+    }
+
+    /// The 2x2 and 3x3 stride-2 max over output rows `..oh` and columns `..cols` (`cols` a
+    /// multiple of 4 or the whole row), every tap read whether in bounds or not: `pad` is the
+    /// padded plane (out-of-bounds taps `-inf`), or the input itself with `oh` and `cols`
+    /// inside it (`max_in_place`). Taps 0, 1 and 2 of a row are one pair of deinterleaving
+    /// loads, the same `maximum` in another order: the bits of `block`'s fold.
+    unsafe fn window(
+        pad: *const f32,
+        pw: usize,
+        g: &Conv2dGeom,
+        out: *mut f32,
+        (oh, cols): (usize, usize),
+    ) {
+        unsafe {
+            for oy in 0..oh {
+                let row = out.add(oy * g.ow);
+                let mut ox = 0;
+                while ox + 4 <= cols {
+                    let v = if g.kh == 3 {
+                        window_vec::<3>(pad, pw, oy, ox)
+                    } else {
+                        window_vec::<2>(pad, pw, oy, ox)
+                    };
+                    vst1q_f32(row.add(ox), v);
+                    ox += 4;
+                }
+                // The padded plane holds a row's last partial vector whole.
+                if ox < cols {
+                    let v = if g.kh == 3 {
+                        window_vec::<3>(pad, pw, oy, ox)
+                    } else {
+                        window_vec::<2>(pad, pw, oy, ox)
+                    };
+                    store_n(row.add(ox), v, cols - ox);
+                }
+            }
+        }
     }
 
     /// `max(-inf, x[r * rs + t * step + 4 * S * b + S * lane])` over

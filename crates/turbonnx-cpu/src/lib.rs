@@ -19,6 +19,7 @@ mod qgemm;
 mod rope;
 mod sgemm;
 mod softmax;
+mod winograd;
 
 pub use attention::{AttnOpts, attention};
 pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32};
@@ -29,7 +30,7 @@ pub use elementwise::{
 };
 pub use epilogue::Epilogue;
 pub use mlas_math::{erf_f32, erf_in_place, exp_f32, sigmoid_f32, tanh_f32};
-pub use pool2d::{avg_pool2d_f32, in_place_max_pools, max_pool2d_f32};
+pub use pool2d::{avg_pool2d_f32, in_place_max_pools, max_pool_window_kernels, max_pool2d_f32};
 pub use qgemm::{
     Isa, Layout, PackedA, PackedB, QA, best_isa, pack_a, pack_b, pack_b_transposed, pack_b_with,
     packed_bytes, qgemm, qgemm_f32, qgemm_f32_uninit, qgemm_transposed, quantize_pack_a,
@@ -39,6 +40,7 @@ pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
 pub use sgemm::{GemmEpilogue, MatA, MatB, PackedF32, Sgemm, sgemm_calls};
 pub use softmax::softmax_rows_f32;
 use turbonnx_core::{Result, TurbonnxError};
+pub use winograd::{WinogradWeights, winograd_3x3_f32, winograd_applies, winograd_pack};
 
 fn len_of(what: &str, a: usize, b: usize) -> Result<usize> {
     a.checked_mul(b)

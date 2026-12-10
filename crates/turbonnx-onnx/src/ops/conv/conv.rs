@@ -9,7 +9,10 @@ use std::ops::Range;
 
 use ndarray::{ArrayD, IxDyn};
 use rayon::prelude::*;
-use turbonnx_cpu::{Epilogue, GemmEpilogue, MatA, MatB, Sgemm, depthwise_conv2d_f32};
+use turbonnx_cpu::{
+    Epilogue, GemmEpilogue, MatA, MatB, Sgemm, WinogradWeights, depthwise_conv2d_f32,
+    winograd_3x3_f32, winograd_applies, winograd_pack,
+};
 
 use super::geometry::{
     check_bias_shape, check_conv_channels, conv_pads_and_output_shape, conv_prelude, parse_group,
@@ -17,7 +20,8 @@ use super::geometry::{
 };
 use super::im2col::im2col_cols;
 use crate::error::{Result, TurbonnxError};
-use crate::ops::matmul::{own_sgemm, sgemm_cols};
+use crate::onnx::NodeProto;
+use crate::ops::matmul::{own_sgemm, own_sgemm_packed, sgemm_cols};
 use crate::ops::quant::cpu_err;
 use crate::ops::{Node, checked_product, try_filled_vec, try_reserved_vec};
 use crate::tensor::Tensor;
@@ -124,6 +128,32 @@ impl SyncPtr {
     }
 }
 
+/// `weight` (a Conv's or FusedConv's input 1) in Winograd's form, when the node's static
+/// attributes fit Winograd's class (G-R13): a `[M, C, 3, 3]` F32 weight with M and C at least
+/// 32, one group, strides and dilations of 1. The output size is checked at run time
+/// (`winograd_applies`).
+pub(crate) fn pack_winograd(proto: &NodeProto, weight: &Tensor) -> Option<WinogradWeights> {
+    let Tensor::F32(w) = weight else {
+        return None;
+    };
+    let &[m, c, 3, 3] = w.shape() else {
+        return None;
+    };
+    let attr = |name: &str| proto.attribute.iter().find(|a| a.name == name);
+    let ones = |name: &str| attr(name).is_none_or(|a| a.ints.iter().all(|&v| v == 1));
+    let fits = m >= 32
+        && c >= 32
+        && attr("group").is_none_or(|a| a.i == 1)
+        && ones("strides")
+        && ones("dilations")
+        && attr("kernel_shape").is_none_or(|a| a.ints == [3, 3]);
+    if !fits {
+        return None;
+    }
+    let w = w.as_standard_layout();
+    winograd_pack(w.as_slice()?, m, c).ok()
+}
+
 pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let (y, _) = conv_epilogue(node, inputs, None, Epilogue::None)?;
     Ok(vec![y])
@@ -220,6 +250,31 @@ fn conv_with_budget(
         .as_ref()
         .map(|b| b.as_slice().expect("standard layout is contiguous"));
 
+    // A dense 3x3 conv packed for Winograd at load, whose output this run is 8x8 or more.
+    if let Some(wg) = node
+        .cache
+        .winograd
+        .as_ref()
+        .filter(|wg| group == 1 && wg.c_in() == c && wg.c_out() == m && own_sgemm_packed(node))
+        && let Some(g) = window_2d(
+            n,
+            c,
+            &p.in_dims,
+            &p.kernel_shape,
+            &p.strides,
+            &p.dilations,
+            &pad_head,
+            &pad_tail,
+            &out_dims,
+        )
+        && winograd_applies(&g, m, group)
+    {
+        winograd_3x3_f32(x_data, wg, b_data, z_data, &g, &act, &mut y).map_err(cpu_err)?;
+        crate::ops::count_winograd();
+        let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
+        return Ok((Tensor::F32(y), fused));
+    }
+
     // Depthwise (one filter per channel) 2-D: the direct kernel, with the
     // epilogue fused per few output rows.
     let depthwise = group == c && m == c;
@@ -239,7 +294,7 @@ fn conv_with_budget(
         })
         .flatten()
     {
-        depthwise_conv2d_f32(x_data, w_data, b_data, z_data, &g, act, &mut y).map_err(cpu_err)?;
+        depthwise_conv2d_f32(x_data, w_data, b_data, z_data, &g, &act, &mut y).map_err(cpu_err)?;
         crate::ops::count_direct();
         let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
         return Ok((Tensor::F32(y), fused));
@@ -283,13 +338,18 @@ fn conv_with_budget(
         return Ok((Tensor::F32(y), fused));
     }
     let y_ptr = SyncPtr(y.as_mut_ptr());
+    // Each group's activation: its own channels' PRelu slopes.
+    let acts = (0..group)
+        .map(|g| act.from_channel(g * m_per_group))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(cpu_err)?;
 
     // The epilogue's operands for a pair's rows from column `start`.
     let epilogue = |pair: usize, start: usize| {
         let g = pair % group;
         let y_off = pair * y_group_len;
         (act != Epilogue::None || b_data.is_some() || z_data.is_some()).then(|| GemmEpilogue {
-            act,
+            act: acts[g].clone(),
             bias: b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
             z: z_data.map(|z| &z[y_off + start..y_off + y_group_len]),
             ldz: out_spatial,
@@ -447,13 +507,14 @@ fn conv_with_budget(
     {
         let g = pair % group;
         let y_off = pair * y_group_len;
-        act.apply_rows(
-            y_group,
-            out_spatial,
-            b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
-            z_data.map(|z| &z[y_off..y_off + y_group_len]),
-        )
-        .map_err(cpu_err)?;
+        acts[g]
+            .apply_rows(
+                y_group,
+                out_spatial,
+                b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
+                z_data.map(|z| &z[y_off..y_off + y_group_len]),
+            )
+            .map_err(cpu_err)?;
     }
 
     let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");

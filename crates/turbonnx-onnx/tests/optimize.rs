@@ -799,3 +799,185 @@ fn hardswish_fuses() {
         (0, 1),
     );
 }
+
+/// The op types a run of `s` executed, in order.
+fn ops_run(s: &Session, feed: Vec<(String, Tensor)>) -> Vec<String> {
+    let (_, t) = s.run_profiled(feed).expect("run");
+    t.into_iter().map(|t| t.op_type).collect()
+}
+
+/// `(pass, model, input shape, rewrites the pass makes)` for each new conv epilogue: PRelu
+/// with `[C, 1, 1]` and `[1, C, 1, 1]` slopes, the Swish gate, and Add then HardSwish.
+fn epilogue_models() -> Vec<(&'static str, ModelProto, Vec<usize>, usize)> {
+    let mut w = weights();
+    w.push(f32_init("s3", &[C, 1, 1], noise(C, 20)));
+    w.push(f32_init("s4", &[1, C, 1, 1], noise(C, 21)));
+    let prelu = model(
+        vec![
+            conv("x", "w1", None, "c1"),
+            node("PRelu", &["c1", "s3"], &["p1"], vec![]),
+            conv("p1", "w2", Some("b2"), "c2"),
+            node("PRelu", &["c2", "s4"], &["y"], vec![]),
+        ],
+        w,
+        &["x"],
+        &["y"],
+    );
+    let swish = model(
+        vec![
+            conv("x", "w2", Some("b2"), "c"),
+            node("Sigmoid", &["c"], &["g"], vec![]),
+            node("Mul", &["c", "g"], &["m"], vec![]),
+            conv("m", "w1", None, "c2"),
+            node("Sigmoid", &["c2"], &["g2"], vec![]),
+            node("Mul", &["g2", "c2"], &["y"], vec![]),
+        ],
+        weights(),
+        &["x"],
+        &["y"],
+    );
+    let hard_swish = model(
+        vec![
+            conv("x", "w2", Some("b2"), "c"),
+            node("Add", &["c", "x"], &["s"], vec![]),
+            node("HardSwish", &["s"], &["y"], vec![]),
+        ],
+        weights(),
+        &["x"],
+        &["y"],
+    );
+    vec![
+        ("conv_prelu", prelu, vec![2, C, 6, 6], 2),
+        ("conv_swish", swish, vec![1, C, 6, 6], 2),
+        ("conv_residual_add", hard_swish, vec![1, C, 6, 6], 1),
+    ]
+}
+
+/// Each new epilogue fuses where it should, as many times as it should, and gives the unfused
+/// graph's outputs (the pass switched off by name) at rtol 1e-5; the fused activation no
+/// longer runs as its own node.
+#[test]
+fn fused_prelu_swish_hardswish_match_unfused() {
+    for (pass, m, shape, rewrites) in epilogue_models() {
+        let fused = session(&m, None).expect(pass);
+        assert_eq!(fused.opt_stats().0[pass], rewrites, "{pass}");
+        let unfused = session(&m, Some(pass)).expect(pass);
+        assert_eq!(unfused.opt_stats().0[pass], 0, "{pass} off");
+        let want = run(&unfused, x_feed(&shape));
+        assert_same(pass, &run(&fused, x_feed(&shape)), &want);
+        let ran = ops_run(&fused, x_feed(&shape));
+        for op in ["PRelu", "Sigmoid", "Mul", "HardSwish", "Add"] {
+            assert!(
+                !ran.iter().any(|o| o == op),
+                "{pass}: {op} still ran: {ran:?}"
+            );
+        }
+        let all_off = session(&m, Some("all")).expect(pass);
+        assert_same(pass, &run(&all_off, x_feed(&shape)), &want);
+    }
+}
+
+/// Near misses for the new epilogues: a PRelu slope that is not per channel (`[1]`, the same
+/// slope everywhere, and `[C, 1]`, which broadcasts over H), a Swish whose Mul reads another
+/// value or whose Sigmoid has a second reader, and a HardSwish whose Add has a second
+/// consumer. None fuses its activation, and the outputs do not change.
+#[test]
+fn near_miss_epilogues_do_not_fuse() {
+    let mut w = weights();
+    w.push(f32_init("s1", &[1], vec![0.25]));
+    w.push(f32_init("sh", &[C, 1], noise(C, 22)));
+    let cases = [
+        (
+            "PRelu slope [1]",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("PRelu", &["c", "s1"], &["y"], vec![]),
+                ],
+                w.clone(),
+                &["x"],
+                &["y"],
+            ),
+            vec![1, C, 6, 6],
+            "PRelu",
+        ),
+        (
+            "PRelu slope [C, 1] broadcast over H",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("PRelu", &["c", "sh"], &["y"], vec![]),
+                ],
+                w.clone(),
+                &["x"],
+                &["y"],
+            ),
+            vec![1, C, C, 6],
+            "PRelu",
+        ),
+        (
+            "Swish whose Mul reads another value",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("Relu", &["c"], &["r"], vec![]),
+                    node("Sigmoid", &["c"], &["g"], vec![]),
+                    node("Mul", &["r", "g"], &["y"], vec![]),
+                ],
+                weights(),
+                &["x"],
+                &["y"],
+            ),
+            vec![1, C, 6, 6],
+            "Sigmoid",
+        ),
+        (
+            "Swish whose Sigmoid has a second reader",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("Sigmoid", &["c"], &["g"], vec![]),
+                    node("Mul", &["c", "g"], &["y"], vec![]),
+                    node("Relu", &["g"], &["r"], vec![]),
+                ],
+                weights(),
+                &["x"],
+                &["y", "r"],
+            ),
+            vec![1, C, 6, 6],
+            "Sigmoid",
+        ),
+        (
+            "HardSwish whose Add has a second consumer",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("Add", &["c", "x"], &["s"], vec![]),
+                    node("HardSwish", &["s"], &["y"], vec![]),
+                    node("Relu", &["s"], &["r"], vec![]),
+                ],
+                weights(),
+                &["x"],
+                &["y", "r"],
+            ),
+            vec![1, C, 6, 6],
+            "HardSwish",
+        ),
+    ];
+    for (label, m, shape, act) in cases {
+        let fused = session(&m, None).expect(label);
+        let stats = &fused.opt_stats().0;
+        for pass in ["conv_activation", "conv_prelu", "conv_swish", "quick_gelu"] {
+            assert_eq!(stats[pass], 0, "{label}: {pass}");
+        }
+        // The Add alone may still fuse as a plain residual (ORT's rule, as in O2); the
+        // activation must not.
+        let ran = ops_run(&fused, x_feed(&shape));
+        assert!(
+            ran.iter().any(|o| o == act),
+            "{label}: {act} was fused: {ran:?}"
+        );
+        let want = run(&session(&m, Some("all")).expect(label), x_feed(&shape));
+        assert_same(label, &run(&fused, x_feed(&shape)), &want);
+    }
+}

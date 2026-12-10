@@ -15,7 +15,7 @@ use turbonnx_onnx::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
 };
-use turbonnx_onnx::ops::direct_window_runs;
+use turbonnx_onnx::ops::{direct_window_runs, winograd_runs};
 use turbonnx_onnx::{DISABLE_OPT_ENV, Session, Tensor};
 
 thread_local! {
@@ -464,9 +464,8 @@ fn node(op: &str, inputs: &[&str], output: &str, attribute: Vec<AttributeProto>)
 /// Add (inputs with NaNs, infinities and both zeros: Relu then runs in the
 /// kernel's store), and Conv + Add alone, run with the optimiser on and off
 /// (separate nodes): the same bits. The optimiser folds Relu, Sigmoid,
-/// HardSigmoid, Clip, HardSwish and the Add into one FusedConv, except a
-/// HardSwish after the Add, which stays a separate node, as ORT's Conv+Add
-/// fusion leaves it. (No ONNX graph reaches
+/// HardSigmoid, Clip, HardSwish and the Add into one FusedConv, a HardSwish
+/// after the Add included (G1 Task 7). (No ONNX graph reaches
 /// FusedConv's LeakyRelu: LeakyRelu is not a supported op; the kernel's
 /// every epilogue is checked in turbonnx-cpu's `depthwise_matches_reference`.)
 #[test]
@@ -576,11 +575,7 @@ fn fused_depthwise_matches_unfused() {
         let (plain_ops, plain_direct, plain) = run(Some("all"));
         let op = act.as_ref().map_or("Add", |a| a.op_type.as_str());
         let label = format!("{op} z={with_z}");
-        let want: Vec<&str> = match op {
-            "HardSwish" if with_z => vec!["FusedConv", op],
-            _ => vec!["FusedConv"],
-        };
-        assert_eq!(fused_ops, want, "{label}");
+        assert_eq!(fused_ops, ["FusedConv"], "{label}");
         let plain_want: Vec<&str> = nodes.iter().map(|n| n.op_type.as_str()).collect();
         assert_eq!(plain_ops, plain_want, "{label}");
         assert_eq!(
@@ -589,5 +584,171 @@ fn fused_depthwise_matches_unfused() {
             "{label}: direct kernel"
         );
         assert_eq!(bits(&fused), bits(&plain), "{label}");
+    }
+}
+
+/// A dense 3x3 conv with 32 or more channels takes Winograd (`winograd` pass) when its output
+/// is 8x8 or more: as a Conv, a FusedConv with an activation and with a residual, and in a
+/// batch of two, each within rtol 1e-5 / atol 1e-6 of im2col (`TURBONNX_DISABLE_OPT=winograd`).
+/// A 7x7 output, packed at load, takes im2col with its exact bits; a stride-2 conv and a conv
+/// a DynamicQuantizeLinear reads are never packed. (Winograd runs on aarch64 only.)
+#[test]
+fn winograd_conv_matches_im2col() {
+    let (c, m) = (32usize, 40usize);
+    let model = |nodes: Vec<NodeProto>, inputs: &[&str], conv_attrs: Vec<AttributeProto>| {
+        let mut nodes = nodes;
+        nodes[0].attribute = conv_attrs;
+        ModelProto {
+            ir_version: 8,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 17,
+            }],
+            graph: Some(GraphProto {
+                node: nodes,
+                initializer: vec![
+                    t_f32(
+                        &[m, c, 3, 3],
+                        noise(m * c * 9, 1).iter().map(|v| v / 17.0).collect(),
+                    )
+                    .to_proto("w"),
+                    t_f32(&[m], noise(m, 2)).to_proto("b"),
+                ],
+                input: inputs.iter().map(|n| vi(n)).collect(),
+                output: vec![vi("y")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    };
+    let pad1 = || vec![ints("pads", &[1, 1, 1, 1])];
+    let conv = |out: &str| node("Conv", &["x", "w", "b"], out, vec![]);
+    let session = |m: &ModelProto, disabled: Option<&str>| {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as in `fused_depthwise_matches_unfused`.
+        unsafe {
+            match disabled {
+                Some(v) => std::env::set_var(DISABLE_OPT_ENV, v),
+                None => std::env::remove_var(DISABLE_OPT_ENV),
+            }
+        }
+        let s = Session::new(m.clone()).expect("session");
+        unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
+        s
+    };
+    let feed = |n: usize, h: usize, w: usize, z: bool| {
+        let mut f = vec![(
+            "x".to_string(),
+            t_f32(&[n, c, h, w], noise(n * c * h * w, 3)),
+        )];
+        if z {
+            f.push((
+                "z".to_string(),
+                t_f32(&[n, m, h, w], noise(n * m * h * w, 4)),
+            ));
+        }
+        f
+    };
+    let aarch64 = cfg!(target_arch = "aarch64");
+    let cases = [
+        (
+            "Conv",
+            model(vec![conv("y")], &["x"], pad1()),
+            (1, 16, 16, false),
+            1,
+            true,
+        ),
+        (
+            "Conv + Relu",
+            model(
+                vec![conv("c"), node("Relu", &["c"], "y", vec![])],
+                &["x"],
+                pad1(),
+            ),
+            (2, 13, 20, false),
+            1,
+            true,
+        ),
+        (
+            "Conv + Add + Relu",
+            model(
+                vec![
+                    conv("c"),
+                    node("Add", &["c", "z"], "s", vec![]),
+                    node("Relu", &["s"], "y", vec![]),
+                ],
+                &["x", "z"],
+                pad1(),
+            ),
+            (1, 16, 9, true),
+            1,
+            true,
+        ),
+        (
+            "7x7 output",
+            model(vec![conv("y")], &["x"], pad1()),
+            (1, 7, 7, false),
+            1,
+            false,
+        ),
+        (
+            "stride 2",
+            model(
+                vec![conv("y")],
+                &["x"],
+                vec![ints("pads", &[1, 1, 1, 1]), ints("strides", &[2, 2])],
+            ),
+            (1, 32, 32, false),
+            0,
+            false,
+        ),
+        (
+            "read by a DynamicQuantizeLinear",
+            model(
+                vec![
+                    conv("y"),
+                    NodeProto {
+                        op_type: "DynamicQuantizeLinear".into(),
+                        input: vec!["y".into()],
+                        output: vec!["q".into(), "qs".into(), "qz".into()],
+                        ..Default::default()
+                    },
+                ],
+                &["x"],
+                pad1(),
+            ),
+            (1, 16, 16, false),
+            0,
+            false,
+        ),
+    ];
+    for (label, m, (n, h, w, z), packed, takes_it) in cases {
+        let on = session(&m, None);
+        let off = session(&m, Some("winograd"));
+        assert_eq!(
+            on.opt_stats().0["winograd"],
+            packed * usize::from(aarch64),
+            "{label}"
+        );
+        assert_eq!(off.opt_stats().0["winograd"], 0, "{label}");
+        let before = winograd_runs();
+        let got = on.run(feed(n, h, w, z)).expect("run");
+        let ran = winograd_runs() - before;
+        let want = off.run(feed(n, h, w, z)).expect("run");
+        assert_eq!(
+            winograd_runs() - before,
+            ran,
+            "{label}: im2col ran Winograd"
+        );
+        assert_eq!(
+            ran,
+            u64::from(takes_it && aarch64),
+            "{label}: Winograd runs"
+        );
+        if ran == 0 {
+            assert_eq!(bits(&got[0].1), bits(&want[0].1), "{label}");
+        } else {
+            assert_close(label, &got[0].1, &want[0].1, 1e-5, 1e-6);
+        }
     }
 }

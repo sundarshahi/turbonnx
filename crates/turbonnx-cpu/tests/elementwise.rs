@@ -397,11 +397,11 @@ fn epilogue_matches_the_standalone_ops() {
     ];
     for (epi, op) in cases {
         let mut got = x.clone();
-        epi.apply(&mut got);
+        epi.apply(&mut got, 0);
         let mut want = x.clone();
-        match (epi, op) {
+        match (&epi, op) {
             (_, Some(op)) => unary_f32_in_place(op, &mut want),
-            (Epilogue::LeakyRelu(a), None) => want
+            (&Epilogue::LeakyRelu(a), None) => want
                 .iter_mut()
                 .for_each(|v| *v = if *v < 0.0 { a * *v } else { *v }),
             _ => {}
@@ -437,7 +437,7 @@ fn apply_rows_matches_separate_adds_at_any_thread_count() {
                     *v += z[j];
                 }
             }
-            epi.apply(&mut want);
+            epi.apply(&mut want, 0);
             for threads in [1, 4] {
                 let mut got = y.clone();
                 pool(threads).install(|| epi.apply_rows(&mut got, row_len, b, zz).unwrap());
@@ -445,4 +445,55 @@ fn apply_rows_matches_separate_adds_at_any_thread_count() {
             }
         }
     }
+}
+
+/// PRelu's and Swish's epilogues give the standalone ops' bits: PRelu (`BinOp::PRelu`, the
+/// slope broadcast per channel) and Sigmoid then `Mul(x, sigmoid)`, NaN, infinities and both
+/// zeros included, through `apply` and `apply_rows`.
+#[test]
+fn prelu_and_swish_epilogues_match_the_standalone_ops() {
+    use turbonnx_cpu::Epilogue;
+    let (channels, len) = (16, 256);
+    let x = values(channels * len);
+    let slope: Vec<f32> = values(channels)[..channels]
+        .iter()
+        .map(|v| v * 0.5)
+        .collect();
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+
+    let mut want = vec![0.0; x.len()];
+    let bc = Broadcast::Runs {
+        outer: 1,
+        mid: channels,
+        inner: len,
+        a_on: [true, true, true],
+        b_on: [false, true, false],
+    };
+    binary_f32(BinOp::PRelu, &x, &slope, &bc, &mut want).unwrap();
+    let prelu = Epilogue::PRelu(slope.clone().into());
+    let mut got = x.clone();
+    for (c, row) in got.chunks_mut(len).enumerate() {
+        prelu.apply(row, c);
+    }
+    assert_eq!(bits(&got), bits(&want), "PRelu apply");
+    let mut got = x.clone();
+    prelu.apply_rows(&mut got, len, None, None).unwrap();
+    assert_eq!(bits(&got), bits(&want), "PRelu apply_rows");
+
+    let mut sig = x.clone();
+    unary_f32_in_place(UnaryOp::Sigmoid, &mut sig);
+    binary_f32(BinOp::Mul, &x, &sig, &Broadcast::Same, &mut want).unwrap();
+    let mut got = x.clone();
+    Epilogue::Swish.apply(&mut got, 3);
+    assert_eq!(bits(&got), bits(&want), "Swish apply");
+    let mut got = x.clone();
+    Epilogue::Swish
+        .apply_rows(&mut got, len, None, None)
+        .unwrap();
+    assert_eq!(bits(&got), bits(&want), "Swish apply_rows");
+
+    // Too few slopes is `Err`, never a panic.
+    let mut got = x.clone();
+    let short = Epilogue::PRelu(slope[..channels - 1].to_vec().into());
+    assert!(short.apply_rows(&mut got, len, None, None).is_err());
 }

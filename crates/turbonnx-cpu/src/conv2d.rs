@@ -260,7 +260,7 @@ pub fn depthwise_conv2d_f32(
     bias: Option<&[f32]>,
     z: Option<&[f32]>,
     g: &Conv2dGeom,
-    ep: Epilogue,
+    ep: &Epilogue,
     out: &mut [f32],
 ) -> Result<()> {
     let (x_plane, out_plane) = g.planes(x.len(), out.len())?;
@@ -269,6 +269,7 @@ pub fn depthwise_conv2d_f32(
     if Some(w.len()) != g.c.checked_mul(taps_per_channel)
         || bias.is_some_and(|b| b.len() != g.c)
         || z.is_some_and(|z| z.len() != out.len())
+        || ep.check_channels(g.c).is_err()
     {
         return Err(TurbonnxError::Shape(format!(
             "depthwise: w ({}), bias or z does not match {g:?}",
@@ -280,7 +281,7 @@ pub fn depthwise_conv2d_f32(
     // kernel's four-row groups.
     let chunk = (2048 / g.ow.max(1)).next_multiple_of(4).max(4);
     // With no residual between them, the kernel applies Relu itself.
-    let relu = ep == Epilogue::Relu && z.is_none();
+    let relu = *ep == Epilogue::Relu && z.is_none();
     let work = g.ow.saturating_mul(taps_per_channel);
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let ch = p % g.c;
@@ -304,7 +305,7 @@ pub fn depthwise_conv2d_f32(
                 rows.iter_mut().zip(z).for_each(|(v, &zv)| *v += zv);
             }
             if !relu {
-                ep.apply(rows);
+                ep.apply(rows, ch);
             }
         }
         Ok(())

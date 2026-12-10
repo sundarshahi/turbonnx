@@ -195,8 +195,9 @@ impl PackedF32 {
 }
 
 /// What runs on each finished block of C, in place: `act(c + bias[row] + z[row, col])`, in the
-/// order of `Epilogue::apply_rows`, so a fused run gives the bits of the separate one.
-#[derive(Clone, Copy, Debug)]
+/// order of `Epilogue::apply_rows` (row `i` of C is the activation's channel `i`), so a fused
+/// run gives the bits of the separate one.
+#[derive(Clone, Debug)]
 pub struct GemmEpilogue<'a> {
     pub act: Epilogue,
     /// One value per row of C.
@@ -210,7 +211,7 @@ pub struct GemmEpilogue<'a> {
 /// dimension; C is read only when `beta` is not 0. Then `epilogue`, if any, on every element.
 /// With `parallel` it may split the rows or the columns of C over rayon threads; the bits are
 /// the same either way.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Sgemm<'a> {
     pub m: usize,
     pub n: usize,
@@ -337,6 +338,7 @@ impl Sgemm<'_> {
             return Err(shape_err(format!("B does not hold {k} x {n}")));
         }
         if let Some(e) = &self.epilogue {
+            e.act.check_channels(m)?;
             if e.bias.is_some_and(|b| b.len() < m) {
                 return Err(shape_err(format!("bias has fewer than {m} values")));
             }
@@ -373,7 +375,7 @@ impl Sgemm<'_> {
     fn finish(&self, seg: &mut [f32], i: usize, j: usize) {
         if let Some(e) = &self.epilogue {
             let z = e.z.map(|z| &z[i * e.ldz + j..i * e.ldz + j + seg.len()]);
-            e.act.finish(seg, e.bias.map(|b| b[i]), z);
+            e.act.finish(seg, i, e.bias.map(|b| b[i]), z);
         }
     }
 

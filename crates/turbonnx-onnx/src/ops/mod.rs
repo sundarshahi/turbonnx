@@ -26,7 +26,7 @@ use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_cpu::{BinOp, PackedB, PackedF32};
+use turbonnx_cpu::{BinOp, PackedB, PackedF32, WinogradWeights};
 
 #[doc(hidden)]
 pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP};
@@ -71,6 +71,12 @@ pub(crate) struct NodeCache {
     /// optimiser off and rfdetr_nano_int8's min IoU to 0.9641 (G1 Task 6).
     /// Constant folding sets it the same way (`optimize::fold::const_fold`).
     pub(crate) reaches_quantize: bool,
+    /// A Conv's or FusedConv's constant 3x3 weight in Winograd's form, when the node's static
+    /// attributes fit Winograd's class (G-R13: `conv::pack_winograd`), the node is not
+    /// `gemm_crate`, the target is aarch64 and `TURBONNX_DISABLE_OPT` does not name
+    /// `winograd`, and the session's Winograd budget still holds it (`Session::new`). The node
+    /// keeps its weight too: a run whose input makes the output smaller than 8x8 takes im2col.
+    pub(crate) winograd: Option<WinogradWeights>,
 }
 
 impl NodeCache {
@@ -88,6 +94,7 @@ static EMPTY_CACHE: NodeCache = NodeCache {
     gemm_crate: false,
     a_readers: 0,
     reaches_quantize: false,
+    winograd: None,
 };
 
 /// The weights one `Session::new` has packed so far, by initializer name and
@@ -122,11 +129,13 @@ fn shared<K: Eq + Hash, T>(
 /// FusedConv `NodeCache::gemm_crate`. `owned` is input
 /// 1's initializer when this node is its last reader and the session may
 /// drop it: a packing may then take its buffer. Whatever is not taken comes
-/// back.
+/// back. `winograd_budget`: the values the session may still spend on Conv weights in Winograd's
+/// form (`NodeCache::winograd`); a packing takes its share.
 pub(crate) fn node_cache<'t>(
     proto: &NodeProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
     feeds_quantize: bool,
+    winograd_budget: &mut usize,
     packings: &mut Packings,
     mut owned: Option<Tensor>,
 ) -> (NodeCache, Option<Tensor>) {
@@ -217,6 +226,16 @@ pub(crate) fn node_cache<'t>(
         Some(_) => weight.shape().to_vec(),
         None => Vec::new(),
     };
+    let conv_op = (proto.op_type == "Conv" && onnx) || (proto.op_type == "FusedConv" && internal);
+    // 16 values for each 3x3 filter's 9.
+    let u_len = weight.len() / 9 * 16;
+    let winograd =
+        (u_len <= *winograd_budget && conv_op && !gemm_crate && cfg!(target_arch = "aarch64"))
+            .then(|| conv::pack_winograd(proto, weight))
+            .flatten();
+    if winograd.is_some() {
+        *winograd_budget -= u_len;
+    }
     let cache = NodeCache {
         packed_b,
         packed_f32: None,
@@ -224,6 +243,7 @@ pub(crate) fn node_cache<'t>(
         gemm_crate,
         a_readers: 0,
         reaches_quantize: false,
+        winograd,
     };
     (cache, owned)
 }
@@ -334,6 +354,25 @@ pub fn direct_window_runs() -> u64 {
     DIRECT.get()
 }
 
+thread_local! {
+    static WINOGRAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Conv nodes this thread has run on Winograd (`turbonnx_cpu::winograd_3x3_f32`): the probe
+/// tests use to prove that path ran. Per calling thread, as `direct_window_runs`.
+#[doc(hidden)]
+pub fn winograd_runs() -> u64 {
+    WINOGRAD.get()
+}
+
+pub(crate) fn count_winograd() {
+    WINOGRAD.set(WINOGRAD.get() + 1);
+}
+
+pub(crate) fn add_winograd(n: u64) {
+    WINOGRAD.set(WINOGRAD.get() + n);
+}
+
 pub(crate) fn count_direct() {
     add_direct(1);
 }
@@ -342,13 +381,13 @@ pub(crate) fn add_direct(n: u64) {
     DIRECT.set(DIRECT.get() + n);
 }
 
-/// `f`'s result and the direct-kernel runs it counted on this thread,
+/// `f`'s result and the direct-kernel and Winograd runs it counted on this thread,
 /// leaving this thread's own count as it was: a run nested inside another
 /// on one pool worker counts for its own caller only.
-pub(crate) fn counting_direct<R>(f: impl FnOnce() -> R) -> (R, u64) {
-    let saved = DIRECT.replace(0);
+pub(crate) fn counting_direct<R>(f: impl FnOnce() -> R) -> (R, [u64; 2]) {
+    let saved = (DIRECT.replace(0), WINOGRAD.replace(0));
     let r = f();
-    (r, DIRECT.replace(saved))
+    (r, [DIRECT.replace(saved.0), WINOGRAD.replace(saved.1)])
 }
 
 /// The tensor itself when this node owns it, else a counted copy.
@@ -866,9 +905,9 @@ mod tests {
     fn counting_direct_nests() {
         let start = super::direct_window_runs();
         super::count_direct();
-        let ((), outer) = super::counting_direct(|| {
+        let ((), [outer, _]) = super::counting_direct(|| {
             super::count_direct();
-            let ((), inner) = super::counting_direct(|| {
+            let ((), [inner, _]) = super::counting_direct(|| {
                 super::add_direct(3);
             });
             assert_eq!(inner, 3);

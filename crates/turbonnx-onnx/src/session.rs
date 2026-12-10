@@ -510,7 +510,32 @@ impl Session {
 
         let drop_at = compute_drop_plan(&graph, &order, &initializers);
         let owned_at = compute_owned_plan(&graph, &order, &drop_at);
-        let caches = prepare_nodes(&graph, &mut initializers)?;
+        // Winograd's form holds 16 values per 3x3 filter where the weight holds 9, and the node
+        // keeps its weight, so the forms may take a quarter of the f32 weights' size, or 16 MiB
+        // when that is more, inside the load-peak bar (1.3x the weights + 30 MiB): AuraFace,
+        // whose 3x3 convs are 60% of its weights, packed every one for a load peak of 590 MiB
+        // against its 249 MiB of weights (G1 Task 7). The convs come in graph order, so the early
+        // layers, whose large outputs save the most per packed value, take it first.
+        // ponytail: a fixed share; rank the convs by output size if a model wants a smarter cut.
+        let mut winograd = if crate::optimize::enabled("winograd")? {
+            initializers
+                .values()
+                .filter_map(|t| match t {
+                    Tensor::F32(a) => Some(a.len()),
+                    _ => None,
+                })
+                .sum::<usize>()
+                .div_ceil(4)
+                .max(4 << 20)
+        } else {
+            0
+        };
+        let caches = prepare_nodes(&graph, &mut initializers, &mut winograd)?;
+        let mut opt_stats = opt_stats;
+        opt_stats.0.insert(
+            "winograd",
+            caches.iter().filter(|c| c.winograd.is_some()).count(),
+        );
 
         Ok(Session {
             graph,
@@ -726,9 +751,10 @@ impl Session {
         let _running = Running;
         if lone && rayon::current_num_threads() > 1 && rayon::current_thread_index().is_none() {
             HANDED_OFF.fetch_add(1, Ordering::Relaxed);
-            let (outputs, direct) =
+            let (outputs, [direct, winograd]) =
                 rayon::scope(|_| ops::counting_direct(|| self.run_nodes(values, timings)));
             ops::add_direct(direct);
+            ops::add_winograd(winograd);
             return outputs;
         }
         self.run_nodes(values, timings)
@@ -929,6 +955,7 @@ pub(crate) fn topological_order(graph: &GraphProto) -> Result<Vec<usize>> {
 fn prepare_nodes(
     graph: &GraphProto,
     initializers: &mut HashMap<String, Tensor>,
+    winograd: &mut usize,
 ) -> Result<Vec<NodeCache>> {
     let in_graph_io = |name: &str| {
         graph.input.iter().any(|vi| vi.name == name)
@@ -968,7 +995,7 @@ fn prepare_nodes(
             let fed = graph.input.iter().any(|vi| vi.name == name);
             (!fed).then(|| initializers.get(name)).flatten()
         };
-        let (mut cache, back) = ops::node_cache(node, fixed, feeds, &mut packings, owned);
+        let (mut cache, back) = ops::node_cache(node, fixed, feeds, winograd, &mut packings, owned);
         cache.reaches_quantize =
             feeds && node.op_type == "Softmax" && ops::is_onnx_domain(&node.domain);
         if is_dqmm(node) {

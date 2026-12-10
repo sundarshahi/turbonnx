@@ -344,7 +344,7 @@ fn sgemm_cases(rng: &mut Rng, h: &mut Bits) {
                     ld: if trans_b { k } else { n },
                     trans: trans_b,
                 };
-                let ep = EPILOGUES[case % EPILOGUES.len()];
+                let ep = &EPILOGUES[case % EPILOGUES.len()];
                 for (alpha, beta) in [(1.0, 0.0), (0.7, 1.0), (-1.3, 0.4)] {
                     for (bm, epilogue) in [
                         (plain, None),
@@ -352,7 +352,7 @@ fn sgemm_cases(rng: &mut Rng, h: &mut Bits) {
                         (
                             plain,
                             Some(GemmEpilogue {
-                                act: ep,
+                                act: ep.clone(),
                                 bias: Some(&bias),
                                 z: Some(&z),
                                 ldz: n,
@@ -398,7 +398,8 @@ fn depthwise_cases(rng: &mut Rng, h: &mut Bits) {
                     for with in [false, true] {
                         let mut out = vec![0.0; g.n * g.c * g.oh * g.ow];
                         let (bias, z) = (with.then_some(&b[..]), with.then_some(&z[..]));
-                        depthwise_conv2d_f32(&x, &w, bias, z, &g, ep, &mut out).expect("depthwise");
+                        depthwise_conv2d_f32(&x, &w, bias, z, &g, &ep, &mut out)
+                            .expect("depthwise");
                         h.f32s(&out);
                     }
                 }

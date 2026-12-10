@@ -172,18 +172,7 @@ fn bias_add(cx: &Ctx, conv: usize, add: usize) -> Option<Vec<f32>> {
     }
     let (w, b) = conv_consts(cx, conv)?;
     let k = cx.f32_constant(cx.node(add).input.get(1)?)?;
-    let m = w.shape()[0];
-    let axis = match k.ndim() {
-        r if r == w.ndim() => 1,
-        r if r + 1 == w.ndim() => 0,
-        _ => return None,
-    };
-    let per_channel = k
-        .shape()
-        .iter()
-        .enumerate()
-        .all(|(d, &n)| if d == axis { n == m } else { n == 1 });
-    if !per_channel {
+    if !per_channel(k, w) {
         return None;
     }
     let k: Vec<f32> = k.iter().copied().collect();
@@ -191,6 +180,21 @@ fn bias_add(cx: &Ctx, conv: usize, add: usize) -> Option<Vec<f32>> {
         Some(b) => b.iter().zip(&k).map(|(&b, &k)| b + k).collect(),
         None => k,
     })
+}
+
+/// Whether `k` holds one value per output channel of a conv with weight `w`, broadcast
+/// against its output: `[1, M, 1, ..]` (the conv's rank) or `[M, 1, ..]` (one less).
+fn per_channel(k: &ArrayD<f32>, w: &ArrayD<f32>) -> bool {
+    let m = w.shape()[0];
+    let axis = match k.ndim() {
+        r if r == w.ndim() => 1,
+        r if r + 1 == w.ndim() => 0,
+        _ => return false,
+    };
+    k.shape()
+        .iter()
+        .enumerate()
+        .all(|(d, &n)| if d == axis { n == m } else { n == 1 })
 }
 
 /// The activation node `a` as ORT's FusedConv names it, with its params,
@@ -296,9 +300,90 @@ pub(super) fn conv_activation(cx: &mut Ctx) -> Result<usize> {
     Ok(fused)
 }
 
+/// Conv -> PRelu, the Conv output read by the PRelu alone, its slope a
+/// constant F32 with one value per output channel (`per_channel`: a slope
+/// that broadcasts any other way, one value for every channel included,
+/// stays its own node). The slopes become the FusedConv's
+/// `activation_params`; `Epilogue::PRelu` is the standalone op's expression,
+/// so the fusion changes no bit. turbonnx's own: ORT's CPU fusions take no
+/// PRelu.
+pub(super) fn conv_prelu(cx: &mut Ctx) -> Result<usize> {
+    let mut fused = 0;
+    for i in 0..cx.graph.node.len() {
+        if !cx.is_op(i, "Conv", 1) {
+            continue;
+        }
+        let Some((p, out)) = lone_next(cx, i, "PRelu", 7) else {
+            continue;
+        };
+        let Some(slope) = prelu_slope(cx, i, p) else {
+            continue;
+        };
+        make_fused(cx, i, Some(("PRelu", slope)));
+        take_output(cx, i, p, &out);
+        fused += 1;
+    }
+    Ok(fused)
+}
+
+fn prelu_slope(cx: &Ctx, conv: usize, p: usize) -> Option<Vec<f32>> {
+    if !cx.arity(p, 2, 2) {
+        return None;
+    }
+    let w = cx.f32_constant(cx.node(conv).input.get(1)?)?;
+    let k = cx.f32_constant(cx.node(p).input.get(1)?)?;
+    (w.ndim() > 2 && per_channel(k, w)).then(|| k.iter().copied().collect())
+}
+
+/// Conv -> Sigmoid and Mul(conv, sigmoid), in either operand order: the
+/// Swish gate `x * sigmoid(x)`, which `quick_gelu` would otherwise make a
+/// QuickGelu node. The Conv output is read by exactly those two, the
+/// Sigmoid's output by the Mul alone, and neither is a graph output.
+/// `Epilogue::Swish` is QuickGelu's expression, so the fusion changes no bit
+/// of what O2 ran. turbonnx's own: ORT's CPU fusions take no Swish.
+pub(super) fn conv_swish(cx: &mut Ctx) -> Result<usize> {
+    let mut fused = 0;
+    for i in 0..cx.graph.node.len() {
+        if !cx.is_op(i, "Conv", 1) || !cx.arity(i, 2, 3) {
+            continue;
+        }
+        let Some((sig, mul, out)) = swish_pair(cx, i) else {
+            continue;
+        };
+        make_fused(cx, i, Some(("Swish", vec![])));
+        cx.remove(sig);
+        take_output(cx, i, mul, &out);
+        fused += 1;
+    }
+    Ok(fused)
+}
+
+/// The Sigmoid, the Mul and the Mul's output of Conv `i`'s Swish gate.
+fn swish_pair(cx: &Ctx, i: usize) -> Option<(usize, usize, String)> {
+    let c = cx.sole_output(i)?;
+    if cx.is_output(c) {
+        return None;
+    }
+    let &[a, b] = cx.readers(c) else {
+        return None;
+    };
+    let sig_op = |n: usize| cx.is_op(n, "Sigmoid", 6) && cx.arity(n, 1, 1);
+    let (sig, (mul, slot)) = match (a, b) {
+        ((s, 0), m) | (m, (s, 0)) if sig_op(s) => (s, m),
+        _ => return None,
+    };
+    let s = cx.sole_output(sig)?;
+    let ok = cx.lone_reader(s) == Some((mul, 1 - slot.min(1)))
+        && slot <= 1
+        && cx.is_op(mul, "Mul", 7)
+        && cx.arity(mul, 2, 2);
+    let out = cx.sole_output(mul)?.to_string();
+    ok.then_some((sig, mul, out))
+}
+
 /// ORT's `ConvAddActivationFusion`: a 2-D Conv with a bias -> Add(conv, Z),
 /// the Conv output read by the Add alone, then the activation the Add's
-/// output alone feeds, if any. ORT also needs Z's shape to equal the conv
+/// output alone feeds, if any. A HardSwish there fuses too (`hard_swish`). ORT also needs Z's shape to equal the conv
 /// output's from shape inference; turbonnx has none, so a constant Z must be
 /// 4-D here, and FusedConv checks the shapes when it runs, taking the
 /// unfused Add and activation when they differ.
@@ -325,7 +410,10 @@ pub(super) fn conv_residual_add(cx: &mut Ctx) -> Result<usize> {
         let act = cx
             .lone_reader(&out)
             .filter(|&(_, slot)| slot == 0)
-            .and_then(|(a, _)| Some((a, activation(cx, a)?, cx.sole_output(a)?.to_string())));
+            .and_then(|(a, _)| {
+                let act = activation(cx, a).or_else(|| hard_swish(cx, a))?;
+                Some((a, act, cx.sole_output(a)?.to_string()))
+            });
         let (last, out) = match &act {
             Some((a, _, a_out)) => (*a, a_out.clone()),
             None => (add, out),
