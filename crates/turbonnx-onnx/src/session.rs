@@ -597,11 +597,11 @@ impl Session {
     ///
     /// What happens to the memory depends on the platform:
     /// - Linux with glibc: when `trim` frees slots that hold memory, it also
-    ///   asks glibc to give
-    ///   all the free memory it holds back to the OS (`malloc_trim`), so the
-    ///   process RSS falls at once, by the slots and by what earlier runs freed
-    ///   (G1 Task 9c, 2-CPU arm64: STT int8 25 MiB lower than with the slots
-    ///   freed alone; a `trim` after a run took 0.1-0.9 ms).
+    ///   asks glibc to give all the free memory it holds back to the OS
+    ///   (`malloc_trim`), so the process RSS falls at once, by the slots and by
+    ///   what earlier runs freed (G1 Task 9c, 2-CPU arm64: STT int8 25 MiB
+    ///   lower than with the slots freed alone; a `trim` after a run took
+    ///   0.1-0.9 ms).
     /// - macOS: the buffers go back to libmalloc, not to the OS, so the RSS
     ///   need not fall. libmalloc keeps freed large regions resident and gives
     ///   them back later, if at all (PP-OCRv6 det: 297-302 MiB right after

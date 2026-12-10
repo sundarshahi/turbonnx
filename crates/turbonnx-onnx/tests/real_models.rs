@@ -274,9 +274,9 @@ const CTC_MIN_AGREEMENT: f64 = 0.99;
 /// logit for its token minus its logit for ours) is at least `CTC_NEAR_TIE` must take ORT's
 /// token, and (b) at least `CTC_MIN_AGREEMENT` of all frames must. A token ORT ranks far
 /// below its best is never exempt, even when ORT's own top two are close. The exempted frames
-/// are named with ORT's margin over our token. (c) Per row, the decoded CTC sequence may differ from ORT's by at most one
-/// token edit (Levenshtein over token IDs) per exempted frame of that row: an exempted frame can
-/// change a token, nothing else may.
+/// are named with ORT's margin over our token. (c) Per row, the decoded CTC sequence may differ
+/// from ORT's by at most one token edit (Levenshtein over token IDs) per exempted frame of that
+/// row: an exempted frame can change a token, nothing else may.
 fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String> {
     if got.shape() != want.shape() {
         return Err(format!(
