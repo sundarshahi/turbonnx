@@ -1,8 +1,9 @@
 // Ported from onnxruntime v1.32.0
-// onnxruntime/core/providers/cpu/nn/{layer_norm_impl.cc,batch_norm.h,batch_norm_helper.h}.
+// onnxruntime/core/providers/cpu/nn/{layer_norm_impl.cc,batch_norm.h,batch_norm_helper.h,
+// instance_norm.cc,instance_norm_helper.h}.
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
-//! LayerNormalization and BatchNormalization.
+//! LayerNormalization, BatchNormalization and InstanceNormalization.
 
 use std::borrow::Cow;
 
@@ -562,4 +563,133 @@ pub(crate) fn batch_normalization(node: &Node, inputs: &[Option<&Tensor>]) -> Re
         outputs.push(running_var);
     }
     Ok(outputs)
+}
+
+// ---------------------------------------------------------------------------
+// InstanceNormalization: `instance_norm.cc`. Per (n, c) row of the spatial
+// size W, two passes in f32, the mean and then the sum of squared
+// deviations, each summed as Eigen sums an f32 vector (`eigen_sum`); then
+// `y = x * s + t` with `s = scale[c] / sqrt(ss / W + epsilon)` and
+// `t = B[c] - mean * s`, ORT's arithmetic step for step.
+
+/// The sum of `f(v)` over `row` in the order Eigen's `redux` takes on NEON
+/// for an aligned vector: two 4-lane sums over each 8 values, a third 4 into
+/// the first, the lanes folded `(a0 + a2) + (a1 + a3)`, then the last 0-3
+/// values in turn.
+/// ponytail: Eigen starts the lanes at the row's first 16-byte boundary and
+/// uses 8 lanes under AVX, so ORT's bits differ in places (in the tests, 145
+/// of 157 values are ORT's arm64 bits, the rest within 1.2e-7); follow its
+/// alignment if bit parity ever matters.
+fn eigen_sum(row: &[f32], f: impl Fn(f32) -> f32) -> f32 {
+    let (mut a, mut b) = ([0.0f32; 4], [0.0f32; 4]);
+    let (eights, mut rest) = row.as_chunks::<8>();
+    for c in eights {
+        for l in 0..4 {
+            a[l] += f(c[l]);
+            b[l] += f(c[4 + l]);
+        }
+    }
+    for l in 0..4 {
+        a[l] += b[l];
+    }
+    if let Some((four, tail)) = rest.split_first_chunk::<4>() {
+        for l in 0..4 {
+            a[l] += f(four[l]);
+        }
+        rest = tail;
+    }
+    rest.iter()
+        .fold((a[0] + a[2]) + (a[1] + a[3]), |s, &v| s + f(v))
+}
+
+/// InstanceNormalization on an F32 `X` of rank >= 3, written into `X` when
+/// the node owns it. Each (n, c) row runs whole on one thread, so the
+/// thread count never changes a bit. A zero-size `X` is an empty output of
+/// its shape, as ORT gives.
+pub(crate) fn instance_normalization(
+    node: &Node,
+    mut inputs: Vec<Option<Cow<'_, Tensor>>>,
+) -> Result<Vec<Tensor>> {
+    let (scale, bias) = {
+        let refs = super::elementwise::lend(&inputs);
+        let (x, s, b) = (
+            Node::input(&refs, 0)?,
+            Node::input(&refs, 1)?,
+            Node::input(&refs, 2)?,
+        );
+        let (Tensor::F32(x), Tensor::F32(s), Tensor::F32(b)) = (x, s, b) else {
+            return Err(TurbonnxError::Type(format!(
+                "InstanceNormalization: 'X', 'scale' and 'B' must be F32, got {:?}, {:?}, {:?}",
+                x.dtype(),
+                s.dtype(),
+                b.dtype()
+            )));
+        };
+        if x.ndim() < 3 {
+            return Err(TurbonnxError::Shape(format!(
+                "InstanceNormalization: 'X' must have rank >= 3, got shape {:?}",
+                x.shape()
+            )));
+        }
+        let c = x.shape()[1];
+        for (name, p) in [("scale", s), ("B", b)] {
+            if p.shape() != [c] {
+                return Err(TurbonnxError::Shape(format!(
+                    "InstanceNormalization: '{name}' shape {:?} must be [{c}]",
+                    p.shape()
+                )));
+            }
+        }
+        (
+            s.iter().copied().collect::<Vec<f32>>(),
+            b.iter().copied().collect::<Vec<f32>>(),
+        )
+    };
+    let mut x = match super::take_input(&mut inputs, 0)? {
+        Cow::Owned(Tensor::F32(a)) if a.is_standard_layout() => a,
+        Cow::Owned(Tensor::F32(a)) => {
+            let copy = super::arena::standard_copy(a.view());
+            super::arena::recycle(Tensor::F32(a));
+            copy
+        }
+        Cow::Borrowed(Tensor::F32(a)) => super::arena::standard_copy(a.view()),
+        _ => unreachable!("F32 checked above"),
+    };
+    super::arena::recycle_owned(inputs);
+    let epsilon = node.attr_f("epsilon").unwrap_or(1e-5);
+    let w = x.shape()[2..].iter().product::<usize>();
+    let ys = x.as_slice_mut().expect("standard layout");
+    if ys.is_empty() {
+        return Ok(vec![Tensor::F32(x)]);
+    }
+    let c = scale.len();
+    let norm = |r: usize, row: &mut [f32]| {
+        let mean = eigen_sum(row, |v| v) / w as f32;
+        let ss = eigen_sum(row, |v| (v - mean) * (v - mean));
+        let inv_std = 1.0f32 / (ss / w as f32 + epsilon).sqrt();
+        let s = inv_std * scale[r % c];
+        let t = bias[r % c] - mean * s;
+        for v in row {
+            *v = *v * s + t;
+        }
+    };
+    // Three passes over memory and a square root a row: memory speed.
+    let rows = ys.len() / w;
+    let parts = turbonnx_cpu::par::parts(
+        ys.len().saturating_mul(4),
+        turbonnx_cpu::par::Work::Bytes,
+        rows,
+    );
+    if parts > 1 {
+        use rayon::prelude::*;
+        ys.par_chunks_mut(w)
+            .with_min_len(rows.div_ceil(parts))
+            .enumerate()
+            .for_each(|(r, row)| norm(r, row));
+    } else {
+        ys.chunks_mut(w)
+            .enumerate()
+            .for_each(|(r, row)| norm(r, row));
+    }
+    Ok(vec![Tensor::F32(x)])
 }

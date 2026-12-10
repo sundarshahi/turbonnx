@@ -4,7 +4,7 @@ mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_f64, t_i32, t_i64};
 use turbonnx_onnx::onnx::AttributeProto;
-use turbonnx_onnx::{DType, TurbonnxError};
+use turbonnx_onnx::{DType, Tensor, TurbonnxError};
 
 /// The ops this file covers.
 const OPS: &[&str] = &[
@@ -14,6 +14,7 @@ const OPS: &[&str] = &[
     "Softmax",
     "LayerNormalization",
     "BatchNormalization",
+    "InstanceNormalization",
     "GlobalAveragePool",
     "TopK",
 ];
@@ -979,3 +980,320 @@ fn layer_norm_broadcasts_scale_and_bias() {
         1e-6,
     );
 }
+
+// ---------------------------------------------------------------------------
+// InstanceNormalization. Expected values: onnxruntime 1.32.0's CPU provider
+// (`tools/.venv/bin/python -I`, graph optimisations off) on the inputs
+// `pattern` and `scale_bias` build, which the generating script mirrors.
+
+/// `((k * 7919 + 13) % 1001 - 500) / 250` for element k, in f32.
+fn pattern(shape: &[usize]) -> Tensor {
+    let n: usize = shape.iter().product();
+    let x = (0..n as u64)
+        .map(|k| (((k * 7919 + 13) % 1001) as f32 - 500.0) / 250.0)
+        .collect();
+    t_f32(shape, x)
+}
+
+/// `scale[c] = 0.5 + 0.25 c`, `B[c] = 0.5 c - 1`.
+fn scale_bias(c: usize) -> (Tensor, Tensor) {
+    let i = || (0..c).map(|i| i as f32);
+    (
+        t_f32(&[c], i().map(|i| 0.5 + i * 0.25).collect()),
+        t_f32(&[c], i().map(|i| i * 0.5 - 1.0).collect()),
+    )
+}
+
+fn instance_norm(x: Tensor, attrs: Vec<AttributeProto>) -> turbonnx_onnx::Result<Tensor> {
+    let (s, b) = scale_bias(x.shape()[1]);
+    run_node("InstanceNormalization", 6, attrs, vec![x, s, b], 1).map(|mut o| o.remove(0))
+}
+
+fn attr_f(name: &str, value: f32) -> AttributeProto {
+    AttributeProto {
+        name: name.to_string(),
+        f: value,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn instance_norm_nchw_matches_ort() {
+    let y = instance_norm(pattern(&[2, 3, 3, 4]), vec![]).unwrap();
+    assert_close(
+        "NCHW",
+        &y,
+        &t_f32(&[2, 3, 3, 4], IN_NCHW.to_vec()),
+        1e-5,
+        1e-6,
+    );
+}
+
+#[test]
+fn instance_norm_ncw_with_epsilon_matches_ort() {
+    let y = instance_norm(pattern(&[2, 3, 7]), vec![attr_f("epsilon", 0.01)]).unwrap();
+    assert_close(
+        "NCW epsilon 0.01",
+        &y,
+        &t_f32(&[2, 3, 7], IN_NCW_EPS.to_vec()),
+        1e-5,
+        1e-6,
+    );
+}
+
+/// Rows of 1023, past every lane and tail split of the sums; every 97th value.
+#[test]
+fn instance_norm_long_rows_match_ort() {
+    let y = instance_norm(pattern(&[1, 4, 33, 31]), vec![]).unwrap();
+    let Tensor::F32(y) = y else { panic!("F32 out") };
+    let sampled: Vec<f32> = y.iter().step_by(97).copied().collect();
+    assert_close(
+        "rows of 1023",
+        &t_f32(&[sampled.len()], sampled),
+        &t_f32(&[IN_WIDE.len()], IN_WIDE.to_vec()),
+        1e-5,
+        1e-6,
+    );
+}
+
+/// Opset 1 (`consumed_inputs`, gone in 6) computes the same thing.
+#[test]
+fn instance_norm_opset1_runs() {
+    let (s, b) = scale_bias(3);
+    let y = run_node(
+        "InstanceNormalization",
+        1,
+        vec![attr_ints("consumed_inputs", vec![0, 0, 0])],
+        vec![pattern(&[2, 3, 3, 4]), s, b],
+        1,
+    )
+    .unwrap();
+    assert_close(
+        "opset 1",
+        &y[0],
+        &t_f32(&[2, 3, 3, 4], IN_NCHW.to_vec()),
+        1e-5,
+        1e-6,
+    );
+}
+
+#[test]
+fn instance_norm_threads_do_not_change_bits() {
+    let x = pattern(&[2, 48, 40, 40]);
+    let on = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let Tensor::F32(y) = pool.install(|| instance_norm(x.clone(), vec![]).unwrap()) else {
+            panic!("F32 out")
+        };
+        y.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+    };
+    let one = on(1);
+    for threads in [8, 3] {
+        assert!(on(threads) == one, "bits differ at {threads} threads");
+    }
+}
+
+/// A zero-size N, C or spatial extent gives an empty output of X's shape, as ORT does.
+#[test]
+fn instance_norm_zero_size_is_an_empty_output() {
+    for shape in [[1, 2, 0], [0, 2, 3], [1, 0, 3]] {
+        let y = instance_norm(t_f32(&shape, vec![]), vec![]).unwrap();
+        assert_eq!(y.shape(), shape, "{shape:?}");
+    }
+}
+
+/// Every shape or type ORT 1.32.0 refuses is an `Err`, never a panic.
+#[test]
+fn instance_norm_bad_shapes_are_errors() {
+    let x = || pattern(&[1, 2, 3]);
+    let v = |n: usize| t_f32(&[n], vec![1.0; n]);
+    let cases: Vec<(&str, Vec<Tensor>)> = vec![
+        ("rank 2", vec![pattern(&[2, 3]), v(3), v(3)]),
+        ("scale length", vec![x(), v(3), v(2)]),
+        ("B length", vec![x(), v(2), v(3)]),
+        (
+            "scale rank 2",
+            vec![x(), t_f32(&[1, 2], vec![1.0; 2]), v(2)],
+        ),
+        ("B rank 0", vec![x(), v(2), t_f32(&[], vec![1.0])]),
+        (
+            "F64",
+            vec![
+                t_f64(&[1, 2, 3], vec![1.0; 6]),
+                t_f64(&[2], vec![1.0; 2]),
+                t_f64(&[2], vec![1.0; 2]),
+            ],
+        ),
+        ("missing B", vec![x(), v(2)]),
+    ];
+    for (label, inputs) in cases {
+        let got = run_node("InstanceNormalization", 6, vec![], inputs, 1);
+        assert!(got.is_err(), "{label}: {got:?}");
+    }
+}
+const IN_NCHW: [f32; 72] = [
+    -1.716386,
+    -0.19017845,
+    -0.3391176,
+    -0.48805672,
+    -0.6369958,
+    -0.7859349,
+    -0.934874,
+    -1.0838132,
+    -1.2327522,
+    -1.3816913,
+    -1.5306304,
+    -1.6795695,
+    0.5193542,
+    0.29594564,
+    0.072536945,
+    -0.15087166,
+    -0.37428033,
+    -0.597689,
+    -0.8210976,
+    -1.0445063,
+    -1.2679149,
+    -1.4913236,
+    -1.7147322,
+    0.5745789,
+    1.1062322,
+    0.8011041,
+    0.49597603,
+    0.19084787,
+    -0.1142802,
+    -0.41940826,
+    -0.72453636,
+    -1.0296645,
+    -1.3347925,
+    -1.6399207,
+    1.4867852,
+    1.1816571,
+    -0.44688392,
+    -0.59944797,
+    -0.752012,
+    -0.90457606,
+    -1.0571401,
+    -1.2097042,
+    -1.3622682,
+    -1.5148323,
+    -1.6673963,
+    -1.8199604,
+    -0.2566074,
+    -0.40917146,
+    0.12732154,
+    -0.106039464,
+    -0.33940047,
+    -0.5727615,
+    -0.8061224,
+    -1.0394834,
+    -1.2728444,
+    -1.5062054,
+    -1.7395664,
+    0.6517283,
+    0.4183672,
+    0.18500626,
+    0.552723,
+    0.23705018,
+    -0.07862261,
+    -0.3942954,
+    -0.70996815,
+    -1.025641,
+    -1.3413137,
+    -1.6569866,
+    1.5777727,
+    1.2621,
+    0.94642717,
+    0.6307545,
+];
+const IN_NCW_EPS: [f32; 42] = [
+    -2.0537388,
+    -0.42766476,
+    -0.5863496,
+    -0.7450345,
+    -0.9037193,
+    -1.0624043,
+    -1.2210891,
+    -0.5430577,
+    -0.7447488,
+    -0.94643986,
+    -1.1481309,
+    -1.349822,
+    0.71694505,
+    0.515254,
+    1.4854207,
+    0.9902805,
+    0.49514025,
+    9.313226e-10,
+    -0.49514025,
+    -0.9902805,
+    -1.4854207,
+    -1.676836,
+    -1.8112967,
+    -0.433452,
+    -0.56791276,
+    -0.7023735,
+    -0.8368342,
+    -0.97129494,
+    -0.16836646,
+    -0.40639377,
+    -0.64442104,
+    -0.8824484,
+    -1.1204755,
+    -1.358503,
+    1.0806082,
+    1.4854207,
+    0.9902804,
+    0.4951402,
+    0.0,
+    -0.49514028,
+    -0.99028057,
+    -1.4854207,
+];
+const IN_WIDE: [f32; 43] = [
+    -1.8424959,
+    -1.1917107,
+    -0.54092544,
+    -1.6226829,
+    -0.9718976,
+    -0.32111233,
+    -1.4028697,
+    -0.75208443,
+    -1.8338419,
+    -1.1830566,
+    -0.5322713,
+    -1.4233873,
+    -0.44732833,
+    0.52873063,
+    -1.0937078,
+    -0.11764884,
+    -1.7400873,
+    -0.7640283,
+    0.21203065,
+    -1.4104078,
+    -0.43434882,
+    0.54171014,
+    -0.7707482,
+    0.5305662,
+    -1.6325228,
+    -0.33120847,
+    0.9701059,
+    -1.1929832,
+    0.10833122,
+    1.4096457,
+    -0.7534434,
+    0.54787093,
+    -1.5229367,
+    0.10356191,
+    1.7300606,
+    -0.9735608,
+    0.65293777,
+    2.2794363,
+    -0.424185,
+    1.2023137,
+    -1.5013078,
+    0.12519085,
+    1.7516894,
+];

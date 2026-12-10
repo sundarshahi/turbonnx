@@ -239,7 +239,7 @@ fn only_ops_with_unsupported_op_outside_it_is_blocked() {
 }
 
 /// `SUPPORTED` is the single source of truth for "M1 implements this op";
-/// `tools/m1_ops.txt` is the plan's list of the 61 ops M1 commits to. They
+/// `tools/m1_ops.txt` lists the ops turbonnx commits to (M1's 61, then more). They
 /// must name exactly the same set, or one of them is stale.
 #[test]
 fn supported_matches_m1_ops() {

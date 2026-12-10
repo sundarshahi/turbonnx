@@ -722,6 +722,7 @@ pub const SUPPORTED: &[&str] = &[
     "Softmax",
     "LayerNormalization",
     "BatchNormalization",
+    "InstanceNormalization",
     "GlobalAveragePool",
     "TopK",
     "MatMul",
@@ -1017,6 +1018,7 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         "HardSigmoid" => return elementwise::unary(node, inputs, elementwise::hard_sigmoid),
         "HardSwish" => return elementwise::unary(node, inputs, elementwise::hard_swish),
         "BatchNormalization" => return layer_norm::batch_normalization_owned(node, inputs),
+        "InstanceNormalization" => return layer_norm::instance_normalization(node, inputs),
         "Softmax" => return softmax::softmax(node, inputs),
         _ => {}
     }

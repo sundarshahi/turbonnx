@@ -28,6 +28,7 @@ GridSample
 HardSigmoid
 HardSwish
 Identity
+InstanceNormalization
 LayerNormalization
 Less
 MatMul
