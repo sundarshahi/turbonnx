@@ -242,6 +242,14 @@ fn bench_profile_json_has_op_table_and_rss() {
     assert_eq!(add["nodes"], 1);
     assert!(add["median_ms"].as_f64().expect("median_ms") >= 0.0);
     assert!(add["percent"].is_number());
+    // One row per executed node, in run order.
+    let nodes = json["node_profile"]
+        .as_array()
+        .expect("node_profile is an array");
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+    assert_eq!(nodes[0]["op_type"], "Add");
+    assert!(nodes[0]["name"].is_string());
+    assert!(nodes[0]["median_ms"].as_f64().expect("median_ms") >= 0.0);
     assert!(json["max_rss_bytes"].as_u64().expect("max_rss_bytes") > 0);
     assert!(
         json["load_max_rss_bytes"]

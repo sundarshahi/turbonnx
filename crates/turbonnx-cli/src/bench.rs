@@ -47,6 +47,7 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
 
     let mut samples_ms = Vec::with_capacity(iters as usize);
     let mut op_samples: Vec<OpSamples> = Vec::new();
+    let mut node_samples: Vec<NodeSamples> = Vec::new();
     for _ in 0..iters {
         let feed = base_inputs.clone();
         let start = Instant::now();
@@ -54,6 +55,7 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
             let (_, timings) = session.run_profiled(feed)?;
             let wall = start.elapsed();
             record_profile(&mut op_samples, &timings, wall.as_nanos());
+            record_nodes(&mut node_samples, &timings);
             samples_ms.push(wall.as_secs_f64() * 1000.0);
         } else {
             session.run(feed)?;
@@ -92,6 +94,16 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
                         "nodes": r.nodes,
                         "median_ms": r.median_ms,
                         "percent": r.percent,
+                    })
+                })
+                .collect();
+            out["node_profile"] = node_samples
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "name": s.name,
+                        "op_type": s.op_type,
+                        "median_ms": nanos_median_ms(&s.nanos),
                     })
                 })
                 .collect();
@@ -135,6 +147,13 @@ struct OpSamples {
     nanos: Vec<u128>,
 }
 
+/// One executed node's kernel time per iteration, by its position in the run.
+struct NodeSamples {
+    name: String,
+    op_type: String,
+    nanos: Vec<u128>,
+}
+
 struct ProfileRow {
     op_type: String,
     nodes: usize,
@@ -170,14 +189,32 @@ fn record_profile(acc: &mut Vec<OpSamples>, timings: &[NodeTiming], wall: u128) 
     }
 }
 
+/// Adds one iteration's per-node times: the nodes run in the same order every run.
+fn record_nodes(acc: &mut Vec<NodeSamples>, timings: &[NodeTiming]) {
+    for (i, t) in timings.iter().enumerate() {
+        match acc.get_mut(i) {
+            Some(s) => s.nanos.push(u128::from(t.nanos)),
+            None => acc.push(NodeSamples {
+                name: t.node_name.clone(),
+                op_type: t.op_type.clone(),
+                nanos: vec![u128::from(t.nanos)],
+            }),
+        }
+    }
+}
+
+fn nanos_median_ms(nanos: &[u128]) -> f64 {
+    let mut ms: Vec<f64> = nanos.iter().map(|&n| n as f64 / 1e6).collect();
+    ms.sort_by(f64::total_cmp);
+    median(&ms)
+}
+
 /// Median ms per op type, slowest first; `percent` is of the median run.
 fn profile_rows(acc: Vec<OpSamples>, run_median_ms: f64) -> Vec<ProfileRow> {
     let mut rows: Vec<ProfileRow> = acc
         .into_iter()
         .map(|s| {
-            let mut ms: Vec<f64> = s.nanos.iter().map(|&n| n as f64 / 1e6).collect();
-            ms.sort_by(f64::total_cmp);
-            let median_ms = median(&ms);
+            let median_ms = nanos_median_ms(&s.nanos);
             let percent = if run_median_ms > 0.0 {
                 median_ms / run_median_ms * 100.0
             } else {
