@@ -980,7 +980,11 @@ mod softmax_oracle;
 /// On macOS every output is ORT's by `to_bits`. Elsewhere (glibc, musl) `logf` may differ from
 /// macOS's by an ulp, which moves `ln(sum)` by at most 8.32 eps (the largest sum is 4096 and
 /// ln 4096 < 8.32) and the rounded `x - max - ln` by one more ulp of the output: there the
-/// bound is that, and a non-finite output still matches by `to_bits`.
+/// bound is that, and a non-finite output still matches by `to_bits`. Where the output rounds
+/// into the binade above `want`, that rounding can add half an ulp more than `ulp(want)`; it
+/// needs `ln(sum)` ≥ 8 (8 eps of difference) and an output just below 16 (`|out| ≥ ln(sum)`,
+/// so 8 cannot be crossed). Only the oracle's 4096-long rows of values within 1e-3 of their max
+/// reach `ln(sum)` ≥ 8, and all their outputs lie in -8.32..-8.31, so no case reaches the gap.
 #[cfg(target_arch = "aarch64")]
 fn log_softmax_matches(got: f32, want: f32) -> bool {
     if cfg!(target_os = "macos") || !want.is_finite() {
@@ -1031,7 +1035,8 @@ fn softmax_matches_ort_1_32_bits() {
 
 /// A row holding a NaN (quiet or signalling, either sign, any payload) or a `+inf` comes out
 /// as `f32::NAN` in every slot, at every level: the NaN does not depend on which operand order
-/// the compiler picked.
+/// the compiler picked. An input NaN's payload and sign are not kept (ORT keeps them; see
+/// `nan_row`).
 #[test]
 fn softmax_nan_rows_are_one_nan() {
     let odd = [
@@ -1050,6 +1055,12 @@ fn softmax_nan_rows_are_one_nan() {
                 row[pb] = odd[b];
                 rows.push(row);
             }
+        }
+        // A lone `+inf` among finite values: `inf - inf` makes the sum NaN.
+        for p in [0, len / 2, len - 1] {
+            let mut row: Vec<f32> = (0..len).map(|k| k as f32 * 0.37 - 2.0).collect();
+            row[p] = f32::INFINITY;
+            rows.push(row);
         }
     }
     at_levels(&isa::levels_available(), |level| {

@@ -78,7 +78,11 @@ fn fmax(a: f32, b: f32) -> f32 {
 /// A NaN anywhere in a row (or a `+inf`, whose `inf - inf` is one) makes the sum NaN, and every
 /// output NaN. Which NaN MLAS's arithmetic carries depends on the order the compiler puts each
 /// operation's operands in, so both bodies write `f32::NAN` over such a row instead: one NaN,
-/// at every level (and the one ORT gives for a row of `-inf`). Returns whether it did.
+/// at every level (and the one ORT gives for a row of `-inf` or with a `+inf`). Returns whether
+/// it did. One known difference from ORT: on aarch64 ORT passes an input NaN through, so a row
+/// whose input NaN carries a payload or the sign bit (a `Neg`'d NaN, `0xffc00000`) gives that
+/// NaN in ORT and `0x7fc00000` here. Both are NaN; only a `to_bits` compare sees it, and
+/// "bit-equal to ORT" does not cover such rows.
 fn nan_row(x: &mut [f32], sum: f32) -> bool {
     if sum.is_nan() {
         x.fill(f32::NAN);

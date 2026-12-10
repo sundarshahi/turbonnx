@@ -665,8 +665,9 @@ fn real_models_match_ort_optimiser_off() {
         .env("TURBONNX_DISABLE_OPT", "all")
         .output()
         .expect("spawn child");
+    // The child's output is shown only on failure: its own "1 passed" line would otherwise read
+    // as one more result in this binary's count.
     let stdout = String::from_utf8_lossy(&out.stdout);
-    println!("{stdout}");
     assert!(
         out.status.success() && stdout.contains("1 passed"),
         "real_models_match_ort with the optimiser off failed:\n{stdout}{}",
