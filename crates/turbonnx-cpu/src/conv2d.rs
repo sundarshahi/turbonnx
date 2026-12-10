@@ -1,9 +1,9 @@
 //! Direct 2-D depthwise convolution over NCHW f32, with the conv's bias,
 //! residual and activation applied to each output row while it is hot.
 //!
-//! Each `(n, c)` plane is first copied into a padded plane (zeros outside
-//! the input), so every output window lies inside it and no tap needs a
-//! bounds test. Every output is then one chain of multiply-adds over all
+//! The input rows a few output rows read are first copied into a padded
+//! band (zeros outside the input), so every output window lies inside it
+//! and no tap needs a bounds test. Every output is then one chain of multiply-adds over all
 //! `kh * kw` taps, `ky` then `kx` ascending, from 0 -- im2col's terms, padding
 //! zeros included. The NEON path (four output columns per vector, up to
 //! four rows at once, `vfmaq_f32`; a row's last partial vector is computed
@@ -302,31 +302,46 @@ pub fn depthwise_conv2d_f32_uninit(
     // With no residual between them, the kernel applies Relu itself.
     let relu = *ep == Epilogue::Relu && z.is_none();
     let work = g.ow.saturating_mul(taps_per_channel);
+    // Only the input rows a band of output rows reads are padded, into a buffer that stays in
+    // cache for the kernel, not the whole plane (audit K). A band is whole chunks, enough that
+    // the rows two bands both copy (the kernel's reach) are at most a quarter of one.
+    let reach = (g.kh - 1) * g.dh;
+    let per_band = (4 * reach).div_ceil(chunk * g.sh).max(1) * chunk;
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let ch = p % g.c;
-        let pw = gb.pad_plane(&x[p * x_plane..(p + 1) * x_plane], 0.0, buf)?;
+        let x_ch = &x[p * x_plane..(p + 1) * x_plane];
         let w_ch = &w[ch * taps_per_channel..(ch + 1) * taps_per_channel];
         let z_ch = z.map(|z| &z[p * out_plane + oy0 * g.ow..][..o.len()]);
-        for (i, rows) in o.chunks_mut(chunk * g.ow).enumerate() {
-            let oy = i * chunk;
-            let sub = Conv2dGeom {
-                oh: rows.len() / g.ow,
-                ..*gb
+        let bands = gb.oh.div_ceil(per_band);
+        for (bi, band) in o.chunks_mut(per_band * g.ow).enumerate() {
+            let by = bi * per_band;
+            let gs = if bands == 1 {
+                *gb
+            } else {
+                gb.band(by, band.len() / g.ow)
             };
-            let post = Post {
-                bias: bias.map(|b| b[ch]),
-                relu,
-            };
-            dw_plane(&buf[oy * g.sh * pw..], pw, (w_ch, post), &sub, rows);
-            // SAFETY: `dw_plane` has written every element of `rows`.
-            let rows = unsafe { &mut *(rows as *mut [MaybeUninit<f32>] as *mut [f32]) };
-            // Then `+ z` and `ep`, as separate ops round them.
-            if let Some(z) = z_ch {
-                let z = &z[oy * g.ow..][..rows.len()];
-                rows.iter_mut().zip(z).for_each(|(v, &zv)| *v += zv);
-            }
-            if !relu {
-                ep.apply(rows, ch);
+            let pw = gs.pad_plane(x_ch, 0.0, buf)?;
+            for (i, rows) in band.chunks_mut(chunk * g.ow).enumerate() {
+                let oy = i * chunk;
+                let sub = Conv2dGeom {
+                    oh: rows.len() / g.ow,
+                    ..gs
+                };
+                let post = Post {
+                    bias: bias.map(|b| b[ch]),
+                    relu,
+                };
+                dw_plane(&buf[oy * g.sh * pw..], pw, (w_ch, post), &sub, rows);
+                // SAFETY: `dw_plane` has written every element of `rows`.
+                let rows = unsafe { &mut *(rows as *mut [MaybeUninit<f32>] as *mut [f32]) };
+                // Then `+ z` and `ep`, as separate ops round them.
+                if let Some(z) = z_ch {
+                    let z = &z[(by + oy) * g.ow..][..rows.len()];
+                    rows.iter_mut().zip(z).for_each(|(v, &zv)| *v += zv);
+                }
+                if !relu {
+                    ep.apply(rows, ch);
+                }
             }
         }
         Ok(())

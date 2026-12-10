@@ -150,7 +150,8 @@ fn depthwise_matches_reference() {
         (9, 1, 1, 4),
         (9, 2, 1, 0),
     ] {
-        for &(h, wd) in &[(1, 1), (7, 7), (9, 70), (33, 33)] {
+        // 150 x 40 pads its planes in several bands of rows.
+        for &(h, wd) in &[(1, 1), (7, 7), (9, 70), (33, 33), (150, 40)] {
             for ep in EPILOGUES {
                 for with_z in [false, true] {
                     if (h + 2 * p) < d * (k - 1) + 1 || (wd + 2 * p) < d * (k - 1) + 1 {
@@ -166,7 +167,9 @@ fn depthwise_matches_reference() {
                     let got = run_dw(&x, &w, Some(&b), z, &g, &ep);
                     let want = reference(&x, &w, Some(&b), z, &g, &ep);
                     let label = format!("k{k} s{s} d{d} p{p} {h}x{wd} {ep:?} z={with_z}");
-                    assert_close(&label, &got, &want, 1e-5, 1e-6);
+                    // An f32 sum of 81 taps can cancel to a few 1e-3 and keep 1e-6 of error.
+                    let atol = 1e-6 * (k * k).div_ceil(9) as f32;
+                    assert_close(&label, &got, &want, 1e-5, atol);
                 }
             }
         }
