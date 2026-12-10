@@ -2574,3 +2574,59 @@ fn tile_where_concat_fast_paths_bit_identical() {
     );
     assert_bits("Where [1, 576, 1]", &got, &want);
 }
+
+/// Transpose (`strided_copy`: contiguous rows, scalar tiles and NEON 16 x 16 tiles) gives
+/// ndarray's permuted copy bit for bit: every permutation of seeded shapes of rank 2-4, with
+/// sides around the 16-value tile (1, 15, 16, 17, 33) and stt_int8's `[1, 512, 600]` and
+/// `[1, 149, 16, 64]`; NaNs and signed zeros kept; on 1, 8 and 3 threads.
+#[test]
+fn transpose_tiles_bit_identical() {
+    let mut rng = Rng(91);
+    let sides = [1usize, 2, 15, 16, 17, 33, 48];
+    let mut shapes: Vec<Vec<usize>> = vec![vec![1, 512, 600], vec![1, 149, 16, 64], vec![32, 48]];
+    for _ in 0..24 {
+        let rank = 2 + (rng.next() % 3) as usize;
+        shapes.push(
+            (0..rank)
+                .map(|_| sides[(rng.next() % 7) as usize])
+                .collect(),
+        );
+    }
+    for shape in &shapes {
+        let mut x = rng.tensor(shape, 3.0);
+        for (i, v) in x.iter_mut().enumerate() {
+            match i % 13 {
+                5 => *v = f32::NAN,
+                9 => *v = -0.0,
+                _ => {}
+            }
+        }
+        let tx = f32t(&x);
+        let rank = shape.len();
+        let mut perm: Vec<usize> = (0..rank).collect();
+        // Every permutation, in lexicographic order.
+        loop {
+            let want = x
+                .view()
+                .permuted_axes(IxDyn(&perm))
+                .as_standard_layout()
+                .into_owned();
+            let attrs = vec![attr_ints(
+                "perm",
+                &perm.iter().map(|&p| p as i64).collect::<Vec<_>>(),
+            )];
+            let label = format!("Transpose {shape:?} by {perm:?}");
+            let got = || run("Transpose", 13, attrs.clone(), &[Some(&tx)], false);
+            assert_bits(&label, &got(), &want);
+            if shape.iter().product::<usize>() > 4096 {
+                same_bits_on_any_pool(&label, got);
+            }
+            let Some(i) = (0..rank - 1).rev().find(|&i| perm[i] < perm[i + 1]) else {
+                break;
+            };
+            let j = (i + 1..rank).rev().find(|&j| perm[j] > perm[i]).unwrap();
+            perm.swap(i, j);
+            perm[i + 1..].reverse();
+        }
+    }
+}

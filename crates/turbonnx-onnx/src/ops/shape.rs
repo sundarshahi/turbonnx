@@ -446,47 +446,107 @@ pub(crate) fn strided_copy<T: Copy + Send + Sync + 'static>(
         return vec![x[offset]];
     };
     let outer = &merged[..merged.len() - 1];
+    // Every index the description reaches lies in `x`: checked once here, so the copies below
+    // read without a check per value.
+    let (lo, hi) = merged
+        .iter()
+        .fold((offset as isize, offset as isize), |(lo, hi), &(d, s)| {
+            let span = (d as isize - 1) * s;
+            if s < 0 {
+                (lo + span, hi)
+            } else {
+                (lo, hi + span)
+            }
+        });
+    assert!(
+        lo >= 0 && (hi as usize) < x.len(),
+        "strided_copy: an index outside the input"
+    );
     // The axis before the rows, when it reads `x` at stride 1.
     let tiled = col_stride != 1 && outer.last().is_some_and(|&(_, s)| s == 1);
-    let base_of = |row: usize| {
-        let (mut r, mut base) = (row, offset as isize);
-        for &(d, s) in outer.iter().rev() {
-            base += (r % d) as isize * s;
-            r /= d;
-        }
-        base
+    // Whole 16 x 16 tiles of 4-byte values go through NEON 4 x 4 transposes.
+    #[cfg(target_arch = "aarch64")]
+    let neon = if turbonnx_cpu::isa::caps().neon {
+        size_of::<T>() == 4 && align_of::<T>() == 4
+    } else {
+        false
     };
     let fill = |first_row: usize, dst: &mut [std::mem::MaybeUninit<T>]| {
         let rows = dst.len() / row_len;
+        // An odometer over the outer axes: `pos` and the input offset of the current row, set
+        // once from `first_row` and stepped per row (no division per row).
+        let (mut pos, mut base) = (vec![0usize; outer.len()], offset as isize);
+        let mut rest = first_row;
+        for (p, &(d, s)) in pos.iter_mut().zip(outer).rev() {
+            *p = rest % d;
+            base += *p as isize * s;
+            rest /= d;
+        }
+        let step = |pos: &mut [usize], base: &mut isize| {
+            for (p, &(d, s)) in pos.iter_mut().zip(outer).rev() {
+                *p += 1;
+                *base += s;
+                if *p < d {
+                    return;
+                }
+                *p = 0;
+                *base -= d as isize * s;
+            }
+        };
+        let (src, out) = (x.as_ptr(), dst.as_mut_ptr().cast::<T>());
         let mut r = 0;
         while r < rows {
-            let base = base_of(first_row + r);
             if col_stride == 1 {
-                let src = &x[base as usize..base as usize + row_len];
-                for (d, &v) in dst[r * row_len..(r + 1) * row_len].iter_mut().zip(src) {
-                    d.write(v);
-                }
+                // SAFETY: the row's `row_len` values from `base` lie in `x` (checked above);
+                // output row `r` is in `dst`; the two never overlap.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.offset(base), out.add(r * row_len), row_len)
+                };
+                step(&mut pos, &mut base);
                 r += 1;
                 continue;
             }
-            // Rows `r..r + g` start at `base + k`: one run of the axis
-            // before the rows.
-            let g = if tiled {
-                let d_prev = outer[outer.len() - 1].0;
-                TRANSPOSE_TILE
-                    .min(d_prev - (first_row + r) % d_prev)
-                    .min(rows - r)
-            } else {
-                1
+            // Rows `r..r + g` start at `base + k`: one run of the axis before the rows, filled
+            // a tile of columns at a time so each cache line of `x` is used whole.
+            let g = match (tiled, pos.last()) {
+                (true, Some(&p)) => TRANSPOSE_TILE
+                    .min(outer[outer.len() - 1].0 - p)
+                    .min(rows - r),
+                _ => 1,
             };
             for c0 in (0..row_len).step_by(TRANSPOSE_TILE) {
                 let c1 = (c0 + TRANSPOSE_TILE).min(row_len);
+                #[cfg(target_arch = "aarch64")]
+                let whole = g.min(c1 - c0) == TRANSPOSE_TILE;
+                #[cfg(target_arch = "aarch64")]
+                if neon && whole {
+                    // SAFETY: the tile's rows `r..r + 16` and columns `c0..c0 + 16` lie in `x`
+                    // (checked above) and in `dst`; `neon` holds only for 4-byte, 4-aligned T.
+                    unsafe {
+                        neon::tile16(
+                            src.offset(base + c0 as isize * col_stride).cast(),
+                            col_stride,
+                            out.add(r * row_len + c0).cast(),
+                            row_len,
+                        )
+                    };
+                    continue;
+                }
                 for k in 0..g {
-                    let row = &mut dst[(r + k) * row_len..(r + k + 1) * row_len];
-                    for (c, d) in (c0..c1).zip(&mut row[c0..c1]) {
-                        d.write(x[(base + k as isize + c as isize * col_stride) as usize]);
+                    for c in c0..c1 {
+                        // SAFETY: row `r + k`'s value `c` is in `x` (checked above) and its
+                        // output in `dst`.
+                        unsafe {
+                            let v = src
+                                .offset(base + k as isize + c as isize * col_stride)
+                                .read();
+                            out.add((r + k) * row_len + c).write(v);
+                        }
                     }
                 }
+            }
+            for _ in 0..g {
+                step(&mut pos, &mut base);
             }
             r += g;
         }
@@ -514,6 +574,53 @@ pub(crate) fn strided_copy<T: Copy + Send + Sync + 'static>(
     // the other axes, so every chunk holds whole rows).
     unsafe { out.set_len(total) };
     out
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    /// One 16 x 16 tile of 4-byte values, as 4 x 4 register transposes:
+    /// `out[k * ldo + c] = src[k + c * lds]` for every `k, c < 16`.
+    ///
+    /// # Safety
+    ///
+    /// Every such `src` value must be readable and every `out` value writable, the two apart.
+    pub(super) unsafe fn tile16(src: *const u32, lds: isize, out: *mut u32, ldo: usize) {
+        for kk in (0..16).step_by(4) {
+            for cc in (0..16).step_by(4) {
+                // SAFETY: inside the tile (the caller's contract).
+                unsafe {
+                    let at = |j: usize| src.offset(kk as isize + (cc + j) as isize * lds);
+                    let (v0, v1, v2, v3) = (
+                        vld1q_u32(at(0)),
+                        vld1q_u32(at(1)),
+                        vld1q_u32(at(2)),
+                        vld1q_u32(at(3)),
+                    );
+                    let (t0, t1) = (vtrn1q_u32(v0, v1), vtrn2q_u32(v0, v1));
+                    let (t2, t3) = (vtrn1q_u32(v2, v3), vtrn2q_u32(v2, v3));
+                    let w = |a: uint32x4_t, b: uint32x4_t, hi: bool| {
+                        let (a, b) = (vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b));
+                        vreinterpretq_u32_u64(if hi {
+                            vtrn2q_u64(a, b)
+                        } else {
+                            vtrn1q_u64(a, b)
+                        })
+                    };
+                    let rows = [
+                        w(t0, t2, false),
+                        w(t1, t3, false),
+                        w(t0, t2, true),
+                        w(t1, t3, true),
+                    ];
+                    for (i, v) in rows.into_iter().enumerate() {
+                        vst1q_u32(out.add((kk + i) * ldo + cc), v);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
