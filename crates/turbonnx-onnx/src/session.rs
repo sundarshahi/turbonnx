@@ -596,7 +596,8 @@ impl Session {
     /// its own.
     ///
     /// What happens to the memory depends on the platform:
-    /// - Linux with glibc: when `trim` frees slots, it also asks glibc to give
+    /// - Linux with glibc: when `trim` frees slots that hold memory, it also
+    ///   asks glibc to give
     ///   all the free memory it holds back to the OS (`malloc_trim`), so the
     ///   process RSS falls at once, by the slots and by what earlier runs freed
     ///   (G1 Task 9c, 2-CPU arm64: STT int8 25 MiB lower than with the slots
@@ -612,17 +613,23 @@ impl Session {
     /// changes the allocator's settings.
     pub fn trim(&self) {
         let mut p = self.lock_arena();
-        if !matches!(*p, Parked::Idle(_)) {
-            return;
-        }
+        let held = match &*p {
+            Parked::Idle(a) => a.stats().held,
+            _ => return,
+        };
         *p = Parked::Empty;
         drop(p);
+        // An arena of empty slots freed nothing worth a process-wide trim.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        // SAFETY: `malloc_trim` only releases memory glibc holds free; no live
-        // block is touched.
-        unsafe {
-            libc::malloc_trim(0);
+        if held > 0 {
+            // SAFETY: `malloc_trim` only releases memory glibc holds free; no
+            // live block is touched.
+            unsafe {
+                libc::malloc_trim(0);
+            }
         }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = held;
     }
 
     /// What the slots parked in this session have done, `None` when no run
