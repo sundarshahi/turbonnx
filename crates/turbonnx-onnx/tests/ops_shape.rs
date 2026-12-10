@@ -3,8 +3,8 @@
 mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_i64};
-use turbonnx_onnx::TurbonnxError;
 use turbonnx_onnx::onnx::AttributeProto;
+use turbonnx_onnx::{Tensor, TurbonnxError};
 
 /// The ops this file covers.
 const OPS: &[&str] = &[
@@ -340,5 +340,131 @@ fn model_sized_outputs_are_refused_by_the_byte_cap() {
             "{op} took {:?}",
             start.elapsed()
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice before opset 10: `starts`, `ends` and `axes` are attributes, with
+// opset 10's clamping. Expected values: onnxruntime 1.32.0.
+
+/// `[3, 4]` holding 0..12.
+fn grid() -> Tensor {
+    t_f32(&[3, 4], (0..12).map(|v| v as f32).collect())
+}
+
+fn slice9(attrs: Vec<AttributeProto>) -> turbonnx_onnx::Result<Tensor> {
+    run_node("Slice", 9, attrs, vec![grid()], 1).map(|mut o| o.remove(0))
+}
+
+#[test]
+fn slice_opset9_attributes_match_ort() {
+    let cases: Vec<(&str, Vec<AttributeProto>, Tensor)> = vec![
+        (
+            "default axes, two of them",
+            vec![
+                attr_ints("starts", vec![0, 1]),
+                attr_ints("ends", vec![2, 3]),
+            ],
+            t_f32(&[2, 2], vec![1., 2., 5., 6.]),
+        ),
+        (
+            "negative start and end",
+            vec![
+                attr_ints("starts", vec![-2]),
+                attr_ints("ends", vec![-1]),
+                attr_ints("axes", vec![1]),
+            ],
+            t_f32(&[3, 1], vec![2., 6., 10.]),
+        ),
+        (
+            "negative axis",
+            vec![
+                attr_ints("starts", vec![1]),
+                attr_ints("ends", vec![3]),
+                attr_ints("axes", vec![-1]),
+            ],
+            t_f32(&[3, 2], vec![1., 2., 5., 6., 9., 10.]),
+        ),
+        (
+            "clamped, INT64_MAX end",
+            vec![
+                attr_ints("starts", vec![-100, 1]),
+                attr_ints("ends", vec![1000, i64::MAX]),
+                attr_ints("axes", vec![0, 1]),
+            ],
+            t_f32(&[3, 3], vec![1., 2., 3., 5., 6., 7., 9., 10., 11.]),
+        ),
+        (
+            "axes out of order",
+            vec![
+                attr_ints("starts", vec![1, 2]),
+                attr_ints("ends", vec![4, 3]),
+                attr_ints("axes", vec![1, 0]),
+            ],
+            t_f32(&[1, 3], vec![9., 10., 11.]),
+        ),
+        (
+            "start past end",
+            vec![
+                attr_ints("starts", vec![2]),
+                attr_ints("ends", vec![1]),
+                attr_ints("axes", vec![0]),
+            ],
+            t_f32(&[0, 4], vec![]),
+        ),
+    ];
+    for (label, attrs, want) in cases {
+        let got = slice9(attrs).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_close(label, &got, &want, 0.0, 0.0);
+    }
+}
+
+/// Opset 1, the first Slice, reads the same attributes; INT32_MAX ends a range.
+#[test]
+fn slice_opset1_int32_max_end() {
+    let got = run_node(
+        "Slice",
+        1,
+        vec![
+            attr_ints("starts", vec![1]),
+            attr_ints("ends", vec![i64::from(i32::MAX)]),
+            attr_ints("axes", vec![0]),
+        ],
+        vec![grid()],
+        1,
+    )
+    .unwrap();
+    let want = t_f32(&[2, 4], (4..12).map(|v| v as f32).collect());
+    assert_close("opset 1", &got[0], &want, 0.0, 0.0);
+}
+
+#[test]
+fn slice_opset9_bad_attributes_are_errors() {
+    let cases: Vec<(&str, Vec<AttributeProto>)> = vec![
+        ("no starts", vec![attr_ints("ends", vec![2])]),
+        ("no ends", vec![attr_ints("starts", vec![0])]),
+        (
+            "lengths differ",
+            vec![attr_ints("starts", vec![0, 0]), attr_ints("ends", vec![2])],
+        ),
+        (
+            "duplicate axes",
+            vec![
+                attr_ints("starts", vec![0, 0]),
+                attr_ints("ends", vec![2, 2]),
+                attr_ints("axes", vec![1, 1]),
+            ],
+        ),
+        (
+            "axis out of range",
+            vec![
+                attr_ints("starts", vec![0]),
+                attr_ints("ends", vec![2]),
+                attr_ints("axes", vec![2]),
+            ],
+        ),
+    ];
+    for (label, attrs) in cases {
+        assert!(slice9(attrs).is_err(), "{label}");
     }
 }

@@ -947,7 +947,6 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
     let err = match node.op_type {
         "Resize" => resize::static_unsupported(&node),
         "GridSample" => resize::grid_sample_static_unsupported(&node),
-        "Slice" if opset < 10 => Some(unsupported("Slice")),
         "Constant" if !CONSTANT_VALUE_ATTRS.iter().any(|a| node.attr(a).is_some()) => {
             Some(unsupported("Constant"))
         }

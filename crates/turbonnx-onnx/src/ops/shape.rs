@@ -939,18 +939,12 @@ pub(crate) fn split(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
 }
 
 // ---------------------------------------------------------------------------
-// Slice (opset >= 10's input form only; below that is `Err(Unsupported)`
-// since M1 models use opset 11-20). Clamps per `slice_helper.h`'s
-// `PrepareForComputeHelper` and never errors on an out-of-range value.
+// Slice. Clamps per `slice_helper.h`'s `PrepareForComputeHelper` and never
+// errors on an out-of-range value.
 
+/// Before opset 10 `starts`, `ends` and `axes` are attributes and every step
+/// is 1; from 10 they are inputs. Both forms clamp the same way.
 pub(crate) fn slice(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    if node.opset < 10 {
-        return Err(TurbonnxError::Unsupported {
-            op: "Slice".to_string(),
-            domain: node.proto.domain.clone(),
-            opset: node.opset,
-        });
-    }
     let x = Node::input(inputs, 0)?;
     let rank = x.shape().len();
     if rank == 0 {
@@ -958,17 +952,33 @@ pub(crate) fn slice(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
             "Slice: cannot slice a scalar".to_string(),
         ));
     }
-    let starts = Node::input(inputs, 1)?.as_i64_vec()?;
-    let ends = Node::input(inputs, 2)?.as_i64_vec()?;
+    let (starts, ends, axes, steps) = if node.opset < 10 {
+        let required = |name: &str| {
+            node.attr_ints(name).ok_or_else(|| {
+                TurbonnxError::Model(format!("Slice: attribute '{name}' is required"))
+            })
+        };
+        let (starts, ends) = (required("starts")?, required("ends")?);
+        let n = starts.len();
+        let axes = node
+            .attr_ints("axes")
+            .unwrap_or_else(|| (0..n as i64).collect());
+        (starts, ends, axes, vec![1; n])
+    } else {
+        let starts = Node::input(inputs, 1)?.as_i64_vec()?;
+        let ends = Node::input(inputs, 2)?.as_i64_vec()?;
+        let n = starts.len();
+        let axes: Vec<i64> = match inputs.get(3).copied().flatten() {
+            Some(t) => t.as_i64_vec()?,
+            None => (0..n as i64).collect(),
+        };
+        let steps: Vec<i64> = match inputs.get(4).copied().flatten() {
+            Some(t) => t.as_i64_vec()?,
+            None => vec![1; n],
+        };
+        (starts, ends, axes, steps)
+    };
     let n = starts.len();
-    let axes: Vec<i64> = match inputs.get(3).copied().flatten() {
-        Some(t) => t.as_i64_vec()?,
-        None => (0..n as i64).collect(),
-    };
-    let steps: Vec<i64> = match inputs.get(4).copied().flatten() {
-        Some(t) => t.as_i64_vec()?,
-        None => vec![1; n],
-    };
     if ends.len() != n || axes.len() != n || steps.len() != n {
         return Err(TurbonnxError::Model(
             "Slice: 'starts'/'ends'/'axes'/'steps' must have the same length".to_string(),
