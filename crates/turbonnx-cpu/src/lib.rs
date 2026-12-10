@@ -162,10 +162,11 @@ pub fn gemv_f32(a: &[f32], b_t: &[f32], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
-/// gemm over buffers already checked to be `a: [m, k]`, `b_t: [out.len() / m, k]` and
-/// `out: [m, out.len() / m]`, with `m > 0`, `k > 0` and `out` non-empty. The check below is a
-/// real `assert!`, not a debug one: the gemm crate gets raw pointers, and a safe fn must not
-/// lean on its callers alone. It is one compare per GEMM, or per block of a GEMV.
+/// gemm over `a: [m, k]`, `b_t: [out.len() / m, k]` and `out: [m, out.len() / m]`, with
+/// `m > 0` and `k > 0`. It checks that itself with a real `assert!`, not a debug one, its
+/// products checked so none can wrap to match a short buffer: the gemm crate gets raw
+/// pointers, and a safe fn must not lean on its callers alone. It is a few compares per GEMM,
+/// or per block of a GEMV.
 fn gemm_checked(
     a: &[f32],
     b_t: &[f32],
@@ -174,14 +175,18 @@ fn gemm_checked(
     out: &mut [f32],
     parallelism: gemm::Parallelism,
 ) {
-    let n = out.len() / m;
+    let n = out.len() / m.max(1);
     assert!(
-        a.len() == m * k && b_t.len() == n * k && out.len() == m * n,
+        m > 0
+            && k > 0
+            && m.checked_mul(k) == Some(a.len())
+            && n.checked_mul(k) == Some(b_t.len())
+            && m.checked_mul(n) == Some(out.len()),
         "gemm_checked: buffers do not match m = {m}, k = {k}"
     );
     // gemm takes isize strides; every length above fits in a slice, so these fit in isize.
     let (k_s, n_s) = (k as isize, n as isize);
-    // SAFETY: the callers checked the three buffers to hold exactly m*k, n*k and m*n f32s,
+    // SAFETY: the assert above checked the three buffers to hold exactly m*k, n*k and m*n f32s,
     // and the strides below address only those elements: a as row-major [m, k]; b_t read as
     // the [k, n] matrix b (row stride 1, column stride k); out as row-major [m, n].
     // gemm's convention is dst = alpha * dst + beta * (lhs . rhs); read_dst = false ignores
@@ -397,5 +402,14 @@ mod tests {
             &mut out,
             gemm::Parallelism::None,
         );
+    }
+
+    /// `m * k` here wraps to 0 in a release build, so an unchecked product would match the
+    /// empty buffers; the checked one does not.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "gemm_checked")]
+    fn gemm_checked_refuses_products_that_wrap() {
+        super::gemm_checked(&[], &[], 1 << 33, 1 << 31, &mut [], gemm::Parallelism::None);
     }
 }

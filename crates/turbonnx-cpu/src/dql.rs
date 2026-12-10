@@ -138,7 +138,7 @@ pub(crate) fn quantize(x: &[f32], scale: f32, zero_point: u8, y: &mut [u8], neon
     assert_eq!(x.len(), y.len(), "quantize: x and y differ in length");
     #[cfg(target_arch = "aarch64")]
     if neon {
-        // SAFETY: as in `lanes_min_max`; `y` is as long as `x`.
+        // SAFETY: as in `lanes_min_max`; the assert above made `y` as long as `x`.
         return unsafe { neon::quantize(x, scale, zero_point, y) };
     }
     let _ = neon;
