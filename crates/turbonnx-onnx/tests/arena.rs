@@ -1355,3 +1355,72 @@ fn rss_plateaus_by_ten_runs() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Set by `trim_returns_parked_memory_to_the_os` in the child it spawns.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRIM_CHILD: &str = "TURBONNX_ARENA_TRIM_CHILD";
+
+/// Resident bytes of this process now (`/proc/self/statm`), not its peak.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rss_now() -> u64 {
+    let statm = std::fs::read_to_string("/proc/self/statm").expect("statm");
+    let pages: u64 = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|p| p.parse().ok())
+        .expect("resident pages");
+    // SAFETY: sysconf only reads a system constant.
+    pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
+}
+
+/// On glibc, `trim` gives the slots' memory back to the OS: after a run of PP-OCRv6 det,
+/// whose slots park about 100 MiB, RSS falls by at least half the parked bytes across `trim`.
+/// glibc gives the slot blocks mappings of their own and unmaps them when they are freed, so
+/// this holds without `malloc_trim` (G1 Task 9c, 2-CPU arm64: 102.4 MiB parked, RSS 185.5 ->
+/// 85.5 MiB). It fails if `trim` stops freeing the slots, or if glibc keeps them (with
+/// `GLIBC_TUNABLES` raising its mmap and trim thresholds, RSS fell 50.0 of 102.4 MiB). In a
+/// fresh child, so no other test moves its RSS.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[ignore = "needs TURBONNX_FIXTURES"]
+fn trim_returns_parked_memory_to_the_os() {
+    if std::env::var_os(TRIM_CHILD).is_none() {
+        let _serial = serial();
+        let out = Command::new(std::env::current_exe().expect("test binary path"))
+            .args(["--exact", "trim_returns_parked_memory_to_the_os"])
+            .args(["--ignored", "--nocapture"])
+            .env(TRIM_CHILD, "1")
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        println!("{stdout}");
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let dir = Path::new(&std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES"))
+        .join("ppocr_v6_det");
+    let s = Session::from_path(&dir.join("model.onnx")).expect("load");
+    drop(s.run(fixture_feeds(&s, &dir)).expect("run"));
+    let parked = s.arena_stats().expect("slots parked").held as u64;
+    assert!(parked >= 30 * MIB as u64, "parked only {parked} bytes");
+    let before = rss_now();
+    s.trim();
+    let after = rss_now();
+    let mib = |b: u64| b as f64 / MIB as f64;
+    println!(
+        "parked {:.1} MiB; RSS {:.1} -> {:.1} MiB across trim",
+        mib(parked),
+        mib(before),
+        mib(after)
+    );
+    assert!(
+        before.saturating_sub(after) >= parked / 2,
+        "RSS fell {:.1} MiB across trim, under half the {:.1} MiB parked",
+        mib(before.saturating_sub(after)),
+        mib(parked)
+    );
+}
