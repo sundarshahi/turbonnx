@@ -314,7 +314,8 @@ pub(super) fn identity(cx: &mut Ctx) -> Result<usize> {
 }
 
 /// A Dropout whose Y is its X at every run: it has an X and a Y, no node or
-/// graph output reads its mask, and its `training_mode`, if any, is a
+/// graph output reads its mask, its `ratio`, if any, is a constant
+/// `ops::dropout_ratio` accepts, and its `training_mode`, if any, is a
 /// constant false. ORT's non-training build drops a Dropout whatever its
 /// `training_mode`; one in training mode stays here, and fails to run.
 fn dropout_is_identity(cx: &Ctx, i: usize) -> bool {
@@ -324,6 +325,12 @@ fn dropout_is_identity(cx: &Ctx, i: usize) -> bool {
         && !node.input.is_empty()
         && !node.output.is_empty()
         && node.output[1..].iter().all(unread)
+        && node.input.get(1).is_none_or(|r| {
+            r.is_empty()
+                || cx
+                    .constant(r)
+                    .is_some_and(|t| ops::dropout_ratio(t).is_ok())
+        })
         && node.input.get(2).is_none_or(|t| {
             t.is_empty() || matches!(cx.constant(t), Some(Tensor::Bool(a)) if a.iter().all(|&b| !b))
         })

@@ -1082,6 +1082,24 @@ fn run_lent(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     }
 }
 
+/// A Dropout `ratio` input's value: one F32 or F64 in [0, 1), else `Err`,
+/// as onnxruntime 1.32.0's `GetRatioOrDefault` requires even at inference.
+/// (It does not check the `ratio` attribute of opsets 7-11, nor does this.)
+pub(crate) fn dropout_ratio(r: &Tensor) -> Result<f64> {
+    let v = match r {
+        Tensor::F32(a) if a.len() == 1 => a.iter().next().map(|&v| f64::from(v)),
+        Tensor::F64(a) if a.len() == 1 => a.iter().next().copied(),
+        _ => None,
+    };
+    v.filter(|v| (0.0..1.0).contains(v)).ok_or_else(|| {
+        TurbonnxError::Model(format!(
+            "Dropout: 'ratio' must be one value in [0, 1), got {:?} of shape {:?}",
+            r.dtype(),
+            r.shape()
+        ))
+    })
+}
+
 /// Dropout at inference: Y is X, moved when the node owns it. A mask output,
 /// when the node names one, is what onnxruntime 1.32.0 writes: zeros of X's
 /// type before opset 10, false at 10 and 11, true from 12. Training mode
@@ -1098,11 +1116,7 @@ fn dropout(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<
             )));
         }
     };
-    let ratio = match given(1) {
-        Some(Tensor::F32(r)) => r.iter().next().map(|&v| f64::from(v)),
-        Some(Tensor::F64(r)) => r.iter().next().copied(),
-        _ => None,
-    };
+    let ratio = given(1).map(dropout_ratio).transpose()?;
     if training && ratio.unwrap_or(0.5) != 0.0 {
         return Err(TurbonnxError::Unsupported {
             op: "Dropout (training_mode)".to_string(),

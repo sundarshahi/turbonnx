@@ -1160,4 +1160,17 @@ fn dropout_goes_when_its_mask_is_unused() {
         matches!(s.run(feed()), Err(TurbonnxError::Unsupported { .. })),
         "training mode must not run as an identity"
     );
+
+    // A constant ratio outside [0, 1) keeps the node, which then fails to
+    // run, as in onnxruntime 1.32.0; one inside it goes.
+    for (r, removed) in [(1.0, 0), (-0.1, 0), (0.25, 1)] {
+        let m = graph(
+            node("Dropout", &["r", "ratio"], &["d"], vec![]),
+            vec![t_f32(&[], vec![r]).to_proto("ratio")],
+            &["y"],
+        );
+        let s = session(&m, None).expect("ratio session");
+        assert_eq!(s.opt_stats().0.get("identity"), Some(&removed), "ratio {r}");
+        assert_eq!(s.run(feed()).is_ok(), removed == 1, "ratio {r}");
+    }
 }

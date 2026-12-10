@@ -536,3 +536,37 @@ fn dropout_training_mode_is_unsupported() {
         }
     }
 }
+
+/// A `ratio` input outside [0, 1), or not one value, is an error, fed or
+/// constant, as in onnxruntime 1.32.0 (`GetRatioOrDefault`). The `ratio`
+/// attribute of opsets 7-11 is not checked there, and runs here too.
+#[test]
+fn dropout_ratio_outside_0_1_is_an_error() {
+    for ratio in [
+        t_f32(&[], vec![1.0]),
+        t_f32(&[], vec![-0.1]),
+        t_f32(&[2], vec![0.1, 0.2]),
+    ] {
+        for inits in [&[][..], &[1]] {
+            for n_out in [1, 2] {
+                let inputs = vec![x23(), ratio.clone()];
+                let got = run_node_with_inits("Dropout", 13, vec![], inputs, n_out, inits);
+                assert!(
+                    got.is_err(),
+                    "ratio {ratio:?}, inits {inits:?}, {n_out} outputs: {got:?}"
+                );
+            }
+        }
+    }
+    let ratio = |r: f32| AttributeProto {
+        name: "ratio".to_string(),
+        f: r,
+        ..Default::default()
+    };
+    for opset in [7, 10] {
+        for r in [1.0, -0.1] {
+            let y = run_node("Dropout", opset, vec![ratio(r)], vec![x23()], 1).unwrap();
+            assert_close(&format!("opset {opset} ratio {r}"), &y[0], &x23(), 0.0, 0.0);
+        }
+    }
+}
