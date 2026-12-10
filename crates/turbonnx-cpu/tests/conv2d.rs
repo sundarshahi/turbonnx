@@ -637,7 +637,7 @@ fn run_winograd(
 /// every epilogue, with and without a residual, a batch of two.
 #[test]
 fn winograd_matches_direct_conv() {
-    let cases: [(usize, usize, usize, usize, Pads); 10] = [
+    let cases: [(usize, usize, usize, usize, Pads); 12] = [
         (32, 32, 8, 8, (1, 1, 1, 1)),
         (33, 64, 9, 15, (1, 1, 1, 1)),
         (64, 33, 15, 16, (0, 0, 0, 0)),
@@ -648,6 +648,9 @@ fn winograd_matches_direct_conv() {
         (128, 128, 15, 15, (1, 1, 1, 1)),
         (32, 64, 10, 10, (0, 0, 0, 0)),
         (64, 128, 9, 9, (1, 0, 0, 1)),
+        // Pads wider than the input: whole tile segments lie in the pad.
+        (32, 32, 8, 8, (1, 1, 1, 100)),
+        (32, 32, 8, 8, (1, 100, 1, 1)),
     ];
     for (i, &(c, m, h, wd, pads)) in cases.iter().enumerate() {
         let seed = 100 * i as u32;
@@ -823,24 +826,34 @@ fn max_pool_windows_bit_identical_with_nan() {
     }
 }
 
-/// A Winograd worker's working set is at most 256 KiB per thread (G-R8, a quarter of N1's L2)
-/// for every eligible class, up to the largest: `c_in + c_out` = 409 (10 tiles), and the
-/// census's 128 -> 256. The census's 256-channel classes (256 -> 512 was 768 KiB before the
-/// bound) and one channel past 409 leave blocks under 10 tiles: outside the class.
+/// A Winograd worker's whole working set, `Sgemm`'s B panel included, is at most 256 KiB per
+/// thread (G-R8, a quarter of N1's L2) for every eligible class: every `c_in` and `c_out` up to
+/// 600, the census's (to 128 -> 256) and the largest (10 tiles: 32 -> 373, 200 -> 189). The
+/// census's 256-channel classes (256 -> 512 was 768 KiB before the bound) and one channel past
+/// the largest leave blocks under 10 tiles: outside the class.
 #[test]
 fn winograd_working_set_is_at_most_256_kib() {
+    for c_in in 32..=600 {
+        for c_out in 32..=600 {
+            if let Some(bytes) = winograd_working_set(c_in, c_out) {
+                assert!(bytes <= 256 << 10, "{c_in} -> {c_out}: {bytes} bytes");
+            }
+        }
+    }
     for (c_in, c_out) in [
         (32, 32),
         (64, 64),
         (128, 128),
         (128, 256),
-        (204, 205),
-        (32, 377),
+        (200, 189),
+        (32, 373),
     ] {
-        let bytes = winograd_working_set(c_in, c_out).expect("in the class");
-        assert!(bytes <= 256 << 10, "{c_in} -> {c_out}: {bytes} bytes");
+        assert!(
+            winograd_working_set(c_in, c_out).is_some(),
+            "{c_in} -> {c_out}"
+        );
     }
-    for (c_in, c_out) in [(204, 206), (32, 378), (256, 64), (256, 256), (256, 512)] {
+    for (c_in, c_out) in [(200, 190), (32, 374), (256, 64), (256, 256), (256, 512)] {
         assert_eq!(winograd_working_set(c_in, c_out), None, "{c_in} -> {c_out}");
         let g = dense3(1, c_in, 8, 8, (1, 1, 1, 1));
         assert!(!winograd_applies(&g, c_out, 1), "{c_in} -> {c_out}");

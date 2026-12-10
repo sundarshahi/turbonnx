@@ -12,9 +12,9 @@
 //!   same bits (X-R4). `Sgemm`'s bits depend on its call's shape alone, and the blocks depend on
 //!   the conv's shape alone, so neither the thread count nor the level changes a bit.
 //! - Blocks hold `block_tiles` tiles. A worker's whole working set (the 16 products' inputs
-//!   and outputs and the four padded input rows a block row reads, `working_set`) is at most
-//!   256 KiB per thread: G-R8's N1-sized blocking, a quarter of Neoverse N1's private 1 MiB L2,
-//!   leaving room for `Sgemm`'s packed B. A conv whose blocks would hold fewer than
+//!   and outputs, the four padded input rows a block row reads, and the B panel `Sgemm` copies
+//!   for a product: `winograd_working_set`) is at most 256 KiB per thread: G-R8's N1-sized
+//!   blocking, a quarter of Neoverse N1's private 1 MiB L2. A conv whose blocks would hold fewer than
 //!   `MIN_TILES` tiles is outside the class and takes im2col: the census's 256-channel classes
 //!   (5 to 8 tiles) measured 0.78-1.07x of im2col at 1 thread, under G-R13's 1.15x.
 //!   Rejected: 32 KiB (N1's L1 share), 1 to 7 tiles a block, measured 0.13-0.60x of im2col at
@@ -155,12 +155,21 @@ fn buffers(c_in: usize, c_out: usize, tb: usize) -> [usize; 3] {
     ]
 }
 
-/// The bytes of a worker's buffers (`buffers`) for a `c_in -> c_out` conv, or `None` outside
-/// the class (`block_tiles` 0). The probe tests use to check the 256 KiB bound.
+/// The values of the B panel a product's `Sgemm` copies (an untransposed plain B: one panel of
+/// 16 columns, at most `k` = `c_in` rows), counted against the worker's 256 KiB.
+fn sgemm_panel(c_in: usize) -> usize {
+    c_in.saturating_mul(16)
+}
+
+/// The bytes of a worker's working set for a `c_in -> c_out` conv, its buffers (`buffers`) and
+/// the `Sgemm` B panel (`sgemm_panel`), or `None` outside the class (`block_tiles` 0). The probe
+/// tests use to check the 256 KiB bound.
 #[doc(hidden)]
 pub fn winograd_working_set(c_in: usize, c_out: usize) -> Option<usize> {
     let tb = block_tiles(c_in, c_out);
-    (tb > 0).then(|| buffers(c_in, c_out, tb).iter().sum::<usize>() * size_of::<f32>())
+    (tb > 0).then(|| {
+        (buffers(c_in, c_out, tb).iter().sum::<usize>() + sgemm_panel(c_in)) * size_of::<f32>()
+    })
 }
 
 /// The fewest tiles a block may hold. At 256 KiB, 128 -> 256 (10 tiles) measured 1.24x of
@@ -168,7 +177,7 @@ pub fn winograd_working_set(c_in: usize, c_out: usize) -> Option<usize> {
 /// (G1 Task 7 fix round 1): each of the 16 products is then too narrow an `Sgemm`.
 const MIN_TILES: usize = 10;
 
-/// Tiles per block: the most whose buffers (`buffers`) fit 256 KiB, with one product's
+/// Tiles per block: the most whose buffers (`buffers`) and `Sgemm` panel fit 256 KiB, with one product's
 /// `c_in x tiles` inputs within 8 KiB, at most 256, a multiple of 16 (`Sgemm`'s panel) from 16
 /// up; 0 below `MIN_TILES`. The shape alone sets it, never the thread count. (512 KiB measured
 /// 1.3-1.8x slower on 32-channel convs and AuraFace's 64- and 128-channel ones at 1 thread, and
@@ -180,7 +189,8 @@ fn block_tiles(c_in: usize, c_out: usize) -> usize {
         .saturating_add(c_out)
         .saturating_mul(16)
         .saturating_add(8);
-    let tb = ((VALUES - 8) / per_tile).min(2048 / c_in.max(1)).min(256);
+    let room = VALUES.saturating_sub(8).saturating_sub(sgemm_panel(c_in));
+    let tb = (room / per_tile).min(2048 / c_in.max(1)).min(256);
     match tb {
         16.. => tb / 16 * 16,
         MIN_TILES.. => tb,
@@ -456,9 +466,13 @@ fn fill_rows(
             dst.fill(0.0);
             continue;
         }
-        let src = &plane[iy as usize * g.w..][..g.w];
         dst[..lo].fill(0.0);
-        dst[lo..hi].copy_from_slice(&src[(first + lo as isize) as usize..][..hi - lo]);
+        // `lo == hi` when the whole segment lies in a pad: nothing to copy, and the source
+        // start may then be outside the row.
+        if lo < hi {
+            let src = &plane[iy as usize * g.w..][..g.w];
+            dst[lo..hi].copy_from_slice(&src[(first + lo as isize) as usize..][..hi - lo]);
+        }
         dst[hi..].fill(0.0);
     }
 }
