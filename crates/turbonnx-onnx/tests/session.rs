@@ -1267,3 +1267,52 @@ fn only_weight_layers_feeding_a_dynamic_quantize_keep_the_gemm_crate() {
         assert_eq!(s.prepacked_f32_weights(), (1, 0), "only w2's reader packs");
     }
 }
+
+/// A ConvTranspose's constant W is transposed once at load and the decoded W dropped, so one
+/// copy is held, and nodes reading it with the same group share it. Each gives the bits of the
+/// same op with W fed (transposed per run): the 2x2 stride-2 direct path, and the grouped
+/// col2im one.
+#[test]
+fn conv_transpose_holds_w_transposed_once() {
+    let w = t_f32(
+        &[4, 3, 2, 2],
+        (0..48).map(|v| (v as f32 * 0.37).sin()).collect(),
+    );
+    let x = t_f32(
+        &[1, 4, 3, 5],
+        (0..60).map(|v| (v as f32 * 0.21).cos()).collect(),
+    );
+    let strides = AttributeProto {
+        name: "strides".to_string(),
+        ints: vec![2, 2],
+        ..Default::default()
+    };
+    let mut nodes = Vec::new();
+    for y in ["y1", "y2"] {
+        let mut n = op_node("ConvTranspose", &["x", "w"], y, &[], &[]);
+        n.attribute.push(strides.clone());
+        nodes.push(n);
+    }
+    nodes.push(op_node(
+        "ConvTranspose",
+        &["x", "w"],
+        "y3",
+        &[("group", 2)],
+        &[],
+    ));
+    let s = f32_model(nodes.clone(), &[("w", &w)], &["y1", "y2", "y3"]);
+    assert_eq!(s.prepacked_conv_t_weights(), (3, 0));
+    let got = s.run(vec![("x".to_string(), x.clone())]).expect("run");
+    for (node, (name, y)) in nodes.into_iter().zip(got) {
+        let fed = run_node(
+            "ConvTranspose",
+            13,
+            node.attribute,
+            vec![x.clone(), w.clone()],
+            1,
+        )
+        .expect("fed W")
+        .remove(0);
+        assert_close(&name, &y, &fed, 0.0, 0.0);
+    }
+}

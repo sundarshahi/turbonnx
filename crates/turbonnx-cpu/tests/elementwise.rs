@@ -496,4 +496,8 @@ fn prelu_and_swish_epilogues_match_the_standalone_ops() {
     let mut got = x.clone();
     let short = Epilogue::PRelu(slope[..channels - 1].to_vec().into());
     assert!(short.apply_rows(&mut got, len, None, None).is_err());
+    // `apply` past the last slope leaves the values as they are, never a panic.
+    let mut got = x.clone();
+    short.apply(&mut got, channels - 1);
+    assert_eq!(bits(&got), bits(&x), "short PRelu apply");
 }

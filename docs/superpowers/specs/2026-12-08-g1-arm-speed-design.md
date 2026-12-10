@@ -93,6 +93,17 @@ Two facts from the code decide most of G1:
 
 - Real Graviton hardware, cloud time and any t4g measurement (the user's call, 12-08).
 - x86 (X1). X1 inherits `turbonnx_cpu::isa`, Winograd and the planned buffer from G1 (G-R1, G-R13, G-R6).
+  - **Deferred to X1: the indirect (im2col-free) conv (G1 Task 7, item C).** Not built, and its 1.15× gate
+    was **not run**: no prototype was measured. G1 judged it on a ceiling only, the whole conv node against
+    the GEMM alone on the same product (what any im2col-free method could at most remove):
+    - RTMPose 7×7 s1 (384→17, 8×6 output, K = 18,816): 6.61× at 1T, **10.9×** at default threads.
+    - Tiny-Cin first layers and small 3×3 convs: YuNet 3×3 s2 (C_in 3) 2.20× / 3.70×; RTMPose 3×3 s1
+      C_in, C_out < 32 1.66× / 3.41×; RTMPose 3×3 s2 1.59× / 3.20×; PP-OCRv5 det 3×3 s2 2.13× / 3.00×.
+    - Others: AuraFace 3×3 s2 1.34× / 1.79×, PP-OCRv6 det 3×3 s2 1.18× / 1.35×; PP-OCRv6 det 7×7, 5×5 and
+      2×2 s1 and PP-OCRv5 det 3×3 C_out < 32 at 1T are below 1×, where the tiled im2col beats one GEMM.
+    - It needs NHWC (or NCHWc): an indirect conv points each `(pixel, ky, kx)` at C contiguous channels.
+      In NCHW the only im2col-free form packs Sgemm's B panels straight from X, which G1 Task 8e measured
+      8–15% slower at 1T and up to 2.5× slower at 10 threads than im2col into a row-major tile.
 - SVE/SVE2, SME/SME2, bf16 and fp16 arms: Graviton2 lacks them, and Graviton3+ and M4 belong to X2.
 - An ARMv8.0 int8 kernel without dotprod, for old phones (X2). Below dotprod the int8 GEMM runs scalar.
 - The LLM paths (L2b).

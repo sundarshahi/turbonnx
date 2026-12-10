@@ -972,6 +972,9 @@ fn near_miss_epilogues_do_not_fuse() {
         }
         // The Add alone may still fuse as a plain residual (ORT's rule, as in O2); the
         // activation must not.
+        if act == "HardSwish" {
+            assert_eq!(stats["conv_residual_add"], 1, "{label}: conv_residual_add");
+        }
         let ran = ops_run(&fused, x_feed(&shape));
         assert!(
             ran.iter().any(|o| o == act),

@@ -675,8 +675,9 @@ fn winograd_matches_direct_conv() {
 }
 
 /// Stride 2, dilation 2, two groups, 31 input channels, 31 output channels and a 7x7 output
-/// each take a conv out of Winograd's class: `winograd_applies` is false, the kernel refuses it
-/// with `Err` (never a panic), and the general conv still computes it.
+/// each take a conv out of Winograd's class:
+/// `winograd_applies` is false and the kernel refuses it with `Err` (never a panic). That the
+/// general conv still computes them is `conv_fast.rs`'s `winograd_conv_matches_im2col`.
 #[test]
 fn winograd_refuses_outside_its_class() {
     let base = dense3(1, 32, 16, 16, (1, 1, 1, 1));
@@ -716,8 +717,6 @@ fn winograd_refuses_outside_its_class() {
         let mut y = vec![0.0; g.n * m * g.oh * g.ow];
         let got = winograd_3x3_f32(&x, &packed, None, None, &g, &Epilogue::None, &mut y);
         assert!(got.is_err(), "{label}: the kernel ran outside its class");
-        let y = im2col_conv(&x, &conv_w(m, g.c, 1), m, None, None, &g, &Epilogue::None);
-        assert!(y.iter().all(|v| v.is_finite()), "{label}: general conv");
     }
     // Wrong lengths are `Err` too.
     let packed = winograd_pack(&conv_w(32, 32, 1), 32, 32).unwrap();

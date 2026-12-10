@@ -34,7 +34,8 @@ pub enum Epilogue {
 }
 
 impl Epilogue {
-    /// The activation on `x`, all of it output channel `channel`.
+    /// The activation on `x`, all of it output channel `channel`. A `PRelu` with no slope for
+    /// `channel` leaves `x` as it is: callers run `check_channels` first.
     pub fn apply(&self, x: &mut [f32], channel: usize) {
         let op = match *self {
             Epilogue::None => return,
@@ -50,7 +51,9 @@ impl Epilogue {
                 return;
             }
             Epilogue::PRelu(ref slope) => {
-                let s = slope[channel];
+                let Some(&s) = slope.get(channel) else {
+                    return;
+                };
                 for v in x.iter_mut() {
                     *v = if *v >= 0.0 { *v } else { s * *v };
                 }

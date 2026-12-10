@@ -11,10 +11,12 @@
 //!   arm (four tiles per vector, at the `neon` ISA level and above) and the portable one give the
 //!   same bits (X-R4). `Sgemm`'s bits depend on its call's shape alone, and the blocks depend on
 //!   the conv's shape alone, so neither the thread count nor the level changes a bit.
-//! - Blocks hold `block_tiles` tiles: one product's transformed inputs (`c_in x tiles`) stay
-//!   within 8 KiB, and all 16 products' inputs and outputs within 256 KiB (at least 16 tiles,
-//!   which more than 256 channels in and out take past it), under G-R8's 32 KiB per product and
-//!   N1's 1 MiB L2.
+//! - Blocks hold `block_tiles` tiles (16 to 256): one product's transformed inputs
+//!   (`c_in x tiles`) stay within 8 KiB, and a worker's whole working set, all 16 products'
+//!   inputs and outputs, within 256 KiB (N1's 1 MiB L2 holds it; more than 256 channels in and
+//!   out take it past). That is over G-R8's 32 KiB per thread: at 32 KiB a block holds 1 to 7
+//!   tiles, and every census class measured slower than im2col at 1 thread (G1 Task 7 fix
+//!   round 1), so the bound is open.
 //!
 //! The values differ from the direct sum's by the transforms' roundings (F(2,3) multiplies the
 //! error by a small constant; X-R21 rejected F(4,3) for its larger growth).
@@ -29,6 +31,11 @@ use crate::{Epilogue, MatA, MatB, Sgemm};
 
 /// The 16 transformed weight matrices `U[xi] = (G g G^T)[xi]`, each `[c_out, c_in]` row-major:
 /// `Sgemm`'s A, read in place.
+///
+/// Not a `PackedF32`: that type is a packed B, and `Sgemm` packs B only. U is the A of
+/// `U[xi] . V[xi]`, which `Sgemm` reads row-major in place, so plain rows are already its
+/// fastest form. Making U a B would mean computing `V^T . U^T`, with the block's tiles as the
+/// rows and the output tiles transposed after: more work for no gain.
 #[derive(Debug)]
 pub struct WinogradWeights {
     c_out: usize,
@@ -131,7 +138,8 @@ pub fn winograd_pack(w: &[f32], c_out: usize, c_in: usize) -> Result<WinogradWei
 /// Tiles per block: one product's `c_in x tiles` inputs within 8 KiB and all 16 products'
 /// inputs and outputs within 256 KiB, a multiple of 16 (`Sgemm`'s panel), 16 to 256. The
 /// shape alone sets it, never the thread count. (512 KiB measured 1.3-1.8x slower on 32-channel
-/// convs and AuraFace's 64- and 128-channel ones at 1 thread, and no faster elsewhere: G1 Task 7.)
+/// convs and AuraFace's 64- and 128-channel ones at 1 thread, and no faster elsewhere; G-R8's
+/// 32 KiB, 1 to 7 tiles, 2-7x slower than im2col at 1 thread: G1 Task 7.)
 fn block_tiles(c_in: usize, c_out: usize) -> usize {
     let by_product = 2048 / c_in.max(1);
     let by_all = 4096 / c_in.saturating_add(c_out).max(1);
@@ -192,11 +200,10 @@ pub fn winograd_3x3_f32_uninit(
         .and_then(|p| mul(p, c_out))
         .and_then(|p| mul(p, g.n));
     let (ty, tx) = (g.oh.div_ceil(2), g.ow.div_ceil(2));
-    // The padded rows a block reads: every input column a tile reads, plus a vector's overrun.
-    let row_len = (2 * tx)
-        .checked_add(10)
-        .filter(|_| g.w.checked_add(g.pad_left as usize).is_some());
-    if x_len != Some(x.len()) || out_len != Some(out.len()) || row_len.is_none() {
+    // The padded columns a tile row reads (`2 tx + 2`) must be addressable.
+    let cols_ok =
+        (2 * tx).checked_add(2).is_some() && g.w.checked_add(g.pad_left as usize).is_some();
+    if x_len != Some(x.len()) || out_len != Some(out.len()) || !cols_ok {
         return Err(shape_err(format!(
             "x ({}) or out ({}) does not match {g:?}",
             x.len(),
@@ -223,7 +230,6 @@ pub fn winograd_3x3_f32_uninit(
         ep,
         tb,
         tiles: (ty, tx),
-        row_len: row_len.unwrap_or(0),
         units,
         out: OutPtr(out.as_mut_ptr().cast()),
     };
@@ -255,7 +261,6 @@ struct Job<'a> {
     ep: &'a Epilogue,
     tb: usize,
     tiles: (usize, usize),
-    row_len: usize,
     units: usize,
     out: OutPtr,
 }
@@ -275,7 +280,8 @@ impl Job<'_> {
         let (c_in, c_out, tb) = (self.w.c_in, self.w.c_out, self.tb);
         let mut v = scratch(16 * c_in * tb)?;
         let mut m = scratch(16 * c_out * tb)?;
-        let mut rows = scratch(4 * self.row_len)?;
+        // Four padded rows of the columns one block row's tiles read: `2 tb + 2` at most.
+        let mut rows = scratch(4 * (2 * tb + 2))?;
         loop {
             let u = next.fetch_add(1, Ordering::Relaxed);
             if u >= self.units {
@@ -304,8 +310,10 @@ impl Job<'_> {
         for c in 0..c_in {
             let plane = &x_img[c * g.h * g.w..][..g.h * g.w];
             for_tile_rows(t0, nb, tx, |row, a, b, at| {
-                fill_rows(plane, g, row, rows, self.row_len);
-                input_tiles(rows, self.row_len, a..b, v, c * nb + at, c_in * nb);
+                let len = 2 * (b - a) + 2;
+                let rows = &mut rows[..4 * len];
+                fill_rows(plane, g, (row, a), rows, len);
+                input_tiles(rows, len, a..b, v, c * nb + at, c_in * nb);
             });
         }
         // The 16 products: M[xi][c_out, nb] = U[xi] . V[xi]; on threads of their own while
@@ -386,10 +394,19 @@ fn for_tile_rows(t0: usize, nb: usize, tx: usize, mut f: impl FnMut(usize, usize
     }
 }
 
-/// The four input rows tile row `row` reads, `2 row - pad_top..`, into `rows` (four rows of
-/// `len`): column `j` is input column `j - pad_left`, 0 outside the input.
-fn fill_rows(plane: &[f32], g: &Conv2dGeom, row: usize, rows: &mut [f32], len: usize) {
-    let left = g.pad_left as usize;
+/// Rows `2 row .. 2 row + 4` of the zero-padded input plane, columns `2 a ..` (`len` of them:
+/// tile columns `a ..` read `2 a .. 2 b + 2`), into `rows` (four rows of `len`).
+fn fill_rows(
+    plane: &[f32],
+    g: &Conv2dGeom,
+    (row, a): (usize, usize),
+    rows: &mut [f32],
+    len: usize,
+) {
+    // Padded column `2a + k` is input column `2a + k - pad_left`: `k` in `lo..hi` is inside.
+    let first = (2 * a) as isize - g.pad_left;
+    let lo = (-first).clamp(0, len as isize) as usize;
+    let hi = (g.w as isize - first).clamp(lo as isize, len as isize) as usize;
     for (r, dst) in rows.chunks_exact_mut(len).enumerate() {
         let iy = (2 * row + r) as isize - g.pad_top;
         if !(0..g.h as isize).contains(&iy) {
@@ -397,11 +414,9 @@ fn fill_rows(plane: &[f32], g: &Conv2dGeom, row: usize, rows: &mut [f32], len: u
             continue;
         }
         let src = &plane[iy as usize * g.w..][..g.w];
-        let a = left.min(len);
-        let b = (left + g.w).min(len);
-        dst[..a].fill(0.0);
-        dst[a..b].copy_from_slice(&src[..b - a]);
-        dst[b..].fill(0.0);
+        dst[..lo].fill(0.0);
+        dst[lo..hi].copy_from_slice(&src[(first + lo as isize) as usize..][..hi - lo]);
+        dst[hi..].fill(0.0);
     }
 }
 
@@ -423,7 +438,7 @@ fn input_tile(d: [[f32; 4]; 4]) -> [f32; 16] {
 }
 
 /// The input transforms of tiles `cols` of one tile row from its four padded `rows` (rows of
-/// `len`), into `v[xi * xs + at + (tile - cols.start)]`.
+/// `len`, from column `2 cols.start`), into `v[xi * xs + at + (tile - cols.start)]`.
 fn input_tiles(
     rows: &[f32],
     len: usize,
@@ -437,14 +452,17 @@ fn input_tiles(
     #[cfg(target_arch = "aarch64")]
     if crate::isa::caps().neon {
         while t + 4 <= cols.end {
-            // SAFETY: tiles `t..t + 4` read columns `2t..2t + 10` of each row, inside `len`
-            // (`2 tx + 10`); they write `v[xi * xs + at + (t - start)..][..4]`, inside `v`.
-            unsafe { neon::input4(rows.as_ptr(), len, 2 * t, v, at + t - cols.start, xs) };
+            // SAFETY: tiles `t..t + 4` read row columns `2 (t - start) .. + 10`, inside `len`
+            // (`2 (end - start) + 2`, and `t + 4 <= end`); they write
+            // `v[xi * xs + at + (t - start)..][..4]`, inside `v`.
+            let c = 2 * (t - cols.start);
+            unsafe { neon::input4(rows.as_ptr(), len, c, v, at + t - cols.start, xs) };
             t += 4;
         }
     }
     for t in t..cols.end {
-        let d = std::array::from_fn(|r| std::array::from_fn(|j| rows[r * len + 2 * t + j]));
+        let c = 2 * (t - cols.start);
+        let d = std::array::from_fn(|r| std::array::from_fn(|j| rows[r * len + c + j]));
         for (xi, val) in input_tile(d).into_iter().enumerate() {
             v[xi * xs + at + t - cols.start] = val;
         }

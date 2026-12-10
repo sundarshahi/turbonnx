@@ -631,6 +631,12 @@ impl Session {
         self.held_packed(|c| c.packed_f32.is_some())
     }
 
+    /// `prepacked_weights` for the ConvTranspose weights transposed at load.
+    #[doc(hidden)]
+    pub fn prepacked_conv_t_weights(&self) -> (usize, usize) {
+        self.held_packed(|c| c.conv_t.is_some())
+    }
+
     /// How many nodes keep their f32 products on the gemm crate
     /// (`NodeCache::gemm_crate`).
     #[doc(hidden)]

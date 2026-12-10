@@ -383,8 +383,9 @@ fn swish_pair(cx: &Ctx, i: usize) -> Option<(usize, usize, String)> {
 
 /// ORT's `ConvAddActivationFusion`: a 2-D Conv with a bias -> Add(conv, Z),
 /// the Conv output read by the Add alone, then the activation the Add's
-/// output alone feeds, if any. A HardSwish there fuses too (`hard_swish`). ORT also needs Z's shape to equal the conv
-/// output's from shape inference; turbonnx has none, so a constant Z must be
+/// output alone feeds, if any. A HardSwish there fuses too (`hard_swish`).
+/// ORT also needs Z's shape to equal the conv output's from shape
+/// inference; turbonnx has none, so a constant Z must be
 /// 4-D here, and FusedConv checks the shapes when it runs, taking the
 /// unfused Add and activation when they differ.
 pub(super) fn conv_residual_add(cx: &mut Ctx) -> Result<usize> {

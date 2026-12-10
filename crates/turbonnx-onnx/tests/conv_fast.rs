@@ -10,7 +10,7 @@ mod common;
 use std::cell::Cell;
 use std::sync::Mutex;
 
-use common::{assert_close, run_node, t_f32};
+use common::{assert_close, run_node, run_node_with_inits, t_f32};
 use turbonnx_onnx::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
@@ -751,4 +751,134 @@ fn winograd_conv_matches_im2col() {
             assert_close(label, &got[0].1, &want[0].1, 1e-5, 1e-6);
         }
     }
+}
+
+/// A 3x3 conv with dilation 2, two groups or 31 input channels is outside Winograd's class:
+/// the Conv op (weights as initializers, so packing could reach them) takes the general conv,
+/// never Winograd, and matches a direct f64 reference. The 32-channel conv beside them, the
+/// control, takes Winograd on aarch64.
+#[test]
+fn conv_outside_winograd_class_runs_general_conv() {
+    let (h, wd, m) = (16usize, 16usize, 32usize);
+    for (label, c, group, dil, in_class) in [
+        ("in class", 32usize, 1usize, 1usize, true),
+        ("dilation 2", 32, 1, 2, false),
+        ("group 2", 32, 2, 1, false),
+        ("C_in 31", 31, 1, 1, false),
+    ] {
+        let cg = c / group;
+        let x = noise(c * h * wd, 5);
+        let w: Vec<f32> = noise(m * cg * 9, 6).iter().map(|v| v / 17.0).collect();
+        let b = noise(m, 7);
+        let pad = dil as i64;
+        let attrs = vec![
+            ints("pads", &[pad, pad, pad, pad]),
+            ints("dilations", &[dil as i64, dil as i64]),
+            int("group", group as i64),
+        ];
+        let inputs = vec![
+            t_f32(&[1, c, h, wd], x.clone()),
+            t_f32(&[m, cg, 3, 3], w.clone()),
+            t_f32(&[m], b.clone()),
+        ];
+        let before = winograd_runs();
+        let got = run_node_with_inits("Conv", 17, attrs, inputs, 1, &[1, 2]).expect(label);
+        let ran = winograd_runs() - before;
+        assert_eq!(
+            ran,
+            u64::from(in_class && cfg!(target_arch = "aarch64")),
+            "{label}: Winograd runs"
+        );
+        // Stride 1 with pads == dilation keeps the h x w plane.
+        let mut want = vec![0.0f32; m * h * wd];
+        for o in 0..m {
+            let g = o / (m / group);
+            for (y, row) in want[o * h * wd..][..h * wd].chunks_mut(wd).enumerate() {
+                for (xo, out) in row.iter_mut().enumerate() {
+                    let mut s = f64::from(b[o]);
+                    for ci in 0..cg {
+                        for ky in 0..3 {
+                            for kx in 0..3 {
+                                let iy = (y + ky * dil).checked_sub(dil).filter(|&v| v < h);
+                                let ix = (xo + kx * dil).checked_sub(dil).filter(|&v| v < wd);
+                                if let (Some(iy), Some(ix)) = (iy, ix) {
+                                    let xv = x[((g * cg + ci) * h + iy) * wd + ix];
+                                    let wv = w[((o * cg + ci) * 3 + ky) * 3 + kx];
+                                    s += f64::from(xv) * f64::from(wv);
+                                }
+                            }
+                        }
+                    }
+                    *out = s as f32;
+                }
+            }
+        }
+        assert_close(label, &got[0], &t_f32(&[1, m, h, wd], want), 1e-5, 1e-5);
+    }
+}
+
+/// The Winograd budget is first-fit in graph order, and a weight two convs share is packed and
+/// charged once. Five 255 -> 256 convs (1,044,480 Winograd values each) over the floor budget
+/// of 4 Mi values: the first four fit (4,177,920) and the fifth does not. A sixth conv reading
+/// the first's weight shares its packing at no charge, so it packs too, and gives the first's
+/// bits on the same input.
+#[test]
+fn winograd_budget_is_first_fit_and_shared_weights_charge_once() {
+    let (c, m, hw) = (255usize, 256usize, 8usize);
+    let mut nodes = Vec::new();
+    let mut initializer = Vec::new();
+    for k in 0..5 {
+        let (w, b) = (format!("w{k}"), format!("b{k}"));
+        initializer.push(t_f32(&[m, c, 3, 3], noise(m * c * 9, 10 + k as u32)).to_proto(&w));
+        initializer.push(t_f32(&[m], noise(m, 20 + k as u32)).to_proto(&b));
+        let y = format!("y{k}");
+        nodes.push(node(
+            "Conv",
+            &["x", &w, &b],
+            &y,
+            vec![ints("pads", &[1, 1, 1, 1])],
+        ));
+    }
+    nodes.push(node(
+        "Conv",
+        &["x2", "w0", "b0"],
+        "y5",
+        vec![ints("pads", &[1, 1, 1, 1])],
+    ));
+    let model = ModelProto {
+        ir_version: 8,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(GraphProto {
+            node: nodes,
+            initializer,
+            input: vec![vi("x"), vi("x2")],
+            output: (0..6).map(|k| vi(&format!("y{k}"))).collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let s = {
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as in `fused_depthwise_matches_unfused`.
+        unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
+        Session::new(model).expect("session")
+    };
+    let aarch64 = cfg!(target_arch = "aarch64");
+    assert_eq!(s.opt_stats().0["winograd"], 5 * usize::from(aarch64));
+    let x = t_f32(&[1, c, hw, hw], noise(c * hw * hw, 30));
+    let before = winograd_runs();
+    let out = s
+        .run(vec![("x".to_string(), x.clone()), ("x2".to_string(), x)])
+        .expect("run");
+    assert_eq!(winograd_runs() - before, 5 * u64::from(aarch64));
+    let y = |k: usize| {
+        &out.iter()
+            .find(|(n, _)| *n == format!("y{k}"))
+            .expect("output")
+            .1
+    };
+    assert_eq!(bits(y(5)), bits(y(0)), "shared weight");
 }

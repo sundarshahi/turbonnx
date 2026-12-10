@@ -128,28 +128,35 @@ impl SyncPtr {
     }
 }
 
-/// `weight` (a Conv's or FusedConv's input 1) in Winograd's form, when the node's static
-/// attributes fit Winograd's class (G-R13): a `[M, C, 3, 3]` F32 weight with M and C at least
-/// 32, one group, strides and dilations of 1. The output size is checked at run time
-/// (`winograd_applies`).
-pub(crate) fn pack_winograd(proto: &NodeProto, weight: &Tensor) -> Option<WinogradWeights> {
+/// Whether a Conv's or FusedConv's static attributes and input 1 fit Winograd's class (G-R13):
+/// a `[M, C, 3, 3]` F32 weight with M and C at least 32, one group, strides and dilations of 1.
+/// The output size is checked at run time (`winograd_applies`).
+pub(crate) fn winograd_fits(proto: &NodeProto, weight: &Tensor) -> bool {
+    let Tensor::F32(w) = weight else {
+        return false;
+    };
+    let &[m, c, 3, 3] = w.shape() else {
+        return false;
+    };
+    let attr = |name: &str| proto.attribute.iter().find(|a| a.name == name);
+    let ones = |name: &str| attr(name).is_none_or(|a| a.ints.iter().all(|&v| v == 1));
+    m >= 32
+        && c >= 32
+        && attr("group").is_none_or(|a| a.i == 1)
+        && ones("strides")
+        && ones("dilations")
+        && attr("kernel_shape").is_none_or(|a| a.ints == [3, 3])
+}
+
+/// A `[M, C, 3, 3]` F32 `weight` in Winograd's form, or `None` when `winograd_pack` refuses it
+/// (no tile fits G-R8's working set).
+pub(crate) fn pack_winograd(weight: &Tensor) -> Option<WinogradWeights> {
     let Tensor::F32(w) = weight else {
         return None;
     };
     let &[m, c, 3, 3] = w.shape() else {
         return None;
     };
-    let attr = |name: &str| proto.attribute.iter().find(|a| a.name == name);
-    let ones = |name: &str| attr(name).is_none_or(|a| a.ints.iter().all(|&v| v == 1));
-    let fits = m >= 32
-        && c >= 32
-        && attr("group").is_none_or(|a| a.i == 1)
-        && ones("strides")
-        && ones("dilations")
-        && attr("kernel_shape").is_none_or(|a| a.ints == [3, 3]);
-    if !fits {
-        return None;
-    }
     let w = w.as_standard_layout();
     winograd_pack(w.as_slice()?, m, c).ok()
 }
@@ -208,10 +215,12 @@ fn conv_with_budget(
     budget: usize,
     whole_max: usize,
 ) -> Result<(Tensor, bool)> {
-    let p = conv_prelude("Conv", node, inputs)?;
+    let p = conv_prelude("Conv", node, inputs, None)?;
+    let wa =
+        p.wa.ok_or_else(|| TurbonnxError::Model("Conv: no W".to_string()))?;
 
     let x_shape = p.xa.shape().to_vec();
-    let w_shape = p.wa.shape().to_vec();
+    let w_shape = p.w_shape.clone();
     let (n, c, m) = (x_shape[0], x_shape[1], w_shape[0]);
     let group = parse_group("Conv", node)?;
     check_conv_channels("Conv", c, w_shape[1], m, group)?;
@@ -249,7 +258,7 @@ fn conv_with_budget(
 
     let x_cow = p.xa.as_standard_layout();
     let x_data = x_cow.as_slice().expect("standard layout is contiguous");
-    let w_cow = p.wa.as_standard_layout();
+    let w_cow = wa.as_standard_layout();
     let w_data = w_cow.as_slice().expect("standard layout is contiguous");
     let b_cow = p.bias.map(|b| b.as_standard_layout());
     let b_data = b_cow

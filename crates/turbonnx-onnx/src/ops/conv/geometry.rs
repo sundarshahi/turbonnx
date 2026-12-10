@@ -824,7 +824,9 @@ pub(super) fn window_2d(
 /// they stay out of this struct).
 pub(super) struct ConvPrelude<'a> {
     pub(super) xa: &'a ArrayD<f32>,
-    pub(super) wa: &'a ArrayD<f32>,
+    /// W, unless the node holds it in another form (`held_w`).
+    pub(super) wa: Option<&'a ArrayD<f32>>,
+    pub(super) w_shape: Vec<usize>,
     pub(super) bias: Option<&'a ArrayD<f32>>,
     pub(super) kernel_shape: Vec<usize>,
     pub(super) in_dims: Vec<usize>,
@@ -832,24 +834,42 @@ pub(super) struct ConvPrelude<'a> {
     pub(super) dilations: Vec<usize>,
 }
 
+/// `held_w`: W's shape when the node holds W in another form, so input 1 is never read (the
+/// session may have dropped it).
 pub(super) fn conv_prelude<'a>(
     op: &str,
     node: &Node,
     inputs: &[Option<&'a crate::tensor::Tensor>],
+    held_w: Option<&[usize]>,
 ) -> Result<ConvPrelude<'a>> {
     use crate::tensor::Tensor;
 
     let x = Node::input(inputs, 0)?;
-    let w = Node::input(inputs, 1)?;
     let b = inputs.get(2).copied().flatten();
 
-    let (Tensor::F32(xa), Tensor::F32(wa)) = (x, w) else {
-        return Err(TurbonnxError::Type(format!(
-            "{op} only supports F32, got {:?} and {:?}",
-            x.dtype(),
-            w.dtype()
-        )));
+    let (xa, wa) = match (x, held_w) {
+        (Tensor::F32(xa), Some(_)) => (xa, None),
+        (Tensor::F32(xa), None) => match Node::input(inputs, 1)? {
+            Tensor::F32(wa) => (xa, Some(wa)),
+            w => {
+                return Err(TurbonnxError::Type(format!(
+                    "{op} only supports F32, got {:?} and {:?}",
+                    x.dtype(),
+                    w.dtype()
+                )));
+            }
+        },
+        _ => {
+            return Err(TurbonnxError::Type(format!(
+                "{op} only supports F32, got {:?} for X",
+                x.dtype()
+            )));
+        }
     };
+    let w_shape = wa.map_or_else(
+        || held_w.unwrap_or_default().to_vec(),
+        |w| w.shape().to_vec(),
+    );
     let bias = match b {
         None => None,
         Some(Tensor::F32(ba)) => Some(ba),
@@ -866,10 +886,11 @@ pub(super) fn conv_prelude<'a>(
         in_dims,
         strides,
         dilations,
-    } = conv_dims(op, node, xa.shape(), wa.shape())?;
+    } = conv_dims(op, node, xa.shape(), &w_shape)?;
     Ok(ConvPrelude {
         xa,
         wa,
+        w_shape,
         bias,
         kernel_shape,
         in_dims,

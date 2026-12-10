@@ -46,9 +46,13 @@ pub(crate) struct NodeCache {
     /// MatMul's or Gemm's constant f32 B, packed for `turbonnx_cpu::Sgemm`;
     /// shared as `packed_b` is.
     pub(crate) packed_f32: Option<Arc<PackedF32>>,
-    /// The shape of the weight `packed_b` holds, so the node can run once
-    /// the session has dropped the weight itself.
+    /// The shape of the weight `packed_b` or `conv_t` holds, so the node can
+    /// run once the session has dropped the weight itself.
     pub(crate) weight_shape: Vec<usize>,
+    /// A ConvTranspose's constant f32 W, each group's `W^T` as the run's GEMM
+    /// reads it (`conv_transpose::pack_conv_transpose_w`), transposed once at
+    /// load; shared as `packed_b` is. The session then drops W, so one copy is held.
+    pub(crate) conv_t: Option<Arc<Vec<f32>>>,
     /// The node's f32 products run on the gemm crate, never `Sgemm`: a layer
     /// with a constant weight (input 1) whose output a dynamic quantize reads,
     /// directly or through other nodes (`Session::new`). The quantize's
@@ -72,17 +76,18 @@ pub(crate) struct NodeCache {
     /// Constant folding sets it the same way (`optimize::fold::const_fold`).
     pub(crate) reaches_quantize: bool,
     /// A Conv's or FusedConv's constant 3x3 weight in Winograd's form, when the node's static
-    /// attributes fit Winograd's class (G-R13: `conv::pack_winograd`), the node is not
+    /// attributes fit Winograd's class (G-R13: `conv::winograd_fits`), the node is not
     /// `gemm_crate`, the target is aarch64 and `TURBONNX_DISABLE_OPT` does not name
-    /// `winograd`, and the session's Winograd budget still holds it (`Session::new`). The node
-    /// keeps its weight too: a run whose input makes the output smaller than 8x8 takes im2col.
-    pub(crate) winograd: Option<WinogradWeights>,
+    /// `winograd`, and the session's Winograd budget still holds it (`Session::new`). Nodes
+    /// sharing the weight share one packing, charged to the budget once. The node keeps its
+    /// weight too: a run whose input makes the output smaller than 8x8 takes im2col.
+    pub(crate) winograd: Option<Arc<WinogradWeights>>,
 }
 
 impl NodeCache {
     /// Whether the node holds its input 1 packed, int8 or f32.
     pub(crate) fn holds_packed(&self) -> bool {
-        self.packed_b.is_some() || self.packed_f32.is_some()
+        self.packed_b.is_some() || self.packed_f32.is_some() || self.conv_t.is_some()
     }
 }
 
@@ -91,6 +96,7 @@ static EMPTY_CACHE: NodeCache = NodeCache {
     packed_b: None,
     packed_f32: None,
     weight_shape: Vec::new(),
+    conv_t: None,
     gemm_crate: false,
     a_readers: 0,
     reaches_quantize: false,
@@ -106,6 +112,10 @@ pub(crate) struct Packings {
     f32: HashMap<(String, bool), Arc<PackedF32>>,
     /// By (name, ConvInteger's group, or `None` for the MatMul family).
     int8: HashMap<(String, Option<i64>), Arc<PackedB>>,
+    /// By name.
+    winograd: HashMap<String, Arc<WinogradWeights>>,
+    /// By (name, ConvTranspose's group).
+    conv_t: HashMap<(String, i64), Arc<Vec<f32>>>,
 }
 
 /// The packing under `key`, made by `pack` the first time it is asked for.
@@ -130,7 +140,7 @@ fn shared<K: Eq + Hash, T>(
 /// 1's initializer when this node is its last reader and the session may
 /// drop it: a packing may then take its buffer. Whatever is not taken comes
 /// back. `winograd_budget`: the values the session may still spend on Conv weights in Winograd's
-/// form (`NodeCache::winograd`); a packing takes its share.
+/// form (`NodeCache::winograd`); a new packing takes its share, a shared one nothing.
 pub(crate) fn node_cache<'t>(
     proto: &NodeProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
@@ -222,24 +232,42 @@ pub(crate) fn node_cache<'t>(
         }
         _ => None,
     };
-    let weight_shape = match packed_b {
-        Some(_) => weight.shape().to_vec(),
-        None => Vec::new(),
+    let conv_t = (proto.op_type == "ConvTranspose" && onnx)
+        .then(|| {
+            let group = proto
+                .attribute
+                .iter()
+                .find(|a| a.name == "group")
+                .map_or(1, |a| a.i);
+            shared(
+                &mut packings.conv_t,
+                (proto.input[1].clone(), group),
+                || conv::pack_conv_transpose_w(proto, weight),
+            )
+        })
+        .flatten();
+    let weight_shape = match (&packed_b, &conv_t) {
+        (None, None) => Vec::new(),
+        _ => weight.shape().to_vec(),
     };
     let conv_op = (proto.op_type == "Conv" && onnx) || (proto.op_type == "FusedConv" && internal);
     // 16 values for each 3x3 filter's 9.
     let u_len = weight.len() / 9 * 16;
-    let winograd =
-        (u_len <= *winograd_budget && conv_op && !gemm_crate && cfg!(target_arch = "aarch64"))
-            .then(|| conv::pack_winograd(proto, weight))
-            .flatten();
-    if winograd.is_some() {
-        *winograd_budget -= u_len;
-    }
+    let fits = conv_op && !gemm_crate && cfg!(target_arch = "aarch64");
+    let winograd = (fits && conv::winograd_fits(proto, weight))
+        .then(|| {
+            shared(&mut packings.winograd, proto.input[1].clone(), || {
+                let u = (u_len <= *winograd_budget).then(|| conv::pack_winograd(weight))??;
+                *winograd_budget -= u_len;
+                Some(u)
+            })
+        })
+        .flatten();
     let cache = NodeCache {
         packed_b,
         packed_f32: None,
         weight_shape,
+        conv_t,
         gemm_crate,
         a_readers: 0,
         reaches_quantize: false,
@@ -257,6 +285,7 @@ const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
     ("", "Gemm"),
     ("", "MatMulInteger"),
     ("", "ConvInteger"),
+    ("", "ConvTranspose"),
     (INTERNAL_DOMAIN, "MatMulIntegerToFloat"),
     (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
 ];

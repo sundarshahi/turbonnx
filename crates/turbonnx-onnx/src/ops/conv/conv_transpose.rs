@@ -4,6 +4,8 @@
 
 //! ConvTranspose: `sgemm` + `col2im`, grouped, N-d, F32 only.
 
+use std::borrow::Cow;
+
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{MatA, MatB, Sgemm};
 
@@ -13,20 +15,62 @@ use super::geometry::{
 };
 use super::im2col::col2im_into;
 use crate::error::{Result, TurbonnxError};
+use crate::onnx::NodeProto;
 use crate::ops::matmul::{own_sgemm, sgemm_cols};
 use crate::ops::quant::cpu_err;
 use crate::ops::{Node, checked_product, shape_overflow, try_reserved_vec};
 use crate::tensor::Tensor;
 
+/// Each group's `W^T`, `[kernel_dim, c_per_group]`, the groups in order, from W's
+/// `[group * c_per_group, kernel_dim]` values, appended to `wt` (reserved by the caller).
+fn transpose_w(w: &[f32], group: usize, c_per_group: usize, kernel_dim: usize, wt: &mut Vec<f32>) {
+    let w_group_size = c_per_group * kernel_dim;
+    for w_group in w.chunks_exact(w_group_size.max(1)).take(group) {
+        for r in 0..kernel_dim {
+            wt.extend(w_group[r..].iter().step_by(kernel_dim).take(c_per_group));
+        }
+    }
+}
+
+/// A ConvTranspose's constant F32 W (`[C, M / group, k...]`) as `transpose_w` gives it, done
+/// once at load (`NodeCache::conv_t`), or `None` when W's shape or `group` is not one a run
+/// could take.
+pub(crate) fn pack_conv_transpose_w(proto: &NodeProto, weight: &Tensor) -> Option<Vec<f32>> {
+    let Tensor::F32(w) = weight else {
+        return None;
+    };
+    let shape = w.shape();
+    let group = proto
+        .attribute
+        .iter()
+        .find(|a| a.name == "group")
+        .map_or(1, |a| a.i);
+    let group = usize::try_from(group).ok().filter(|&g| g > 0)?;
+    if shape.len() < 3 || shape[0] % group != 0 {
+        return None;
+    }
+    let kernel_dim = shape[1..]
+        .iter()
+        .try_fold(1usize, |a, &d| a.checked_mul(d))?;
+    let w = w.as_standard_layout();
+    let mut wt = Vec::new();
+    wt.try_reserve_exact(w.len()).ok()?;
+    transpose_w(w.as_slice()?, group, shape[0] / group, kernel_dim, &mut wt);
+    Some(wt)
+}
+
 /// `ConvTranspose<float>::DoConvTranspose` (`conv_transpose.cc`): a
 /// weight-term `sgemm` (`W` transposed times `X`) followed by `col2im`
 /// scatter-add into `Y`, grouped, N-d. The weight-term scratch buffer is
-/// allocated once and reused across every `(batch, group)` pair.
+/// allocated once and reused across every `(batch, group)` pair. A constant W
+/// the session transposed at load (`NodeCache::conv_t`) runs from that copy alone.
 pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    let p = conv_prelude("ConvTranspose", node, inputs)?;
+    let held = node.cache.conv_t.as_deref();
+    let held_shape = held.map(|_| &node.cache.weight_shape[..]);
+    let p = conv_prelude("ConvTranspose", node, inputs, held_shape)?;
 
     let x_shape = p.xa.shape().to_vec();
-    let w_shape = p.wa.shape().to_vec();
+    let w_shape = p.w_shape.clone();
     let group = parse_group("ConvTranspose", node)?;
     let (n, c) = (x_shape[0], x_shape[1]);
     let w_channels = w_shape[0];
@@ -153,23 +197,29 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
 
     let x_cow = p.xa.as_standard_layout();
     let x_data = x_cow.as_slice().expect("standard layout is contiguous");
-    let w_cow = p.wa.as_standard_layout();
-    let w_data = w_cow.as_slice().expect("standard layout is contiguous");
     let w_len = checked_product("ConvTranspose", &[group, w_group_size])?;
-    if w_data.len() < w_len || x_data.len() < checked_product("ConvTranspose", &[n, c, in_spatial])?
-    {
+    // Each group's `W^T`, `[kernel_dim, c_per_group]`: held from load, or transposed once here
+    // rather than by the GEMM for every block of columns it runs.
+    let wt: Cow<[f32]> = match (held, p.wa) {
+        (Some(wt), _) => Cow::Borrowed(wt),
+        (None, Some(wa)) => {
+            let w_cow = wa.as_standard_layout();
+            let w_data = w_cow.as_slice().expect("standard layout is contiguous");
+            if w_data.len() < w_len {
+                return Err(TurbonnxError::Shape(
+                    "ConvTranspose: W is smaller than its shape says".to_string(),
+                ));
+            }
+            let mut wt = try_reserved_vec("ConvTranspose", w_len)?;
+            transpose_w(w_data, group, c_per_group, kernel_dim, &mut wt);
+            Cow::Owned(wt)
+        }
+        (None, None) => return Err(TurbonnxError::Model("ConvTranspose: no W".to_string())),
+    };
+    if wt.len() < w_len || x_data.len() < checked_product("ConvTranspose", &[n, c, in_spatial])? {
         return Err(TurbonnxError::Shape(
             "ConvTranspose: X or W is smaller than its shape says".to_string(),
         ));
-    }
-    // Each group's `W^T`, `[kernel_dim, c_per_group]`, transposed once here rather than by the
-    // GEMM for every block of columns it runs.
-    let mut wt: Vec<f32> = try_reserved_vec("ConvTranspose", w_len)?;
-    for g in 0..group {
-        let w_group = &w_data[g * w_group_size..(g + 1) * w_group_size];
-        for r in 0..kernel_dim {
-            wt.extend(w_group[r..].iter().step_by(kernel_dim).take(c_per_group));
-        }
     }
     let bias = p.bias.map(|b| b.as_standard_layout());
     let bias = bias
@@ -261,7 +311,9 @@ pub(crate) fn conv_transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<
         }
     }
     crate::ops::arena::give_back(col_buffer);
-    crate::ops::arena::give_back(wt);
+    if let Cow::Owned(wt) = wt {
+        crate::ops::arena::give_back(wt);
+    }
     if direct {
         // SAFETY: `depth_to_space` wrote every element of every `(batch, group)` block, and
         // the blocks cover `y_len` (`out_spatial = in_spatial * kh * kw`).
