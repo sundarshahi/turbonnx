@@ -9,7 +9,7 @@ use super::Ctx;
 use crate::error::Result;
 use crate::onnx::{AttributeProto, NodeProto};
 use crate::ops::{self, Node, elementwise::lend, resize};
-use crate::session::topological_order;
+use crate::session::{feeds_dynamic_quantize, topological_order};
 use crate::tensor::{DType, Tensor};
 
 /// The largest total output a node may fold to.
@@ -212,8 +212,15 @@ fn estimate_bytes(node: &NodeProto, opset: i64, ins: &[Option<Cow<'_, Tensor>>])
 /// outputs come to more than 64 MiB, is left to run as it is; for the ops
 /// that can make a large tensor from small inputs, the size is estimated
 /// first, so the node never runs at load.
+/// A Softmax a dynamic quantize reads keeps its libm arithmetic here too, as
+/// the session's cache does (`NodeCache::reaches_quantize`).
 pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
     let mut folded = 0;
+    let feeds_quantize = feeds_dynamic_quantize(cx.graph);
+    let guarded = ops::NodeCache {
+        reaches_quantize: true,
+        ..Default::default()
+    };
     for i in topological_order(cx.graph)? {
         let node = cx.node(i);
         if !ops::is_onnx_domain(&node.domain) || NON_DETERMINISTIC.contains(&node.op_type.as_str())
@@ -235,7 +242,11 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
         if estimate_bytes(node, cx.opset, &ins).is_some_and(|b| b > FOLD_MAX_BYTES) {
             continue;
         }
-        let Ok(outs) = ops::run_op(&Node::new(&node.op_type, cx.opset, node), ins) else {
+        let mut run = Node::new(&node.op_type, cx.opset, node);
+        if feeds_quantize[i] && node.op_type == "Softmax" {
+            run.cache = &guarded;
+        }
+        let Ok(outs) = ops::run_op(&run, ins) else {
             continue;
         };
         let named = node

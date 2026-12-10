@@ -13,11 +13,10 @@
 // The constants are MLAS's own literals, digit for digit.
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
 
-use rayon::prelude::*;
 use turbonnx_core::{Result, TurbonnxError};
 
 use crate::mlas_math::fmadd;
-use crate::par::{self, Work};
+use crate::par;
 
 // `MlasExpConstants` (compute.cpp), the fields the sum-exp reads.
 const LOWER_RANGE_SUM_EXP: f32 = -88.3762626647949;
@@ -36,7 +35,7 @@ const POLY_56: f32 = 1.0;
 const MAXIMUM_EXPONENT: i32 = 0x3F80_0000;
 
 /// Softmax (or, with `log`, LogSoftmax) of each contiguous row of `row_len` in `x`, in place,
-/// rows on rayon threads (`par::parts`, by elements). `Err(Shape)` when `x` is not whole rows.
+/// rows on rayon threads (`par::rows`). `Err(Shape)` when `x` is not whole rows.
 pub fn softmax_rows_f32(x: &mut [f32], row_len: usize, log: bool) -> Result<()> {
     if x.is_empty() {
         return Ok(());
@@ -47,16 +46,7 @@ pub fn softmax_rows_f32(x: &mut [f32], row_len: usize, log: bool) -> Result<()> 
             x.len()
         )));
     }
-    let rows = x.len() / row_len;
-    let row = |r: &mut [f32]| row_f32(r, log);
-    let parts = par::parts(x.len(), Work::Elements, rows);
-    if parts > 1 {
-        x.par_chunks_mut(row_len)
-            .with_min_len(rows.div_ceil(parts))
-            .for_each(row);
-    } else {
-        x.chunks_mut(row_len).for_each(row);
-    }
+    par::rows(x, row_len, |r| row_f32(r, log));
     Ok(())
 }
 
@@ -71,12 +61,11 @@ fn row_f32(x: &mut [f32], log: bool) {
     portable::row(x, log);
 }
 
-/// NEON's `FMAX`: a NaN operand gives a NaN (the one `a + b` gives, by the same rule), and
-/// `+0` beats `-0`.
+/// NEON's `FMAX`: a NaN operand gives a NaN, and `+0` beats `-0`.
 #[inline(always)]
 fn fmax(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
-        a + b
+        f32::NAN
     } else if a > b {
         a
     } else if b > a {
@@ -84,6 +73,17 @@ fn fmax(a: f32, b: f32) -> f32 {
     } else {
         f32::from_bits(a.to_bits() & b.to_bits())
     }
+}
+
+/// A NaN anywhere in a row (or a `+inf`, whose `inf - inf` is one) makes the sum NaN, and every
+/// output NaN. Which NaN MLAS's arithmetic carries depends on the order the compiler puts each
+/// operation's operands in, so both bodies write `f32::NAN` over such a row instead: one NaN,
+/// at every level (and the one ORT gives for a row of `-inf`). Returns whether it did.
+fn nan_row(x: &mut [f32], sum: f32) -> bool {
+    if sum.is_nan() {
+        x.fill(f32::NAN);
+    }
+    sum.is_nan()
 }
 
 /// `std::max(m, v)`, the tail's: `v` only when `m < v`, so a NaN `v` is skipped.
@@ -178,19 +178,17 @@ mod portable {
             }
         }
 
+        if nan_row(x, sum) {
+            return;
+        }
         if log {
             // MlasComputeLogSoftmaxOutputF32Kernel.
             let ln = sum.ln();
             x.iter_mut().for_each(|v| *v = *v + neg_max - ln);
         } else {
-            // MlasComputeSoftmaxOutputF32Kernel: `scale * v` in whole vectors, `v * scale` in
-            // the tail (the order picks which NaN a NaN pair gives).
+            // MlasComputeSoftmaxOutputF32Kernel.
             let scale = 1.0 / sum;
-            let whole = x.len() / 4 * 4;
-            let (body, tail) = x.split_at_mut(whole);
-            #[allow(clippy::assign_op_pattern)]
-            body.iter_mut().for_each(|v| *v = scale * *v);
-            tail.iter_mut().for_each(|v| *v *= scale);
+            x.iter_mut().for_each(|v| *v *= scale);
         }
     }
 }
@@ -307,6 +305,9 @@ mod neon {
             }
         }
 
+        if nan_row(x, sum) {
+            return;
+        }
         let mut i = 0;
         if log {
             // MlasComputeLogSoftmaxOutputF32Kernel.

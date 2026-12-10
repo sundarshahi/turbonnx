@@ -7,7 +7,6 @@
 use std::borrow::Cow;
 
 use ndarray::{Axis, IxDyn};
-use rayon::prelude::*;
 
 use super::{Node, arena, norm_axis, take_input};
 use crate::error::{Result, TurbonnxError};
@@ -41,17 +40,8 @@ fn softmax_row_f32(row: &mut [f32]) {
 /// Only a Softmax a dynamic quantize reads runs this (`NodeCache::reaches_quantize`):
 /// with MLAS's arithmetic, the optimiser off moved stt_int8 below its argmax bar.
 fn softmax_rows_libm(x: &mut [f32], row_len: usize) {
-    let row = softmax_row_f32;
     // ~3 ns a value: libm's `expf`.
-    let rows = x.len() / row_len;
-    let parts = turbonnx_cpu::par::parts(x.len(), turbonnx_cpu::par::Work::Elements, rows);
-    if parts > 1 {
-        x.par_chunks_mut(row_len)
-            .with_min_len(rows.div_ceil(parts))
-            .for_each(row);
-    } else {
-        x.chunks_mut(row_len).for_each(row);
-    }
+    turbonnx_cpu::par::rows(x, row_len, softmax_row_f32);
 }
 
 /// F32 Softmax whose rows are contiguous -- every opset < 13 axis, and the

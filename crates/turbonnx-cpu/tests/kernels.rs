@@ -8,7 +8,7 @@ use safetensors::{Dtype, SafeTensors};
 use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
     AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_in_place, gelu_erf,
-    gelu_tanh, layer_norm, layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
+    gelu_tanh, isa, layer_norm, layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
     softmax_rows_f32,
 };
 
@@ -874,9 +874,41 @@ fn unit_rng(mut seed: u64) -> impl FnMut() -> f32 {
     }
 }
 
+/// `isa::override_level` is process-wide and libtest runs these tests in parallel: every test
+/// here that sets the level, or needs a given one, holds this.
+static LEVEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs `f` at each level in `levels` (all of them reachable on this CPU), holding `LEVEL`,
+/// then returns to the environment's level.
+fn at_levels(levels: &[isa::Level], f: impl Fn(isa::Level)) {
+    let _held = LEVEL.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            isa::override_level(None);
+        }
+    }
+    let _reset = Reset;
+    for &level in levels {
+        isa::override_level(Some(level));
+        f(level);
+    }
+}
+
+/// The levels with a NEON arm and the portable one below them: the two bodies every NEON
+/// kernel here has.
+fn both_bodies() -> Vec<isa::Level> {
+    if cfg!(target_arch = "aarch64") {
+        vec![isa::Level::Neon, isa::Level::Scalar]
+    } else {
+        vec![isa::Level::Scalar]
+    }
+}
+
 /// The NEON body gives `erf_f32`'s bits for every value: small and large halves mixed within a
 /// vector, the specials, the subnormals and the split boundary's neighbours, at every offset
-/// and tail length.
+/// and tail length. Run at `neon` (asserted on) and at `scalar`, under `LEVEL`, so a parallel
+/// test cannot drop it to the portable loop.
 #[test]
 fn erf_neon_bits_equal_scalar() {
     let mut rand = unit_rng(0x2545_f491_4f6c_dd1d);
@@ -919,101 +951,120 @@ fn erf_neon_bits_equal_scalar() {
         ]);
     }
     let want: Vec<u32> = x.iter().map(|&v| erf_f32(v).to_bits()).collect();
-    let mut got = x.clone();
-    erf_in_place(&mut got);
-    assert_eq!(bits(&got), want, "whole slice");
-    for start in 0..8 {
-        for len in [0, 1, 3, 4, 5, 7, 8, 9, 31] {
-            let end = (x.len() - 32 + start + len).min(x.len());
-            let from = x.len() - 32 + start;
-            let mut got = x[from..end].to_vec();
-            erf_in_place(&mut got);
-            assert_eq!(bits(&got), want[from..end], "offset {start} len {len}");
+    at_levels(&both_bodies(), |level| {
+        assert_eq!(isa::caps().neon, level == isa::Level::Neon, "{level:?}");
+        let mut got = x.clone();
+        erf_in_place(&mut got);
+        assert_eq!(bits(&got), want, "{level:?} whole slice");
+        for start in 0..8 {
+            for len in [0, 1, 3, 4, 5, 7, 8, 9, 31] {
+                let end = (x.len() - 32 + start + len).min(x.len());
+                let from = x.len() - 32 + start;
+                let mut got = x[from..end].to_vec();
+                erf_in_place(&mut got);
+                assert_eq!(
+                    bits(&got),
+                    want[from..end],
+                    "{level:?} offset {start} len {len}"
+                );
+            }
         }
-    }
+    });
 }
 
 #[cfg(target_arch = "aarch64")]
-/// One case of the oracle file: rows of `row_len`, the input, ORT's Softmax and LogSoftmax.
-struct SoftmaxCase {
-    row_len: usize,
-    x: Vec<f32>,
-    softmax: Vec<f32>,
-    log_softmax: Vec<f32>,
-}
+#[path = "common/softmax_oracle.rs"]
+mod softmax_oracle;
 
+/// LogSoftmax's last step subtracts `ln(sum)`, the platform's `logf`; the oracle's is macOS's.
+/// On macOS every output is ORT's by `to_bits`. Elsewhere (glibc, musl) `logf` may differ from
+/// macOS's by an ulp, which moves `ln(sum)` by at most 8.32 eps (the largest sum is 4096 and
+/// ln 4096 < 8.32) and the rounded `x - max - ln` by one more ulp of the output: there the
+/// bound is that, and a non-finite output still matches by `to_bits`.
 #[cfg(target_arch = "aarch64")]
-/// `tests/data/softmax_ort132_aarch64.bin`, written by `tools/softmax_oracle.py`.
-fn softmax_oracle() -> Vec<SoftmaxCase> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/softmax_ort132_aarch64.bin"
-    );
-    let data = std::fs::read(path).expect("oracle file");
-    assert_eq!(&data[..8], b"TNXSMX01");
-    let mut at = 8;
-    let u32_at = |at: &mut usize| {
-        let v = u32::from_le_bytes(data[*at..*at + 4].try_into().unwrap());
-        *at += 4;
-        v as usize
-    };
-    let cases = u32_at(&mut at);
-    let mut out = Vec::new();
-    for _ in 0..cases {
-        let (row_len, rows) = (u32_at(&mut at), u32_at(&mut at));
-        let mut f32s = || {
-            let v: Vec<f32> = data[at..at + rows * row_len * 4]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect();
-            at += rows * row_len * 4;
-            v
-        };
-        let (x, softmax, log_softmax) = (f32s(), f32s(), f32s());
-        out.push(SoftmaxCase {
-            row_len,
-            x,
-            softmax,
-            log_softmax,
-        });
+fn log_softmax_matches(got: f32, want: f32) -> bool {
+    if cfg!(target_os = "macos") || !want.is_finite() {
+        return got.to_bits() == want.to_bits();
     }
-    assert_eq!(at, data.len(), "trailing bytes");
-    out
+    let ulp = f32::from_bits(want.abs().to_bits() + 1) - want.abs();
+    (got - want).abs() <= 8.32 * f32::EPSILON + ulp
 }
 
 /// MLAS's softmax, ported, gives ORT 1.32's bits on aarch64 for every row of the oracle file
-/// (NaN rows included), at every ISA level this CPU has: NEON and the portable body agree.
+/// (NaN rows included) at every ISA level this CPU has, so NEON and the portable body agree.
+/// Softmax uses no libm, so it is `to_bits` on every aarch64 host; LogSoftmax is
+/// `log_softmax_matches`.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn softmax_matches_ort_1_32_bits() {
-    let cases = softmax_oracle();
+    let cases = softmax_oracle::softmax_cases();
     assert_eq!(cases.len(), 14);
-    for level in turbonnx_cpu::isa::levels_available() {
-        turbonnx_cpu::isa::override_level(Some(level));
+    at_levels(&isa::levels_available(), |level| {
         for case in &cases {
-            for (log, want) in [(false, &case.softmax), (true, &case.log_softmax)] {
+            assert_eq!(case.x.len(), case.rows * case.row_len);
+            for log in [false, true] {
+                let want = if log {
+                    &case.log_softmax
+                } else {
+                    &case.softmax
+                };
                 let mut got = case.x.clone();
                 softmax_rows_f32(&mut got, case.row_len, log).unwrap();
-                let bad = got
-                    .iter()
-                    .zip(want.iter())
-                    .position(|(g, w)| g.to_bits() != w.to_bits());
-                turbonnx_cpu::isa::override_level(None);
-                assert!(
-                    bad.is_none(),
-                    "{level:?} row_len {} log {log}: first difference at {}: got {:e}, ORT {:e}",
-                    case.row_len,
-                    bad.unwrap_or(0),
-                    got[bad.unwrap_or(0)],
-                    want[bad.unwrap_or(0)],
-                );
-                turbonnx_cpu::isa::override_level(Some(level));
+                let same = |g: f32, w: f32| {
+                    if log {
+                        log_softmax_matches(g, w)
+                    } else {
+                        g.to_bits() == w.to_bits()
+                    }
+                };
+                let bad = got.iter().zip(want).position(|(&g, &w)| !same(g, w));
+                if let Some(k) = bad {
+                    panic!(
+                        "{level:?} row_len {} log {log}: first difference at {k}: got {:e}, ORT {:e}",
+                        case.row_len, got[k], want[k]
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A row holding a NaN (quiet or signalling, either sign, any payload) or a `+inf` comes out
+/// as `f32::NAN` in every slot, at every level: the NaN does not depend on which operand order
+/// the compiler picked.
+#[test]
+fn softmax_nan_rows_are_one_nan() {
+    let odd = [
+        f32::from_bits(0x7fc0_1234),
+        f32::from_bits(0xffc0_0042),
+        f32::from_bits(0x7f80_0777), // signalling
+        f32::from_bits(0xff80_0001), // signalling, negative
+        f32::INFINITY,
+    ];
+    let mut rows = Vec::new();
+    for len in [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 21] {
+        for (a, b) in [(0, 1), (0, 2), (2, 3), (1, 3), (4, 4), (4, 0)] {
+            for (pa, pb) in [(0, len - 1), (len / 2, 0), (len - 1, len / 3)] {
+                let mut row: Vec<f32> = (0..len).map(|k| k as f32 * 0.37 - 2.0).collect();
+                row[pa] = odd[a];
+                row[pb] = odd[b];
+                rows.push(row);
             }
         }
     }
-    turbonnx_cpu::isa::override_level(None);
+    at_levels(&isa::levels_available(), |level| {
+        for log in [false, true] {
+            for row in &rows {
+                let mut y = row.clone();
+                softmax_rows_f32(&mut y, row.len(), log).unwrap();
+                assert!(
+                    bits(&y).iter().all(|&b| b == f32::NAN.to_bits()),
+                    "{level:?} log {log} {row:?} gave {:x?}",
+                    bits(&y)
+                );
+            }
+        }
+    });
 }
 
 /// Rows split across threads only whole, so 8 threads give 1 thread's bits; a bad shape is

@@ -59,6 +59,22 @@ pub(crate) fn parts_for(work: usize, kind: Work, max_parts: usize, threads: usiz
         .max(1)
 }
 
+/// `row` on each whole row of `row_len` in `x` (`x.len()` a multiple of `row_len`, which is
+/// not 0), rows split over threads by `parts(x.len(), Elements, rows)`, each row whole on one
+/// thread, so the split never changes a value.
+pub fn rows(x: &mut [f32], row_len: usize, row: impl Fn(&mut [f32]) + Sync + Send) {
+    use rayon::prelude::*;
+    let rows = x.len() / row_len;
+    let parts = parts(x.len(), Work::Elements, rows);
+    if parts > 1 {
+        x.par_chunks_mut(row_len)
+            .with_min_len(rows.div_ceil(parts))
+            .for_each(row);
+    } else {
+        x.chunks_mut(row_len).for_each(row);
+    }
+}
+
 /// A batched MatMul whose entries each hold fewer multiply-adds than this runs its entries
 /// as rayon tasks even when there are fewer entries than threads: gemm's own threading
 /// (its threshold is 48 x 48 x 256) does not pay off below it. Not a floor: it picks which

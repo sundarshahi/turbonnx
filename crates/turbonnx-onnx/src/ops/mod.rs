@@ -69,6 +69,7 @@ pub(crate) struct NodeCache {
     /// rfdetr_nano_int8 every Softmax reaches one through its attention MatMul;
     /// with MLAS's bits there, stt_int8's argmax fell to 0.9933 with the
     /// optimiser off and rfdetr_nano_int8's min IoU to 0.9641 (G1 Task 6).
+    /// Constant folding sets it the same way (`optimize::fold::const_fold`).
     pub(crate) reaches_quantize: bool,
 }
 

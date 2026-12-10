@@ -14,8 +14,9 @@ use turbonnx_onnx::onnx::{GraphProto, ModelProto, ValueInfoProto};
 use turbonnx_onnx::ops::{self, Node, run_op};
 use turbonnx_onnx::{Session, Tensor};
 
-/// Held by the tests that copy whole inputs (`strided_binary_matches_previous`) or read the
-/// process-wide copy counter (`gemm_m1_has_no_operand_copy`), so neither sees the other.
+/// Held by the tests that copy whole inputs (`strided_binary_matches_previous`,
+/// `softmax_guard_keeps_libm_bits_before_a_dql`) or read the process-wide copy counter
+/// (`gemm_m1_has_no_operand_copy`), so neither sees the other.
 static COPIES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Rng(u64);
@@ -2161,40 +2162,28 @@ fn strided_binary_matches_previous() {
     }
 }
 
+#[allow(dead_code)]
+#[path = "../../turbonnx-cpu/tests/common/softmax_oracle.rs"]
+mod softmax_oracle;
+
 /// The rows of length 100 of ORT 1.32's Softmax oracle (`tools/softmax_oracle.py`): the input
 /// and ORT's output, each `[32, 100]`.
 fn softmax_oracle_rows_of_100() -> (ArrayD<f32>, ArrayD<f32>) {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../turbonnx-cpu/tests/data/softmax_ort132_aarch64.bin"
-    );
-    let data = std::fs::read(path).expect("oracle file");
-    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
-    let mut at = 12;
-    for _ in 0..word(8) {
-        let (row_len, rows) = (word(at), word(at + 4));
-        at += 8;
-        let n = rows * row_len;
-        let f32s = |from: usize| {
-            let v = data[from..from + 4 * n]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect();
-            ArrayD::from_shape_vec(IxDyn(&[rows, row_len]), v).unwrap()
-        };
-        if row_len == 100 {
-            return (f32s(at), f32s(at + 4 * n));
-        }
-        at += 12 * n;
-    }
-    panic!("no rows of 100 in the oracle")
+    let case = softmax_oracle::softmax_cases()
+        .into_iter()
+        .find(|c| c.row_len == 100)
+        .expect("rows of 100 in the oracle");
+    let shape = IxDyn(&[case.rows, case.row_len]);
+    (
+        ArrayD::from_shape_vec(shape.clone(), case.x).unwrap(),
+        ArrayD::from_shape_vec(shape, case.softmax).unwrap(),
+    )
 }
 
 /// A session over `x [32, 100] -> Softmax -> s -> MatMul(w) -> m`, then, with `dql`,
-/// `m -> Reshape [32, 16] -> DynamicQuantizeLinear`. Returns `s`.
-fn softmax_before(dql: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
+/// `m -> Reshape [32, 16] -> DynamicQuantizeLinear`. With `constant`, `x` is an initializer,
+/// so the optimiser folds the Softmax at load (asserted). Returns `s`.
+fn softmax_before(dql: bool, constant: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
     let vi = |name: &str| ValueInfoProto {
         name: name.to_string(),
         ..Default::default()
@@ -2217,11 +2206,19 @@ fn softmax_before(dql: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
         nodes.push(node("DynamicQuantizeLinear", &["r"], &["q", "scale", "zp"]));
         outputs.extend([vi("q"), vi("scale"), vi("zp")]);
     }
+    let mut initializer = vec![w.to_proto("w"), shape.to_proto("shape")];
+    let x = Tensor::F32(x.clone());
+    let (input, feeds) = if constant {
+        initializer.push(x.to_proto("x"));
+        (vec![], vec![])
+    } else {
+        (vec![vi("x")], vec![("x".to_string(), x)])
+    };
     let graph = GraphProto {
         node: nodes,
-        input: vec![vi("x")],
+        input,
         output: outputs,
-        initializer: vec![w.to_proto("w"), shape.to_proto("shape")],
+        initializer,
         ..Default::default()
     };
     let model = ModelProto {
@@ -2234,9 +2231,13 @@ fn softmax_before(dql: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
         ..Default::default()
     };
     let session = Session::new(model).expect("valid model");
-    let out = session
-        .run(vec![("x".to_string(), Tensor::F32(x.clone()))])
-        .expect("run");
+    if constant {
+        assert!(
+            session.opt_stats().0["const_fold"] >= 1,
+            "the Softmax did not fold"
+        );
+    }
+    let out = session.run(feeds).expect("run");
     let Some((_, Tensor::F32(s))) = out.into_iter().find(|(name, _)| name == "s") else {
         panic!("no F32 s")
     };
@@ -2247,8 +2248,10 @@ fn softmax_before(dql: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
 /// Softmax that a DynamicQuantizeLinear reads through a MatMul keeps the libm bits it had
 /// before (`softmax_previous`); one no dynamic quantize reads takes MLAS's rows, ORT 1.32's
 /// bits on aarch64. The two differ on these rows, so each assertion tells the paths apart.
+/// Constant folding takes the same guard.
 #[test]
 fn softmax_guard_keeps_libm_bits_before_a_dql() {
+    let _copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let (x, ort) = softmax_oracle_rows_of_100();
     let previous = softmax_previous(&x);
     let mlas = softmax_mlas(&x, 100);
@@ -2259,10 +2262,19 @@ fn softmax_guard_keeps_libm_bits_before_a_dql() {
             .any(|(a, b)| a.to_bits() != b.to_bits()),
         "the oracle rows do not tell libm from MLAS"
     );
-    assert_bits("Softmax before a DQL", &softmax_before(true, &x), &previous);
-    let fast = softmax_before(false, &x);
-    assert_bits("Softmax with no DQL", &fast, &mlas);
-    if cfg!(target_arch = "aarch64") {
-        assert_bits("Softmax with no DQL against ORT 1.32", &fast, &ort);
+    // Run at load, or folded as a constant by the optimiser: the same guard either way.
+    for constant in [false, true] {
+        let at = if constant { "folded" } else { "run" };
+        let guarded = softmax_before(true, constant, &x);
+        assert_bits(&format!("Softmax before a DQL, {at}"), &guarded, &previous);
+        let fast = softmax_before(false, constant, &x);
+        assert_bits(&format!("Softmax with no DQL, {at}"), &fast, &mlas);
+        if cfg!(target_arch = "aarch64") {
+            assert_bits(
+                &format!("Softmax with no DQL, {at}, against ORT 1.32"),
+                &fast,
+                &ort,
+            );
+        }
     }
 }
