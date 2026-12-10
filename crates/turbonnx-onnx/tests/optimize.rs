@@ -668,23 +668,6 @@ fn each_activation_fuses_with_its_parameters() {
     );
 }
 
-/// Peak RSS of this process in bytes (`ru_maxrss`: bytes on macOS, KiB
-/// elsewhere).
-fn max_rss_bytes() -> u64 {
-    // SAFETY: `getrusage` only writes the plain-integer struct we pass.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
-        usage
-    };
-    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_vendor = "apple") {
-        raw
-    } else {
-        raw * 1024
-    }
-}
-
 /// A constant Tile that would make 1 GiB is skipped on its estimate, before
 /// it runs: loading never touches that memory.
 #[test]
@@ -703,7 +686,7 @@ fn const_fold_estimates_before_running() {
     );
     let s = session(&m, None).expect("session");
     assert_eq!(s.opt_stats().0["const_fold"], 0);
-    let peak = max_rss_bytes();
+    let peak = common::peak_rss_bytes();
     assert!(
         peak < 512 << 20,
         "peak RSS {} MiB: the Tile ran at load",
