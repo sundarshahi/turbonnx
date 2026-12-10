@@ -10,8 +10,8 @@ use std::ops::Range;
 use ndarray::{ArrayD, IxDyn};
 use rayon::prelude::*;
 use turbonnx_cpu::{
-    Epilogue, GemmEpilogue, MatA, MatB, Sgemm, WinogradWeights, depthwise_conv2d_f32,
-    winograd_3x3_f32, winograd_applies, winograd_pack,
+    Epilogue, GemmEpilogue, MatA, MatB, Sgemm, WinogradWeights, depthwise_conv2d_f32_uninit,
+    winograd_3x3_f32_uninit, winograd_applies, winograd_pack,
 };
 
 use super::geometry::{
@@ -23,7 +23,7 @@ use crate::error::{Result, TurbonnxError};
 use crate::onnx::NodeProto;
 use crate::ops::matmul::{own_sgemm, own_sgemm_packed, sgemm_cols};
 use crate::ops::quant::cpu_err;
-use crate::ops::{Node, checked_product, try_filled_vec, try_reserved_vec};
+use crate::ops::{Node, checked_product, try_reserved_vec};
 use crate::tensor::Tensor;
 
 /// Bytes of im2col column matrix one conv task fills at a time. A conv's
@@ -154,6 +154,11 @@ pub(crate) fn pack_winograd(proto: &NodeProto, weight: &Tensor) -> Option<Winogr
     winograd_pack(w.as_slice()?, m, c).ok()
 }
 
+/// The first `len` values of `y`'s spare capacity, which `try_reserved_vec` reserved.
+fn spare(y: &mut Vec<f32>, len: usize) -> &mut [MaybeUninit<f32>] {
+    &mut y.spare_capacity_mut()[..len]
+}
+
 pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let (y, _) = conv_epilogue(node, inputs, None, Epilogue::None)?;
     Ok(vec![y])
@@ -239,7 +244,8 @@ fn conv_with_budget(
     let w_group_size = checked_product("Conv", &[m_per_group, kernel_dim])?;
 
     let y_len = checked_product("Conv", &[n, m, out_spatial])?;
-    let mut y = try_filled_vec("Conv", y_len, 0.0f32)?;
+    // Never zero-filled: every path below writes each element once, then sets the length.
+    let mut y: Vec<f32> = try_reserved_vec("Conv", y_len)?;
 
     let x_cow = p.xa.as_standard_layout();
     let x_data = x_cow.as_slice().expect("standard layout is contiguous");
@@ -269,7 +275,10 @@ fn conv_with_budget(
         )
         && winograd_applies(&g, m, group)
     {
-        winograd_3x3_f32(x_data, wg, b_data, z_data, &g, &act, &mut y).map_err(cpu_err)?;
+        winograd_3x3_f32_uninit(x_data, wg, b_data, z_data, &g, &act, spare(&mut y, y_len))
+            .map_err(cpu_err)?;
+        // SAFETY: on `Ok` the kernel has written all `y_len` values.
+        unsafe { y.set_len(y_len) };
         crate::ops::count_winograd();
         let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
         return Ok((Tensor::F32(y), fused));
@@ -294,7 +303,18 @@ fn conv_with_budget(
         })
         .flatten()
     {
-        depthwise_conv2d_f32(x_data, w_data, b_data, z_data, &g, &act, &mut y).map_err(cpu_err)?;
+        depthwise_conv2d_f32_uninit(
+            x_data,
+            w_data,
+            b_data,
+            z_data,
+            &g,
+            &act,
+            spare(&mut y, y_len),
+        )
+        .map_err(cpu_err)?;
+        // SAFETY: on `Ok` the kernel has written all `y_len` values.
+        unsafe { y.set_len(y_len) };
         crate::ops::count_direct();
         let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
         return Ok((Tensor::F32(y), fused));
@@ -497,6 +517,9 @@ fn conv_with_budget(
     } else {
         run_units(true)?;
     }
+    // SAFETY: every unit has run, each writing its block of `y` whole (see `unit`), and the
+    // blocks cover all `y_len` values.
+    unsafe { y.set_len(y_len) };
     // The epilogue, pair by pair, over the finished rows (fused into the
     // GEMM blocks on `turbonnx_cpu::Sgemm`).
     let fused_rows = if own { 0 } else { pairs };

@@ -14,6 +14,8 @@
 //! either way each output is one chain, so the thread count never changes a
 //! bit either.
 
+use std::mem::MaybeUninit;
+
 use rayon::prelude::*;
 
 use turbonnx_core::{Result, TurbonnxError};
@@ -194,11 +196,11 @@ pub(crate) fn taps(base: isize, d: usize, kn: usize, len: usize) -> (usize, usiz
 /// of rows.
 /// One scratch buffer per worker. Each output is computed by one call, so
 /// the split never changes a value. The first `Err` of `f` is returned.
-pub(crate) fn for_tiles(
-    out: &mut [f32],
+pub(crate) fn for_tiles<T: Send>(
+    out: &mut [T],
     g: &Conv2dGeom,
     work_per_row: usize,
-    f: impl Fn(&mut Vec<f32>, usize, usize, &Conv2dGeom, &mut [f32]) -> Result<()> + Sync,
+    f: impl Fn(&mut Vec<f32>, usize, usize, &Conv2dGeom, &mut [T]) -> Result<()> + Sync,
 ) -> Result<()> {
     let plane = g.oh * g.ow;
     if plane == 0 || out.is_empty() {
@@ -263,6 +265,23 @@ pub fn depthwise_conv2d_f32(
     ep: &Epilogue,
     out: &mut [f32],
 ) -> Result<()> {
+    let len = out.len();
+    // SAFETY: `MaybeUninit<f32>` has `f32`'s layout, and only initialised values are written.
+    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), len) };
+    depthwise_conv2d_f32_uninit(x, w, bias, z, g, ep, out)
+}
+
+/// `depthwise_conv2d_f32` into memory not yet written, such as a `Vec`'s spare capacity: on
+/// `Ok` every element of `out` holds its value, so the caller skips zero-filling it.
+pub fn depthwise_conv2d_f32_uninit(
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    z: Option<&[f32]>,
+    g: &Conv2dGeom,
+    ep: &Epilogue,
+    out: &mut [MaybeUninit<f32>],
+) -> Result<()> {
     let (x_plane, out_plane) = g.planes(x.len(), out.len())?;
     // Fits: `planes` checked `kh * kw`.
     let taps_per_channel = g.kh * g.kw;
@@ -299,6 +318,8 @@ pub fn depthwise_conv2d_f32(
                 relu,
             };
             dw_plane(&buf[oy * g.sh * pw..], pw, (w_ch, post), &sub, rows);
+            // SAFETY: `dw_plane` has written every element of `rows`.
+            let rows = unsafe { &mut *(rows as *mut [MaybeUninit<f32>] as *mut [f32]) };
             // Then `+ z` and `ep`, as separate ops round them.
             if let Some(z) = z_ch {
                 let z = &z[oy * g.ow..][..rows.len()];
@@ -334,8 +355,14 @@ impl Post {
 }
 
 /// One channel's output plane, each output its tap sum after `post`, from
-/// its padded plane `pad` (rows of `pw`).
-fn dw_plane(pad: &[f32], pw: usize, (w_ch, post): (&[f32], Post), g: &Conv2dGeom, out: &mut [f32]) {
+/// its padded plane `pad` (rows of `pw`). Writes every element of `out`.
+fn dw_plane(
+    pad: &[f32],
+    pw: usize,
+    (w_ch, post): (&[f32], Post),
+    g: &Conv2dGeom,
+    out: &mut [MaybeUninit<f32>],
+) {
     // Columns `..done` of every row are done on NEON (at the `neon` ISA level and above).
     #[cfg(target_arch = "aarch64")]
     let done = if g.sw <= 2 && crate::isa::caps().neon {
@@ -358,7 +385,7 @@ fn dw_plane(pad: &[f32], pw: usize, (w_ch, post): (&[f32], Post), g: &Conv2dGeom
                     acc = madd(pr[kx * g.dw], wv, acc);
                 }
             }
-            *v = post.apply(acc);
+            v.write(post.apply(acc));
         }
     }
 }
@@ -487,9 +514,13 @@ pub(crate) mod neon {
         (w, post): (&[f32], Post),
         g: &Conv2dGeom,
         k: (usize, usize),
-        out: &mut [f32],
+        out: &mut [core::mem::MaybeUninit<f32>],
     ) {
-        let (pp, wp, op) = (pad.as_ptr(), (w.as_ptr(), post), out.as_mut_ptr());
+        let (pp, wp, op) = (
+            pad.as_ptr(),
+            (w.as_ptr(), post),
+            out.as_mut_ptr().cast::<f32>(),
+        );
         let mut oy = 0;
         unsafe {
             while oy + 4 <= g.oh {
@@ -511,7 +542,7 @@ pub(crate) mod neon {
         pw: usize,
         w: (&[f32], Post),
         g: &Conv2dGeom,
-        out: &mut [f32],
+        out: &mut [core::mem::MaybeUninit<f32>],
     ) -> usize {
         // The common kernel sizes get the tap loops unrolled.
         unsafe {

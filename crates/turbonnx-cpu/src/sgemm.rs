@@ -257,7 +257,8 @@ impl Sgemm<'_> {
     ///
     /// # Safety
     /// `c.add(i * ldc + j)` must be valid for reads and writes for every `i < m`, `j < n`, and
-    /// nothing else may read or write those elements during the call.
+    /// nothing else may read or write those elements during the call. C is read only when
+    /// `beta` is not 0, so with `beta` 0 it may be memory not yet written.
     pub unsafe fn run_raw(&self, c: *mut f32, ldc: usize) -> Result<()> {
         self.check(ldc)?;
         let (m, n, k) = (self.m, self.n, self.k);

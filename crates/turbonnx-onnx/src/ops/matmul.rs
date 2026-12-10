@@ -207,8 +207,9 @@ pub(crate) unsafe fn sgemm_cols(
     );
     if k == 0 {
         for i in 0..m {
-            // SAFETY: row `i`, columns `0..n`, per the caller's contract.
-            unsafe { std::slice::from_raw_parts_mut(c.add(i * ldc), n) }.fill(0.0);
+            // SAFETY: row `i`, columns `0..n`, per the caller's contract; written, never read,
+            // so `c` may be memory not yet written. All-zero bytes are `0.0f32`.
+            unsafe { std::ptr::write_bytes(c.add(i * ldc), 0, n) };
         }
         return;
     }

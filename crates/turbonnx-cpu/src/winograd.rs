@@ -160,6 +160,23 @@ pub fn winograd_3x3_f32(
     ep: &Epilogue,
     out: &mut [f32],
 ) -> Result<()> {
+    let len = out.len();
+    // SAFETY: `MaybeUninit<f32>` has `f32`'s layout, and only initialised values are written.
+    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), len) };
+    winograd_3x3_f32_uninit(x, w, bias, z, g, ep, out)
+}
+
+/// `winograd_3x3_f32` into memory not yet written, such as a `Vec`'s spare capacity: on `Ok`
+/// every element of `out` holds its value, so the caller skips zero-filling it.
+pub fn winograd_3x3_f32_uninit(
+    x: &[f32],
+    w: &WinogradWeights,
+    bias: Option<&[f32]>,
+    z: Option<&[f32]>,
+    g: &Conv2dGeom,
+    ep: &Epilogue,
+    out: &mut [std::mem::MaybeUninit<f32>],
+) -> Result<()> {
     let (c_in, c_out) = (w.c_in, w.c_out);
     if !winograd_applies(g, c_out, 1) || g.c != c_in {
         return Err(shape_err(format!(
@@ -208,7 +225,7 @@ pub fn winograd_3x3_f32(
         tiles: (ty, tx),
         row_len: row_len.unwrap_or(0),
         units,
-        out: OutPtr(out.as_mut_ptr()),
+        out: OutPtr(out.as_mut_ptr().cast()),
     };
     let threads = rayon::current_num_threads();
     let macs = units

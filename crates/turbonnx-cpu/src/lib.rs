@@ -22,7 +22,7 @@ mod softmax;
 mod winograd;
 
 pub use attention::{AttnOpts, attention};
-pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32};
+pub use conv2d::{Conv2dGeom, depthwise_conv2d_f32, depthwise_conv2d_f32_uninit};
 pub use dql::dynamic_quantize_linear;
 pub use elementwise::{
     BinOp, Broadcast, UnaryOp, binary_f32, binary_f32_in_place, classify_broadcast,
@@ -40,7 +40,9 @@ pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
 pub use sgemm::{GemmEpilogue, MatA, MatB, PackedF32, Sgemm, sgemm_calls};
 pub use softmax::softmax_rows_f32;
 use turbonnx_core::{Result, TurbonnxError};
-pub use winograd::{WinogradWeights, winograd_3x3_f32, winograd_applies, winograd_pack};
+pub use winograd::{
+    WinogradWeights, winograd_3x3_f32, winograd_3x3_f32_uninit, winograd_applies, winograd_pack,
+};
 
 fn len_of(what: &str, a: usize, b: usize) -> Result<usize> {
     a.checked_mul(b)
