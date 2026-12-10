@@ -996,7 +996,8 @@ fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
 
 /// The f32 models' constant MatMul and Gemm weights are held once on aarch64,
 /// where `Sgemm` runs: each is packed at load and its decoded initializer is
-/// gone, and that same session matches ORT.
+/// gone, and that same session matches ORT. So are AuraFace's Conv weights held in
+/// Winograd's form; the smaller models keep W beside theirs by design.
 #[test]
 #[cfg(target_arch = "aarch64")]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
@@ -1017,10 +1018,22 @@ fn f32_weights_are_held_once() {
             packed,
             "{name}: a packing is shared"
         );
+        let (wino, wino_held) = session.prepacked_winograd_weights();
+        // AuraFace is too big to keep W beside U, so it holds one copy; the smaller models
+        // keep W (`winograd_stored`).
+        let one_copy = name == "auraface";
+        assert_eq!(
+            (wino > 0, wino_held),
+            (name != "ppocr_v5_rec_deva", if one_copy { 0 } else { wino }),
+            "{name}: {wino_held} of {wino} Winograd weights still held as W"
+        );
         let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
         let (row, failures) = check_session(name, &dir, &meta, &session);
         assert!(failures.is_empty(), "{row}\n{}", failures.join("\n"));
-        println!("{name}: {packed} prepacked f32 weights, none held twice; {row}");
+        println!(
+            "{name}: {packed} prepacked f32 weights, none held twice; {wino} in Winograd's \
+             form, {wino_held} with W kept; {row}"
+        );
     }
 }
 

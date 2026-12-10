@@ -21,7 +21,7 @@ use super::geometry::{
 use super::im2col::im2col_cols;
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::NodeProto;
-use crate::ops::matmul::{own_sgemm, own_sgemm_packed, sgemm_cols};
+use crate::ops::matmul::{own_sgemm, sgemm_cols};
 use crate::ops::quant::cpu_err;
 use crate::ops::{Node, checked_product, try_reserved_vec};
 use crate::tensor::Tensor;
@@ -146,6 +146,38 @@ pub(crate) fn winograd_fits(proto: &NodeProto, weight: &Tensor) -> bool {
         && ones("strides")
         && ones("dilations")
         && attr("kernel_shape").is_none_or(|a| a.ints == [3, 3])
+        && attr("pads").is_none_or(|a| a.ints.iter().all(|&p| p >= 0))
+}
+
+/// The geometry of a 2-D 3x3 stride-1 conv for Winograd at any size and pad (`window_2d`'s
+/// limits are the im2col-free kernels' own, and a node without W has no other path), or `None`
+/// for another rank or a negative pad.
+fn winograd_geom(
+    n: usize,
+    c: usize,
+    in_dims: &[usize],
+    pad_head: &[i64],
+    out_dims: &[usize],
+) -> Option<turbonnx_cpu::Conv2dGeom> {
+    let (&[h, w], &[pt, pl], &[oh, ow]) = (in_dims, pad_head, out_dims) else {
+        return None;
+    };
+    Some(turbonnx_cpu::Conv2dGeom {
+        n,
+        c,
+        h,
+        w,
+        kh: 3,
+        kw: 3,
+        sh: 1,
+        sw: 1,
+        dh: 1,
+        dw: 1,
+        pad_top: isize::try_from(pt).ok().filter(|&p| p >= 0)?,
+        pad_left: isize::try_from(pl).ok().filter(|&p| p >= 0)?,
+        oh,
+        ow,
+    })
 }
 
 /// A `[M, C, 3, 3]` F32 `weight` in Winograd's form, or `None` when `winograd_pack` refuses it
@@ -215,9 +247,10 @@ fn conv_with_budget(
     budget: usize,
     whole_max: usize,
 ) -> Result<(Tensor, bool)> {
-    let p = conv_prelude("Conv", node, inputs, None)?;
-    let wa =
-        p.wa.ok_or_else(|| TurbonnxError::Model("Conv: no W".to_string()))?;
+    // A node holding U in Winograd's form dropped W at load: it runs from U alone.
+    let held = (node.cache.winograd.is_some() && !node.cache.winograd_keeps_w)
+        .then_some(&node.cache.weight_shape[..]);
+    let p = conv_prelude("Conv", node, inputs, held)?;
 
     let x_shape = p.xa.shape().to_vec();
     let w_shape = p.w_shape.clone();
@@ -258,37 +291,32 @@ fn conv_with_budget(
 
     let x_cow = p.xa.as_standard_layout();
     let x_data = x_cow.as_slice().expect("standard layout is contiguous");
-    let w_cow = wa.as_standard_layout();
-    let w_data = w_cow.as_slice().expect("standard layout is contiguous");
+    let w_cow = p.wa.map(|w| w.as_standard_layout());
+    let w_data = w_cow
+        .as_ref()
+        .map(|w| w.as_slice().expect("standard layout is contiguous"));
     let b_cow = p.bias.map(|b| b.as_standard_layout());
     let b_data = b_cow
         .as_ref()
         .map(|b| b.as_slice().expect("standard layout is contiguous"));
 
-    // A dense 3x3 conv packed for Winograd at load, whose output this run is 8x8 or more.
-    if let Some(wg) = node
-        .cache
-        .winograd
-        .as_ref()
-        .filter(|wg| group == 1 && wg.c_in() == c && wg.c_out() == m && own_sgemm_packed(node))
-        && let Some(g) = window_2d(
-            n,
-            c,
-            &p.in_dims,
-            &p.kernel_shape,
-            &p.strides,
-            &p.dilations,
-            &pad_head,
-            &pad_tail,
-            &out_dims,
-        )
-        && winograd_applies(&g, m, group)
-        && g.oh >= 8
-        && g.ow >= 8
+    // Winograd (G-R13), from U: at every output size when W was dropped, else at 8x8 and more.
+    let small = out_dims.iter().any(|&d| d < 8);
+    if let Some(u) = &node.cache.winograd
+        && !(node.cache.winograd_keeps_w && small)
     {
+        let g = (group == 1 && u.c_in() == c && u.c_out() == m)
+            .then(|| winograd_geom(n, c, &p.in_dims, &pad_head, &out_dims))
+            .flatten()
+            .filter(|g| winograd_applies(g, m, group))
+            .ok_or_else(|| {
+                TurbonnxError::Shape(format!(
+                    "Conv: X {x_shape:?} does not fit the weight packed for Winograd"
+                ))
+            })?;
         winograd_3x3_f32_uninit(
             x_data,
-            WinogradFilters::Packed(wg),
+            WinogradFilters::Packed(u),
             b_data,
             z_data,
             &g,
@@ -302,6 +330,7 @@ fn conv_with_budget(
         let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
         return Ok((Tensor::F32(y), fused));
     }
+    let w_data = w_data.ok_or_else(|| TurbonnxError::Model("Conv: no W".to_string()))?;
 
     // Depthwise (one filter per channel) 2-D: the direct kernel, with the
     // epilogue fused per few output rows.

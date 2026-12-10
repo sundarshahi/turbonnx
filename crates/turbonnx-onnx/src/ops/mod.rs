@@ -17,7 +17,7 @@ mod softmax;
 mod topk;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -76,18 +76,24 @@ pub(crate) struct NodeCache {
     /// Constant folding sets it the same way (`optimize::fold::const_fold`).
     pub(crate) reaches_quantize: bool,
     /// A Conv's or FusedConv's constant 3x3 weight in Winograd's form, when the node's static
-    /// attributes fit Winograd's class (G-R13: `conv::winograd_fits`), the node is not
-    /// `gemm_crate`, the target is aarch64 and `TURBONNX_DISABLE_OPT` does not name
-    /// `winograd`, and the session's Winograd budget still holds it (`Session::new`). Nodes
-    /// sharing the weight share one packing, charged to the budget once. The node keeps its
-    /// weight too: a run whose input makes the output smaller than 8x8 takes im2col.
+    /// attributes and weight fit its class (G-R13: `conv::winograd_fits`), the node is not
+    /// `gemm_crate`, the target is aarch64, `TURBONNX_DISABLE_OPT` does not name `winograd`
+    /// and the session's budget holds it (`winograd_stored`). Nodes sharing the weight share
+    /// one packing, charged once.
     pub(crate) winograd: Option<Arc<WinogradWeights>>,
+    /// Whether a node with `winograd` keeps W too (`winograd_stored`'s "both" case): it then
+    /// takes im2col for an output under 8x8. Otherwise it drops W (one copy, `holds_packed`)
+    /// and runs Winograd at every output size.
+    pub(crate) winograd_keeps_w: bool,
 }
 
 impl NodeCache {
     /// Whether the node holds its input 1 packed, int8 or f32.
     pub(crate) fn holds_packed(&self) -> bool {
-        self.packed_b.is_some() || self.packed_f32.is_some() || self.conv_t.is_some()
+        self.packed_b.is_some()
+            || self.packed_f32.is_some()
+            || self.conv_t.is_some()
+            || (self.winograd.is_some() && !self.winograd_keeps_w)
     }
 }
 
@@ -101,6 +107,7 @@ static EMPTY_CACHE: NodeCache = NodeCache {
     a_readers: 0,
     reaches_quantize: false,
     winograd: None,
+    winograd_keeps_w: false,
 };
 
 /// The weights one `Session::new` has packed so far, by initializer name and
@@ -139,13 +146,14 @@ fn shared<K: Eq + Hash, T>(
 /// FusedConv `NodeCache::gemm_crate`. `owned` is input
 /// 1's initializer when this node is its last reader and the session may
 /// drop it: a packing may then take its buffer. Whatever is not taken comes
-/// back. `winograd_budget`: the values the session may still spend on Conv weights in Winograd's
-/// form (`NodeCache::winograd`); a new packing takes its share, a shared one nothing.
+/// back. `winograd`: `None` when Winograd is off, else the weights the session holds in
+/// Winograd's form and whether they keep W too (`winograd_stored`); a node that may take
+/// Winograd and reads one of them packs it, or shares its packing (`NodeCache::winograd`).
 pub(crate) fn node_cache<'t>(
     proto: &NodeProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
     feeds_quantize: bool,
-    winograd_budget: &mut usize,
+    winograd: Option<&(HashSet<String>, bool)>,
     packings: &mut Packings,
     mut owned: Option<Tensor>,
 ) -> (NodeCache, Option<Tensor>) {
@@ -246,23 +254,20 @@ pub(crate) fn node_cache<'t>(
             )
         })
         .flatten();
-    let weight_shape = match (&packed_b, &conv_t) {
-        (None, None) => Vec::new(),
+    let winograd_keeps_w = winograd.is_some_and(|(_, both)| *both);
+    let winograd = winograd
+        .filter(|(held, _)| {
+            held.contains(&proto.input[1]) && winograd_candidate(proto, weight, feeds_quantize)
+        })
+        .and_then(|_| {
+            shared(&mut packings.winograd, proto.input[1].clone(), || {
+                conv::pack_winograd(weight)
+            })
+        });
+    let weight_shape = match (&packed_b, &conv_t, &winograd) {
+        (None, None, None) => Vec::new(),
         _ => weight.shape().to_vec(),
     };
-    let conv_op = (proto.op_type == "Conv" && onnx) || (proto.op_type == "FusedConv" && internal);
-    // 16 values for each 3x3 filter's 9.
-    let u_len = weight.len() / 9 * 16;
-    let fits = conv_op && !gemm_crate && cfg!(target_arch = "aarch64");
-    let winograd = (fits && conv::winograd_fits(proto, weight))
-        .then(|| {
-            shared(&mut packings.winograd, proto.input[1].clone(), || {
-                let u = (u_len <= *winograd_budget).then(|| conv::pack_winograd(weight))??;
-                *winograd_budget -= u_len;
-                Some(u)
-            })
-        })
-        .flatten();
     let cache = NodeCache {
         packed_b,
         packed_f32: None,
@@ -271,13 +276,74 @@ pub(crate) fn node_cache<'t>(
         gemm_crate,
         a_readers: 0,
         reaches_quantize: false,
+        winograd_keeps_w: winograd_keeps_w && winograd.is_some(),
         winograd,
     };
     (cache, owned)
 }
 
-/// The ops that, holding their input 1 packed (`NodeCache::packed_b` or
-/// `packed_f32`), never read the input itself, so the session may drop it.
+/// Whether a node with constant weight `weight` may take Winograd: a Conv or FusedConv on
+/// aarch64 whose output no dynamic quantize reads (`feeds_quantize`, the `gemm_crate` mask) and
+/// whose attributes and weight fit the class (G-R13: `conv::winograd_fits`).
+fn winograd_candidate(proto: &NodeProto, weight: &Tensor, feeds_quantize: bool) -> bool {
+    let conv_op = match proto.op_type.as_str() {
+        "Conv" => is_onnx_domain(&proto.domain),
+        "FusedConv" => proto.domain == INTERNAL_DOMAIN,
+        _ => false,
+    };
+    conv_op
+        && !feeds_quantize
+        && cfg!(target_arch = "aarch64")
+        && conv::winograd_fits(proto, weight)
+}
+
+/// The weights a session holds in Winograd's form, by name, and whether their nodes keep W
+/// too. When every eligible weight's U (16 values a 3x3 filter) fits `budget` beside its W,
+/// all are held and keep W ("both"): a run whose output is under 8x8 takes im2col, which
+/// measured as fast as Winograd there (RTMPose 192 -> 192 at 8x6: 0.95-1.13x, under G-R13's
+/// 1.15x, G1 Task 7b). Otherwise W is dropped (one copy): what holding U instead adds, 7 a
+/// filter, charged once a weight, first-fit within `budget` in graph order, so the early
+/// layers, whose large outputs save the most per value, come first. `fixed` and `feeds` as
+/// `node_cache`'s.
+/// ponytail: a model too big for "both" runs Winograd at every output size; give it the
+/// output sizes (shape inference) if one has a small-output class under 1.15x.
+pub(crate) fn winograd_stored<'t>(
+    graph: &crate::onnx::GraphProto,
+    fixed: impl Fn(&str) -> Option<&'t Tensor>,
+    feeds: &[bool],
+    budget: usize,
+) -> (HashSet<String>, bool) {
+    let eligible: Vec<(&String, usize)> = graph
+        .node
+        .iter()
+        .zip(feeds)
+        .filter_map(|(node, &feeds)| {
+            let name = node.input.get(1)?;
+            let weight = fixed(name)?;
+            winograd_candidate(node, weight, feeds).then_some((name, weight.len() / 9))
+        })
+        .collect();
+    let first_fit = |per_filter: usize| {
+        let (mut held, mut left) = (HashSet::new(), budget);
+        for &(name, filters) in &eligible {
+            let cost = filters.saturating_mul(per_filter);
+            if !held.contains(name) && cost <= left {
+                left -= cost;
+                held.insert(name.clone());
+            }
+        }
+        held
+    };
+    let both = first_fit(16);
+    if eligible.iter().all(|(name, _)| both.contains(*name)) {
+        (both, true)
+    } else {
+        (first_fit(7), false)
+    }
+}
+
+/// The ops that, holding their input 1 packed (`NodeCache::holds_packed`),
+/// never read the input itself, so the session may drop it.
 /// `Session::new` refuses a node outside this list that holds a packed
 /// weight.
 const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
@@ -286,6 +352,8 @@ const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
     ("", "MatMulInteger"),
     ("", "ConvInteger"),
     ("", "ConvTranspose"),
+    ("", "Conv"),
+    (INTERNAL_DOMAIN, "FusedConv"),
     (INTERNAL_DOMAIN, "MatMulIntegerToFloat"),
     (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
 ];

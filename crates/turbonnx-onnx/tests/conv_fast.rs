@@ -590,8 +590,10 @@ fn fused_depthwise_matches_unfused() {
 /// A dense 3x3 conv with 32 or more channels takes Winograd (`winograd` pass) when its output
 /// is 8x8 or more: as a Conv, a FusedConv with an activation and with a residual, and in a
 /// batch of two, each within rtol 1e-5 / atol 1e-6 of im2col (`TURBONNX_DISABLE_OPT=winograd`).
-/// A 7x7 output, packed at load, takes im2col with its exact bits; a stride-2 conv and a conv
-/// a DynamicQuantizeLinear reads are never packed. (Winograd runs on aarch64 only.)
+/// These models are small enough to keep W beside U, so a 7x7 output takes im2col with its
+/// exact bits; a stride-2 conv and a conv a DynamicQuantizeLinear reads are never packed.
+/// (Winograd runs on aarch64 only.) The one-copy case is
+/// `winograd_budget_is_first_fit_and_the_rest_im2col`.
 #[test]
 fn winograd_conv_matches_im2col() {
     let (c, m) = (32usize, 40usize);
@@ -731,6 +733,11 @@ fn winograd_conv_matches_im2col() {
             "{label}"
         );
         assert_eq!(off.opt_stats().0["winograd"], 0, "{label}");
+        assert_eq!(
+            on.prepacked_winograd_weights(),
+            (packed * usize::from(aarch64), packed * usize::from(aarch64)),
+            "{label}: a small model keeps W beside its packing"
+        );
         let before = winograd_runs();
         let got = on.run(feed(n, h, w, z)).expect("run");
         let ran = winograd_runs() - before;
@@ -817,19 +824,25 @@ fn conv_outside_winograd_class_runs_general_conv() {
     }
 }
 
-/// The Winograd budget is first-fit in graph order, and a weight two convs share is packed and
-/// charged once. Nine 128 -> 256 convs (524,288 Winograd values each) over the floor budget
-/// of 4 Mi values: the first eight fit (4,194,304, all of it) and the ninth does not. A tenth
-/// conv reading the first's weight shares its packing at no charge, so it packs too, and gives
-/// the first's bits on the same input.
+/// The Winograd budget is first-fit in graph order and counts what holding U instead of W adds
+/// (7 values a filter), and a weight two convs share is packed and charged once. Five
+/// 256 -> 512 convs (917,504 values each) over the floor budget of 4 Mi values, too many to
+/// keep W beside U: the first four fit (3,670,016) and drop W, and run Winograd at 8x8 and at
+/// 5x5; the fifth does not, keeps W and takes im2col. A sixth conv
+/// reading the first's weight shares its packing at no charge and gives the first's bits on the
+/// same input. Every output is within rtol 1e-5 / atol 1e-6 of im2col's.
 #[test]
-fn winograd_budget_is_first_fit_and_shared_weights_charge_once() {
-    let (c, m, hw) = (128usize, 256usize, 8usize);
+fn winograd_budget_is_first_fit_and_the_rest_im2col() {
+    let (c, m, hw) = (256usize, 512usize, 8usize);
     let mut nodes = Vec::new();
     let mut initializer = Vec::new();
-    for k in 0..9 {
+    for k in 0..5 {
         let (w, b) = (format!("w{k}"), format!("b{k}"));
-        initializer.push(t_f32(&[m, c, 3, 3], noise(m * c * 9, 10 + k as u32)).to_proto(&w));
+        let vals = noise(m * c * 9, 10 + k as u32)
+            .iter()
+            .map(|v| v / 48.0)
+            .collect();
+        initializer.push(t_f32(&[m, c, 3, 3], vals).to_proto(&w));
         initializer.push(t_f32(&[m], noise(m, 20 + k as u32)).to_proto(&b));
         let y = format!("y{k}");
         nodes.push(node(
@@ -842,7 +855,7 @@ fn winograd_budget_is_first_fit_and_shared_weights_charge_once() {
     nodes.push(node(
         "Conv",
         &["x2", "w0", "b0"],
-        "y9",
+        "y5",
         vec![ints("pads", &[1, 1, 1, 1])],
     ));
     let model = ModelProto {
@@ -855,30 +868,57 @@ fn winograd_budget_is_first_fit_and_shared_weights_charge_once() {
             node: nodes,
             initializer,
             input: vec![vi("x"), vi("x2")],
-            output: (0..10).map(|k| vi(&format!("y{k}"))).collect(),
+            output: (0..6).map(|k| vi(&format!("y{k}"))).collect(),
             ..Default::default()
         }),
         ..Default::default()
     };
-    let s = {
+    let session = |disabled: Option<&str>| {
         let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: as in `fused_depthwise_matches_unfused`.
+        unsafe {
+            match disabled {
+                Some(v) => std::env::set_var(DISABLE_OPT_ENV, v),
+                None => std::env::remove_var(DISABLE_OPT_ENV),
+            }
+        }
+        let s = Session::new(model.clone()).expect("session");
         unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
-        Session::new(model).expect("session")
+        s
     };
+    let (s, off) = (session(None), session(Some("winograd")));
     let aarch64 = cfg!(target_arch = "aarch64");
-    assert_eq!(s.opt_stats().0["winograd"], 9 * usize::from(aarch64));
+    assert_eq!(s.opt_stats().0["winograd"], 5 * usize::from(aarch64));
+    // Four packed weights read by five nodes, none held beside its packing; w4 kept.
+    assert_eq!(
+        s.prepacked_winograd_weights(),
+        (5 * usize::from(aarch64), 0)
+    );
     let x = t_f32(&[1, c, hw, hw], noise(c * hw * hw, 30));
+    let feed = || vec![("x".to_string(), x.clone()), ("x2".to_string(), x.clone())];
     let before = winograd_runs();
-    let out = s
-        .run(vec![("x".to_string(), x.clone()), ("x2".to_string(), x)])
-        .expect("run");
-    assert_eq!(winograd_runs() - before, 9 * u64::from(aarch64));
-    let y = |k: usize| {
-        &out.iter()
+    let out = s.run(feed()).expect("run");
+    assert_eq!(winograd_runs() - before, 5 * u64::from(aarch64));
+    let want = off.run(feed()).expect("run");
+    let y = |out: &[(String, Tensor)], k: usize| {
+        out.iter()
             .find(|(n, _)| *n == format!("y{k}"))
             .expect("output")
             .1
+            .clone()
     };
-    assert_eq!(bits(y(9)), bits(y(0)), "shared weight");
+    for k in 0..6 {
+        assert_close(&format!("y{k}"), &y(&out, k), &y(&want, k), 1e-5, 1e-6);
+    }
+    assert_eq!(bits(&y(&out, 5)), bits(&y(&out, 0)), "shared weight");
+    // A 5x5 output: the one-copy nodes have no W to fall back to and run Winograd.
+    let x = t_f32(&[1, c, 5, 5], noise(c * 25, 31));
+    let feed = || vec![("x".to_string(), x.clone()), ("x2".to_string(), x.clone())];
+    let before = winograd_runs();
+    let out = s.run(feed()).expect("run");
+    assert_eq!(winograd_runs() - before, 5 * u64::from(aarch64));
+    let want = off.run(feed()).expect("run");
+    for k in 0..6 {
+        assert_close(&format!("5x5 y{k}"), &y(&out, k), &y(&want, k), 1e-5, 1e-6);
+    }
 }
