@@ -534,3 +534,31 @@ pub fn winograd_eligible_convs(model: &ModelProto) -> usize {
         .filter(eligible)
         .count()
 }
+
+/// The peak resident bytes of this process so far. On Linux this is the process's own `VmHWM`
+/// (`/proc/self/status`), not `ru_maxrss`: a child started from a test process takes over, at
+/// exec, the peak of the memory it replaced, so a small child of a large parent would report the
+/// parent's peak. Elsewhere `ru_maxrss` (bytes on macOS, KiB on the BSDs).
+pub fn peak_rss_bytes() -> u64 {
+    if cfg!(target_os = "linux") {
+        let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+        let kib: u64 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .expect("VmHWM in /proc/self/status");
+        return kib * 1024;
+    }
+    // SAFETY: `getrusage` only writes the plain-integer struct it is handed.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+        usage
+    };
+    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+    if cfg!(target_vendor = "apple") {
+        raw
+    } else {
+        raw * 1024
+    }
+}

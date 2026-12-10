@@ -10,6 +10,8 @@
 //! `arena_child`.
 #![cfg(unix)]
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -220,19 +222,6 @@ fn mixed_feeds() -> Vec<(String, Tensor)> {
     ]
 }
 
-/// Peak resident bytes of this process so far.
-fn max_rss() -> u64 {
-    // SAFETY: getrusage only writes the plain-integer struct handed to it.
-    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
-    let v = u64::try_from(u.ru_maxrss).unwrap_or(0);
-    if cfg!(target_os = "macos") {
-        v
-    } else {
-        v * 1024
-    }
-}
-
 /// Runs of the `CHILD_MODEL` model (six, unless it says otherwise); writes the last one's
 /// outputs (`range`: both runs') to `CHILD_OUT` and prints the slots' counters, the slot calls
 /// and the peak RSS. A no-op unless a parent set `CHILD_OUT`.
@@ -242,7 +231,7 @@ fn arena_child() {
     let Some(path) = std::env::var_os(CHILD_OUT) else {
         return;
     };
-    let rss0 = max_rss();
+    let rss0 = common::peak_rss_bytes();
     let model = std::env::var(CHILD_MODEL).unwrap_or_default();
     // Distinct feed sets, cloned per run in turn (holding a clone per run would dwarf the runs).
     let (s, feeds, runs): (Session, Vec<Vec<(String, Tensor)>>, usize) = match model.as_str() {
@@ -272,20 +261,20 @@ fn arena_child() {
         drop(out);
         out = s.run(feeds[run % feeds.len()].clone()).expect("run");
         if run == 0 {
-            rss1 = max_rss();
+            rss1 = common::peak_rss_bytes();
         }
         if run == 9 {
-            rss10 = max_rss();
+            rss10 = common::peak_rss_bytes();
         }
         if run == 19 {
-            rss20 = max_rss();
+            rss20 = common::peak_rss_bytes();
         }
         if model == "range" {
             bytes.extend(out.iter().flat_map(|(n, t)| t.to_pb_bytes(n)));
         }
     }
     // Read before the outputs are serialised, which allocates on its own.
-    let rss = max_rss();
+    let rss = common::peak_rss_bytes();
     if model != "range" {
         bytes = out.iter().flat_map(|(n, t)| t.to_pb_bytes(n)).collect();
     }
@@ -1279,7 +1268,8 @@ fn yunet_load_plus_one_mib() -> f64 {
 /// (G1 Task 4, `target/g1-t4/step6-*.md`). The rest is the binary and process baseline, the
 /// feeds and outputs the run holds, and the rayon workers' own buffers (sgemm packing,
 /// depthwise planes), which ORT's net figure (raw minus a Python process) has no counterpart
-/// for. Runs only with `TURBONNX_ARENA_TARGETS` set; macOS only (G-R10).
+/// for. Runs only with `TURBONNX_ARENA_TARGETS` set; macOS only, as the bar is set against
+/// ORT's figure on macOS (glibc measures 28.4 MiB here, G1 Task 9c).
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn yunet_load_plus_one_run_within_bar() {
@@ -1295,14 +1285,23 @@ fn yunet_load_plus_one_run_within_bar() {
 /// YuNet's measured load + 1 run (G1 Task 4 fix round 1, 2T, over the child's start, 8 samples
 /// at load 3.0: 32.5-32.6 MiB) plus 2 MiB on the largest: what the gate holds until the 29 MiB
 /// bar is met. The 2x learn rule measured 35.3-36.9 MiB here. The RSS tests take `serial()`:
-/// beside the other fixture tests the same child measured up to 34.6. macOS only (G-R10).
-const YUNET_PINNED_MIB: f64 = 34.6;
+/// beside the other fixture tests the same child measured up to 34.6. On Linux with glibc the
+/// pin is its own measurement, 28.4 MiB in 8 of 8 samples (G1 Task 9c, 2-CPU arm64), plus the
+/// same 2 MiB. Other allocators are unmeasured (G-R10).
+const YUNET_PINNED_MIB: f64 = if cfg!(target_os = "macos") {
+    34.6
+} else {
+    30.4
+};
 
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn yunet_load_plus_one_run_does_not_regress() {
     let _serial = serial();
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    )) {
         return;
     }
     let mib = yunet_load_plus_one_mib();
@@ -1321,12 +1320,17 @@ fn yunet_load_plus_one_run_does_not_regress() {
 /// workers' own buffers (sgemm packing, depthwise planes) land on whichever thread runs them and
 /// lift the high-water mark between runs 10 and 20 with no slots at all (G1 Task 4 round 0,
 /// default threads: PP-OCRv5 det plain +3.0 MiB, BASE +5.1; 2 threads: up to +1.8 with slots;
-/// 1 thread: +0.5 at most). macOS only, where the memory bars are measured (G-R10).
+/// 1 thread: +0.5 at most). On macOS and on Linux with glibc (G1 Task 9c: every model flat
+/// from run 10 to 30 there, with or without `MALLOC_ARENA_MAX=2`); not on other allocators,
+/// which are unmeasured (G-R10).
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn rss_plateaus_by_ten_runs() {
     let _serial = serial();
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(
+        target_os = "macos",
+        all(target_os = "linux", target_env = "gnu")
+    )) {
         return;
     }
     let mib = |b: u64| b as f64 / MIB as f64;

@@ -6,6 +6,8 @@
 //! input tensor. Identity copies exactly when its input was lent, not moved,
 //! so it doubles as the probe for which values the executor moved.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
@@ -381,23 +383,6 @@ const CHILD_ENV: &str = "TURBONNX_OWNERSHIP_LOAD_CHILD";
 /// Set beside `CHILD_ENV`: the child loads with `SessionOptions::prefer_speed(true)`.
 const PREFER_SPEED_ENV: &str = "TURBONNX_OWNERSHIP_LOAD_PREFER_SPEED";
 
-/// Peak RSS of this process in bytes (`ru_maxrss`: bytes on macOS, KiB
-/// elsewhere).
-fn max_rss_bytes() -> u64 {
-    // SAFETY: `getrusage` only writes the plain-integer struct we pass.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
-        usage
-    };
-    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_vendor = "apple") {
-        raw
-    } else {
-        raw * 1024
-    }
-}
-
 /// The child half of the load test: loads one model and prints its peak.
 /// A no-op unless the parent set `CHILD_ENV`.
 #[test]
@@ -409,7 +394,7 @@ fn load_rss_child() {
     let fast = std::env::var_os(PREFER_SPEED_ENV).is_some();
     let opts = SessionOptions::default().prefer_speed(fast);
     let session = Session::from_path_with_options(&PathBuf::from(path), opts).expect("load");
-    println!("LOAD_MAX_RSS={}", max_rss_bytes());
+    println!("LOAD_MAX_RSS={}", common::peak_rss_bytes());
     drop(session);
 }
 
