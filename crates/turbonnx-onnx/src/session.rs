@@ -595,15 +595,33 @@ impl Session {
     /// `trim`; the next run then learns them afresh. A run in progress keeps
     /// its own.
     ///
-    /// This returns the buffers to the allocator, not to the OS: the process
-    /// RSS need not fall. macOS libmalloc keeps freed large regions resident
-    /// and gives them back later, if at all (PP-OCRv6 det: 297-302 MiB right
-    /// after `trim`, 217-297 MiB two seconds later). Other allocations reuse
-    /// them either way.
+    /// What happens to the memory depends on the platform:
+    /// - Linux with glibc: when `trim` frees slots, it also asks glibc to give
+    ///   all the free memory it holds back to the OS (`malloc_trim`), so the
+    ///   process RSS falls at once, by the slots and by what earlier runs freed
+    ///   (G1 Task 9c, 2-CPU arm64: STT int8 25 MiB lower than with the slots
+    ///   freed alone; a `trim` after a run took 0.1-0.9 ms).
+    /// - macOS: the buffers go back to libmalloc, not to the OS, so the RSS
+    ///   need not fall. libmalloc keeps freed large regions resident and gives
+    ///   them back later, if at all (PP-OCRv6 det: 297-302 MiB right after
+    ///   `trim`, 217-297 MiB two seconds later).
+    /// - musl and other platforms: the buffers go back to the allocator, which
+    ///   decides when the OS gets them.
+    ///
+    /// Other allocations reuse the freed memory either way. turbonnx never
+    /// changes the allocator's settings.
     pub fn trim(&self) {
         let mut p = self.lock_arena();
-        if matches!(*p, Parked::Idle(_)) {
-            *p = Parked::Empty;
+        if !matches!(*p, Parked::Idle(_)) {
+            return;
+        }
+        *p = Parked::Empty;
+        drop(p);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: `malloc_trim` only releases memory glibc holds free; no live
+        // block is touched.
+        unsafe {
+            libc::malloc_trim(0);
         }
     }
 

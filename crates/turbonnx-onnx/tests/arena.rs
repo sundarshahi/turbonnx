@@ -1373,36 +1373,52 @@ fn rss_now() -> u64 {
     pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
 }
 
-/// On glibc, `trim` gives the slots' memory back to the OS: after a run of PP-OCRv6 det,
-/// whose slots park about 100 MiB, RSS falls by at least half the parked bytes across `trim`.
-/// glibc gives the slot blocks mappings of their own and unmaps them when they are freed, so
-/// this holds without `malloc_trim` (G1 Task 9c, 2-CPU arm64: 102.4 MiB parked, RSS 185.5 ->
-/// 85.5 MiB). It fails if `trim` stops freeing the slots, or if glibc keeps them (with
-/// `GLIBC_TUNABLES` raising its mmap and trim thresholds, RSS fell 50.0 of 102.4 MiB). In a
-/// fresh child, so no other test moves its RSS.
+/// glibc settings of a host that keeps freed memory: every block under 32 MiB from its heaps,
+/// and no trimming of a heap's free top on `free`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const KEEPING_GLIBC: &str =
+    "glibc.malloc.mmap_threshold=33554432:glibc.malloc.trim_threshold=4294967296";
+
+/// On glibc, `trim` gives the slots' memory back to the OS: after one run, RSS falls by at
+/// least half the parked bytes across `trim`, in a fresh child per case so no other test moves
+/// its RSS.
+/// - PP-OCRv6 det (about 100 MiB parked) on default glibc, which maps each slot block on its
+///   own and unmaps it when freed (G1 Task 9c, 2-CPU arm64: RSS 185.5 -> 85.5 MiB for 102.4
+///   MiB parked, even without `malloc_trim`).
+/// - STT int8 (about 40 MiB parked) on a glibc that keeps freed memory (`KEEPING_GLIBC`), where
+///   freeing the slots alone moved RSS by 0 MiB: only `trim`'s `malloc_trim` gives it back.
 #[test]
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn trim_returns_parked_memory_to_the_os() {
-    if std::env::var_os(TRIM_CHILD).is_none() {
+    let Some(model) = std::env::var_os(TRIM_CHILD) else {
         let _serial = serial();
-        let out = Command::new(std::env::current_exe().expect("test binary path"))
-            .args(["--exact", "trim_returns_parked_memory_to_the_os"])
-            .args(["--ignored", "--nocapture"])
-            .env(TRIM_CHILD, "1")
-            .output()
-            .expect("spawn child");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        println!("{stdout}");
-        assert!(
-            out.status.success(),
-            "{stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let mut failed = Vec::new();
+        for (model, tunables) in [("ppocr_v6_det", None), ("stt_int8", Some(KEEPING_GLIBC))] {
+            let mut cmd = Command::new(std::env::current_exe().expect("test binary path"));
+            cmd.args(["--exact", "trim_returns_parked_memory_to_the_os"])
+                .args(["--ignored", "--nocapture"])
+                .env(TRIM_CHILD, model);
+            match tunables {
+                Some(t) => cmd.env("GLIBC_TUNABLES", t),
+                None => cmd.env_remove("GLIBC_TUNABLES"),
+            };
+            let out = cmd.output().expect("spawn child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            println!("{model} (GLIBC_TUNABLES {tunables:?}): {stdout}");
+            if !out.status.success() {
+                failed.push(format!(
+                    "{model}: {stdout}{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+        // Both cases are measured before failing, so a revert shows both.
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
         return;
-    }
-    let dir = Path::new(&std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES"))
-        .join("ppocr_v6_det");
+    };
+    let dir =
+        Path::new(&std::env::var_os("TURBONNX_FIXTURES").expect("TURBONNX_FIXTURES")).join(model);
     let s = Session::from_path(&dir.join("model.onnx")).expect("load");
     drop(s.run(fixture_feeds(&s, &dir)).expect("run"));
     let parked = s.arena_stats().expect("slots parked").held as u64;
