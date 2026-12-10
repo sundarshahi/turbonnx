@@ -6,7 +6,6 @@
 //! input tensor. Identity copies exactly when its input was lent, not moved,
 //! so it doubles as the probe for which values the executor moved.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
@@ -490,9 +489,12 @@ fn load_peak_rss_is_near_weight_size() {
 /// it holds in Winograd's form and the default plan does not (both sets from the real plans,
 /// `Session::winograd_weights`), since U's first nine planes take W's own buffer and only
 /// planes 9-15 are new. The default plan's own U is already inside the default bar.
+/// Winograd runs on aarch64 only: elsewhere both plans hold no U.
 #[test]
+#[cfg(target_arch = "aarch64")]
 #[ignore = "needs TURBONNX_FIXTURES (auraface); run with --release"]
 fn prefer_speed_load_peak_is_near_weights_and_u() {
+    use std::collections::HashSet;
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
     let model = fixtures_root().join("auraface").join("model.onnx");
     let weights = std::fs::metadata(&model).expect("fixture model").len();

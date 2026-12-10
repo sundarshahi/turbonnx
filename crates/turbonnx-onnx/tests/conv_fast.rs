@@ -967,10 +967,24 @@ fn winograd_budget_is_first_fit_and_the_rest_im2col() {
 
 /// A session of `model` with `opts`, the optimiser on.
 fn session_with(model: &ModelProto, opts: SessionOptions) -> Session {
+    session_disabling(model, opts, None)
+}
+
+/// A session of `model` with `opts` and `TURBONNX_DISABLE_OPT` set to `disabled` (unset for
+/// `None`) while it loads.
+fn session_disabling(model: &ModelProto, opts: SessionOptions, disabled: Option<&str>) -> Session {
     let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: as in `fused_depthwise_matches_unfused`.
+    // SAFETY: as in `fused_depthwise_matches_unfused`: `ENV` serialises every env write here.
+    unsafe {
+        match disabled {
+            Some(v) => std::env::set_var(DISABLE_OPT_ENV, v),
+            None => std::env::remove_var(DISABLE_OPT_ENV),
+        }
+    }
+    let s = Session::with_options(model.clone(), opts).expect("session");
+    // SAFETY: as above.
     unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
-    Session::with_options(model.clone(), opts).expect("session")
+    s
 }
 
 fn sorted(mut v: Vec<String>) -> Vec<String> {
@@ -986,6 +1000,7 @@ fn prefer_speed_off_is_default_plan() {
     let new = session_with(&model, SessionOptions::default());
     let plain = {
         let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as in `session_disabling`.
         unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
         Session::new(model.clone()).expect("session")
     };
@@ -1031,13 +1046,7 @@ fn prefer_speed_stores_every_eligible_conv_past_the_budget() {
         s.prepacked_winograd_weights(),
         (6 * usize::from(aarch64), 0)
     );
-    let off = {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::set_var(DISABLE_OPT_ENV, "winograd") };
-        let s = Session::new(model.clone()).expect("session");
-        unsafe { std::env::remove_var(DISABLE_OPT_ENV) };
-        s
-    };
+    let off = session_disabling(&model, SessionOptions::default(), Some("winograd"));
     let feed = || {
         let x = t_f32(&[1, c, hw, hw], noise(c * hw * hw, 30));
         vec![

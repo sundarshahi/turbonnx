@@ -87,6 +87,7 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
             "warmup": warmup,
             "inputs": inputs_kind,
             "load_max_rss_bytes": load_max_rss_bytes,
+            "prefer_speed": prefer_speed,
         });
         if let Some(rows) = &rows {
             out["profile"] = rows

@@ -1104,17 +1104,17 @@ fn f32_weights_are_held_once() {
     );
 }
 
-/// AuraFace's convs Winograd may take (`common::winograd_eligible_convs`), counted from the file. Its
-/// input is 112x112, so none has a static output under 7x7, no weight is shared, and no dynamic
-/// quantize reads any. `prefer_speed(true)` holds U for every one of them and none beside W;
-/// the default budget holds fewer. Both sessions match ORT.
+/// AuraFace's convs Winograd may take (`common::winograd_eligible_convs`), counted from the
+/// file. Its input is 112x112, so none has a static output under 7x7, no weight is shared, and
+/// no dynamic quantize reads any. `prefer_speed(true)` holds U for every one of them and none
+/// beside W; the default budget holds fewer. Both sessions match ORT.
 #[test]
 #[cfg(target_arch = "aarch64")]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn prefer_speed_stores_every_eligible_conv() {
     let dir = fixtures_root().join("auraface");
     let path = dir.join("model.onnx");
-    let (eligible, _) = common::winograd_eligible_convs(&load_model(&path).expect("load auraface"));
+    let eligible = common::winograd_eligible_convs(&load_model(&path).expect("load auraface"));
     let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
     let fast = SessionOptions::default().prefer_speed(true);
     let speed = Session::from_path_with_options(&path, fast).expect("load prefer_speed");

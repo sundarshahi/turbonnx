@@ -47,10 +47,10 @@ impl SessionOptions {
     /// 3x3 convolution's weight in Winograd's form, not only those within the default budget
     /// (what they add may reach 3/10 of the model's f32 weights). A weight in that form takes
     /// roughly 16/9 of its size, so each conv this adds costs about 7/9 of its weight in
-    /// memory. Off by default. AuraFace: 1.15x faster at 1 thread and 1.37x at 10 (M2 Pro)
-    /// than with it off, for a load peak of 408 MiB instead of 334 MiB. Every other rule that
-    /// picks a conv for Winograd still holds, and the outputs are the same bits at any thread
-    /// count. Winograd runs on aarch64 only: elsewhere this changes nothing.
+    /// memory. Off by default. On AuraFace (M2 Pro) it measured about 1.15-1.4x faster for
+    /// about 22% more load memory. Every other rule that picks a conv for Winograd still
+    /// holds, and the outputs are the same bits at any thread count. Winograd runs on aarch64
+    /// only: elsewhere this changes nothing.
     #[must_use]
     pub fn prefer_speed(mut self, on: bool) -> Self {
         self.prefer_speed = on;
