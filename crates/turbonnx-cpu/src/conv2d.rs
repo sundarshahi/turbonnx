@@ -304,44 +304,60 @@ pub fn depthwise_conv2d_f32_uninit(
     let work = g.ow.saturating_mul(taps_per_channel);
     // Only the input rows a band of output rows reads are padded, into a buffer that stays in
     // cache for the kernel, not the whole plane (audit K). A band is whole chunks, enough that
-    // the rows two bands both copy (the kernel's reach) are at most a quarter of one.
+    // the rows two bands both copy (the kernel's reach) are at most a quarter of one. Saturating:
+    // a huge row stride makes one chunk a band.
     let reach = (g.kh - 1) * g.dh;
-    let per_band = (4 * reach).div_ceil(chunk * g.sh).max(1) * chunk;
+    let per_band = reach
+        .saturating_mul(4)
+        .div_ceil(chunk.saturating_mul(g.sh))
+        .max(1)
+        .saturating_mul(chunk);
+    // Whether a whole plane's padded copy fits L1 (8 Ki values, 32 KiB): a band of it does too.
+    let small = g
+        .padded_plane()
+        .is_some_and(|(rows, cols)| rows.saturating_mul(cols) <= 8 << 10);
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let ch = p % g.c;
         let x_ch = &x[p * x_plane..(p + 1) * x_plane];
         let w_ch = &w[ch * taps_per_channel..(ch + 1) * taps_per_channel];
         let z_ch = z.map(|z| &z[p * out_plane + oy0 * g.ow..][..o.len()]);
-        let bands = gb.oh.div_ceil(per_band);
-        for (bi, band) in o.chunks_mut(per_band * g.ow).enumerate() {
-            let by = bi * per_band;
-            let gs = if bands == 1 {
-                *gb
-            } else {
-                gb.band(by, band.len() / g.ow)
+        // The band padded into `buf`: its first output row, its geometry and row length. A
+        // plane of one band, or whose padded copy fits L1 anyway, is padded whole up front, as
+        // before audit K: bands there would only re-copy the rows they share.
+        let whole = small || gb.oh <= per_band;
+        let per_band = if whole { usize::MAX } else { per_band };
+        let mut band: Option<(usize, Conv2dGeom, usize)> = None;
+        if whole {
+            band = Some((0, *gb, gb.pad_plane(x_ch, 0.0, buf)?));
+        }
+        for (i, rows) in o.chunks_mut(chunk * g.ow).enumerate() {
+            let oy = i * chunk;
+            let by = oy / per_band * per_band;
+            let (_, gs, pw) = match band {
+                Some(b) if b.0 == by => b,
+                _ => {
+                    let gs = gb.band(by, (gb.oh - by).min(per_band));
+                    *band.insert((by, gs, gs.pad_plane(x_ch, 0.0, buf)?))
+                }
             };
-            let pw = gs.pad_plane(x_ch, 0.0, buf)?;
-            for (i, rows) in band.chunks_mut(chunk * g.ow).enumerate() {
-                let oy = i * chunk;
-                let sub = Conv2dGeom {
-                    oh: rows.len() / g.ow,
-                    ..gs
-                };
-                let post = Post {
-                    bias: bias.map(|b| b[ch]),
-                    relu,
-                };
-                dw_plane(&buf[oy * g.sh * pw..], pw, (w_ch, post), &sub, rows);
-                // SAFETY: `dw_plane` has written every element of `rows`.
-                let rows = unsafe { &mut *(rows as *mut [MaybeUninit<f32>] as *mut [f32]) };
-                // Then `+ z` and `ep`, as separate ops round them.
-                if let Some(z) = z_ch {
-                    let z = &z[(by + oy) * g.ow..][..rows.len()];
-                    rows.iter_mut().zip(z).for_each(|(v, &zv)| *v += zv);
-                }
-                if !relu {
-                    ep.apply(rows, ch);
-                }
+            let sub = Conv2dGeom {
+                oh: rows.len() / g.ow,
+                ..gs
+            };
+            let post = Post {
+                bias: bias.map(|b| b[ch]),
+                relu,
+            };
+            dw_plane(&buf[(oy - by) * g.sh * pw..], pw, (w_ch, post), &sub, rows);
+            // SAFETY: `dw_plane` has written every element of `rows`.
+            let rows = unsafe { &mut *(rows as *mut [MaybeUninit<f32>] as *mut [f32]) };
+            // Then `+ z` and `ep`, as separate ops round them.
+            if let Some(z) = z_ch {
+                let z = &z[oy * g.ow..][..rows.len()];
+                rows.iter_mut().zip(z).for_each(|(v, &zv)| *v += zv);
+            }
+            if !relu {
+                ep.apply(rows, ch);
             }
         }
         Ok(())

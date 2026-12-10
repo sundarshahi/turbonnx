@@ -150,8 +150,8 @@ fn depthwise_matches_reference() {
         (9, 1, 1, 4),
         (9, 2, 1, 0),
     ] {
-        // 150 x 40 pads its planes in several bands of rows.
-        for &(h, wd) in &[(1, 1), (7, 7), (9, 70), (33, 33), (150, 40)] {
+        // 300 x 40 (a padded plane past L1) pads its planes in several bands of rows.
+        for &(h, wd) in &[(1, 1), (7, 7), (9, 70), (33, 33), (300, 40)] {
             for ep in EPILOGUES {
                 for with_z in [false, true] {
                     if (h + 2 * p) < d * (k - 1) + 1 || (wd + 2 * p) < d * (k - 1) + 1 {
@@ -376,7 +376,12 @@ fn empty_batch_is_a_no_op() {
 /// the size of the input, not of the stride.
 #[test]
 fn huge_stride_runs_in_input_sized_memory() {
-    for (sh, sw, h, w) in [(1, 1usize << 50, 6, 1), (1usize << 50, 2, 1, 7)] {
+    // 2^54 rows by one output column: 2048-output chunks times the row stride wrap `usize`.
+    for (sh, sw, h, w) in [
+        (1, 1usize << 50, 6, 1),
+        (1usize << 50, 2, 1, 7),
+        (1usize << 54, 1, 1, 1),
+    ] {
         let g = Conv2dGeom {
             sh,
             sw,
