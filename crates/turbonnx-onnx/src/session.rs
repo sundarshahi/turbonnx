@@ -685,6 +685,18 @@ impl Session {
             .collect()
     }
 
+    /// The weights held in Winograd's form, by name, each once, with their f32 value count
+    /// (`c_out * c_in * 9`), in graph order.
+    #[doc(hidden)]
+    pub fn winograd_weights(&self) -> Vec<(String, usize)> {
+        let mut seen = HashSet::new();
+        let held = self.graph.node.iter().zip(&self.caches);
+        held.filter_map(|(n, c)| Some((n.input.get(1)?, c.winograd.as_ref()?)))
+            .filter(|(w, _)| seen.insert(w.as_str()))
+            .map(|(w, u)| (w.clone(), u.c_out() * u.c_in() * 9))
+            .collect()
+    }
+
     /// `prepacked_weights` for the ConvTranspose weights transposed at load.
     #[doc(hidden)]
     pub fn prepacked_conv_t_weights(&self) -> (usize, usize) {

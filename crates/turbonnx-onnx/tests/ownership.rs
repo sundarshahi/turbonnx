@@ -6,14 +6,12 @@
 //! input tensor. Identity copies exactly when its input was lent, not moved,
 //! so it doubles as the probe for which values the executor moved.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
-mod common;
-
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_onnx::onnx::load_model;
 use turbonnx_onnx::onnx::{
     GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto, ValueInfoProto,
 };
@@ -488,35 +486,49 @@ fn load_peak_rss_is_near_weight_size() {
 }
 
 /// AuraFace with `prefer_speed(true)` loads within `load_peak_rss_is_near_weight_size`'s bar
-/// plus what holding U for every eligible conv adds: 7/9 of those convs' f32 weight bytes
-/// (`common::winograd_eligible_convs`), since U's first nine planes take W's own buffer and
-/// only planes 9-15 are new. No AuraFace weight is shared, so none is charged a whole U.
+/// plus what prefer_speed adds over the default plan: 7/9 of the f32 weight bytes of the convs
+/// it holds in Winograd's form and the default plan does not (both sets from the real plans,
+/// `Session::winograd_weights`), since U's first nine planes take W's own buffer and only
+/// planes 9-15 are new. The default plan's own U is already inside the default bar.
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES (auraface); run with --release"]
 fn prefer_speed_load_peak_is_near_weights_and_u() {
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
     let model = fixtures_root().join("auraface").join("model.onnx");
     let weights = std::fs::metadata(&model).expect("fixture model").len();
-    let (convs, conv_bytes) =
-        common::winograd_eligible_convs(&load_model(&model).expect("load auraface"));
-    assert!(convs > 0, "no eligible conv in auraface");
-    let u_beyond_w = conv_bytes / 9 * 7;
+    let held = |fast: bool| {
+        let opts = SessionOptions::default().prefer_speed(fast);
+        Session::from_path_with_options(&model, opts)
+            .expect("load auraface")
+            .winograd_weights()
+    };
+    let default: HashSet<String> = held(false).into_iter().map(|(w, _)| w).collect();
+    let added: Vec<(String, usize)> = held(true)
+        .into_iter()
+        .filter(|(w, _)| !default.contains(w))
+        .collect();
+    assert!(
+        !added.is_empty(),
+        "prefer_speed holds no conv the default plan does not"
+    );
+    let added_bytes = added.iter().map(|(_, n)| *n as u64 * 4).sum::<u64>();
+    let u_beyond_w = added_bytes / 9 * 7;
     let rss = child_load_peak(&model, true);
     let bar = load_bar(weights) + u_beyond_w;
     println!(
-        "auraface prefer_speed: load peak {:.1} MiB, weights {:.1} MiB, U beyond W {:.1} MiB \
-         ({convs} convs), bar {:.1} MiB",
+        "auraface prefer_speed: load peak {:.1} MiB, bar {:.1} MiB (1.3 x {:.1} MiB + 30 MiB + \
+         7/9 of {} added convs' {:.1} MiB)",
         mib(rss),
+        mib(bar),
         mib(weights),
-        mib(u_beyond_w),
-        mib(bar)
+        added.len(),
+        mib(added_bytes)
     );
     assert!(
         rss <= bar,
-        "auraface prefer_speed: load peak {:.1} MiB > 1.3 x {:.1} MiB + 30 MiB + {:.1} MiB of U",
+        "auraface prefer_speed: load peak {:.1} MiB > bar {:.1} MiB",
         mib(rss),
-        mib(weights),
-        mib(u_beyond_w)
+        mib(bar)
     );
 }
 
