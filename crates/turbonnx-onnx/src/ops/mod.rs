@@ -309,15 +309,15 @@ fn winograd_candidate(proto: &NodeProto, weight: &Tensor, feeds_quantize: bool) 
         && conv::winograd_fits(proto, weight)
 }
 
-/// The smallest output side a conv stores U for: 7x7 (16 tiles) measured 1.80x / 1.72x of
+/// The smallest static output side a conv stores U for: 7x7 (16 tiles) measured 1.80x / 1.72x of
 /// im2col at 1 / default threads (512 -> 512), 8x6 (12 tiles) 0.96-1.05x / 0.92-1.13x
 /// (192 -> 192), under G-R13's 1.15x (G1 Task 7b).
 const WINOGRAD_MIN_SIDE: usize = 7;
 
 /// The weights a session holds in Winograd's form, by name: those whose every reader is a
-/// Winograd candidate reading it as W whose output has a static size of at least
-/// `WINOGRAD_MIN_SIDE` a side (`hw`, from `static_hw`), so every reader runs from U and the
-/// session drops W; not a graph output. Each adds what U holds beyond W, 7 values a 3x3
+/// Winograd candidate reading it as W whose output is not known (`hw`, from `static_hw`) to be
+/// under `WINOGRAD_MIN_SIDE` a side, so every reader runs from U, at any size it meets (partial
+/// tiles), and the session drops W; not a graph output. Each adds what U holds beyond W, 7 values a 3x3
 /// filter, charged once, first-fit within `budget` in graph order, so the early layers, whose
 /// large outputs save the most per value, come first. `fixed` and `feeds` as `node_cache`'s.
 pub(crate) fn winograd_stored<'t>(
@@ -336,7 +336,7 @@ pub(crate) fn winograd_stored<'t>(
                     .output
                     .first()
                     .and_then(|y| hw.get(y))
-                    .is_some_and(|&[h, w]| h >= WINOGRAD_MIN_SIDE && w >= WINOGRAD_MIN_SIDE);
+                    .is_none_or(|&[h, w]| h >= WINOGRAD_MIN_SIDE && w >= WINOGRAD_MIN_SIDE);
             *ok.entry(name).or_insert(true) &= fits;
         }
     }

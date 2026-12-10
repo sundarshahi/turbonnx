@@ -1018,11 +1018,11 @@ fn f32_weights_are_held_once() {
             "{name}: a packing is shared"
         );
         let (wino, wino_held) = session.prepacked_winograd_weights();
-        // One copy on every node: a conv holding U has dropped W. AuraFace's and RTMPose's
-        // inputs have static sizes, so some of their convs hold U; RF-DETR's do not.
+        // One copy on every node: a conv holding U has dropped W. RF-DETR's input size is
+        // symbolic, so its convs hold U too, run at whatever size they meet.
         assert_eq!(
             (wino > 0, wino_held),
-            (matches!(name, "auraface" | "rtmpose"), 0),
+            (name != "ppocr_v5_rec_deva", 0),
             "{name}: {wino_held} of {wino} Winograd weights are held twice"
         );
         let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
@@ -1033,6 +1033,14 @@ fn f32_weights_are_held_once() {
              twice; {row}"
         );
     }
+    // PP-OCRv6 det holds no constant MatMul, only convs, and its input size is symbolic.
+    let session =
+        Session::from_path(&root.join("ppocr_v6_det/model.onnx")).expect("load ppocr_v6_det");
+    let (wino, wino_held) = session.prepacked_winograd_weights();
+    assert!(
+        wino > 0 && wino_held == 0,
+        "ppocr_v6_det: {wino_held} of {wino} held twice"
+    );
 }
 
 /// The f32 conv models run their convs on `turbonnx_cpu::Sgemm` on aarch64:

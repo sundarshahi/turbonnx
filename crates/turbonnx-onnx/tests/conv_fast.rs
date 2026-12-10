@@ -587,12 +587,12 @@ fn fused_depthwise_matches_unfused() {
     }
 }
 
-/// A dense 3x3 conv with 32 or more channels whose input size the graph declares takes
-/// Winograd (`winograd` pass) from U alone, W dropped (one copy, in W's own buffer), when its
-/// output is 7x7 or more: as a Conv, a FusedConv with an activation and with a residual, in a
-/// batch of two and at 7x7, each within rtol 1e-5 / atol 1e-6 of im2col
-/// (`TURBONNX_DISABLE_OPT=winograd`). A 7x6 output, an undeclared input size, a stride-2 conv
-/// and a conv a DynamicQuantizeLinear reads keep W and take im2col with its exact bits.
+/// A dense 3x3 conv with 32 or more channels takes Winograd (`winograd` pass) from U alone, W
+/// dropped (one copy, in W's own buffer), unless its output is known at load to be under 7x7:
+/// as a Conv, a FusedConv with an activation and with a residual, in a batch of two, at 7x7,
+/// and with an undeclared input size (run at 5x6, partial tiles), each within rtol 1e-5 /
+/// atol 1e-6 of im2col (`TURBONNX_DISABLE_OPT=winograd`). A declared 7x6 output, a stride-2
+/// conv and a conv a DynamicQuantizeLinear reads keep W and take im2col with its exact bits.
 /// (Winograd runs on aarch64 only.)
 #[test]
 fn winograd_conv_matches_im2col() {
@@ -701,6 +701,13 @@ fn winograd_conv_matches_im2col() {
             false,
         ),
         (
+            "undeclared input size",
+            model(vec![conv("y")], &["x"], pad1()),
+            (1, 5, 6, false),
+            1,
+            true,
+        ),
+        (
             "stride 2",
             model(
                 vec![conv("y")],
@@ -731,14 +738,13 @@ fn winograd_conv_matches_im2col() {
             false,
         ),
     ];
-    // An input of no declared size: the output size is unknown at load, so no U.
-    let undeclared = session(&model(vec![conv("y")], &["x"], pad1()), None);
-    assert_eq!(undeclared.opt_stats().0["winograd"], 0);
     for (label, m, (n, h, w, z), packed, takes_it) in cases {
         let in_w = winograd_packed_in_w();
         let mut m = m;
         let graph = m.graph.as_mut().expect("graph");
-        graph.input[0] = vi_dims("x", 1, &[n, c, h, w]);
+        if !label.starts_with("undeclared") {
+            graph.input[0] = vi_dims("x", 1, &[n, c, h, w]);
+        }
         let on = session(&m, None);
         let off = session(&m, Some("winograd"));
         assert_eq!(

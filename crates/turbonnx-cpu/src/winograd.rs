@@ -877,3 +877,54 @@ mod neon {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// U's rounding is pinned: each plane equals `G g G^T` in f32, summed `(a + b) + c` and
+    /// `(a - b) + c` then halved, column pass first, bit for bit, through both packs and both
+    /// arms (NEON's four filters a step and the scalar rest: rows of 7 and 70 filters).
+    #[test]
+    fn winograd_pack_rounds_as_the_scalar_transform() {
+        fn reference(g: &[f32]) -> [f32; 16] {
+            let pass = |a: f32, b: f32, c: f32| [a, 0.5 * ((a + b) + c), 0.5 * ((a - b) + c), c];
+            let cols: [[f32; 4]; 3] = std::array::from_fn(|j| pass(g[j], g[3 + j], g[6 + j]));
+            let mut u = [0.0; 16];
+            for i in 0..4 {
+                let row = pass(cols[0][i], cols[1][i], cols[2][i]);
+                u[i * 4..][..4].copy_from_slice(&row);
+            }
+            u
+        }
+        for (c_out, c_in) in [(6usize, 7usize), (40, 70)] {
+            let w: Vec<f32> = (0..c_out * c_in * 9)
+                .map(|k| 0.1 * (k % 97) as f32 - 4.3)
+                .collect();
+            let co_b = Plan::new(c_in, c_out).co_b;
+            let packs = [
+                winograd_pack(&w, c_out, c_in).expect("pack"),
+                winograd_pack_owned(w.clone(), c_out, c_in).expect("pack owned"),
+            ];
+            for u in &packs {
+                for co0 in (0..c_out).step_by(co_b) {
+                    let len = co_b.min(c_out - co0);
+                    let planes = u.planes(co0, len);
+                    for r in 0..len {
+                        for ci in 0..c_in {
+                            let f = (co0 + r) * c_in + ci;
+                            let want = reference(&w[f * 9..][..9]);
+                            for (xi, plane) in planes.iter().enumerate() {
+                                assert_eq!(
+                                    plane[r * c_in + ci].to_bits(),
+                                    want[xi].to_bits(),
+                                    "{c_out} x {c_in}: filter {f}, plane {xi}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
