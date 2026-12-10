@@ -132,8 +132,10 @@ fn dynamic_quantize_value(v: f32, scale: f32, zero_point: u8) -> u8 {
 }
 
 /// `y[i] = dynamic_quantize_value(x[i], ..)` on this thread; `y` is as long as `x`.
+/// The length check is a real `assert!`, not a debug one: the NEON path writes `y` through
+/// `unsafe`. It is one compare per call, and a call covers a chunk of a tensor.
 pub(crate) fn quantize(x: &[f32], scale: f32, zero_point: u8, y: &mut [u8], neon: bool) {
-    debug_assert_eq!(x.len(), y.len());
+    assert_eq!(x.len(), y.len(), "quantize: x and y differ in length");
     #[cfg(target_arch = "aarch64")]
     if neon {
         // SAFETY: as in `lanes_min_max`; `y` is as long as `x`.
@@ -349,5 +351,17 @@ mod neon {
     unsafe fn narrow(q0: uint32x4_t, q1: uint32x4_t) -> uint8x8_t {
         // SAFETY: registers only.
         unsafe { vmovn_u16(vcombine_u16(vmovn_u32(q0), vmovn_u32(q1))) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `quantize` writes through `unsafe` on aarch64, so a length mismatch must stop it in
+    /// every build, not only with debug assertions (here on the portable path, which is safe
+    /// either way).
+    #[test]
+    #[should_panic(expected = "quantize")]
+    fn quantize_refuses_mismatched_lengths() {
+        super::quantize(&[1.0; 4], 1.0, 0, &mut [0u8; 3], false);
     }
 }

@@ -163,7 +163,9 @@ pub fn gemv_f32(a: &[f32], b_t: &[f32], out: &mut [f32]) -> Result<()> {
 }
 
 /// gemm over buffers already checked to be `a: [m, k]`, `b_t: [out.len() / m, k]` and
-/// `out: [m, out.len() / m]`, with `m > 0`, `k > 0` and `out` non-empty.
+/// `out: [m, out.len() / m]`, with `m > 0`, `k > 0` and `out` non-empty. The check below is a
+/// real `assert!`, not a debug one: the gemm crate gets raw pointers, and a safe fn must not
+/// lean on its callers alone. It is one compare per GEMM, or per block of a GEMV.
 fn gemm_checked(
     a: &[f32],
     b_t: &[f32],
@@ -173,7 +175,10 @@ fn gemm_checked(
     parallelism: gemm::Parallelism,
 ) {
     let n = out.len() / m;
-    debug_assert!(a.len() == m * k && b_t.len() == n * k && out.len() == m * n);
+    assert!(
+        a.len() == m * k && b_t.len() == n * k && out.len() == m * n,
+        "gemm_checked: buffers do not match m = {m}, k = {k}"
+    );
     // gemm takes isize strides; every length above fits in a slice, so these fit in isize.
     let (k_s, n_s) = (k as isize, n as isize);
     // SAFETY: the callers checked the three buffers to hold exactly m*k, n*k and m*n f32s,
@@ -372,5 +377,25 @@ pub fn gelu_tanh(x: &mut [f32]) {
 pub fn gelu_erf(x: &mut [f32]) {
     for v in x {
         *v = 0.5 * *v * (1.0 + libm::erff(*v * std::f32::consts::FRAC_1_SQRT_2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `gemm_checked` hands raw pointers to the gemm crate, so buffers that do not match
+    /// `m` and `k` must stop it in every build (`a` here is longer than `m * k`: no read leaves
+    /// it either way).
+    #[test]
+    #[should_panic(expected = "gemm_checked")]
+    fn gemm_checked_refuses_mismatched_buffers() {
+        let mut out = [0.0f32; 2];
+        super::gemm_checked(
+            &[1.0; 5],
+            &[1.0; 4],
+            1,
+            2,
+            &mut out,
+            gemm::Parallelism::None,
+        );
     }
 }
