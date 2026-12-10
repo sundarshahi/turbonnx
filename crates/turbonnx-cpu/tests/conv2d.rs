@@ -4,7 +4,7 @@
 
 use turbonnx_cpu::{
     Conv2dGeom, Epilogue, MatA, MatB, Sgemm, WinogradWeights, avg_pool2d_f32, depthwise_conv2d_f32,
-    max_pool2d_f32, winograd_3x3_f32, winograd_applies, winograd_pack,
+    max_pool2d_f32, winograd_3x3_f32, winograd_applies, winograd_pack, winograd_working_set,
 };
 
 /// Deterministic values in [-1, 1).
@@ -820,5 +820,30 @@ fn max_pool_windows_bit_identical_with_nan() {
             turbonnx_cpu::max_pool_window_kernels() > before,
             "the window kernels never ran"
         );
+    }
+}
+
+/// A Winograd worker's working set is at most 256 KiB per thread (G-R8, a quarter of N1's L2)
+/// for every eligible class, up to the largest: `c_in + c_out` = 409 (10 tiles), and the
+/// census's 128 -> 256. The census's 256-channel classes (256 -> 512 was 768 KiB before the
+/// bound) and one channel past 409 leave blocks under 10 tiles: outside the class.
+#[test]
+fn winograd_working_set_is_at_most_256_kib() {
+    for (c_in, c_out) in [
+        (32, 32),
+        (64, 64),
+        (128, 128),
+        (128, 256),
+        (204, 205),
+        (32, 377),
+    ] {
+        let bytes = winograd_working_set(c_in, c_out).expect("in the class");
+        assert!(bytes <= 256 << 10, "{c_in} -> {c_out}: {bytes} bytes");
+    }
+    for (c_in, c_out) in [(204, 206), (32, 378), (256, 64), (256, 256), (256, 512)] {
+        assert_eq!(winograd_working_set(c_in, c_out), None, "{c_in} -> {c_out}");
+        let g = dense3(1, c_in, 8, 8, (1, 1, 1, 1));
+        assert!(!winograd_applies(&g, c_out, 1), "{c_in} -> {c_out}");
+        assert!(winograd_pack(&conv_w(c_out, c_in, 1), c_out, c_in).is_err());
     }
 }

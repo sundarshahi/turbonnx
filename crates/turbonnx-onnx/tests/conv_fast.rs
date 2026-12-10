@@ -818,16 +818,16 @@ fn conv_outside_winograd_class_runs_general_conv() {
 }
 
 /// The Winograd budget is first-fit in graph order, and a weight two convs share is packed and
-/// charged once. Five 255 -> 256 convs (1,044,480 Winograd values each) over the floor budget
-/// of 4 Mi values: the first four fit (4,177,920) and the fifth does not. A sixth conv reading
-/// the first's weight shares its packing at no charge, so it packs too, and gives the first's
-/// bits on the same input.
+/// charged once. Nine 128 -> 256 convs (524,288 Winograd values each) over the floor budget
+/// of 4 Mi values: the first eight fit (4,194,304, all of it) and the ninth does not. A tenth
+/// conv reading the first's weight shares its packing at no charge, so it packs too, and gives
+/// the first's bits on the same input.
 #[test]
 fn winograd_budget_is_first_fit_and_shared_weights_charge_once() {
-    let (c, m, hw) = (255usize, 256usize, 8usize);
+    let (c, m, hw) = (128usize, 256usize, 8usize);
     let mut nodes = Vec::new();
     let mut initializer = Vec::new();
-    for k in 0..5 {
+    for k in 0..9 {
         let (w, b) = (format!("w{k}"), format!("b{k}"));
         initializer.push(t_f32(&[m, c, 3, 3], noise(m * c * 9, 10 + k as u32)).to_proto(&w));
         initializer.push(t_f32(&[m], noise(m, 20 + k as u32)).to_proto(&b));
@@ -842,7 +842,7 @@ fn winograd_budget_is_first_fit_and_shared_weights_charge_once() {
     nodes.push(node(
         "Conv",
         &["x2", "w0", "b0"],
-        "y5",
+        "y9",
         vec![ints("pads", &[1, 1, 1, 1])],
     ));
     let model = ModelProto {
@@ -855,7 +855,7 @@ fn winograd_budget_is_first_fit_and_shared_weights_charge_once() {
             node: nodes,
             initializer,
             input: vec![vi("x"), vi("x2")],
-            output: (0..6).map(|k| vi(&format!("y{k}"))).collect(),
+            output: (0..10).map(|k| vi(&format!("y{k}"))).collect(),
             ..Default::default()
         }),
         ..Default::default()
@@ -867,18 +867,18 @@ fn winograd_budget_is_first_fit_and_shared_weights_charge_once() {
         Session::new(model).expect("session")
     };
     let aarch64 = cfg!(target_arch = "aarch64");
-    assert_eq!(s.opt_stats().0["winograd"], 5 * usize::from(aarch64));
+    assert_eq!(s.opt_stats().0["winograd"], 9 * usize::from(aarch64));
     let x = t_f32(&[1, c, hw, hw], noise(c * hw * hw, 30));
     let before = winograd_runs();
     let out = s
         .run(vec![("x".to_string(), x.clone()), ("x2".to_string(), x)])
         .expect("run");
-    assert_eq!(winograd_runs() - before, 5 * u64::from(aarch64));
+    assert_eq!(winograd_runs() - before, 9 * u64::from(aarch64));
     let y = |k: usize| {
         &out.iter()
             .find(|(n, _)| *n == format!("y{k}"))
             .expect("output")
             .1
     };
-    assert_eq!(bits(y(5)), bits(y(0)), "shared weight");
+    assert_eq!(bits(y(9)), bits(y(0)), "shared weight");
 }

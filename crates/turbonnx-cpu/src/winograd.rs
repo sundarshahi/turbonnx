@@ -11,12 +11,14 @@
 //!   arm (four tiles per vector, at the `neon` ISA level and above) and the portable one give the
 //!   same bits (X-R4). `Sgemm`'s bits depend on its call's shape alone, and the blocks depend on
 //!   the conv's shape alone, so neither the thread count nor the level changes a bit.
-//! - Blocks hold `block_tiles` tiles (16 to 256): one product's transformed inputs
-//!   (`c_in x tiles`) stay within 8 KiB, and a worker's whole working set, all 16 products'
-//!   inputs and outputs, within 256 KiB (N1's 1 MiB L2 holds it; more than 256 channels in and
-//!   out take it past). That is over G-R8's 32 KiB per thread: at 32 KiB a block holds 1 to 7
-//!   tiles, and every census class measured slower than im2col at 1 thread (G1 Task 7 fix
-//!   round 1), so the bound is open.
+//! - Blocks hold `block_tiles` tiles. A worker's whole working set (the 16 products' inputs
+//!   and outputs and the four padded input rows a block row reads, `working_set`) is at most
+//!   256 KiB per thread: G-R8's N1-sized blocking, a quarter of Neoverse N1's private 1 MiB L2,
+//!   leaving room for `Sgemm`'s packed B. A conv whose blocks would hold fewer than
+//!   `MIN_TILES` tiles is outside the class and takes im2col: the census's 256-channel classes
+//!   (5 to 8 tiles) measured 0.78-1.07x of im2col at 1 thread, under G-R13's 1.15x.
+//!   Rejected: 32 KiB (N1's L1 share), 1 to 7 tiles a block, measured 0.13-0.60x of im2col at
+//!   1 thread on every census class (G1 Task 7 fix round 1).
 //!
 //! The values differ from the direct sum's by the transforms' roundings (F(2,3) multiplies the
 //! error by a small constant; X-R21 rejected F(4,3) for its larger growth).
@@ -64,8 +66,9 @@ fn shape_err(what: impl std::fmt::Display) -> TurbonnxError {
 
 /// Whether a conv of geometry `g` (`g.c` its input channels), `c_out` output channels and
 /// `group` groups takes Winograd (G-R13): a 3x3 kernel at stride 1 and dilation 1, one group,
-/// at least 32 input and output channels, an output of at least 8x8, and no negative leading
-/// pad. Whether the node feeds a dynamic quantize is the caller's to check.
+/// at least 32 input and output channels and few enough that one tile fits the working set
+/// (`block_tiles`), an output of at least 8x8, and no negative leading pad. Whether the node
+/// feeds a dynamic quantize is the caller's to check.
 pub fn winograd_applies(g: &Conv2dGeom, c_out: usize, group: usize) -> bool {
     g.kh == 3
         && g.kw == 3
@@ -76,6 +79,7 @@ pub fn winograd_applies(g: &Conv2dGeom, c_out: usize, group: usize) -> bool {
         && group == 1
         && g.c >= 32
         && c_out >= 32
+        && block_tiles(g.c, c_out) > 0
         && g.oh >= 8
         && g.ow >= 8
         && g.pad_top >= 0
@@ -89,6 +93,11 @@ pub fn winograd_pack(w: &[f32], c_out: usize, c_in: usize) -> Result<WinogradWei
         .checked_mul(c_in)
         .filter(|&f| f.checked_mul(16).is_some())
         .ok_or_else(|| shape_err(format!("{c_out} x {c_in} overflows")))?;
+    if block_tiles(c_in, c_out) == 0 {
+        return Err(shape_err(format!(
+            "{c_in} + {c_out} channels leave blocks under {MIN_TILES} tiles in 256 KiB"
+        )));
+    }
     if Some(w.len()) != filters.checked_mul(9) {
         return Err(shape_err(format!(
             "W has {} values, expected {c_out} x {c_in} x 3 x 3",
@@ -135,15 +144,48 @@ pub fn winograd_pack(w: &[f32], c_out: usize, c_in: usize) -> Result<WinogradWei
     Ok(WinogradWeights { c_out, c_in, u })
 }
 
-/// Tiles per block: one product's `c_in x tiles` inputs within 8 KiB and all 16 products'
-/// inputs and outputs within 256 KiB, a multiple of 16 (`Sgemm`'s panel), 16 to 256. The
-/// shape alone sets it, never the thread count. (512 KiB measured 1.3-1.8x slower on 32-channel
-/// convs and AuraFace's 64- and 128-channel ones at 1 thread, and no faster elsewhere; G-R8's
-/// 32 KiB, 1 to 7 tiles, 2-7x slower than im2col at 1 thread: G1 Task 7.)
+/// A worker's buffers for blocks of `tb` tiles, in values: the 16 products' inputs `V`
+/// (`16 c_in tb`), their outputs `M` (`16 c_out tb`), and four padded input rows of `2 tb + 2`.
+fn buffers(c_in: usize, c_out: usize, tb: usize) -> [usize; 3] {
+    let per = |c: usize| c.saturating_mul(16).saturating_mul(tb);
+    [
+        per(c_in),
+        per(c_out),
+        tb.saturating_mul(8).saturating_add(8),
+    ]
+}
+
+/// The bytes of a worker's buffers (`buffers`) for a `c_in -> c_out` conv, or `None` outside
+/// the class (`block_tiles` 0). The probe tests use to check the 256 KiB bound.
+#[doc(hidden)]
+pub fn winograd_working_set(c_in: usize, c_out: usize) -> Option<usize> {
+    let tb = block_tiles(c_in, c_out);
+    (tb > 0).then(|| buffers(c_in, c_out, tb).iter().sum::<usize>() * size_of::<f32>())
+}
+
+/// The fewest tiles a block may hold. At 256 KiB, 128 -> 256 (10 tiles) measured 1.24x of
+/// im2col at 1 thread; 256 -> 64 (8), 256 -> 256 (7) and 256 -> 512 (5) 1.03x, 1.07x and 0.78x
+/// (G1 Task 7 fix round 1): each of the 16 products is then too narrow an `Sgemm`.
+const MIN_TILES: usize = 10;
+
+/// Tiles per block: the most whose buffers (`buffers`) fit 256 KiB, with one product's
+/// `c_in x tiles` inputs within 8 KiB, at most 256, a multiple of 16 (`Sgemm`'s panel) from 16
+/// up; 0 below `MIN_TILES`. The shape alone sets it, never the thread count. (512 KiB measured
+/// 1.3-1.8x slower on 32-channel convs and AuraFace's 64- and 128-channel ones at 1 thread, and
+/// no faster elsewhere; 32 KiB 2-7x slower than im2col: G1 Task 7.)
 fn block_tiles(c_in: usize, c_out: usize) -> usize {
-    let by_product = 2048 / c_in.max(1);
-    let by_all = 4096 / c_in.saturating_add(c_out).max(1);
-    (by_product.min(by_all) / 16 * 16).clamp(16, 256)
+    const VALUES: usize = (256 << 10) / size_of::<f32>();
+    // `buffers` is `per_tile * tb + 8` values.
+    let per_tile = c_in
+        .saturating_add(c_out)
+        .saturating_mul(16)
+        .saturating_add(8);
+    let tb = ((VALUES - 8) / per_tile).min(2048 / c_in.max(1)).min(256);
+    match tb {
+        16.. => tb / 16 * 16,
+        MIN_TILES.. => tb,
+        _ => 0,
+    }
 }
 
 /// The conv's output, a block of tiles at a time.
@@ -278,10 +320,11 @@ impl Job<'_> {
     /// Claims blocks one at a time until none is left, with one set of buffers.
     fn worker(&self, next: &AtomicUsize, inner: bool) -> Result<()> {
         let (c_in, c_out, tb) = (self.w.c_in, self.w.c_out, self.tb);
-        let mut v = scratch(16 * c_in * tb)?;
-        let mut m = scratch(16 * c_out * tb)?;
+        let [v_len, m_len, rows_len] = buffers(c_in, c_out, tb);
+        let mut v = scratch(v_len)?;
+        let mut m = scratch(m_len)?;
         // Four padded rows of the columns one block row's tiles read: `2 tb + 2` at most.
-        let mut rows = scratch(4 * (2 * tb + 2))?;
+        let mut rows = scratch(rows_len)?;
         loop {
             let u = next.fetch_add(1, Ordering::Relaxed);
             if u >= self.units {
