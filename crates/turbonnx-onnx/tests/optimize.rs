@@ -1162,7 +1162,9 @@ fn dropout_goes_when_its_mask_is_unused() {
     );
 
     // A constant ratio outside [0, 1) keeps the node, which then fails to
-    // run, as in onnxruntime 1.32.0; one inside it goes.
+    // run: stricter than ORT's default session, which removes the node
+    // before checking; matches ORT with optimisations off. So the optimiser
+    // on and off give one result. A ratio inside [0, 1) goes.
     for (r, removed) in [(1.0, 0), (-0.1, 0), (0.25, 1)] {
         let m = graph(
             node("Dropout", &["r", "ratio"], &["d"], vec![]),

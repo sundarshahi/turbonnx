@@ -1082,9 +1082,11 @@ fn run_lent(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     }
 }
 
-/// A Dropout `ratio` input's value: one F32 or F64 in [0, 1), else `Err`,
-/// as onnxruntime 1.32.0's `GetRatioOrDefault` requires even at inference.
-/// (It does not check the `ratio` attribute of opsets 7-11, nor does this.)
+/// A Dropout `ratio` input's value: one F32 or F64 in [0, 1), else `Err`.
+/// Stricter than ORT's default session, which removes the node before its
+/// kernel checks; matches ORT with optimisations off (`GetRatioOrDefault`).
+/// Checked either way so turbonnx gives one result with its optimiser on
+/// and off. The `ratio` attribute of opsets 7-11 is not checked, as in ORT.
 pub(crate) fn dropout_ratio(r: &Tensor) -> Result<f64> {
     let v = match r {
         Tensor::F32(a) if a.len() == 1 => a.iter().next().map(|&v| f64::from(v)),
@@ -1102,8 +1104,9 @@ pub(crate) fn dropout_ratio(r: &Tensor) -> Result<f64> {
 
 /// Dropout at inference: Y is X, moved when the node owns it. A mask output,
 /// when the node names one, is what onnxruntime 1.32.0 writes: zeros of X's
-/// type before opset 10, false at 10 and 11, true from 12. Training mode
-/// with a nonzero ratio drops at random: `Err(Unsupported)`, never X.
+/// type at opsets 7-9, false at 10 and 11, true from 12. Below 7 ORT has no
+/// Dropout kernel; the zeros of opsets 7-9 there are extrapolated. Training
+/// mode with a nonzero ratio drops at random: `Err(Unsupported)`, never X.
 fn dropout(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
     let given = |i: usize| inputs.get(i).and_then(Option::as_deref);
     let training = match given(2) {

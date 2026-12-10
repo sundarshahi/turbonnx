@@ -475,7 +475,8 @@ fn slice_opset9_bad_attributes_are_errors() {
 // ---------------------------------------------------------------------------
 // Dropout at inference: Y is X. The mask, when a node reads it, is what
 // onnxruntime 1.32.0 writes: zeros of X's type at opsets 7-9, false at 10
-// and 11, true from 12.
+// and 11, true from 12. ORT has no Dropout kernel below opset 7: the
+// opset-6 zeros are extrapolated from 7-9, not checked against ORT.
 
 fn x23() -> Tensor {
     t_f32(&[2, 3], vec![0., 1., 2., 3., 4., 5.])
@@ -538,8 +539,10 @@ fn dropout_training_mode_is_unsupported() {
 }
 
 /// A `ratio` input outside [0, 1), or not one value, is an error, fed or
-/// constant, as in onnxruntime 1.32.0 (`GetRatioOrDefault`). The `ratio`
-/// attribute of opsets 7-11 is not checked there, and runs here too.
+/// constant: stricter than ORT's default session, which removes the node
+/// before checking; matches ORT with optimisations off (`GetRatioOrDefault`).
+/// turbonnx gives one result with its optimiser on and off. The `ratio`
+/// attribute of opsets 7-11 is not checked by ORT, and runs here too.
 #[test]
 fn dropout_ratio_outside_0_1_is_an_error() {
     for ratio in [

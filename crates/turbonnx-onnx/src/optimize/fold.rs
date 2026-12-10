@@ -317,7 +317,9 @@ pub(super) fn identity(cx: &mut Ctx) -> Result<usize> {
 /// graph output reads its mask, its `ratio`, if any, is a constant
 /// `ops::dropout_ratio` accepts, and its `training_mode`, if any, is a
 /// constant false. ORT's non-training build drops a Dropout whatever its
-/// `training_mode`; one in training mode stays here, and fails to run.
+/// `ratio` and `training_mode`; one that would fail to run stays here and
+/// fails (stricter than ORT's default session; matches ORT with
+/// optimisations off), so the optimiser on and off give one result.
 fn dropout_is_identity(cx: &Ctx, i: usize) -> bool {
     let node = cx.node(i);
     let unread = |m: &String| m.is_empty() || (cx.readers(m).is_empty() && !cx.is_output(m));
