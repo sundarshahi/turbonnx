@@ -953,7 +953,13 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         let lend = elementwise::lend;
         return match node.op_type {
             "FusedConv" => fused_conv::fused_conv(node, inputs),
-            "MatMulBias" => matmul::matmul_bias(node, &elementwise::lend(&inputs)),
+            "MatMulBias" => {
+                let refs = lend(&inputs);
+                let out = matmul::matmul_bias(node, &refs);
+                drop(refs);
+                arena::recycle_owned(inputs);
+                out
+            }
             "Gelu" => fused::gelu(node, inputs),
             "QuickGelu" => fused::quick_gelu(node, inputs),
             "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" => {
