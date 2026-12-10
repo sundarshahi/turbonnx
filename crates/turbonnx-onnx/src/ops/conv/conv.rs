@@ -204,10 +204,9 @@ pub(crate) fn pack_winograd_owned(
         return Err(w);
     };
     let (mut v, offset) = w.into_raw_vec_and_offset();
-    if offset.unwrap_or(0) != 0 || v.len() != m * c * 9 {
-        v.drain(..offset.unwrap_or(0));
-        return Err(ArrayD::from_shape_vec(IxDyn(&shape), v).expect("the weight's own values"));
-    }
+    // Standard layout: the values are the `m c 9` from the offset on (`pack_gemm_b_owned`'s).
+    v.drain(..offset.unwrap_or(0));
+    v.truncate(m * c * 9);
     winograd_pack_owned(v, m, c)
         .map_err(|v| ArrayD::from_shape_vec(IxDyn(&shape), v).expect("the weight's own values"))
 }
@@ -630,10 +629,10 @@ fn conv_with_budget(
 
 #[cfg(test)]
 mod tests {
-    use ndarray::{ArrayD, IxDyn};
+    use ndarray::{ArrayD, Axis, IxDyn, Slice};
     use turbonnx_cpu::Epilogue;
 
-    use super::{ColTiles, MIN_TILE_COLS, conv_with_budget};
+    use super::{ColTiles, MIN_TILE_COLS, conv_with_budget, pack_winograd_owned};
     use crate::onnx::{AttributeProto, NodeProto};
     use crate::ops::Node;
     use crate::tensor::Tensor;
@@ -813,6 +812,25 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A standard-layout weight whose buffer holds values before or after its own (an offset,
+    /// or spare values) packs from its own values, never a panic.
+    #[test]
+    fn pack_winograd_owned_takes_a_view_with_spare_values() {
+        let c = 32;
+        let full = ArrayD::from_shape_vec(
+            IxDyn(&[3, c, 3, 3]),
+            (0..3 * c * 9).map(|v| v as f32 / 97.0).collect(),
+        )
+        .expect("shape");
+        for (from, to) in [(0, 1), (1, 2), (1, 3), (0, 3)] {
+            let mut w = full.clone();
+            w.slice_axis_inplace(Axis(0), Slice::from(from..to));
+            let u = pack_winograd_owned(w).expect("packs");
+            assert_eq!((u.c_out(), u.c_in()), (to - from, c), "{from}..{to}");
+            assert_eq!(u.bytes(), 16 * (to - from) * c * 4, "{from}..{to}");
         }
     }
 }

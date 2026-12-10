@@ -317,9 +317,11 @@ const WINOGRAD_MIN_SIDE: usize = 7;
 /// The weights a session holds in Winograd's form, by name: those whose every reader is a
 /// Winograd candidate reading it as W whose output is not known (`hw`, from `static_hw`) to be
 /// under `WINOGRAD_MIN_SIDE` a side, so every reader runs from U, at any size it meets (partial
-/// tiles), and the session drops W; not a graph output. Each adds what U holds beyond W, 7 values a 3x3
-/// filter, charged once, first-fit within `budget` in graph order, so the early layers, whose
-/// large outputs save the most per value, come first. `fixed` and `feeds` as `node_cache`'s.
+/// tiles), and the session drops W; not a graph output. Each adds what U holds beyond W, 7
+/// values a 3x3 filter, or a whole U, 16, when more than one node reads it (its first reader
+/// packs a copy, so W stays beside U until its last), charged once, first-fit within `budget`
+/// in graph order, so the early layers, whose large outputs save the most per value, come
+/// first. `fixed` and `feeds` as `node_cache`'s.
 pub(crate) fn winograd_stored<'t>(
     graph: &crate::onnx::GraphProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
@@ -328,8 +330,10 @@ pub(crate) fn winograd_stored<'t>(
     mut budget: usize,
 ) -> HashSet<String> {
     let mut ok: HashMap<&str, bool> = HashMap::new();
+    let mut readers: HashMap<&str, usize> = HashMap::new();
     for (node, &feeds) in graph.node.iter().zip(feeds) {
         for (i, name) in node.input.iter().enumerate() {
+            *readers.entry(name).or_default() += 1;
             let fits = i == 1
                 && fixed(name).is_some_and(|w| winograd_candidate(node, w, feeds))
                 && node
@@ -345,7 +349,12 @@ pub(crate) fn winograd_stored<'t>(
         let Some(name) = node.input.get(1) else {
             continue;
         };
-        let growth = fixed(name).map_or(usize::MAX, |w| w.len() / 9 * 7);
+        let per_filter = if readers.get(name.as_str()) > Some(&1) {
+            16
+        } else {
+            7
+        };
+        let growth = fixed(name).map_or(usize::MAX, |w| w.len() / 9 * per_filter);
         if ok.get(name.as_str()) == Some(&true)
             && !held.contains(name)
             && !graph.output.iter().any(|o| &o.name == name)

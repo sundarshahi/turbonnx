@@ -198,7 +198,8 @@ fn pack_into(
         );
         let src = &mut src[..9 * plane];
         src.copy_from_slice(dst);
-        for (r, filters) in src.chunks(9 * c_in).enumerate() {
+        // `max(1)`: no input channels is no filters (an empty `src`), and `chunks(0)` panics.
+        for (r, filters) in src.chunks(9 * c_in.max(1)).enumerate() {
             for (b, block) in filters.as_chunks::<9>().0.chunks(FILTER_BLOCK).enumerate() {
                 transform_filters(block, &mut buf);
                 let at = r * c_in + b * FILTER_BLOCK;

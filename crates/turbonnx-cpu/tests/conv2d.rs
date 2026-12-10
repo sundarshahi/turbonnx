@@ -762,6 +762,18 @@ fn winograd_refuses_outside_its_class() {
     assert!(winograd_pack_owned(vec![0.0; 10], 32, 32).is_err_and(|w| w.len() == 10));
 }
 
+/// No input channels (and no output channels) pack to an empty U, never a panic.
+#[test]
+fn winograd_pack_takes_zero_channels() {
+    for (m, c) in [(4, 0), (0, 4), (0, 0)] {
+        assert!(winograd_pack(&[], m, c).is_ok(), "{m} x {c}");
+        assert!(
+            winograd_pack_owned(Vec::new(), m, c).is_ok(),
+            "{m} x {c} owned"
+        );
+    }
+}
+
 /// A left pad near `isize::MAX` through the public API (ONNX caps pads below the kernel): every
 /// tile reads the pad, so each output is its bias, with no overflow in a debug build.
 #[test]

@@ -850,12 +850,13 @@ fn conv_outside_winograd_class_runs_general_conv() {
 }
 
 /// The Winograd budget is first-fit in graph order and counts what holding U instead of W adds
-/// (7 values a filter), and a weight two convs share is packed and charged once. Five
-/// 256 -> 512 convs (917,504 values each) over the floor budget of 4 Mi values, too many to
-/// keep W beside U: the first four fit (3,670,016) and drop W, and run Winograd at 8x8 and at
-/// 5x5; the fifth does not, keeps W and takes im2col. A sixth conv
-/// reading the first's weight shares its packing at no charge and gives the first's bits on the
-/// same input. Every output is within rtol 1e-5 / atol 1e-6 of im2col's.
+/// (7 values a filter), and a weight two convs share is packed once and charged a full U (16
+/// values a filter): its first reader packs a copy, so W and U are both held until its last
+/// reader. Five 256 -> 512 convs (917,504 values each, 2,097,152 for the shared first) over the
+/// floor budget of 4 Mi values: the first three fit (3,932,160) and drop W, and run Winograd at
+/// 8x8 and at 5x5; the fourth and fifth do not, keep W and take im2col. A sixth conv reading
+/// the first's weight shares its packing and gives the first's bits on the same input. Every
+/// output is within rtol 1e-5 / atol 1e-6 of im2col's.
 #[test]
 fn winograd_budget_is_first_fit_and_the_rest_im2col() {
     let (c, m, hw) = (256usize, 512usize, 8usize);
@@ -917,19 +918,19 @@ fn winograd_budget_is_first_fit_and_the_rest_im2col() {
     let in_w = winograd_packed_in_w();
     let (s, off) = (session(None), session(Some("winograd")));
     let aarch64 = cfg!(target_arch = "aarch64");
-    assert_eq!(s.opt_stats().0["winograd"], 5 * usize::from(aarch64));
-    // w1-w3 packed in their own buffers; w0, read again later, packed into a new one.
-    assert_eq!(winograd_packed_in_w() - in_w, 3 * u64::from(aarch64));
-    // Four packed weights read by five nodes, none held beside its packing; w4 kept.
+    assert_eq!(s.opt_stats().0["winograd"], 4 * usize::from(aarch64));
+    // w1 and w2 packed in their own buffers; w0, read again later, packed into a new one.
+    assert_eq!(winograd_packed_in_w() - in_w, 2 * u64::from(aarch64));
+    // Three packed weights read by four nodes, none held beside its packing; w3 and w4 kept.
     assert_eq!(
         s.prepacked_winograd_weights(),
-        (5 * usize::from(aarch64), 0)
+        (4 * usize::from(aarch64), 0)
     );
     let x = t_f32(&[1, c, hw, hw], noise(c * hw * hw, 30));
     let feed = || vec![("x".to_string(), x.clone()), ("x2".to_string(), x.clone())];
     let before = winograd_runs();
     let out = s.run(feed()).expect("run");
-    assert_eq!(winograd_runs() - before, 5 * u64::from(aarch64));
+    assert_eq!(winograd_runs() - before, 4 * u64::from(aarch64));
     let want = off.run(feed()).expect("run");
     let y = |out: &[(String, Tensor)], k: usize| {
         out.iter()
@@ -947,7 +948,7 @@ fn winograd_budget_is_first_fit_and_the_rest_im2col() {
     let feed = || vec![("x".to_string(), x.clone()), ("x2".to_string(), x.clone())];
     let before = winograd_runs();
     let out = s.run(feed()).expect("run");
-    assert_eq!(winograd_runs() - before, 5 * u64::from(aarch64));
+    assert_eq!(winograd_runs() - before, 4 * u64::from(aarch64));
     let want = off.run(feed()).expect("run");
     for k in 0..6 {
         assert_close(&format!("5x5 y{k}"), &y(&out, k), &y(&want, k), 1e-5, 1e-6);
