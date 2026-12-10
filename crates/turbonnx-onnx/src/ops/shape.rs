@@ -682,21 +682,20 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         for &t in &tensors[1..] {
             views.push(as_elem(t, "Concat")?.view());
         }
-        if super::arena::active() {
+        let slices: Option<Vec<&[_]>> = views.iter().map(|v| v.to_slice()).collect();
+        if let Some(slices) = slices {
+            let out = concat_runs(&slices, &out_shape, axis)?;
+            ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape")
+        } else if super::arena::active() {
             // Row-major, each index of the axes before `axis` takes each
             // input's run for it in turn (as `concatenate` lays it out), in
             // a buffer that can come from the session's slots.
-            let mut out =
-                super::try_reserved_vec("Concat", super::checked_product("Concat", &out_shape)?)?;
-            let outer: usize = out_shape[..axis].iter().product();
             let rows: Vec<_> = views.iter().map(|v| v.as_standard_layout()).collect();
-            for o in 0..outer {
-                for r in &rows {
-                    let s = r.as_slice().expect("standard layout is contiguous");
-                    let run = s.len() / outer.max(1);
-                    out.extend_from_slice(&s[o * run..][..run]);
-                }
-            }
+            let slices: Vec<&[_]> = rows
+                .iter()
+                .map(|r| r.as_slice().expect("standard layout is contiguous"))
+                .collect();
+            let out = concat_runs(&slices, &out_shape, axis)?;
             ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape")
         } else {
             concatenate(Axis(axis), &views)
@@ -704,6 +703,32 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         }
     });
     Ok(vec![out])
+}
+
+/// Concat of row-major inputs along `axis`: each index of the axes before it takes each input's
+/// run for it in turn, as `concatenate` lays them out. A run under 16 values is pushed value by
+/// value (rfdetr_nano's `[1, 300, 64, 1]` pairs on their last axis copy runs of 1). A pure copy.
+fn concat_runs<T: Copy + 'static>(xs: &[&[T]], out_shape: &[usize], axis: usize) -> Result<Vec<T>> {
+    let total = super::checked_product("Concat", out_shape)?;
+    let mut out = super::try_reserved_vec("Concat", total)?;
+    let outer: usize = out_shape[..axis].iter().product();
+    if total == 0 {
+        return Ok(out);
+    }
+    let runs: Vec<usize> = xs.iter().map(|x| x.len() / outer).collect();
+    for o in 0..outer {
+        for (x, &run) in xs.iter().zip(&runs) {
+            let src = &x[o * run..][..run];
+            if run < 16 {
+                for &v in src {
+                    out.push(v);
+                }
+            } else {
+                out.extend_from_slice(src);
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,9 +1164,56 @@ pub(crate) fn tile(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
     }
     let out = dispatch!(x, |a| {
         check_out(a, "Tile", &out_shape)?;
-        tile_generic(a, &out_shape)
+        match a.as_slice() {
+            Some(src) => {
+                ArrayD::from_shape_vec(IxDyn(&out_shape), tile_rows(src, a.shape(), &out_shape)?)
+                    .expect("tile_rows fills the output shape")
+            }
+            None => tile_generic(a, &out_shape),
+        }
     });
     Ok(vec![out])
+}
+
+/// Tile of a row-major `x`: each output row (the last axis) is its input row, picked by the
+/// other axes' indices modulo the input's, repeated whole. A pure copy, so the bits are
+/// `tile_generic`'s.
+fn tile_rows<T: Copy + 'static>(
+    x: &[T],
+    in_shape: &[usize],
+    out_shape: &[usize],
+) -> Result<Vec<T>> {
+    let total = super::checked_product("Tile", out_shape)?;
+    let mut out = super::try_reserved_vec("Tile", total)?;
+    let (Some((&row, in_outer)), Some((&out_row, out_outer))) =
+        (in_shape.split_last(), out_shape.split_last())
+    else {
+        out.extend_from_slice(x);
+        return Ok(out);
+    };
+    if total == 0 {
+        return Ok(out);
+    }
+    // In rows: every dim is at least 1 here, as the output is not empty.
+    let mut strides = vec![1usize; in_outer.len()];
+    for d in (0..in_outer.len().saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1] * in_outer[d + 1];
+    }
+    let mut pos = vec![0usize; out_outer.len()];
+    for _ in 0..total / out_row {
+        let at: usize = pos
+            .iter()
+            .zip(in_outer)
+            .zip(&strides)
+            .map(|((&p, &d), &s)| p % d * s)
+            .sum();
+        let src = &x[at * row..][..row];
+        for _ in 0..out_row / row {
+            out.extend_from_slice(src);
+        }
+        super::odometer_step(&mut pos, out_outer);
+    }
+    Ok(out)
 }
 
 fn tile_generic<T: Copy + 'static>(a: &ArrayD<T>, out_shape: &[usize]) -> ArrayD<T> {

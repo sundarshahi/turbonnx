@@ -335,8 +335,14 @@ fn matmul_integer_typed<A: QuantElem, B: QuantElem>(
         "MatMulInteger",
         a,
         b,
-        |_, _, _, _| false,
+        |_, _, _, _| (false, false),
         |m, n, k, a_mat, b_mat, (a_idx, b_idx), out_mat, _| {
+            for v in out_mat.iter_mut() {
+                v.write(0);
+            }
+            // SAFETY: every value was just written; `MaybeUninit<i32>` has `i32`'s layout.
+            let out_mat =
+                unsafe { &mut *(out_mat as *mut [std::mem::MaybeUninit<i32>] as *mut [i32]) };
             let a_row = zero_point_run("a_zero_point", &a_zps, per_row, a_idx, m)?;
             let b_row = zero_point_run("b_zero_point", &b_zps, per_column, b_idx, n)?;
             if m == 0 || n == 0 || k == 0 {

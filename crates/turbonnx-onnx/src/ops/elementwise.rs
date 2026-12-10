@@ -841,6 +841,71 @@ comparison_op!(less, "Less", <);
 
 /// Where: `condition` is always Bool; `x`/`y` share any one M1 dtype. All
 /// three operands broadcast together (numpy multidirectional).
+/// `shape`'s row-major strides for an operand of shape `own`, right-aligned, 0 on each axis it
+/// broadcasts along.
+fn broadcast_strides(own: &[usize], shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![0usize; shape.len()];
+    let mut step = 1;
+    for (d, &n) in own.iter().enumerate().rev() {
+        if n != 1 {
+            strides[shape.len() - own.len() + d] = step;
+        }
+        step *= n;
+    }
+    strides
+}
+
+/// A row-major operand: its values and its own shape.
+type Operand<'a, T> = (&'a [T], &'a [usize]);
+
+/// Where over row-major operands (the condition, X, Y) broadcast to a
+/// non-empty-rank `shape`, an output row (the last axis) at a time: a row whose condition is one
+/// value copies X's or Y's row whole, any other picks value by value. A pure selection, so the
+/// bits are the element-by-element walk's.
+fn where_rows<T: Copy + 'static>(
+    c: Operand<'_, bool>,
+    x: Operand<'_, T>,
+    y: Operand<'_, T>,
+    shape: &[usize],
+) -> Result<Vec<T>> {
+    let total = super::checked_product("Where", shape)?;
+    let mut out = super::try_reserved_vec("Where", total)?;
+    let Some((&row, outer)) = shape.split_last().filter(|_| total > 0) else {
+        // Empty (the caller sends a scalar output to the general path).
+        return Ok(out);
+    };
+    let st = [c.1, x.1, y.1].map(|own| broadcast_strides(own, shape));
+    let mut pos = vec![0usize; outer.len()];
+    for _ in 0..total / row {
+        let [cb, xb, yb] = st
+            .each_ref()
+            .map(|s| pos.iter().zip(s).map(|(p, s)| p * s).sum::<usize>());
+        let [cs, xs, ys] = st.each_ref().map(|s| s[outer.len()]);
+        if cs == 0 {
+            let (v, b, s) = if c.0[cb] {
+                (x.0, xb, xs)
+            } else {
+                (y.0, yb, ys)
+            };
+            if s == 0 {
+                out.extend(std::iter::repeat_n(v[b], row));
+            } else {
+                out.extend_from_slice(&v[b..b + row]);
+            }
+        } else {
+            for j in 0..row {
+                out.push(if c.0[cb + j] {
+                    x.0[xb + j * xs]
+                } else {
+                    y.0[yb + j * ys]
+                });
+            }
+        }
+        super::odometer_step(&mut pos, outer);
+    }
+    Ok(out)
+}
+
 pub(crate) fn where_op(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let cond = Node::input(inputs, 0)?;
     let x = Node::input(inputs, 1)?;
@@ -876,6 +941,22 @@ pub(crate) fn where_op(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
                 unreachable!("dtype equality already checked above")
             };
             check_out(xa, "Where", &shape)?;
+            if let (Some(c), Some(xs), Some(ys), false) = (
+                cond_arr.as_slice(),
+                xa.as_slice(),
+                ya.as_slice(),
+                shape.is_empty(),
+            ) {
+                let out = where_rows(
+                    (c, cond_arr.shape()),
+                    (xs, xa.shape()),
+                    (ys, ya.shape()),
+                    &shape,
+                )?;
+                return Ok(vec![Tensor::$Variant(
+                    ArrayD::from_shape_vec(IxDyn(&shape), out).expect("where_rows fills the shape"),
+                )]);
+            }
             let cv = broadcast_to(cond_arr, &shape)?;
             let xv = broadcast_to(xa, &shape)?;
             let yv = broadcast_to(ya, &shape)?;

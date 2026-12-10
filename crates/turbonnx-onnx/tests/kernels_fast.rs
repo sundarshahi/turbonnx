@@ -2278,3 +2278,299 @@ fn softmax_guard_keeps_libm_bits_before_a_dql() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 8: activation MatMuls; Tile, Where and Concat by rows.
+
+/// `a @ b` (`[batch, m, k]` by `[batch, k, n]`) through the gemm crate, an entry at a time.
+fn matmul_gemm_crate(a: &ArrayD<f32>, b: &ArrayD<f32>) -> Vec<f32> {
+    let (batch, m, k, n) = (a.shape()[0], a.shape()[1], a.shape()[2], b.shape()[2]);
+    let (a, b) = (a.as_slice().unwrap(), b.as_slice().unwrap());
+    let mut out = vec![0.0f32; batch * m * n];
+    for i in 0..batch {
+        // SAFETY: entry `i`'s `m x k` A, `k x n` B and `m x n` C, all in bounds; dst not read.
+        unsafe {
+            gemm::gemm(
+                m,
+                n,
+                k,
+                out[i * m * n..].as_mut_ptr(),
+                1,
+                n as isize,
+                false,
+                a[i * m * k..].as_ptr(),
+                1,
+                k as isize,
+                b[i * k * n..].as_ptr(),
+                1,
+                n as isize,
+                0.0,
+                1.0,
+                false,
+                false,
+                false,
+                gemm::Parallelism::None,
+            );
+        }
+    }
+    out
+}
+
+/// A MatMul of two activations (no constant B, nothing packed at load) runs on the own Sgemm
+/// on aarch64: batched as rfdetr_nano's (6 and 24 entries) and stt_int8's (16) attention
+/// products, and odd ones. Small-integer inputs (exact sums) give the gemm crate's bits; noise
+/// is within the dot-product bound `k eps sum |a b|` of it. 1, 8 and 3 threads give one set of
+/// bits: on 8 threads the 6, 7 and 24 entries also split their own rows.
+#[test]
+fn activation_matmul_routes_to_own_sgemm() {
+    let mut rng = Rng(81);
+    for (batch, m, k, n) in [
+        (6, 145, 64, 145),
+        (24, 37, 29, 64),
+        (16, 149, 64, 149),
+        (7, 33, 64, 20),
+        (3, 1, 5, 17),
+        (2, 0, 4, 3),
+    ] {
+        let label = format!("{batch} x [{m}, {k}] x [{k}, {n}]");
+        for exact in [true, false] {
+            let (a, b) = if exact {
+                (rng.ints(&[batch, m, k]), rng.ints(&[batch, k, n]))
+            } else {
+                (
+                    rng.tensor(&[batch, m, k], 1.0),
+                    rng.tensor(&[batch, k, n], 1.0),
+                )
+            };
+            let (ta, tb) = (f32t(&a), f32t(&b));
+            let before = turbonnx_cpu::sgemm_calls();
+            let got = run("MatMul", 13, vec![], &[Some(&ta), Some(&tb)], false);
+            if cfg!(target_arch = "aarch64") && m > 0 {
+                assert!(
+                    turbonnx_cpu::sgemm_calls() > before,
+                    "{label}: no Sgemm call"
+                );
+            }
+            let want = matmul_gemm_crate(&a, &b);
+            let got = got.as_slice().unwrap();
+            if exact {
+                assert_within(&label, got, &want, |_| 0.0);
+                continue;
+            }
+            let mag = matmul_gemm_crate(&a.mapv(f32::abs), &b.mapv(f32::abs));
+            assert_within(&label, got, &want, |i| k as f32 * f32::EPSILON * mag[i]);
+            same_bits_on_any_pool(&label, || {
+                run("MatMul", 13, vec![], &[Some(&ta), Some(&tb)], false)
+            });
+        }
+    }
+}
+
+/// Tile before Task 8: every output index through `ndarray::indices`, each axis modulo the input's.
+fn tile_previous(a: &ArrayD<f32>, repeats: &[usize]) -> ArrayD<f32> {
+    let out_shape: Vec<usize> = a.shape().iter().zip(repeats).map(|(d, r)| d * r).collect();
+    let in_shape = a.shape();
+    let v: Vec<f32> = ndarray::indices(IxDyn(&out_shape))
+        .into_iter()
+        .map(|idx| {
+            let src: Vec<usize> = (0..in_shape.len())
+                .map(|d| idx[d] % in_shape[d].max(1))
+                .collect();
+            a[src.as_slice()]
+        })
+        .collect();
+    ArrayD::from_shape_vec(IxDyn(&out_shape), v).unwrap()
+}
+
+/// Where before Task 8: the three operands broadcast and zipped element by element.
+fn where_previous(
+    c: &ArrayD<bool>,
+    x: &ArrayD<f32>,
+    y: &ArrayD<f32>,
+    shape: &[usize],
+) -> ArrayD<f32> {
+    let s = IxDyn(shape);
+    let (c, x, y) = (
+        c.broadcast(s.clone()).unwrap(),
+        x.broadcast(s.clone()).unwrap(),
+        y.broadcast(s).unwrap(),
+    );
+    let v: Vec<f32> = c
+        .iter()
+        .zip(x.iter())
+        .zip(y.iter())
+        .map(|((&c, &x), &y)| if c { x } else { y })
+        .collect();
+    ArrayD::from_shape_vec(IxDyn(shape), v).unwrap()
+}
+
+/// Seeded shapes of rank 1-4 with dims 0-5, and the real models' long rows: Tile with repeats
+/// 0-3, Where with each operand full, size 1 or missing on each axis (so broadcast conditions,
+/// scalars and per-row conditions), Concat on each axis of 1-4 inputs. Each gives the previous
+/// implementation's bits (NaNs and signed zeros included), from row-major inputs (the fast
+/// paths) and from transposed ones (the general paths), on 1, 8 and 3 threads.
+#[test]
+fn tile_where_concat_fast_paths_bit_identical() {
+    let mut rng = Rng(88);
+    let values = |rng: &mut Rng, shape: &[usize]| -> ArrayD<f32> {
+        let mut t = rng.tensor(shape, 4.0);
+        for (i, v) in t.iter_mut().enumerate() {
+            match i % 11 {
+                3 => *v = f32::NAN,
+                7 => *v = -0.0,
+                _ => {}
+            }
+        }
+        t
+    };
+    let mut shapes: Vec<Vec<usize>> = vec![vec![1, 576, 256], vec![1, 300, 64, 1], vec![300, 256]];
+    for _ in 0..60 {
+        let rank = 1 + (rng.next() % 4) as usize;
+        shapes.push((0..rank).map(|_| (rng.next() % 6) as usize).collect());
+    }
+    for shape in &shapes {
+        let x = values(&mut rng, shape);
+        let tx = f32t(&x);
+        // Tile.
+        let reps: Vec<usize> = if shape == &[1, 300, 256] {
+            vec![3, 1, 2]
+        } else {
+            shape.iter().map(|_| (rng.next() % 4) as usize).collect()
+        };
+        let tr = Tensor::I64(
+            ArrayD::from_shape_vec(
+                IxDyn(&[reps.len()]),
+                reps.iter().map(|&r| r as i64).collect(),
+            )
+            .unwrap(),
+        );
+        let want = tile_previous(&x, &reps);
+        let label = format!("Tile {shape:?} x {reps:?}");
+        assert_bits(
+            &label,
+            &run("Tile", 13, vec![], &[Some(&tx), Some(&tr)], false),
+            &want,
+        );
+        let want_t = tile_previous(
+            &x.t().to_owned(),
+            &reps.iter().rev().copied().collect::<Vec<_>>(),
+        );
+        let rt = Tensor::I64(
+            ArrayD::from_shape_vec(
+                IxDyn(&[reps.len()]),
+                reps.iter().rev().map(|&r| r as i64).collect(),
+            )
+            .unwrap(),
+        );
+        assert_bits(
+            &format!("{label} transposed"),
+            &run(
+                "Tile",
+                13,
+                vec![],
+                &[Some(&f32t(&x.t().into_owned())), Some(&rt)],
+                false,
+            ),
+            &want_t,
+        );
+        same_bits_on_any_pool(&label, || {
+            run("Tile", 13, vec![], &[Some(&tx), Some(&tr)], false)
+        });
+        // Where: each operand's own shape from the output's.
+        for _ in 0..3 {
+            let own = |rng: &mut Rng| -> Vec<usize> {
+                let drop = (rng.next() % (shape.len() as u64 + 1)) as usize;
+                shape[drop.min(shape.len())..]
+                    .iter()
+                    .map(|&d| if rng.next().is_multiple_of(3) { 1 } else { d })
+                    .collect()
+            };
+            let (cs, xs, ys) = (own(&mut rng), own(&mut rng), own(&mut rng));
+            let c = ArrayD::from_shape_vec(
+                IxDyn(&cs),
+                (0..cs.iter().product::<usize>())
+                    .map(|_| rng.next().is_multiple_of(2))
+                    .collect(),
+            )
+            .unwrap();
+            let (xv, yv) = (values(&mut rng, &xs), values(&mut rng, &ys));
+            let out = [&cs, &xs, &ys]
+                .iter()
+                .fold(Vec::new(), |acc: Vec<usize>, s| {
+                    let r = acc.len().max(s.len());
+                    (0..r)
+                        .map(|i| {
+                            let a = acc.len().checked_sub(r - i).map(|j| acc[j]).unwrap_or(1);
+                            let b = s.len().checked_sub(r - i).map(|j| s[j]).unwrap_or(1);
+                            if a == 1 { b } else { a }
+                        })
+                        .collect()
+                });
+            let want = where_previous(&c, &xv, &yv, &out);
+            let (tc, txv, tyv) = (Tensor::Bool(c.clone()), f32t(&xv), f32t(&yv));
+            let label = format!("Where {cs:?} {xs:?} {ys:?}");
+            let got = || {
+                run(
+                    "Where",
+                    16,
+                    vec![],
+                    &[Some(&tc), Some(&txv), Some(&tyv)],
+                    false,
+                )
+            };
+            assert_bits(&label, &got(), &want);
+            same_bits_on_any_pool(&label, got);
+        }
+        // Concat: 1-4 inputs on each axis, the axis sizes 0-4.
+        for axis in 0..shape.len() {
+            let parts: Vec<ArrayD<f32>> = (0..1 + rng.next() % 4)
+                .map(|_| {
+                    let mut s = shape.clone();
+                    s[axis] = if shape == &[1, 300, 64, 1] {
+                        1
+                    } else {
+                        (rng.next() % 5) as usize
+                    };
+                    values(&mut rng, &s)
+                })
+                .collect();
+            let views: Vec<_> = parts.iter().map(|p| p.view()).collect();
+            let want = ndarray::concatenate(ndarray::Axis(axis), &views).unwrap();
+            let ts: Vec<Tensor> = parts.iter().map(f32t).collect();
+            let inputs: Vec<Option<&Tensor>> = ts.iter().map(Some).collect();
+            let attrs = vec![attr_i("axis", axis as i64)];
+            let label = format!(
+                "Concat {:?} on {axis}",
+                parts.iter().map(|p| p.shape().to_vec()).collect::<Vec<_>>()
+            );
+            let got = || run("Concat", 13, attrs.clone(), &inputs, false);
+            assert_bits(&label, &got(), &want);
+            same_bits_on_any_pool(&label, got);
+            // A transposed input takes the general path.
+            let tt: Vec<Tensor> = parts
+                .iter()
+                .map(|p| Tensor::F32(p.t().to_owned().reversed_axes()))
+                .collect();
+            let inputs_t: Vec<Option<&Tensor>> = tt.iter().map(Some).collect();
+            assert_bits(
+                &format!("{label} strided"),
+                &run("Concat", 13, attrs.clone(), &inputs_t, false),
+                &want,
+            );
+        }
+    }
+    // rfdetr_nano's Where: a `[1, 576, 1]` condition, a scalar X, a `[1, 576, 256]` Y.
+    let c = ArrayD::from_shape_vec(IxDyn(&[1, 576, 1]), (0..576).map(|i| i % 3 == 0).collect())
+        .unwrap();
+    let xv = ArrayD::from_shape_vec(IxDyn(&[]), vec![f32::NEG_INFINITY]).unwrap();
+    let yv = values(&mut rng, &[1, 576, 256]);
+    let want = where_previous(&c, &xv, &yv, &[1, 576, 256]);
+    let got = run(
+        "Where",
+        16,
+        vec![],
+        &[Some(&Tensor::Bool(c)), Some(&f32t(&xv)), Some(&f32t(&yv))],
+        false,
+    );
+    assert_bits("Where [1, 576, 1]", &got, &want);
+}
