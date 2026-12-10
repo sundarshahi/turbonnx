@@ -5,7 +5,8 @@
 //! tolerances. Semantic models (the dynamic-int8 ones) are checked by meaning:
 //! detections at least as close to ORT's default graph as ORT's own unfused
 //! graph is, CTC frames by `check_ctc`'s bar, and each of their
-//! ConvInteger/MatMulInteger nodes must reproduce ORT's outputs exactly. Every model runs; all failures are reported together at the end.
+//! ConvInteger/MatMulInteger nodes must reproduce ORT's outputs exactly.
+//! Every model runs; all failures are reported together at the end.
 
 mod common;
 
@@ -247,22 +248,6 @@ fn argmax(values: &[f32]) -> usize {
     best
 }
 
-/// The top-1 minus top-2 logit of one frame (0 for a one-token vocabulary).
-fn top2_margin(values: &[f32]) -> f32 {
-    let best = argmax(values);
-    let second = values
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != best)
-        .map(|(_, &v)| v)
-        .fold(f32::NEG_INFINITY, f32::max);
-    if second.is_finite() {
-        values[best] - second
-    } else {
-        0.0
-    }
-}
-
 /// Greedy CTC: merge repeated frame tokens, then drop the blank.
 fn ctc_collapse(frames: &[usize], blank: usize) -> Vec<usize> {
     let mut out = Vec::new();
@@ -276,18 +261,20 @@ fn ctc_collapse(frames: &[usize], blank: usize) -> Vec<usize> {
     out
 }
 
-/// ORT's top-2 logit margin below which a frame is a near-tie, exempt from matching ORT.
+/// ORT's logit margin of its token over ours below which a frame is a near-tie, exempt from
+/// matching ORT.
 const CTC_NEAR_TIE: f32 = 0.5;
 /// The share of all frames that must still take ORT's token.
 const CTC_MIN_AGREEMENT: f64 = 0.99;
 
-/// stt_int8's check against ORT's logits. In int8 STT a frame whose two best tokens are
-/// nearly tied is a rounding coin flip: a last-bit difference before a DynamicQuantizeLinear
-/// moves a whole quantization level, and ORT's own unfused and threaded runs disagree on such
-/// frames. So (a) every frame where ORT's best logit leads its second by at least
-/// `CTC_NEAR_TIE` must take ORT's token, and (b) at least `CTC_MIN_AGREEMENT` of all frames
-/// must. Only near-tie frames are exempt from (a); the exempted frames that differ are named
-/// with ORT's margin. (c) Per row, the decoded CTC sequence may differ from ORT's by at most one
+/// stt_int8's check against ORT's logits. In int8 STT a frame where ORT scores our token
+/// nearly as high as its own is a rounding coin flip: a last-bit difference before a
+/// DynamicQuantizeLinear moves a whole quantization level, and ORT's own unfused and threaded
+/// runs disagree on such frames. So (a) every frame where ORT's margin over our token (ORT's
+/// logit for its token minus its logit for ours) is at least `CTC_NEAR_TIE` must take ORT's
+/// token, and (b) at least `CTC_MIN_AGREEMENT` of all frames must. A token ORT ranks far
+/// below its best is never exempt, even when ORT's own top two are close. The exempted frames
+/// are named with ORT's margin over our token. (c) Per row, the decoded CTC sequence may differ from ORT's by at most one
 /// token edit (Levenshtein over token IDs) per exempted frame of that row: an exempted frame can
 /// change a token, nothing else may.
 fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String> {
@@ -310,14 +297,16 @@ fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String
         for f in 0..frames {
             let at = (row * frames + f) * vocab;
             let (gf, wf) = (&g[at..at + vocab], &w[at..at + vocab]);
-            let (ga, wa, margin) = (argmax(gf), argmax(wf), top2_margin(wf));
+            let (ga, wa) = (argmax(gf), argmax(wf));
+            let margin = wf[wa] - wf[ga];
             gt.push(ga);
             wt.push(wa);
             if ga == wa {
                 same += 1;
             } else {
-                let line =
-                    format!("row {row} frame {f}: got {ga}, ORT {wa} (ORT margin {margin:.3})");
+                let line = format!(
+                    "row {row} frame {f}: got {ga}, ORT {wa} (ORT margin over our token {margin:.3})"
+                );
                 if margin >= CTC_NEAR_TIE {
                     missed.push(line);
                 } else {
@@ -346,7 +335,8 @@ fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String
     );
     if !missed.is_empty() {
         return Err(format!(
-            "frames with ORT margin >= {CTC_NEAR_TIE} took another token: {}; {report}",
+            "frames where ORT's margin over our token >= {CTC_NEAR_TIE} took another token: \
+             {}; {report}",
             missed.join("; ")
         ));
     }
@@ -996,8 +986,9 @@ fn check_detection_also_enforces_orts_own_self_agreement_floor() {
     assert!(err.contains("self-agreement"), "unexpected error: {err}");
 }
 
-/// The CTC bar: a flip on a near-tie frame passes and is named, a flip where ORT's margin is
-/// at least `CTC_NEAR_TIE` fails, and so does agreement under `CTC_MIN_AGREEMENT`; a decoded
+/// The CTC bar: a flip on a near-tie frame passes and is named, a flip where ORT's margin over
+/// our token is at least `CTC_NEAR_TIE` fails (also when ORT's own top two are close), and so
+/// does agreement under `CTC_MIN_AGREEMENT`; a decoded
 /// sequence as many token edits from ORT's as there are exempt frames passes, one more fails.
 #[test]
 fn ctc_bar_exempts_only_near_ties() {
@@ -1014,7 +1005,7 @@ fn ctc_bar_exempts_only_near_ties() {
     tie[100] = [0.0, 0.9, 1.0];
     let ok = check_ctc(&logits(&tie), &want, 0).expect("a near-tie flip is exempt");
     assert!(
-        ok.contains("frame 100: got 2, ORT 1 (ORT margin 0.100)"),
+        ok.contains("frame 100: got 2, ORT 1 (ORT margin over our token 0.100)"),
         "{ok}"
     );
     // ORT decodes [1], ours [1, 2]: 1 token edit for 1 exempt frame.
@@ -1037,7 +1028,20 @@ fn ctc_bar_exempts_only_near_ties() {
     sure[3] = [0.0, 0.0, 2.0];
     let err = check_ctc(&logits(&sure), &want, 0).expect_err("a flip by margin 2.0 fails");
     assert!(
-        err.contains("frame 3: got 2, ORT 1 (ORT margin 2.000)"),
+        err.contains("frame 3: got 2, ORT 1 (ORT margin over our token 2.000)"),
+        "{err}"
+    );
+
+    // ORT's top two are close (1.0 vs 0.9) but we take its third token, 3.0 below its best:
+    // not a coin flip, so not exempt.
+    let mut close = ort.clone();
+    close[50] = [-2.0, 1.0, 0.9];
+    let mut third = close.clone();
+    third[50] = [1.0, 0.0, 0.0];
+    let err = check_ctc(&logits(&third), &logits(&close), 0)
+        .expect_err("a token ORT ranks 3.0 below its best fails");
+    assert!(
+        err.contains("frame 50: got 0, ORT 1 (ORT margin over our token 3.000)"),
         "{err}"
     );
 
