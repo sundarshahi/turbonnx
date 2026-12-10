@@ -210,6 +210,49 @@ fn values_alive_at_once_count_together() {
     assert_eq!(out.len(), 2);
 }
 
+/// Runs at once, on one session and on two, some refused and some not: when all are done,
+/// each session's count is back to what its load left (no weights here: 0).
+#[test]
+fn runs_at_once_leave_the_count_balanced() {
+    let m = || {
+        model(
+            vec![
+                node("ConstantOfShape", &["shape"], &["a"]),
+                node("ConstantOfShape", &["shape"], &["b"]),
+            ],
+            vec![vi_dims("shape", 7, &[1])],
+            &["a", "b"],
+        )
+    };
+    let one = Session::with_options(m(), budget(16 * MIB)).expect("load");
+    let two = Session::with_options(m(), budget(16 * MIB)).expect("load");
+    let (mut ok, mut refused) = (0, 0);
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..8)
+            .map(|t| {
+                let s = if t % 4 == 3 { &two } else { &one };
+                scope.spawn(move || {
+                    (0..20)
+                        .map(|i| {
+                            // 2 x 4 MiB or 2 x 10 MiB: the first fit two at once, the second not one.
+                            let n = if (t + i) % 3 == 0 { 10 << 18 } else { 4 << 18 };
+                            s.run(feeds(vec![("shape", t_i64(&[1], vec![n]))])).is_ok()
+                        })
+                        .collect::<Vec<bool>>()
+                })
+            })
+            .collect();
+        for r in runs {
+            for done in r.join().expect("no panic") {
+                if done { ok += 1 } else { refused += 1 }
+            }
+        }
+    });
+    assert!(ok > 0 && refused > 0, "ok {ok}, refused {refused}");
+    assert_eq!(one.budget_used(), Some(0));
+    assert_eq!(two.budget_used(), Some(0));
+}
+
 /// `None` turns the budget off: the per-tensor cap is the only limit.
 #[test]
 fn no_budget_runs_what_a_budget_refuses() {
@@ -248,7 +291,36 @@ fn the_weights_count_against_the_runs() {
         .expect("1 MiB of weights + 1 MiB out");
 }
 
-/// The audit's ~30-byte sparse initializer: dense shape [1 << 30] of F32 (4 GiB, just within
+/// The packed forms a load builds count too: a load whose weights fit but whose weights and
+/// packed forms together do not is an error, not a session over its budget. (`w` has a second
+/// reader, so the session keeps it beside the MatMul's packed copy.)
+#[test]
+fn packed_forms_count_at_load() {
+    let k = 256;
+    let w = t_f32(&[k, k], vec![0.5; k * k]);
+    let mut m = model(
+        vec![
+            node("MatMul", &["x", "w"], &["y"]),
+            node("Relu", &["w"], &["z"]),
+        ],
+        vec![vi_dims("x", 1, &[1, k])],
+        &["y", "z"],
+    );
+    m.graph.as_mut().expect("graph").initializer = vec![w.to_proto("w")];
+    let w_bytes = (k * k * 4) as u64;
+    let held = Session::with_options(m.clone(), budget(64 * MIB))
+        .expect("load")
+        .budget_used()
+        .expect("a budget") as u64;
+    assert!(
+        held > w_bytes,
+        "the packed weight counts: {held} <= {w_bytes}"
+    );
+    let err = Session::with_options(m, budget(held - 1)).expect_err("packed form over budget");
+    assert_over_budget(err, "the weights and their packed forms");
+}
+
+/// A ~30-byte sparse initializer: dense shape [1 << 30] of F32 (4 GiB, just within
 /// the per-tensor cap) with no values and no indices.
 fn huge_sparse(name: &str) -> SparseTensorProto {
     let empty = |name: &str, data_type: i32| TensorProto {

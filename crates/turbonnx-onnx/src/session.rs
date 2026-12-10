@@ -64,8 +64,15 @@ impl SessionOptions {
     /// one budget. Not counted: the activation slots a session keeps between runs (at most
     /// `TURBONNX_ARENA_BYTES`; `Session::trim` frees them), what the allocator keeps after a
     /// free, and the scratch a kernel takes on a pool worker, which the per-tensor cap bounds.
+    /// Sessions running at once on one Rayon pool: a worker running one session's op that
+    /// picks up a piece of another session's op while it waits counts what that piece
+    /// allocates against the first session until the op ends. The counts still balance, but a
+    /// budget is exact for its own session only when no other session runs on the pool at once.
     ///
-    /// Going over is an error, raised before the memory is allocated: `Session::with_options`,
+    /// Going over is an error. Every weight a load keeps, and every buffer an op allocates
+    /// through the shared size check (its declared outputs among them), is checked before it
+    /// is allocated; anything else an op makes is counted once the op has run. The error
+    /// comes from `Session::with_options`,
     /// `from_path_with_options` or `run` returns `Err(TurbonnxError::Shape)` naming the
     /// initializer, node or op, the bytes it asked for and the budget, as in `initializer 'w':
     /// 4294967296 bytes more would take this session past its memory budget of 1073741824
@@ -679,7 +686,8 @@ impl Session {
         };
         drop(metered);
         if let Some(b) = &budget {
-            b.set(initializers.values().map(Tensor::nbytes).sum());
+            let bytes = initializers.values().map(Tensor::nbytes).sum();
+            b.resync("the initializers left after optimizing", bytes)?;
         }
         // Internal nodes run at the model's ONNX opset, so any ONNX op
         // they fall back on (FusedConv's Add) behaves as in the file.
@@ -722,7 +730,10 @@ impl Session {
         });
         let caches = prepare_nodes(&graph, &mut initializers, winograd, budget.as_deref())?;
         if let Some(b) = &budget {
-            b.set(held_bytes(&initializers, &caches));
+            b.resync(
+                "the weights and their packed forms",
+                held_bytes(&initializers, &caches),
+            )?;
         }
         let mut opt_stats = opt_stats;
         opt_stats.0.insert(

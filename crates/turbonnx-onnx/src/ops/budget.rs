@@ -1,7 +1,8 @@
 //! A session's memory budget (`SessionOptions::max_session_bytes`): one byte count per
 //! session, charged at load for what the session keeps (the weights) and at run time for the
-//! values a run holds. A charge that would go over is an `Err`, made before the memory is
-//! allocated.
+//! values a run holds. A charge that would go over is an `Err`. The weights and what passes
+//! the one allocation check are charged before they are allocated; an op's other outputs are
+//! counted once it has run.
 //!
 //! At run time the session counts its values itself (a run's feeds, each node's outputs until
 //! their last reader, released when the value is dropped or recycled). What an op allocates
@@ -82,9 +83,11 @@ impl Budget {
         }
     }
 
-    /// Sets the count outright: the load's resync to what the session holds.
-    pub(crate) fn set(&self, bytes: usize) {
-        self.used.store(bytes, Ordering::Relaxed);
+    /// Sets the count to `bytes`, what the session holds as its load goes on (no run is in
+    /// progress yet), and `Err` naming `what` when that is past the limit.
+    pub(crate) fn resync(&self, what: &str, bytes: usize) -> Result<()> {
+        self.used.store(0, Ordering::Relaxed);
+        self.charge(what, bytes)
     }
 
     pub(crate) fn used(&self) -> usize {
