@@ -121,8 +121,16 @@ impl Tensor {
     /// typed field (per `onnx.proto3`: FLOAT -> `float_data`, DOUBLE ->
     /// `double_data`, INT64 -> `int64_data`, everything 8-bit-or-narrower
     /// -- INT32, INT8, UINT8, BOOL -- -> `int32_data`). An INT8 or UINT8
-    /// value there outside its type's range is `Err(Model)`.
+    /// value there outside its type's range is `Err(Model)`, and so is a
+    /// tensor still marked as external data (only the loaders read that).
     pub fn from_proto(p: &TensorProto) -> Result<Tensor> {
+        if p.data_location() == crate::onnx::tensor_proto::DataLocation::External {
+            return Err(TurbonnxError::Model(format!(
+                "tensor '{}' is stored as external data, which was not loaded: load the \
+                 model with onnx::load_model or Session::from_path",
+                p.name
+            )));
+        }
         let dtype = DType::from_onnx(p.data_type)?;
         let shape = to_usize_dims(&p.dims)?;
         let raw: &[u8] = &p.raw_data;

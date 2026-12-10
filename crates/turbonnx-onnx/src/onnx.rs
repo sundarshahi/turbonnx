@@ -25,9 +25,12 @@ use std::sync::Mutex;
 /// bytes read from the referenced external file and inlined into
 /// `raw_data`, with `data_location` reset to `DEFAULT`. The external file's
 /// `location` must be a relative path, with no `..` component and no root,
-/// that stays inside the model's own directory once canonicalized. The same
-/// inlining applies to a sparse initializer's `values` and `indices`
-/// tensors.
+/// that stays inside the model's own directory once canonicalized, and name a
+/// regular file with no other hard link (a hard link to a file elsewhere
+/// would pass the path check). The file is checked on the handle the bytes
+/// are then read from, so it cannot be swapped in between. The same inlining
+/// applies to a sparse initializer's `values` and `indices` tensors and to
+/// tensor-valued node attributes (a Constant's `value`).
 pub fn load_model(path: &Path) -> Result<ModelProto> {
     load(path, false)
 }
@@ -111,6 +114,14 @@ fn inline_external_data_in_graph(
     }
     for node in &mut graph.node {
         for attr in &mut node.attribute {
+            for t in attr.t.iter_mut().chain(attr.tensors.iter_mut()) {
+                inline_external_data_in_tensor(
+                    t,
+                    model_dir,
+                    canonical_model_dir,
+                    maps.as_deref_mut(),
+                )?;
+            }
             if let Some(subgraph) = attr.g.as_mut() {
                 inline_external_data_in_graph(
                     subgraph,
@@ -169,12 +180,14 @@ fn inline_external_data_in_tensor(
             "external_data 'location' is empty".to_string(),
         ));
     }
-    let canonical_target = resolve_external_data_path(location, model_dir, canonical_model_dir)?;
+    let (canonical_target, file) = open_external_data(location, model_dir, canonical_model_dir)?;
 
     let range = |file_len: usize| {
-        let start = offset as usize;
+        // A u64 that does not fit this target's usize (32-bit) is out of range, not truncated.
+        let too_big = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let start = too_big(offset);
         let end = match length {
-            Some(len) => start.saturating_add(len as usize),
+            Some(len) => start.saturating_add(too_big(len)),
             None => file_len,
         };
         if start > end || end > file_len {
@@ -190,7 +203,7 @@ fn inline_external_data_in_tensor(
             let file_bytes = match maps.entry(canonical_target) {
                 Entry::Occupied(e) => e.get().clone(),
                 Entry::Vacant(e) => {
-                    let mapped = map_file(e.key())?;
+                    let mapped = map_open_file(&file)?;
                     e.insert(mapped).clone()
                 }
             };
@@ -199,7 +212,7 @@ fn inline_external_data_in_tensor(
         // The heap path reads only the tensor's own range, so a file of many
         // tensors is never read whole once per tensor.
         None => {
-            let mut file = std::fs::File::open(&canonical_target)?;
+            let mut file = file;
             let r = range(usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX))?;
             file.seek(SeekFrom::Start(r.start as u64))?;
             let mut buf = vec![0u8; r.len()];
@@ -213,41 +226,67 @@ fn inline_external_data_in_tensor(
     Ok(())
 }
 
-/// Resolves `location` relative to `model_dir`, rejecting any path that
-/// escapes the model's directory, and returns the canonicalized target path.
-fn resolve_external_data_path(
+/// Opens `location`, relative to `model_dir`, and checks the opened file: a
+/// regular file, with no other hard link, whose canonical path lies inside
+/// `canonical_model_dir` and still names this same file (device and inode).
+/// Returns that path and the open file, which is what is read or mapped, so
+/// nothing can be swapped in between the check and the read.
+fn open_external_data(
     location: &str,
     model_dir: &Path,
     canonical_model_dir: &Path,
-) -> Result<std::path::PathBuf> {
+) -> Result<(PathBuf, std::fs::File)> {
+    let outside = || {
+        TurbonnxError::Model(format!(
+            "external_data location '{location}' is outside the model directory"
+        ))
+    };
     let rel_path = Path::new(location);
     for component in rel_path.components() {
         if matches!(
             component,
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         ) {
-            return Err(TurbonnxError::Model(format!(
-                "external_data location '{location}' is outside the model directory"
-            )));
+            return Err(outside());
         }
     }
 
     let resolved = model_dir.join(rel_path);
-    let canonical_target = resolved.canonicalize()?;
-    if !canonical_target.starts_with(canonical_model_dir) {
-        return Err(TurbonnxError::Model(format!(
-            "external_data location '{location}' is outside the model directory"
-        )));
-    }
-    // Reading a FIFO would block forever, and a directory or device is
-    // never tensor data.
-    if !canonical_target.metadata()?.is_file() {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // Opening a FIFO for reading would block until a writer comes; non-blocking, the open
+    // returns, and the check below refuses it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let file = open.open(&resolved)?;
+    let meta = file.metadata()?;
+    // A directory or device is never tensor data either.
+    if !meta.is_file() {
         return Err(TurbonnxError::Model(format!(
             "external_data location '{location}' is not a regular file"
         )));
     }
-
-    Ok(canonical_target)
+    let canonical_target = resolved.canonicalize()?;
+    if !canonical_target.starts_with(canonical_model_dir) {
+        return Err(outside());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(TurbonnxError::Model(format!(
+                "external_data location '{location}' has another hard link, which may lie \
+                 outside the model directory"
+            )));
+        }
+        let named = std::fs::metadata(&canonical_target)?;
+        if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+            return Err(TurbonnxError::Model(format!(
+                "external_data location '{location}' changed while it was opened"
+            )));
+        }
+    }
+    Ok((canonical_target, file))
 }
 
 /// Start and end addresses of every file `map_file` mapped that is still
@@ -286,12 +325,16 @@ pub fn live_mappings() -> usize {
 /// Maps `path` read-only; the returned `Bytes` (and every slice of it)
 /// keeps the mapping alive.
 fn map_file(path: &Path) -> Result<Bytes> {
-    let file = std::fs::File::open(path)?;
+    map_open_file(&std::fs::File::open(path)?)
+}
+
+/// `map_file` for a file already open.
+fn map_open_file(file: &std::fs::File) -> Result<Bytes> {
     // SAFETY: the mapping is read-only; it is undefined behaviour only if
     // another process truncates or rewrites the file while it is mapped,
     // the same contract as any mmap-based loader. The only caller chain is
     // `Session::from_path`, which closes the mapping before it returns.
-    let mmap = unsafe { memmap2::Mmap::map(&file)? };
+    let mmap = unsafe { memmap2::Mmap::map(file)? };
     if mmap.is_empty() {
         return Ok(Bytes::new());
     }

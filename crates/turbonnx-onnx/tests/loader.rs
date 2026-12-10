@@ -304,3 +304,100 @@ fn from_path_reads_external_data_through_the_mapping() {
         "{err}"
     );
 }
+
+/// A hard link inside the model's directory to a file outside it passes a path check, so the
+/// loader refuses an external data file with more than one link (checked on the opened file).
+#[cfg(unix)]
+#[test]
+fn rejects_a_hard_link_as_external_data() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("secret.bin");
+    std::fs::write(&outside, [0u8; 16]).unwrap();
+    let dir = root.path().join("model");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::hard_link(&outside, dir.join("weights.bin")).unwrap();
+    let model = model_with_one_external_initializer("weights.bin");
+    let model_path = dir.join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    let err = load_model(&model_path).expect_err("a hard-linked external file");
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("hard link")),
+        "{err:?}"
+    );
+}
+
+/// A Constant's value tensor stored as external data is read like an initializer's, by both
+/// loaders.
+#[test]
+fn constant_attribute_external_data_is_inlined() {
+    use turbonnx_onnx::onnx::{AttributeProto, NodeProto, OperatorSetIdProto, ValueInfoProto};
+    use turbonnx_onnx::{Session, Tensor};
+
+    let dir = tempfile::tempdir().unwrap();
+    let values = [3.0f32, -1.25];
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(dir.path().join("const.bin"), &bytes).unwrap();
+    let value = TensorProto {
+        data_type: 1,
+        dims: vec![2],
+        data_location: 1,
+        external_data: vec![external_data_entry("location", "const.bin")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 8,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(GraphProto {
+            node: vec![NodeProto {
+                op_type: "Constant".to_string(),
+                output: vec!["y".to_string()],
+                attribute: vec![AttributeProto {
+                    name: "value".to_string(),
+                    t: Some(value),
+                    r#type: 4,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            output: vec![ValueInfoProto {
+                name: "y".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let model_path = dir.path().join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    let heap = Session::new(load_model(&model_path).expect("load")).expect("session");
+    let mapped = Session::from_path(&model_path).expect("mapped session");
+    for s in [heap, mapped] {
+        let out = s.run(vec![]).expect("run");
+        let Tensor::F32(y) = &out[0].1 else {
+            panic!("F32 output expected");
+        };
+        assert_eq!(y.iter().copied().collect::<Vec<_>>(), values);
+    }
+}
+
+/// A tensor still marked as external data (a model built in memory, never through a loader)
+/// is an error that says so, not a length mismatch.
+#[test]
+fn an_unloaded_external_tensor_is_named_as_such() {
+    let t = TensorProto {
+        name: "w".to_string(),
+        data_type: 1,
+        dims: vec![2],
+        data_location: 1,
+        external_data: vec![external_data_entry("location", "w.bin")],
+        ..Default::default()
+    };
+    let err = turbonnx_onnx::Tensor::from_proto(&t).expect_err("no data was loaded");
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("external data")),
+        "{err:?}"
+    );
+}
