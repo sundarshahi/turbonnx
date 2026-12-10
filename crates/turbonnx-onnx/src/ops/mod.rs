@@ -693,8 +693,9 @@ mod panic_hook {
     static NODES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     /// While `armed`, `run_op` panics, on a pool worker, in every node named `name`, as a bug
-    /// in an op's code would; `prepare:<node name>` panics as the load prepares that node. Each name is armed and disarmed on its own, so tests that run
-    /// at once, each with its own node name, do not undo each other's.
+    /// in an op's code would; `prepare:<node name>` panics as the load prepares that node.
+    /// Each name is armed and disarmed on its own, so tests that run at once, each with its
+    /// own node name, do not undo each other's.
     pub fn set_panic_node(name: &str, armed: bool) {
         let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
         nodes.retain(|n| n != name);

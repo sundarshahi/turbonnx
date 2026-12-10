@@ -260,7 +260,11 @@ fn open_external_data(
             "external_data location '{location}' is not a regular file"
         ))
     };
-    // Nothing outside the directory, and no device or FIFO, is opened at all.
+    // Checked before the open, so nothing outside the directory and no device or FIFO is
+    // opened, unless the path is swapped between this check and the open. The last component
+    // cannot be swapped for a link (`open_checked` does not follow one), but it can be for a
+    // FIFO (non-blocking, the open returns), and a directory on the path can be swapped for a
+    // link. The checks on the opened file below then refuse the read either way.
     let canonical_target = resolved.canonicalize()?;
     if !canonical_target.starts_with(canonical_model_dir) {
         return Err(outside());
@@ -268,13 +272,7 @@ fn open_external_data(
     if !std::fs::metadata(&canonical_target)?.is_file() {
         return Err(not_a_file());
     }
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    // Opening a FIFO swapped in since the check would block until a writer comes;
-    // non-blocking, the open returns, and the check below refuses it.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
-    let file = open.open(&resolved)?;
+    let file = open_checked(&canonical_target)?;
     let meta = file.metadata()?;
     // A directory or device is never tensor data either.
     if !meta.is_file() {
@@ -302,6 +300,17 @@ fn open_external_data(
         }
     }
     Ok((canonical_target, file))
+}
+
+/// Opens the path `open_external_data` checked, for reading. On Unix it does not follow a link
+/// in the last component (a link swapped in since the check is an error), and does not block
+/// on a FIFO swapped in, which the checks on the opened file then refuse.
+fn open_checked(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    open.open(path)
 }
 
 /// Start and end addresses of every file `map_file` mapped that is still
@@ -464,6 +473,21 @@ pub(crate) fn detach_from_file(graph: &mut GraphProto) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checked path is opened without following a link in its last component, so a link
+    /// swapped in there after the check fails to open instead of reaching its target.
+    #[cfg(unix)]
+    #[test]
+    fn open_checked_refuses_a_link_in_the_last_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("weights.bin");
+        std::fs::write(&file, [0u8; 16]).unwrap();
+        let link = dir.path().join("swapped.bin");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(open_checked(&file).is_ok());
+        let err = open_checked(&link).expect_err("a link in the last component");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+    }
 
     /// The `Rss:` of the `/proc/self/smaps` block whose range holds `addr`.
     fn smaps_rss_bytes(smaps: &str, addr: usize) -> Option<u64> {
