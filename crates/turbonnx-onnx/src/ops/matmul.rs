@@ -190,7 +190,8 @@ pub(crate) unsafe fn sgemm_raw(
         gemm::Parallelism::None
     };
     // SAFETY: the assert above keeps every element the strides address inside `a` and `b`;
-    // the caller's `# Safety` contract gives `c` as `m * n` writable values, written only here.
+    // the caller's `# Safety` contract gives `c` as `m * n` readable and writable values (read
+    // when beta is not 0).
     unsafe {
         gemm::gemm(
             m,
