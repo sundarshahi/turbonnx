@@ -2,12 +2,13 @@
 
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 use turbonnx_llm::verify::compare;
 use turbonnx_llm::{
-    ChatTemplate, Control, Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, StopStrings,
-    ThinkBudget, Tokenizer, TurbonnxError, first_stop,
+    ChatTemplate, Control, Decoder, KvCache, Message, ModelFingerprint, Sampler, SamplerConfig,
+    Stop, StopStrings, ThinkBudget, Tokenizer, TurbonnxError, first_stop,
 };
 
 use crate::CliError;
@@ -58,6 +59,67 @@ pub(crate) fn read_tools(path: &Path) -> Result<Value, CliError> {
         Some(list) if list.iter().all(Value::is_object) => Ok(tools),
         _ => Err(bad("expected a JSON array of tool objects".into())),
     }
+}
+
+/// `--prompt-cache FILE`: the cache in FILE when it exists, else an empty one, and the
+/// model's fingerprint when it was needed. A file for another model, a damaged file or one
+/// that is not a cache is an error, never ignored: its keys and values would give wrong output.
+fn open_prompt_cache(
+    dir: &Path,
+    model: &Decoder,
+    path: Option<&Path>,
+) -> Result<(KvCache, Option<ModelFingerprint>), CliError> {
+    let Some(path) = path else {
+        return Ok((KvCache::new(model), None));
+    };
+    let bad = |e: String| {
+        CliError::Runtime(format!(
+            "--prompt-cache {}: {e}; delete the file to start a new cache",
+            path.display()
+        ))
+    };
+    let file = match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((KvCache::new(model), None));
+        }
+        file => file.map_err(|e| bad(e.to_string()))?,
+    };
+    let fp = ModelFingerprint::of_dir(dir)?;
+    let cache = KvCache::load(model, &mut std::io::BufReader::new(file), &fp)
+        .map_err(|e| bad(e.to_string()))?;
+    Ok((cache, Some(fp)))
+}
+
+/// Writes `cache` to `path` through a temp file in the same directory, synced and renamed over
+/// it, so `path` always holds a whole cache or none.
+fn save_prompt_cache(
+    dir: &Path,
+    path: &Path,
+    cache: &KvCache,
+    fp: Option<ModelFingerprint>,
+) -> Result<(), CliError> {
+    let fail = |e: String| CliError::Runtime(format!("--prompt-cache {}: {e}", path.display()));
+    let fp = match fp {
+        Some(fp) => fp,
+        None => ModelFingerprint::of_dir(dir)?,
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| fail("not a file name".into()))?;
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(format!(".tmp{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let write = || -> Result<(), TurbonnxError> {
+        let file = std::fs::File::create_new(&tmp)?;
+        let mut w = std::io::BufWriter::new(file);
+        cache.save(&mut w, &fp)?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(std::fs::rename(&tmp, path)?)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        fail(e.to_string())
+    })
 }
 
 /// Chat-template variables and tools, a thinking budget and stop strings.
@@ -180,6 +242,7 @@ pub(crate) struct GenerateArgs<'a> {
     pub sampler: SamplerConfig,
     pub json: bool,
     pub controls: Controls,
+    pub prompt_cache: Option<&'a Path>,
 }
 
 pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> {
@@ -191,6 +254,7 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
     }
     let mut sampler = Sampler::new(a.sampler)?;
     let model = Decoder::load(dir)?;
+    let start = Instant::now();
     let tok = model.tokenizer()?;
     let prompt_ids = match (a.prompt, a.chat) {
         // A raw prompt gets the tokenizer's special tokens, as HF's tokenizer(prompt) does; a
@@ -208,15 +272,22 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
     };
     let hook = c.hook(&model, tok, &prompt_ids)?;
     let mut streamer = Streamer::new(tok, std::io::stdout(), &c.stops);
-    let mut cache = KvCache::new(&model);
+    let (mut cache, fp) = open_prompt_cache(dir, &model, a.prompt_cache)?;
+    let mut ttft = None;
     let generation = model.generate_controlled(
         &prompt_ids,
         a.max_tokens,
         &mut sampler,
         &mut cache,
         hook,
-        |id| if a.json { Ok(()) } else { streamer.push(id) },
+        |id| {
+            ttft.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1e3);
+            if a.json { Ok(()) } else { streamer.push(id) }
+        },
     )?;
+    if let Some(path) = a.prompt_cache {
+        save_prompt_cache(dir, path, &cache, fp)?;
+    }
     if a.json {
         let stop_reason = match &generation.stop {
             Stop::String(s) => json!(s),
@@ -228,6 +299,8 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
             "text": generation.text(tok)?,
             "stop": generation.stop.as_str(),
             "stop_reason": stop_reason,
+            "reused": generation.reused,
+            "ttft_ms": ttft,
         });
         println!("{out}");
     } else {
@@ -248,6 +321,7 @@ pub(crate) fn chat_cmd(
     max_tokens: usize,
     sampler: SamplerConfig,
     controls: Controls,
+    prompt_cache: Option<&Path>,
 ) -> Result<(), CliError> {
     let mut sampler = Sampler::new(sampler)?;
     let model = Decoder::load(dir)?;
@@ -256,7 +330,7 @@ pub(crate) fn chat_cmd(
     // an unsupported family or a bad stop string fails before the first turn.
     drop(controls.hook(&model, tok, &[])?);
     let mut messages: Vec<Message> = Vec::new();
-    let mut cache = KvCache::new(&model);
+    let (mut cache, fp) = open_prompt_cache(dir, &model, prompt_cache)?;
     let stdin = std::io::stdin();
     loop {
         print!("> ");
@@ -264,7 +338,11 @@ pub(crate) fn chat_cmd(
         let mut line = Vec::new();
         if stdin.lock().read_until(b'\n', &mut line).map_err(io)? == 0 {
             println!();
-            return Ok(());
+            // ponytail: written once, at the end of input; a killed chat keeps the old file.
+            return match prompt_cache {
+                Some(path) => save_prompt_cache(dir, path, &cache, fp),
+                None => Ok(()),
+            };
         }
         let Ok(line) = String::from_utf8(line) else {
             eprintln!("error: that line is not valid UTF-8; nothing was sent");

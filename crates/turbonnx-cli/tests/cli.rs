@@ -1006,3 +1006,119 @@ fn malformed_controls_fail_cleanly() {
     let out = chat(&["--template-arg", &deep, "--template-arg", "y=not json"]);
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+/// `chat` with `input` on stdin.
+fn chat_with(args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
+        .arg("chat")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// `--prompt-cache`: the first run writes the file, through a temp file that does not stay; the
+/// next run reuses all of the prompt but its last token and generates the same ids, greedy and
+/// seeded, as a run without the flag; `--json` reports `reused` and `ttft_ms`. A file for another
+/// model, a damaged file and a file that is not a cache each exit 1 naming the file, and are left
+/// as they were. `chat` reads and writes the file too.
+#[test]
+fn prompt_cache_reuses_a_prompt_across_runs() {
+    let tmp = TempDir::new("prompt_cache");
+    let model = tmp.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    tiny_llm(&model);
+    let m = model.to_str().unwrap();
+    let cache = tmp.path().join("p.cache");
+    let c = cache.to_str().unwrap();
+    for sampling in [&["--greedy"][..], &["--temperature", "1", "--seed", "3"]] {
+        let _ = std::fs::remove_file(&cache);
+        let args = [
+            &[
+                "generate",
+                m,
+                "--chat",
+                "w7 w8 w9 w10",
+                "--max-tokens",
+                "24",
+                "--json",
+            ][..],
+            sampling,
+        ]
+        .concat();
+        let plain = generate_json(&args);
+        assert_eq!(plain["reused"], 0);
+        assert!(plain["ttft_ms"].as_f64().unwrap() > 0.0, "{plain}");
+        let with = [&args[..], &["--prompt-cache", c]].concat();
+        let cold = generate_json(&with);
+        assert_eq!((&cold["ids"], &cold["reused"]), (&plain["ids"], &0.into()));
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let warm = generate_json(&with);
+        let prompt_len = plain["prompt_ids"].as_array().unwrap().len();
+        assert_eq!(
+            (&warm["ids"], &warm["reused"]),
+            (&plain["ids"], &(prompt_len - 1).into())
+        );
+        assert!(warm["ttft_ms"].as_f64().unwrap() > 0.0, "{warm}");
+    }
+
+    let check = |out: Output, says: &str| {
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains(says) && err.contains(c),
+            "{says:?} not in {err}"
+        );
+        assert!(!err.contains("panicked"), "{err}");
+    };
+    let run = |m: &str| turbonnx(&["generate", m, "--prompt", "w7", "--prompt-cache", c]);
+    let good = std::fs::read(&cache).unwrap();
+    // another model: one weight value changed.
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    tiny_llm(&other);
+    let weights = other.join("model.safetensors");
+    let mut bytes = std::fs::read(&weights).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&weights, bytes).unwrap();
+    check(run(other.to_str().unwrap()), "another model");
+    assert_eq!(std::fs::read(&cache).unwrap(), good);
+    check(
+        chat_with(&[other.to_str().unwrap(), "--prompt-cache", c], "w7\n"),
+        "another model",
+    );
+    let mut damaged = good.clone();
+    damaged[good.len() / 2] ^= 4;
+    std::fs::write(&cache, &damaged).unwrap();
+    check(run(m), "damaged");
+    assert_eq!(std::fs::read(&cache).unwrap(), damaged);
+    std::fs::write(&cache, "not a cache").unwrap();
+    check(run(m), "not a turbonnx prompt cache");
+
+    std::fs::remove_file(&cache).unwrap();
+    let chat = |input: &str| {
+        let out = chat_with(
+            &[m, "--greedy", "--max-tokens", "6", "--prompt-cache", c],
+            input,
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let first = chat("w7 w8\n");
+    assert!(cache.is_file());
+    assert_eq!(chat("w7 w8\n"), first);
+}

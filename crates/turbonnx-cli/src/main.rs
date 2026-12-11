@@ -135,9 +135,16 @@ enum Command {
         sampling: Sampling,
         #[command(flatten)]
         controls: Controls,
-        /// Print `{prompt_ids, ids, text, stop, stop_reason}` instead of streaming text. `stop`
-        /// is `eos`, `max_tokens`, `max_position` or `stop_string`; `stop_reason` is the stop
-        /// string that ended generation, else null.
+        /// Keep the prompt's computed keys and values in FILE: read when it exists (only the
+        /// part of the prompt that differs from the cached one runs), written after the run.
+        /// A FILE from another model's weights, config or tokenizer, or a damaged one, exits 1.
+        #[arg(long, value_name = "FILE")]
+        prompt_cache: Option<PathBuf>,
+        /// Print `{prompt_ids, ids, text, stop, stop_reason, reused, ttft_ms}` instead of
+        /// streaming text. `stop` is `eos`, `max_tokens`, `max_position` or `stop_string`;
+        /// `stop_reason` is the stop string that ended generation, else null; `reused` counts the
+        /// prompt tokens the prompt cache already held; `ttft_ms` is the time from the loaded
+        /// model to the first token (null when none).
         #[arg(long)]
         json: bool,
     },
@@ -152,6 +159,11 @@ enum Command {
         sampling: Sampling,
         #[command(flatten)]
         controls: Controls,
+        /// Keep the prompt's computed keys and values in FILE: read when it exists (only the
+        /// part of the prompt that differs from the cached one runs), written after the run.
+        /// A FILE from another model's weights, config or tokenizer, or a damaged one, exits 1.
+        #[arg(long, value_name = "FILE")]
+        prompt_cache: Option<PathBuf>,
     },
     /// Compare every layer of a local model with an oracle dump from
     /// `tools/llm_oracle.py dump`; exits 1 if any layer misses the bar.
@@ -337,6 +349,7 @@ fn main() {
             max_tokens,
             sampling,
             controls,
+            prompt_cache,
             json,
         } => controls.load().and_then(|controls| {
             let sampler = sampling.config(&model)?;
@@ -349,6 +362,7 @@ fn main() {
                     sampler,
                     json,
                     controls,
+                    prompt_cache: prompt_cache.as_deref(),
                 },
             )
         }),
@@ -357,9 +371,16 @@ fn main() {
             max_tokens,
             sampling,
             controls,
+            prompt_cache,
         } => controls.load().and_then(|controls| {
             let sampler = sampling.config(&model)?;
-            llm::chat_cmd(&model, max_tokens, sampler, controls)
+            llm::chat_cmd(
+                &model,
+                max_tokens,
+                sampler,
+                controls,
+                prompt_cache.as_deref(),
+            )
         }),
         Command::Verify {
             model,
