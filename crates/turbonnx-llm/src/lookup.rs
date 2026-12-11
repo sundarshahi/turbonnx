@@ -8,12 +8,12 @@
 pub const MAX_DRAFT: usize = 15;
 /// The longest suffix matched.
 const MAX_NGRAM: usize = 3;
-/// Acceptance is judged per window of at least `FLOOR_AFTER` compared draft tokens: below
-/// `FLOOR` accepted, drafting pauses for `COOL_DOWN` plain steps, then starts again at k = 1
-/// with a fresh window. A verify step of d drafts costs more than a plain step (forward(1 + d)
-/// against forward(1)): 0.4 is the highest break-even measured (16 rows on 2 threads, G1 Task
-/// 9j), and with every draft missing a window costs 16 two-row verifies, at most 16 x 0.126
-/// forward(1) on 2 threads, which a 64-step pause keeps to 2.5% of the 80 tokens of a cycle.
+/// Once at least `FLOOR_AFTER` draft tokens were compared since drafting (re)started, fewer
+/// than `FLOOR` of them accepted pauses drafting for `COOL_DOWN` plain steps; it then starts
+/// again at k = 1 with a fresh count. A verify step of d drafts costs more than a plain step
+/// (forward(1 + d) against forward(1)): 0.4 is the highest break-even measured (16 rows on 2
+/// threads, G1 Task 9j). With every draft missing, a cycle costs 16 two-row verifies, at most
+/// 16 x 0.126 forward(1) on 2 threads, which a 64-step pause keeps to 2.5% of its 80 tokens.
 const FLOOR_AFTER: usize = 16;
 const FLOOR: f64 = 0.4;
 const COOL_DOWN: usize = 64;
@@ -36,7 +36,7 @@ pub(crate) struct Lookup {
     max: usize,
     /// The next draft's length: 1 at first, halved after a miss, doubled after a full accept.
     k: usize,
-    /// Compared and accepted draft tokens in the current window.
+    /// Compared and accepted draft tokens since drafting (re)started.
     window: (usize, usize),
     /// Plain steps left before drafting starts again.
     cool: usize,
@@ -105,13 +105,11 @@ impl Lookup {
             (self.k / 2).max(1)
         };
         let (drafted, accepted) = self.window;
-        if drafted >= FLOOR_AFTER {
-            if (accepted as f64) < FLOOR * drafted as f64 {
-                self.cool = COOL_DOWN;
-                self.k = self.max.min(1);
-                self.stats.cool_downs += 1;
-            }
+        if drafted >= FLOOR_AFTER && (accepted as f64) < FLOOR * drafted as f64 {
+            self.cool = COOL_DOWN;
+            self.k = self.max.min(1);
             self.window = (0, 0);
+            self.stats.cool_downs += 1;
         }
     }
 }
@@ -139,10 +137,10 @@ mod tests {
         assert!(Lookup::new(0).draft(&[5, 6, 5], 9).is_empty());
     }
 
-    /// k halves on a miss (to 1 at least) and doubles on a full accept (to the max at most). A
-    /// window of 16 compared tokens with fewer than 40% accepted pauses drafting for
-    /// `COOL_DOWN` steps, then drafting starts again at k = 1 with a fresh window; a window
-    /// at 40% or more does not.
+    /// k halves on a miss (to 1 at least) and doubles on a full accept (to the max at most).
+    /// Fewer than 40% of at least 16 compared tokens pauses drafting for `COOL_DOWN` steps,
+    /// then drafting starts again at k = 1 with a fresh count; 40% or more, or fewer than 16
+    /// compared, does not.
     #[test]
     fn k_adapts_and_the_floor_pauses_drafting() {
         let mut l = Lookup::new(8);
@@ -158,22 +156,30 @@ mod tests {
         }
         assert_eq!(l.k, 1);
 
-        // 7 of 16 (43.75%): no pause, and the window starts over.
+        // 0 of 15: too few compared to judge.
+        for _ in 0..15 {
+            l.compared(false);
+        }
+        l.adapt(false);
+        assert_eq!(l.stats.cool_downs, 0);
+        // then 7 of 9: 7 of 24 (29%) pauses.
+        for i in 0..9 {
+            l.compared(i < 7);
+        }
+        l.adapt(true);
+        assert_eq!((l.stats.cool_downs, l.window, l.k), (1, (0, 0), 1));
+        // 7 of 16 (43.75%) since the restart: no pause, and the count goes on.
         for i in 0..16 {
             l.compared(i < 7);
         }
         l.adapt(true);
-        assert_eq!((l.stats.cool_downs, l.window, l.k), (0, (0, 0), 2));
-        // 6 of 15, then a miss: 6 of 16 (37.5%) pauses.
-        for i in 0..15 {
-            l.compared(i < 6);
-        }
-        l.adapt(false);
-        assert_eq!(l.stats.cool_downs, 0);
+        assert_eq!((l.stats.cool_downs, l.window), (1, (16, 7)));
+        // two misses: 7 of 18 (39%) pauses again.
+        l.compared(false);
         l.compared(false);
         l.adapt(false);
-        assert_eq!((l.stats.cool_downs, l.window, l.k), (1, (0, 0), 1));
-        assert_eq!((l.stats.drafted, l.stats.accepted), (32, 13));
+        assert_eq!((l.stats.cool_downs, l.window, l.k), (2, (0, 0), 1));
+        assert_eq!((l.stats.drafted, l.stats.accepted), (42, 14));
         for _ in 0..COOL_DOWN {
             assert!(l.draft(&[5, 6, 5], 9).is_empty());
         }
