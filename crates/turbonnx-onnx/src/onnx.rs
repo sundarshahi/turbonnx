@@ -38,8 +38,8 @@ pub fn load_model(path: &Path) -> Result<ModelProto> {
 
 /// `load_model`, except every tensor's `raw_data` borrows a read-only
 /// mapping of the file (and of any external-data file) instead of a heap
-/// copy. Crate-private: only `Session::from_path` calls it, and it drops
-/// the model, and with it the mapping, before returning. A file truncated
+/// copy. Crate-private: only `Session::from_path` and `ModelInfo::from_path`
+/// call it, and each drops the model, and with it the mapping, before returning. A file truncated
 /// while it is mapped faults the process (SIGBUS), so no mapped model may
 /// outlive that one call.
 pub(crate) fn load_model_mapped(path: &Path) -> Result<ModelProto> {
@@ -55,10 +55,32 @@ fn open(path: &Path, mapped: bool) -> Result<Bytes> {
     }
 }
 
+fn decode(bytes: impl prost::bytes::Buf) -> Result<ModelProto> {
+    ModelProto::decode(bytes).map_err(|e| TurbonnxError::Model(format!("invalid ONNX model: {e}")))
+}
+
+/// Decodes a model held in memory, for `Session::from_bytes`. A tensor stored as external
+/// data is refused: with no file, there is no directory to read it from.
+pub(crate) fn decode_model(bytes: &[u8]) -> Result<ModelProto> {
+    let mut model = decode(bytes)?;
+    if let Some(graph) = model.graph.as_mut() {
+        for_each_tensor(graph, &mut |t| {
+            if t.data_location() != tensor_proto::DataLocation::External {
+                return Ok(());
+            }
+            Err(TurbonnxError::Model(format!(
+                "tensor '{}' is stored as external data, which a model loaded from bytes has \
+                 no directory to read from: load it with Session::from_path, or save the \
+                 model with its data inside",
+                t.name
+            )))
+        })?;
+    }
+    Ok(model)
+}
+
 fn load(path: &Path, mapped: bool) -> Result<ModelProto> {
-    let bytes = open(path, mapped)?;
-    let mut model = ModelProto::decode(bytes)
-        .map_err(|e| TurbonnxError::Model(format!("invalid ONNX model: {e}")))?;
+    let mut model = decode(open(path, mapped)?)?;
 
     // A bare file name has an empty parent, which `canonicalize` rejects.
     let model_dir = path
@@ -76,7 +98,7 @@ fn load(path: &Path, mapped: bool) -> Result<ModelProto> {
     };
 
     if let Some(graph) = model.graph.as_mut() {
-        inline_external_data_in_graph(graph, &mut ext)?;
+        for_each_tensor(graph, &mut |t| inline_external_data_in_tensor(t, &mut ext))?;
     }
 
     Ok(model)
@@ -96,28 +118,28 @@ struct ExternalData<'p> {
     maps: Option<HashMap<PathBuf, Bytes>>,
 }
 
-fn inline_external_data_in_graph(graph: &mut GraphProto, ext: &mut ExternalData<'_>) -> Result<()> {
+/// Calls `f` on every tensor of `graph` that may be stored as external data: each
+/// initializer, a sparse initializer's values and indices, and each tensor-valued node
+/// attribute (a Constant's `value`), in every subgraph too.
+fn for_each_tensor(
+    graph: &mut GraphProto,
+    f: &mut impl FnMut(&mut TensorProto) -> Result<()>,
+) -> Result<()> {
     for tensor in &mut graph.initializer {
-        inline_external_data_in_tensor(tensor, ext)?;
+        f(tensor)?;
     }
     for sparse in &mut graph.sparse_initializer {
-        if let Some(values) = sparse.values.as_mut() {
-            inline_external_data_in_tensor(values, ext)?;
-        }
-        if let Some(indices) = sparse.indices.as_mut() {
-            inline_external_data_in_tensor(indices, ext)?;
+        for t in sparse.values.iter_mut().chain(sparse.indices.iter_mut()) {
+            f(t)?;
         }
     }
     for node in &mut graph.node {
         for attr in &mut node.attribute {
             for t in attr.t.iter_mut().chain(attr.tensors.iter_mut()) {
-                inline_external_data_in_tensor(t, ext)?;
+                f(t)?;
             }
-            if let Some(subgraph) = attr.g.as_mut() {
-                inline_external_data_in_graph(subgraph, ext)?;
-            }
-            for subgraph in &mut attr.graphs {
-                inline_external_data_in_graph(subgraph, ext)?;
+            for subgraph in attr.g.iter_mut().chain(attr.graphs.iter_mut()) {
+                for_each_tensor(subgraph, f)?;
             }
         }
     }

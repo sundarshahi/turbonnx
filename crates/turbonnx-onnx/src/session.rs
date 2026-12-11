@@ -2,7 +2,7 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
 //! `Session`: validates a loaded model, computes an execution order,
-//! and runs it by dispatching each node to `crate::ops::run_op`.
+//! and runs it node by node.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -34,8 +34,9 @@ pub struct NodeTiming {
     pub nanos: u64,
 }
 
-/// How `Session::with_options` builds a session. `Default` is what `Session::new` uses:
-/// memory first, within the host's memory (`max_session_bytes`).
+/// How `Session::from_path_with_options` and `Session::from_bytes` build a session.
+/// `Default` is what `Session::from_path` uses: memory first, within the host's memory
+/// (`max_session_bytes`).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SessionOptions {
@@ -70,13 +71,13 @@ impl SessionOptions {
     ///
     /// Going over is an error. Every weight a load keeps, and every buffer an op allocates
     /// through the shared size check (its declared outputs among them), is checked before it
-    /// is allocated; anything else an op makes is counted once the op has run. The error
-    /// comes from `Session::with_options`,
-    /// `from_path_with_options` or `run` returns `Err(TurbonnxError::Shape)` naming the
-    /// initializer, node or op, the bytes it asked for and the budget, as in `initializer 'w':
-    /// 4294967296 bytes more would take this session past its memory budget of 1073741824
-    /// bytes (0 in use; raise it with SessionOptions::max_session_bytes or
-    /// TURBONNX_MAX_SESSION_BYTES)`. A constant that would go over when folded at load is not
+    /// is allocated; anything else an op makes is counted once the op has run.
+    /// `Session::from_path_with_options`, `Session::from_bytes` and `Session::run` then return
+    /// `Err(TurbonnxError::Budget { what, needed, used, limit })`: `what` names the
+    /// initializer, node or op, `needed` the bytes it asked for, `used` the bytes the session
+    /// held and `limit` this budget. Its message reads `initializer 'w': 4294967296 bytes more
+    /// would take this session past its memory budget of 1073741824 bytes (0 in use; raise it
+    /// with SessionOptions::max_session_bytes or TURBONNX_MAX_SESSION_BYTES)`. A constant that would go over when folded at load is not
     /// folded (it runs with the graph). A run that fails this way leaves the session as it was.
     ///
     /// The default is `TURBONNX_MAX_SESSION_BYTES` when that is set to a byte count (`0`: no
@@ -867,6 +868,21 @@ impl Session {
         })
     }
 
+    /// Builds a session from an ONNX model held in memory (`bytes` is the content of a
+    /// `.onnx` file), as `opts` asks: `from_path_with_options` for a model that is not in a
+    /// file. The session copies what it keeps, so `bytes` may be dropped once this returns.
+    /// For a large model prefer `from_path`, which maps the file instead of copying it.
+    ///
+    /// Fails as `from_path` describes, and with `Err(Model)` when any tensor is stored as
+    /// external data: with no file, there is no model directory to read that data from. Load
+    /// such a model with `from_path`, or save it with its data inside. A panic inside
+    /// turbonnx while it loads is returned as `Err(Model)`, as `run` does; see there.
+    pub fn from_bytes(bytes: &[u8], opts: SessionOptions) -> Result<Session> {
+        catch_panic("loading the model", || {
+            Session::build(onnx::decode_model(bytes)?, opts)
+        })
+    }
+
     /// The graph's declared inputs, initializer-backed ones included, in file order.
     pub fn graph_inputs(&self) -> Vec<ValueInfo> {
         self.graph
@@ -1005,8 +1021,8 @@ impl Session {
     }
 
     /// `run`, plus one `NodeTiming` per executed node, in execution order.
-    /// Each timing covers only that node's kernel (`ops::run_op`), not the
-    /// value-map inserts and evictions around it.
+    /// Each timing covers only that node's kernel, not the value-map inserts
+    /// and evictions around it.
     pub fn run_profiled(&self, inputs: NamedTensors) -> Result<(NamedTensors, Vec<NodeTiming>)> {
         let mut timings = Vec::with_capacity(self.order.len());
         let outputs = self.run_inner(inputs, Some(&mut timings))?;

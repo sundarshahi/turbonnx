@@ -484,3 +484,42 @@ fn a_symlinked_directory_on_the_external_data_path_is_refused() {
     let model_path = constant_model_at(&model, "real/const.bin");
     Session::from_path(&model_path).expect("the same file, without the link");
 }
+
+/// A model held in memory loads with `Session::from_bytes` and runs as from a file: here the
+/// Constant model, once its external data has been read in and the model saved inline.
+#[test]
+fn from_bytes_loads_a_model_held_in_memory() {
+    use turbonnx_onnx::{Session, SessionOptions, Tensor};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("const.bin"), constant_bytes()).unwrap();
+    let inline = load_model(&constant_model_at(dir.path(), "const.bin"))
+        .expect("load")
+        .encode_to_vec();
+    let session = Session::from_bytes(&inline, SessionOptions::default()).expect("from_bytes");
+    let out = session.run(vec![]).expect("run");
+    let Tensor::F32(y) = &out[0].1 else {
+        panic!("F32 output expected");
+    };
+    assert_eq!(y.iter().copied().collect::<Vec<_>>(), CONSTANT);
+}
+
+/// A model loaded from bytes has no directory to read external data from: any tensor stored
+/// that way (an initializer, a Constant's value) is a `Model` error that says so and points
+/// at `from_path`, not a missing-file or length error.
+#[test]
+fn from_bytes_refuses_external_data() {
+    use turbonnx_onnx::{Session, SessionOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let constant = std::fs::read(constant_model_at(dir.path(), "const.bin")).unwrap();
+    let initializer = model_with_one_external_initializer("w.bin").encode_to_vec();
+    for (case, bytes) in [("constant", constant), ("initializer", initializer)] {
+        let err = Session::from_bytes(&bytes, SessionOptions::default()).expect_err(case);
+        assert!(
+            matches!(&err, TurbonnxError::Model(m)
+                if m.contains("loaded from bytes") && m.contains("Session::from_path")),
+            "{case}: {err:?}"
+        );
+    }
+}
