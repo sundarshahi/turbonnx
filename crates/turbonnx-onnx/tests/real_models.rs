@@ -18,7 +18,7 @@ use std::time::Instant;
 use common::{close, try_read_pb};
 use ndarray::{ArrayD, IxDyn};
 use prost::Message;
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto, load_model,
 };
 use turbonnx_onnx::{Session, SessionOptions, Tensor};
@@ -657,13 +657,13 @@ fn real_models_match_ort() {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let i32_before = turbonnx_onnx::ops::i32_intermediates();
+        let i32_before = turbonnx_onnx::__private::ops::i32_intermediates();
         let (row, model_failures) = check_model(&name, &model_dir);
         println!("{row}");
         failures.extend(model_failures);
         // The fused int8 ops write f32 straight from the GEMM on the real models: no
         // MatMulInteger result tensor (only their `to_float` fallback builds one).
-        let built = turbonnx_onnx::ops::i32_intermediates() - i32_before;
+        let built = turbonnx_onnx::__private::ops::i32_intermediates() - i32_before;
         if built != 0 {
             failures.push(format!(
                 "{name}: the fused int8 ops built {built} i32 tensors"

@@ -17,11 +17,11 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
 };
-use turbonnx_onnx::ops::{ARENA_BYTES_ENV, arena_calls, set_arena_poison};
+use turbonnx_onnx::__private::ops::{ARENA_BYTES_ENV, arena_calls, set_arena_poison};
 use turbonnx_onnx::{Session, Tensor};
 
 /// `set_arena_poison` is process-wide.
@@ -443,7 +443,7 @@ fn arena_outputs_byte_identical() {
     });
 }
 
-const DEFAULT_CAP: usize = turbonnx_onnx::ops::DEFAULT_ARENA_CAP;
+const DEFAULT_CAP: usize = turbonnx_onnx::__private::ops::DEFAULT_ARENA_CAP;
 
 /// Every block given to the arena is filled with NaN first: a kernel that read a reused block
 /// before writing it would change the outputs.

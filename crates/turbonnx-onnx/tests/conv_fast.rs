@@ -11,11 +11,11 @@ use std::cell::Cell;
 use std::sync::Mutex;
 
 use common::{assert_close, run_node, run_node_with_inits, t_f32, vi_dims};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
 };
-use turbonnx_onnx::ops::{direct_window_runs, winograd_packed_in_w, winograd_runs};
+use turbonnx_onnx::__private::ops::{direct_window_runs, winograd_packed_in_w, winograd_runs};
 use turbonnx_onnx::{DISABLE_OPT_ENV, Session, SessionOptions, Tensor};
 
 thread_local! {

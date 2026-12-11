@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use turbonnx_onnx::onnx::{self, tensor_shape_proto, type_proto};
-use turbonnx_onnx::{DType, NodeTiming, Session, SessionOptions, Tensor};
+use ndarray::{ArrayD, IxDyn};
+use turbonnx_onnx::{DType, Dim, NodeTiming, Session, SessionOptions, Tensor, ValueInfo};
 
 use crate::CliError;
 
@@ -41,7 +41,7 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
 
     let base_inputs = match &inputs {
         Some(dir) => fixture_inputs(&session, dir)?,
-        None => noise_inputs(&session, session.graph_inputs(), &dims_map, seed)?,
+        None => noise_inputs(&session, &session.graph_inputs(), &dims_map, seed)?,
     };
 
     for _ in 0..warmup {
@@ -409,7 +409,7 @@ fn fixture_inputs(session: &Session, dir: &Path) -> Result<Vec<(String, Tensor)>
 
 fn noise_inputs(
     session: &Session,
-    graph_inputs: &[onnx::ValueInfoProto],
+    graph_inputs: &[ValueInfo],
     dims_map: &HashMap<String, i64>,
     seed: u64,
 ) -> Result<Vec<(String, Tensor)>, CliError> {
@@ -483,41 +483,31 @@ pub(crate) fn parse_dims(arg: &str) -> Result<HashMap<String, i64>, String> {
 /// data, and "uniform [0,1) cast to the dtype" would just be zero anyway
 /// for anything stricter than a float).
 fn build_bench_input(
-    vi: &onnx::ValueInfoProto,
+    vi: &ValueInfo,
     dims_map: &HashMap<String, i64>,
     rng: &mut SplitMix64,
 ) -> Result<Tensor, CliError> {
-    let tensor_type = match vi.r#type.as_ref().and_then(|t| t.value.as_ref()) {
-        Some(type_proto::Value::TensorType(t)) => t,
-        _ => {
-            return Err(CliError::Runtime(format!(
-                "input '{}' is not a plain tensor type; bench can't fill it",
-                vi.name
-            )));
-        }
+    let Some(elem_type) = vi.elem_type else {
+        return Err(CliError::Runtime(format!(
+            "input '{}' is not a plain tensor type; bench can't fill it",
+            vi.name
+        )));
     };
-    let dtype = DType::from_onnx(tensor_type.elem_type)
+    let dtype = DType::from_onnx(elem_type)
         .map_err(|e| CliError::Runtime(format!("input '{}': {e}", vi.name)))?;
 
-    let dim_protos: &[tensor_shape_proto::Dimension] = tensor_type
-        .shape
-        .as_ref()
-        .map(|s| s.dim.as_slice())
-        .unwrap_or(&[]);
-
-    let mut shape = Vec::with_capacity(dim_protos.len());
-    for d in dim_protos {
-        let value: i64 = match &d.value {
-            Some(tensor_shape_proto::dimension::Value::DimValue(v)) => *v,
-            Some(tensor_shape_proto::dimension::Value::DimParam(p)) => {
-                *dims_map.get(p).ok_or_else(|| {
-                    CliError::Runtime(format!(
-                        "missing --dims for dim_param '{p}' (input '{}')",
-                        vi.name
-                    ))
-                })?
-            }
-            None => {
+    let dims: &[Dim] = vi.dims.as_deref().unwrap_or(&[]);
+    let mut shape = Vec::with_capacity(dims.len());
+    for d in dims {
+        let value: i64 = match d {
+            Dim::Fixed(v) => *v,
+            Dim::Symbolic(p) => *dims_map.get(p).ok_or_else(|| {
+                CliError::Runtime(format!(
+                    "missing --dims for dim_param '{p}' (input '{}')",
+                    vi.name
+                ))
+            })?,
+            _ => {
                 return Err(CliError::Runtime(format!(
                     "input '{}' has a dimension with no value and no dim_param",
                     vi.name
@@ -548,11 +538,8 @@ fn dtype_elem_size(dtype: DType) -> usize {
     }
 }
 
-/// Builds a `Tensor` by hand-assembling a `TensorProto` (dims, data_type,
-/// raw_data) and decoding it through `Tensor::from_proto` -- the same path
-/// every other tensor in this crate takes, and the only one available
-/// without `turbonnx-cli` depending on `ndarray` or `prost` directly just
-/// to build an array.
+/// A `dtype` tensor of `shape` (`len` values): uniform [0,1) for the float
+/// types, drawn in row-major order, and zero for the rest.
 fn build_uniform_tensor(
     dtype: DType,
     shape: &[usize],
@@ -560,36 +547,35 @@ fn build_uniform_tensor(
     rng: &mut SplitMix64,
 ) -> Result<Tensor, CliError> {
     let elem_size = dtype_elem_size(dtype);
-    turbonnx_onnx::ops::check_tensor_bytes("bench input", len, elem_size)?;
-    let total_bytes = len
-        .checked_mul(elem_size)
-        .ok_or_else(|| CliError::Runtime(format!("shape {shape:?}: the byte size overflows")))?;
+    turbonnx_onnx::check_tensor_bytes("bench input", len, elem_size)?;
+    Ok(match dtype {
+        DType::F32 => Tensor::F32(filled(shape, len, elem_size, || rng.next_unit() as f32)?),
+        DType::F64 => Tensor::F64(filled(shape, len, elem_size, || rng.next_unit())?),
+        DType::I64 => Tensor::I64(filled(shape, len, elem_size, || 0)?),
+        DType::I32 => Tensor::I32(filled(shape, len, elem_size, || 0)?),
+        DType::I8 => Tensor::I8(filled(shape, len, elem_size, || 0)?),
+        DType::U8 => Tensor::U8(filled(shape, len, elem_size, || 0)?),
+        DType::Bool => Tensor::Bool(filled(shape, len, elem_size, || false)?),
+    })
+}
 
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(total_bytes).map_err(|_| {
+/// A `shape` array of `len` values (`elem_size` bytes each, which
+/// `check_tensor_bytes` has passed) from `next`, its buffer reserved up front.
+fn filled<T>(
+    shape: &[usize],
+    len: usize,
+    elem_size: usize,
+    next: impl FnMut() -> T,
+) -> Result<ArrayD<T>, CliError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| {
         CliError::Runtime(format!(
-            "allocating {total_bytes} bytes for shape {shape:?} failed (too large for this machine)"
+            "allocating {} bytes for shape {shape:?} failed (too large for this machine)",
+            len * elem_size
         ))
     })?;
-
-    for _ in 0..len {
-        match dtype {
-            DType::F32 => raw.extend_from_slice(&(rng.next_unit() as f32).to_le_bytes()),
-            DType::F64 => raw.extend_from_slice(&rng.next_unit().to_le_bytes()),
-            DType::I64 => raw.extend_from_slice(&0i64.to_le_bytes()),
-            DType::I32 => raw.extend_from_slice(&0i32.to_le_bytes()),
-            DType::I8 | DType::U8 | DType::Bool => raw.push(0u8),
-        }
-    }
-
-    let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
-    let proto = onnx::TensorProto {
-        dims,
-        data_type: dtype.onnx_code(),
-        raw_data: raw.into(),
-        ..Default::default()
-    };
-    Tensor::from_proto(&proto).map_err(CliError::from)
+    v.extend(std::iter::repeat_with(next).take(len));
+    Ok(ArrayD::from_shape_vec(IxDyn(shape), v).expect("len is the shape's product"))
 }
 
 /// splitmix64 (Vigna, 2015): a small, deterministic, dependency-free PRNG,

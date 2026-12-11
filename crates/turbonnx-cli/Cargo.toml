@@ -16,6 +16,7 @@ test-hooks = []
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+ndarray = "0.17.2"
 serde_json = { workspace = true }
 turbonnx-llm = { version = "0.3.0", path = "../turbonnx-llm" }
 turbonnx-onnx = { version = "0.3.0", path = "../turbonnx-onnx" }
@@ -24,6 +25,7 @@ turbonnx-onnx = { version = "0.3.0", path = "../turbonnx-onnx" }
 libc = "0.2.191"
 
 [dev-dependencies]
+prost = "0.14.6"
 safetensors = { workspace = true }
 sha2 = "0.11.3"
 tempfile = "3.27.0"

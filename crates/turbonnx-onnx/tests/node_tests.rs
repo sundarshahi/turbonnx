@@ -5,8 +5,10 @@ use std::path::Path;
 
 use common::{run_node_tests, run_node_tests_in, t_f32};
 use prost::Message;
+use turbonnx_onnx::__private::onnx::{
+    GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
+};
 use turbonnx_onnx::Tensor;
-use turbonnx_onnx::onnx::{GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto};
 
 #[test]
 fn all_active_node_tests_pass() {
@@ -250,7 +252,10 @@ fn supported_matches_m1_ops() {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let got: HashSet<&str> = turbonnx_onnx::ops::SUPPORTED.iter().copied().collect();
+    let got: HashSet<&str> = turbonnx_onnx::__private::ops::SUPPORTED
+        .iter()
+        .copied()
+        .collect();
 
     let missing: Vec<&&str> = want.iter().filter(|op| !got.contains(*op)).collect();
     let extra: Vec<&&str> = got.iter().filter(|op| !want.contains(*op)).collect();

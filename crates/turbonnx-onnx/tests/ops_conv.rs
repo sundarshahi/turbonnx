@@ -3,8 +3,8 @@
 mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_f32};
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto};
 use turbonnx_onnx::Tensor;
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
 
 /// The ops this file covers.
 const OPS: &[&str] = &["Conv", "ConvTranspose", "MaxPool", "AveragePool"];
@@ -971,9 +971,10 @@ fn maxpool_empty_second_output_name_skips_indices() {
         attribute: vec![attr_ints("kernel_shape", vec![2, 2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
-    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
-        .expect("MaxPool with an explicitly-skipped Indices output");
+    let node = turbonnx_onnx::__private::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs =
+        turbonnx_onnx::__private::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
+            .expect("MaxPool with an explicitly-skipped Indices output");
     // Only Y comes back: Indices was never requested, so `max_pool` must
     // not have computed it (a plain `output.len() > 1` check would wrongly
     // return 2 tensors here).
@@ -1499,9 +1500,10 @@ fn maxpool_nan_empty_named_second_output_takes_scan_path() {
         attribute: vec![attr_ints("kernel_shape", vec![2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
-    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
-        .expect("MaxPool with an empty-named 2nd output");
+    let node = turbonnx_onnx::__private::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs =
+        turbonnx_onnx::__private::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
+            .expect("MaxPool with an empty-named 2nd output");
     let Tensor::F32(y) = &outs[0] else {
         panic!("Y must be F32");
     };
@@ -1549,9 +1551,10 @@ fn maxpool_empty_named_second_output_drops_a_later_nan() {
         attribute: vec![attr_ints("kernel_shape", vec![2, 2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
-    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
-        .expect("MaxPool with an empty-named 2nd output");
+    let node = turbonnx_onnx::__private::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs =
+        turbonnx_onnx::__private::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
+            .expect("MaxPool with an empty-named 2nd output");
     assert_close(
         "maxpool [Y, ''] later NaN",
         &outs[0],

@@ -7,7 +7,7 @@ mod common;
 use std::process::Command;
 
 use common::{t_f32, t_i64, vi_dims};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
     TensorProto, ValueInfoProto,
 };

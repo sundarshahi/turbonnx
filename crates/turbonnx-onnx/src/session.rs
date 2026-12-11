@@ -1,7 +1,7 @@
 // Ported from onnxruntime v1.32.0 onnxruntime/core/framework/tensorprotoutils.cc.
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
-//! `Session`: validates a loaded `ModelProto`, computes an execution order,
+//! `Session`: validates a loaded model, computes an execution order,
 //! and runs it by dispatching each node to `crate::ops::run_op`.
 
 use std::borrow::Cow;
@@ -15,9 +15,8 @@ use std::time::Instant;
 use ndarray::{ArrayD, IxDyn};
 
 use crate::error::{Result, TurbonnxError};
-use crate::onnx::{
-    self, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto, ValueInfoProto,
-};
+use crate::model_info::{self, ValueInfo};
+use crate::onnx::{self, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto};
 use crate::ops::arena::{self, Arena};
 use crate::ops::budget::{self, Budget};
 use crate::ops::{self, ArenaStats, Node, NodeCache};
@@ -490,7 +489,9 @@ impl Drop for Held<'_> {
 /// Every node of `model` that `Session::new` would refuse as unsupported
 /// (`ops::check_node`), in file order, so a tool can list them all instead
 /// of stopping at the first. A node whose domain has no opset import is
-/// skipped: that's a model error, not an unsupported op.
+/// skipped: that's a model error, not an unsupported op. `ModelInfo::unsupported` is the
+/// public form.
+#[doc(hidden)]
 pub fn unsupported_nodes(model: &ModelProto) -> Vec<TurbonnxError> {
     let Some(graph) = model.graph.as_ref() else {
         return Vec::new();
@@ -529,23 +530,11 @@ pub fn handed_off_runs() -> u64 {
 }
 
 impl Session {
-    /// Validates `model` and builds a ready-to-run `Session`.
+    /// Validates `model` and builds a ready-to-run `Session`. Fails as `from_path` describes.
     ///
-    /// Fails with `Err(Unsupported{..})` naming the first node (in file
-    /// order) whose domain isn't `ai.onnx`, whose op isn't implemented, or
-    /// whose attributes ask for something turbonnx doesn't implement,
-    /// and with `Err(Model)` when a node reads a value that no input,
-    /// initializer, or any node produces, when a node output reuses the
-    /// name of another node's output, an initializer or a graph input (the
-    /// graph must be SSA, as ORT requires), when two initializers (dense or
-    /// sparse) share a name, when the graph has a cycle, or when an
-    /// initializer's `TensorProto` itself fails to decode. A node in
-    /// the `turbonnx.internal` domain is refused as `Unsupported`: only the
-    /// load-time optimiser, which runs after these checks, may create one.
-    /// `TURBONNX_DISABLE_OPT` switches its passes off (see `OptStats`); a
-    /// value naming no pass is `Err(Model)`. So is a `TURBONNX_ISA` that is
-    /// empty, unknown or of the other arch, with the text of
-    /// `turbonnx_cpu::isa::check_env`'s refusal, which names this arch's levels.
+    /// Hidden: it takes the generated protobuf type, which is not public API (`__private`).
+    /// `from_path` is the public way in.
+    #[doc(hidden)]
     pub fn new(model: ModelProto) -> Result<Session> {
         Session::with_options(model, SessionOptions::default())
     }
@@ -555,6 +544,7 @@ impl Session {
     ///
     /// A panic inside turbonnx while it loads (an op run by constant folding, say) is returned
     /// as `Err(Model)` naming the panic, as `run` does; see there.
+    #[doc(hidden)]
     pub fn with_options(model: ModelProto, opts: SessionOptions) -> Result<Session> {
         catch_panic("loading the model", || Session::build(model, opts))
     }
@@ -841,24 +831,49 @@ impl Session {
     /// Loads the model at `path` and builds its session, decoding the
     /// weights straight from a read-only mapping of the file one tensor at a
     /// time and releasing each one's pages as it goes, so the load peaks
-    /// near 1x the weight bytes (`onnx::load_model` + `Session::new` peaks
-    /// near 2x: the whole file stays in memory until the last weight is
+    /// near 1x the weight bytes (a load that reads the whole file first peaks
+    /// near 2x: the file stays in memory until the last weight is
     /// decoded). The mapping is closed before this returns; the session
     /// never reads the file again.
+    ///
+    /// Fails with `Err(Unsupported{..})` naming the first node (in file
+    /// order) whose domain isn't `ai.onnx`, whose op isn't implemented, or
+    /// whose attributes ask for something turbonnx doesn't implement,
+    /// and with `Err(Model)` when a node reads a value that no input,
+    /// initializer, or any node produces, when a node output reuses the
+    /// name of another node's output, an initializer or a graph input (the
+    /// graph must be SSA, as ORT requires), when two initializers (dense or
+    /// sparse) share a name, when the graph has a cycle, or when an
+    /// initializer itself fails to decode. A node in
+    /// the `turbonnx.internal` domain is refused as `Unsupported`: only the
+    /// load-time optimiser, which runs after these checks, may create one.
+    /// `TURBONNX_DISABLE_OPT` switches its passes off (see `OptStats`); a
+    /// value naming no pass is `Err(Model)`. So is a `TURBONNX_ISA` that is
+    /// empty, unknown or of the other arch, with the text of
+    /// `turbonnx_cpu::isa::check_env`'s refusal, which names this arch's levels.
+    /// The file, and any external data it names, must be readable (`Err(Io)` otherwise) and
+    /// a valid ONNX model (`Err(Model)`).
     pub fn from_path(path: &Path) -> Result<Session> {
         Session::from_path_with_options(path, SessionOptions::default())
     }
 
-    /// `from_path`, built as `opts` asks (`with_options`).
+    /// `from_path`, built as `opts` asks.
+    ///
+    /// A panic inside turbonnx while it loads (an op run by constant folding, say) is returned
+    /// as `Err(Model)` naming the panic, as `run` does; see there.
     pub fn from_path_with_options(path: &Path, opts: SessionOptions) -> Result<Session> {
         catch_panic("loading the model", || {
             Session::with_options(onnx::load_model_mapped(path)?, opts)
         })
     }
 
-    /// The graph's declared inputs, initializer-backed ones included.
-    pub fn graph_inputs(&self) -> &[ValueInfoProto] {
-        &self.graph.input
+    /// The graph's declared inputs, initializer-backed ones included, in file order.
+    pub fn graph_inputs(&self) -> Vec<ValueInfo> {
+        self.graph
+            .input
+            .iter()
+            .map(model_info::value_info)
+            .collect()
     }
 
     /// How many nodes hold a prepacked int8 weight, and for how many of them

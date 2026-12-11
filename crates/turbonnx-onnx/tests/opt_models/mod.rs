@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 
 use crate::common::{assert_close, t_f32, t_i8, t_u8};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
 };

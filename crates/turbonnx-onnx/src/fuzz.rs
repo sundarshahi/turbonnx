@@ -4,7 +4,8 @@
 
 use prost::Message;
 
-use crate::onnx::{ModelProto, ValueInfoProto, type_proto};
+use crate::model_info::{Dim, ValueInfo};
+use crate::onnx::ModelProto;
 use crate::session::{Session, SessionOptions, unsupported_nodes};
 use crate::tensor::{DType, Tensor};
 use ndarray::{ArrayD, IxDyn};
@@ -38,11 +39,12 @@ pub fn load_and_run(data: &[u8]) -> Option<bool> {
     let model = ModelProto::decode(data).ok()?;
     let opts = SessionOptions::default().max_session_bytes(Some(BUDGET));
     let session = Session::with_options(model, opts).ok()?;
+    let inputs = session.graph_inputs();
     let feeds = session
         .input_names()
         .into_iter()
         .map(|name| {
-            let vi = session.graph_inputs().iter().find(|vi| vi.name == name);
+            let vi = inputs.iter().find(|vi| vi.name == name);
             let t = zeros(vi);
             (name, t)
         })
@@ -50,28 +52,20 @@ pub fn load_and_run(data: &[u8]) -> Option<bool> {
     Some(session.run(feeds).is_ok())
 }
 
-fn zeros(vi: Option<&ValueInfoProto>) -> Tensor {
-    let tensor = vi
-        .and_then(|vi| vi.r#type.as_ref()?.value.as_ref())
-        .and_then(|v| match v {
-            type_proto::Value::TensorType(t) => Some(t),
-            _ => None,
-        });
-    let dtype = tensor
-        .and_then(|t| DType::from_onnx(t.elem_type).ok())
+fn zeros(vi: Option<&ValueInfo>) -> Tensor {
+    let dtype = vi
+        .and_then(|vi| vi.elem_type)
+        .and_then(|t| DType::from_onnx(t).ok())
         .unwrap_or(DType::F32);
-    let mut shape: Vec<usize> = tensor
-        .and_then(|t| t.shape.as_ref())
-        .map(|s| {
-            s.dim
-                .iter()
-                .map(|d| match d.value {
-                    Some(crate::onnx::tensor_shape_proto::dimension::Value::DimValue(v)) => {
-                        usize::try_from(v)
-                            .ok()
-                            .filter(|v| (1..=64).contains(v))
-                            .unwrap_or(1)
-                    }
+    let mut shape: Vec<usize> = vi
+        .and_then(|vi| vi.dims.as_ref())
+        .map(|dims| {
+            dims.iter()
+                .map(|d| match d {
+                    Dim::Fixed(v) => usize::try_from(*v)
+                        .ok()
+                        .filter(|v| (1..=64).contains(v))
+                        .unwrap_or(1),
                     _ => 1,
                 })
                 .collect()

@@ -8,8 +8,9 @@ mod common;
 use common::{
     assert_close, run_node, run_node_tests, run_node_with_inits, t_f32, t_i8, t_i32, t_u8,
 };
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
-use turbonnx_onnx::{Tensor, TurbonnxError, ops};
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto};
+use turbonnx_onnx::__private::ops;
+use turbonnx_onnx::{Tensor, TurbonnxError};
 
 const OPS: &[&str] = &["DynamicQuantizeLinear", "MatMulInteger", "ConvInteger"];
 

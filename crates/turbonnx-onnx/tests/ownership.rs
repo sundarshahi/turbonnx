@@ -13,10 +13,11 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto, ValueInfoProto,
 };
-use turbonnx_onnx::{Session, SessionOptions, Tensor, ops};
+use turbonnx_onnx::__private::ops;
+use turbonnx_onnx::{Session, SessionOptions, Tensor};
 
 /// The copy counter is process-wide: tests that read it run one at a time.
 static COUNTER: Mutex<()> = Mutex::new(());
@@ -249,12 +250,13 @@ fn matmul_and_gemm_never_copy_an_initializer() {
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
     let w = ramp(&[3, 2]);
     let mut gemm = node("Gemm", &["x", "w2"], &["g"]);
-    gemm.attribute.push(turbonnx_onnx::onnx::AttributeProto {
-        name: "transB".to_string(),
-        r#type: 2, // INT
-        i: 1,
-        ..Default::default()
-    });
+    gemm.attribute
+        .push(turbonnx_onnx::__private::onnx::AttributeProto {
+            name: "transB".to_string(),
+            r#type: 2, // INT
+            i: 1,
+            ..Default::default()
+        });
     let s = session(
         vec![node("MatMul", &["x", "w"], &["m"]), gemm],
         &["x"],
@@ -332,7 +334,7 @@ fn from_path_closes_the_mapping_before_it_returns() {
     let mut constant = node("Constant", &[], &["c"]);
     constant
         .attribute
-        .push(turbonnx_onnx::onnx::AttributeProto {
+        .push(turbonnx_onnx::__private::onnx::AttributeProto {
             name: "value".to_string(),
             r#type: 4, // TENSOR
             t: Some(ramp(&[3]).to_proto("")),
@@ -364,7 +366,7 @@ fn from_path_closes_the_mapping_before_it_returns() {
 
     let s = Session::from_path(&path).expect("from_path");
     assert_eq!(
-        turbonnx_onnx::onnx::live_mappings(),
+        turbonnx_onnx::__private::onnx::live_mappings(),
         0,
         "the file is still mapped"
     );

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{assert_close, run_node, t_f32, t_i8, t_i32, t_u8};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
     TensorProto, ValueInfoProto,
 };
@@ -215,7 +215,7 @@ fn cycle_is_model_error() {
 
 #[test]
 fn missing_feed_is_model_error() {
-    let model = turbonnx_onnx::onnx::load_model(std::path::Path::new(
+    let model = turbonnx_onnx::__private::onnx::load_model(std::path::Path::new(
         "tests/data/node/test_add/model.onnx",
     ))
     .expect("vendored Add model should load");
@@ -1381,9 +1381,9 @@ fn a_panic_inside_an_op_is_an_error_and_the_session_recovers() {
     assert!(s.arena_stats().is_some(), "the slots are parked");
     let held = s.budget_used();
 
-    turbonnx_onnx::ops::set_panic_node(NODE, true);
+    turbonnx_onnx::__private::ops::set_panic_node(NODE, true);
     let got = s.run(panic_feed());
-    turbonnx_onnx::ops::set_panic_node(NODE, false);
+    turbonnx_onnx::__private::ops::set_panic_node(NODE, false);
     let msg = got.expect_err("the forced panic").to_string();
     assert!(
         msg.contains("panicked") && msg.contains("forced panic in node"),
@@ -1413,9 +1413,9 @@ fn a_panic_inside_an_op_is_an_error_and_the_session_recovers() {
 fn a_panic_while_loading_is_an_error() {
     const NODE: &str = "forced_panic_at_load";
     const HOOK: &str = "prepare:forced_panic_at_load";
-    turbonnx_onnx::ops::set_panic_node(HOOK, true);
+    turbonnx_onnx::__private::ops::set_panic_node(HOOK, true);
     let got = Session::new(panic_model(NODE, "fold"));
-    turbonnx_onnx::ops::set_panic_node(HOOK, false);
+    turbonnx_onnx::__private::ops::set_panic_node(HOOK, false);
     let msg = got.expect_err("the forced panic").to_string();
     assert!(msg.contains("loading the model panicked"), "{msg}");
 }
@@ -1428,9 +1428,9 @@ fn a_panic_while_folding_leaves_the_node_unfolded() {
     let want = Session::new(panic_model("mul", NODE)).expect("load");
     assert_eq!(want.opt_stats().0["const_fold"], 1, "the constant folds");
     let want = f32_bits(&want.run(panic_feed()).expect("run")[0].1);
-    turbonnx_onnx::ops::set_panic_node(NODE, true);
+    turbonnx_onnx::__private::ops::set_panic_node(NODE, true);
     let got = Session::new(panic_model("mul", NODE));
-    turbonnx_onnx::ops::set_panic_node(NODE, false);
+    turbonnx_onnx::__private::ops::set_panic_node(NODE, false);
     let s = got.expect("a fold that panics is skipped, not an error");
     assert_eq!(
         s.opt_stats().0["const_fold"],

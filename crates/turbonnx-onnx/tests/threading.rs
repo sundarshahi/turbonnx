@@ -13,10 +13,10 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
 };
-use turbonnx_onnx::ops::{copied_elements, direct_window_runs};
+use turbonnx_onnx::__private::ops::{copied_elements, direct_window_runs};
 use turbonnx_onnx::session::handed_off_runs;
 use turbonnx_onnx::{Session, Tensor};
 

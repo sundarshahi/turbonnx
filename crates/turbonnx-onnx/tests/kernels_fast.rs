@@ -9,9 +9,9 @@ use std::borrow::Cow;
 
 use ndarray::{ArrayD, IxDyn, ShapeBuilder};
 use turbonnx_cpu::{UnaryOp, unary_f32_in_place};
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto, OperatorSetIdProto};
-use turbonnx_onnx::onnx::{GraphProto, ModelProto, ValueInfoProto};
-use turbonnx_onnx::ops::{self, Node, run_op};
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto, OperatorSetIdProto};
+use turbonnx_onnx::__private::onnx::{GraphProto, ModelProto, ValueInfoProto};
+use turbonnx_onnx::__private::ops::{self, Node, run_op};
 use turbonnx_onnx::{Session, Tensor};
 
 /// Held by the tests that copy whole inputs (`strided_binary_matches_previous`,

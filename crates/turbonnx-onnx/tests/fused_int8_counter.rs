@@ -7,9 +7,9 @@ mod opt_models;
 
 use common::{t_f32, t_u8};
 use opt_models::*;
+use turbonnx_onnx::__private::onnx::ModelProto;
+use turbonnx_onnx::__private::ops::i32_intermediates;
 use turbonnx_onnx::Tensor;
-use turbonnx_onnx::onnx::ModelProto;
-use turbonnx_onnx::ops::i32_intermediates;
 
 /// DynamicQuantizeMatMuls (one alone, three sharing one x), and a
 /// MatMulIntegerToFloat, U8 and I8 weights, with and without bias, one scale

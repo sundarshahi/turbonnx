@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::{assert_close, read_pb, t_bool, t_f32, t_i64};
-use turbonnx_onnx::onnx::TensorProto;
+use turbonnx_onnx::__private::onnx::TensorProto;
 use turbonnx_onnx::{DType, Tensor, TurbonnxError};
 
 fn le_bytes(values: &[f32]) -> Vec<u8> {

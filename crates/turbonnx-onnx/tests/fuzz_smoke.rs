@@ -11,11 +11,11 @@ use std::time::Instant;
 
 use common::{t_f32, t_i64, vi_dims};
 use prost::Message;
-use turbonnx_onnx::fuzz;
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
     TensorProto, ValueInfoProto,
 };
+use turbonnx_onnx::fuzz;
 
 /// Inputs tried; the seed fixes every one of them.
 const ITERATIONS: usize = 5000;
@@ -338,8 +338,8 @@ fn mutate_fields(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
             }
         }
         4 if !g.input.is_empty() => {
-            use turbonnx_onnx::onnx::tensor_shape_proto::dimension::Value;
-            use turbonnx_onnx::onnx::type_proto;
+            use turbonnx_onnx::__private::onnx::tensor_shape_proto::dimension::Value;
+            use turbonnx_onnx::__private::onnx::type_proto;
             let i = rng.below(g.input.len());
             let v = edge(rng);
             if let Some(type_proto::Value::TensorType(t)) =

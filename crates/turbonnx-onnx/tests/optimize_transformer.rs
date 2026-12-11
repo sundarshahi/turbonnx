@@ -7,7 +7,7 @@ mod opt_models;
 
 use common::{t_f32, t_i64, t_u8};
 use opt_models::*;
-use turbonnx_onnx::onnx::{ModelProto, ValueInfoProto};
+use turbonnx_onnx::__private::onnx::{ModelProto, ValueInfoProto};
 use turbonnx_onnx::{Session, Tensor};
 
 // ---------------------------------------------------------------------------

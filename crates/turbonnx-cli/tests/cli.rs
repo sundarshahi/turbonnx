@@ -1607,3 +1607,138 @@ fn a_failed_chat_json_turn_prints_no_stdout_line() {
         assert!(turn["ids"].is_array(), "{line}");
     }
 }
+
+/// `turbonnx info`'s text and `--json` output, pinned on a model built here: a fixed, a
+/// symbolic and a valueless dim, a tensor with no shape, a scalar, a sequence input, an element
+/// type turbonnx can't hold, both spellings of the default domain, a custom domain, and an
+/// unsupported op seen twice.
+#[test]
+fn info_output_is_pinned() {
+    use prost::Message;
+    use turbonnx_onnx::__private::onnx::tensor_shape_proto::{Dimension, dimension::Value as Dim};
+    use turbonnx_onnx::__private::onnx::{
+        GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorShapeProto, TypeProto,
+        ValueInfoProto, type_proto,
+    };
+
+    let tensor = |name: &str, elem_type: i32, dims: Option<Vec<Option<Dim>>>| ValueInfoProto {
+        name: name.to_string(),
+        r#type: Some(TypeProto {
+            value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                elem_type,
+                shape: dims.map(|d| TensorShapeProto {
+                    dim: d
+                        .into_iter()
+                        .map(|value| Dimension {
+                            value,
+                            ..Default::default()
+                        })
+                        .collect(),
+                }),
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sequence = ValueInfoProto {
+        name: "seq".to_string(),
+        r#type: Some(TypeProto {
+            value: Some(type_proto::Value::SequenceType(Box::default())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let node = |domain: &str, op: &str| NodeProto {
+        domain: domain.to_string(),
+        op_type: op.to_string(),
+        input: vec!["x".to_string()],
+        output: vec![format!("{op}_{domain}")],
+        ..Default::default()
+    };
+    let opset = |domain: &str, version: i64| OperatorSetIdProto {
+        domain: domain.to_string(),
+        version,
+    };
+    let model = ModelProto {
+        ir_version: 9,
+        opset_import: vec![
+            opset("", 17),
+            opset("com.microsoft", 1),
+            opset("ai.onnx.ml", 3),
+        ],
+        graph: Some(GraphProto {
+            node: vec![
+                node("", "Relu"),
+                node("ai.onnx", "Relu"),
+                node("com.microsoft", "Gelu"),
+                node("", "Foo"),
+                node("ai.onnx", "Foo"),
+                node("ai.onnx.ml", "Bar"),
+            ],
+            input: vec![
+                tensor(
+                    "x",
+                    1,
+                    Some(vec![
+                        Some(Dim::DimValue(1)),
+                        Some(Dim::DimParam("batch".to_string())),
+                        None,
+                    ]),
+                ),
+                tensor("half", 10, Some(vec![Some(Dim::DimValue(2))])),
+                tensor("ids", 7, None),
+                sequence,
+            ],
+            output: vec![
+                tensor("y", 1, Some(vec![Some(Dim::DimParam("batch".to_string()))])),
+                tensor("flag", 9, Some(vec![])),
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let tmp = TempDir::new("info_pinned");
+    let path = tmp.path().join("model.onnx");
+    std::fs::write(&path, model.encode_to_vec()).unwrap();
+    let path = path.to_str().unwrap();
+
+    let text = turbonnx(&["info", path]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    let json = turbonnx(&["info", path, "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let want_text = "\
+IR version: 9
+Opsets:
+  ai.onnx: 17
+  com.microsoft: 1
+  ai.onnx.ml: 3
+Inputs:
+  x: f32 [1, batch, ?]
+  half: onnx_dtype_10 [2]
+  ids: i64 []
+  seq: unknown []
+Outputs:
+  y: f32 [batch]
+  flag: bool []
+Ops:
+  Foo: 2
+  Relu: 2
+  ai.onnx.ml::Bar: 1
+  com.microsoft::Gelu: 1
+Unsupported ops: com.microsoft::Gelu, Foo, ai.onnx.ml::Bar
+";
+    assert_eq!(stdout(&text), want_text);
+    let want_json = concat!(
+        r#"{"ir_version":9,"opsets":[{"domain":"","version":17},"#,
+        r#"{"domain":"com.microsoft","version":1},{"domain":"ai.onnx.ml","version":3}],"#,
+        r#""inputs":[{"name":"x","dtype":"f32","dims":[1,"batch",null]},"#,
+        r#"{"name":"half","dtype":"onnx_dtype_10","dims":[2]},"#,
+        r#"{"name":"ids","dtype":"i64","dims":[]},{"name":"seq","dtype":"unknown","dims":[]}],"#,
+        r#""outputs":[{"name":"y","dtype":"f32","dims":["batch"]},"#,
+        r#"{"name":"flag","dtype":"bool","dims":[]}],"#,
+        r#""ops":{"Foo":2,"Relu":2,"ai.onnx.ml::Bar":1,"com.microsoft::Gelu":1},"#,
+        r#""unsupported":["com.microsoft::Gelu","Foo","ai.onnx.ml::Bar"]}"#,
+        "\n"
+    );
+    assert_eq!(stdout(&json), want_json);
+}

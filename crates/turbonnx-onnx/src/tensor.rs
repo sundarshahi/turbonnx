@@ -1,5 +1,5 @@
-//! `Tensor`: an ndarray-backed in-memory value, converted to/from ONNX
-//! `TensorProto`. Only the M1 dtypes are supported; anything else is
+//! `Tensor`: an ndarray-backed in-memory value, converted to/from ONNX's
+//! serialized tensor. Only the M1 dtypes are supported; anything else is
 //! `TurbonnxError::Type`.
 
 use crate::error::{Result, TurbonnxError};
@@ -123,6 +123,7 @@ impl Tensor {
     /// -- INT32, INT8, UINT8, BOOL -- -> `int32_data`). An INT8 or UINT8
     /// value there outside its type's range is `Err(Model)`, and so is a
     /// tensor still marked as external data (only the loaders read that).
+    #[doc(hidden)]
     pub fn from_proto(p: &TensorProto) -> Result<Tensor> {
         if p.data_location() == crate::onnx::tensor_proto::DataLocation::External {
             return Err(TurbonnxError::Model(format!(
@@ -201,6 +202,7 @@ impl Tensor {
 
     /// Encodes this tensor as a `TensorProto` named `name`, always via
     /// `raw_data` (little-endian).
+    #[doc(hidden)]
     pub fn to_proto(&self, name: &str) -> TensorProto {
         let dims = self.shape().iter().map(|&d| d as i64).collect();
         let (data_type, raw_data) = match self {

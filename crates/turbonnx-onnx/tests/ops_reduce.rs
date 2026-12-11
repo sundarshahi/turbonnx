@@ -3,7 +3,7 @@
 mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_bool, t_f32, t_f64, t_i32, t_i64};
-use turbonnx_onnx::onnx::AttributeProto;
+use turbonnx_onnx::__private::onnx::AttributeProto;
 use turbonnx_onnx::{DType, Tensor, TurbonnxError};
 
 /// The ops this file covers.

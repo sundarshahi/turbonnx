@@ -7,8 +7,9 @@ mod common;
 use common::{
     assert_close, run_node, run_node_tests, t_bool, t_f32, t_f64, t_i8, t_i32, t_i64, t_u8,
 };
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
-use turbonnx_onnx::{Tensor, TurbonnxError, ops};
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto};
+use turbonnx_onnx::__private::ops;
+use turbonnx_onnx::{Tensor, TurbonnxError};
 
 const OPS: &[&str] = &["Resize", "GridSample"];
 

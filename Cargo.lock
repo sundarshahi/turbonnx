@@ -1743,6 +1743,8 @@ version = "0.3.0"
 dependencies = [
  "clap",
  "libc",
+ "ndarray",
+ "prost",
  "safetensors",
  "serde_json",
  "sha2",

@@ -6,7 +6,7 @@ mod common;
 use std::sync::Mutex;
 
 use common::{assert_close, t_bool, t_f32, t_i64};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
 };

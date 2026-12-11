@@ -1,10 +1,10 @@
 use std::io::Write;
 
 use prost::Message;
-use turbonnx_onnx::TurbonnxError;
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     GraphProto, ModelProto, SparseTensorProto, StringStringEntryProto, TensorProto, load_model,
 };
+use turbonnx_onnx::TurbonnxError;
 
 fn external_data_entry(key: &str, value: &str) -> StringStringEntryProto {
     StringStringEntryProto {
@@ -245,7 +245,7 @@ fn rejects_a_fifo_as_external_data_without_blocking() {
 /// a range past the file's end is refused, not read.
 #[test]
 fn from_path_reads_external_data_through_the_mapping() {
-    use turbonnx_onnx::onnx::{NodeProto, OperatorSetIdProto, ValueInfoProto};
+    use turbonnx_onnx::__private::onnx::{NodeProto, OperatorSetIdProto, ValueInfoProto};
     use turbonnx_onnx::{Session, Tensor};
 
     let dir = tempfile::tempdir().unwrap();
@@ -359,7 +359,9 @@ fn an_outside_symlink_is_refused_before_it_is_opened() {
 /// loaders.
 #[test]
 fn constant_attribute_external_data_is_inlined() {
-    use turbonnx_onnx::onnx::{AttributeProto, NodeProto, OperatorSetIdProto, ValueInfoProto};
+    use turbonnx_onnx::__private::onnx::{
+        AttributeProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
+    };
     use turbonnx_onnx::{Session, Tensor};
 
     let dir = tempfile::tempdir().unwrap();

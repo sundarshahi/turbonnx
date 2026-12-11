@@ -6,9 +6,9 @@ use std::borrow::Cow;
 
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{BinOp, binary_f32, classify_broadcast};
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto};
+use turbonnx_onnx::__private::ops::{Node, run_op};
 use turbonnx_onnx::Tensor;
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
-use turbonnx_onnx::ops::{Node, run_op};
 
 /// `broadcast_shape` + `broadcast_zip` from `ops/elementwise.rs` at c2cd3ca.
 fn general_binary(op: BinOp, a: &ArrayD<f32>, b: &ArrayD<f32>) -> ArrayD<f32> {

@@ -9,17 +9,18 @@ use std::path::{Path, PathBuf};
 
 use ndarray::{ArrayD, IxDyn};
 use prost::Message;
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto, load_model,
 };
-use turbonnx_onnx::{Session, Tensor, ops};
+use turbonnx_onnx::__private::ops;
+use turbonnx_onnx::{Session, Tensor};
 
 /// A graph value declared as a tensor of `elem_type` and static `dims`, so a session knows its
 /// size at load (`Session::new` stores Winograd's U only for a conv whose output size it knows).
 pub fn vi_dims(name: &str, elem_type: i32, dims: &[usize]) -> ValueInfoProto {
-    use turbonnx_onnx::onnx::tensor_shape_proto::{Dimension, dimension::Value};
-    use turbonnx_onnx::onnx::{TensorShapeProto, TypeProto, type_proto};
+    use turbonnx_onnx::__private::onnx::tensor_shape_proto::{Dimension, dimension::Value};
+    use turbonnx_onnx::__private::onnx::{TensorShapeProto, TypeProto, type_proto};
     let dim = dims
         .iter()
         .map(|&d| Dimension {

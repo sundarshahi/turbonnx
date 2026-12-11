@@ -12,8 +12,10 @@ use turbonnx_cpu::{
     exp_f32, max_pool2d_f32, pack_b, pack_b_transposed, qgemm, qgemm_transposed, sigmoid_f32,
     tanh_f32, unary_f32_in_place,
 };
+use turbonnx_onnx::__private::onnx::{
+    GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
+};
 use turbonnx_onnx::Session;
-use turbonnx_onnx::onnx::{GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto};
 
 /// Which child `isa_child` is: `refuse`, `qgemm` or `battery`.
 const CHILD_ENV: &str = "TURBONNX_ISA_LEVELS_CHILD";
