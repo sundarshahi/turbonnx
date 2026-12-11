@@ -6,8 +6,8 @@ use safetensors::tensor::TensorView;
 use serde_json::json;
 use sha2::Digest;
 use turbonnx_llm::{
-    Control, Decoder, KvCache, LookupStats, Message, ModelFingerprint, Sampler, SamplerConfig,
-    Stop, StopStrings, ThinkBudget, Tokenizer, TurbonnxError,
+    Control, Decoder, KvCache, Message, ModelFingerprint, Sampler, SamplerConfig, Stop,
+    StopStrings, ThinkBudget, Tokenizer, TurbonnxError,
 };
 
 fn greedy() -> SamplerConfig {
@@ -1738,6 +1738,7 @@ fn a_prompt_cache_with_more_ids_than_positions_is_refused() {
 /// row at a time), intermediate 640, 2 layers, q/k norms, and a tied bf16 vocabulary of 1300
 /// (head chunks of 512, 512 and 276). Small layer weights (|w| < 0.04) make greedy text repeat
 /// tokens in runs, as the synthetic Qwen3-0.6B's does. No end-of-sequence id.
+#[cfg(target_arch = "aarch64")]
 fn qwen3_shaped() -> (tempfile::TempDir, Decoder) {
     let (h, heads, kv, dim, inter, vocab) =
         (320usize, 4usize, 2usize, 80usize, 640usize, 1300usize);
@@ -1849,6 +1850,7 @@ fn qwen3_shaped() -> (tempfile::TempDir, Decoder) {
 }
 
 /// Seeded ids below `vocab`.
+#[cfg(target_arch = "aarch64")]
 fn some_ids(n: usize, vocab: usize, seed: u64) -> Vec<u32> {
     let mut rng = Rng(seed);
     (0..n)
@@ -1924,7 +1926,11 @@ fn verify_rows_have_single_step_bits_on_a_model_dir() {
 /// `on_token` and hook streams; returns what lookup did. On aarch64 only: each verify row has a
 /// plain step's bits (bar vi).
 #[cfg(target_arch = "aarch64")]
-fn lookup_generates_a_plain_runs_ids(d: &Decoder, prompt_len: usize, n: usize) -> LookupStats {
+fn lookup_generates_a_plain_runs_ids(
+    d: &Decoder,
+    prompt_len: usize,
+    n: usize,
+) -> turbonnx_llm::LookupStats {
     let fp = ModelFingerprint([7; 32]);
     let vocab = d.spec().vocab_size;
     // a prompt that repeats itself, so drafts start early.
