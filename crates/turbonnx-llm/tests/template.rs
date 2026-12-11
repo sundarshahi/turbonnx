@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use turbonnx_core::TurbonnxError;
-use turbonnx_llm::{ChatTemplate, Message};
+use turbonnx_llm::{ChatTemplate, Control, Message, ThinkBudget, Tokenizer};
 
 const MODELS: [&str; 5] = [
     "Qwen/Qwen3-0.6B",
@@ -168,6 +168,78 @@ fn template_args_match_hf() {
             case["args"]
         );
     }
+}
+
+/// The thinking-budget table against each family's own local files: both markers are single
+/// tokens of its tokenizer, the forced text decodes back exactly, and the chat template renders
+/// a turn's reasoning between the same markers, closing it with exactly the forced text (Qwen3:
+/// with `</think>`; its forced text is Qwen's documented early stop). gpt-oss is refused.
+#[test]
+#[ignore = "needs $TURBONNX_HOME tokenizer files"]
+fn think_budget_table_matches_the_local_templates() {
+    let qwen_stop = turbonnx_llm::QWEN3_EARLY_STOP;
+    for (repo, arch, open, splice, closed) in [
+        (
+            "Qwen/Qwen3-0.6B",
+            "Qwen3ForCausalLM",
+            "<think>",
+            qwen_stop,
+            "R\n</think>",
+        ),
+        (
+            "ibm-granite/granite-4.2-3b",
+            "GraniteForCausalLM",
+            "<think>",
+            "\n</think>\n",
+            "",
+        ),
+        (
+            "ByteDance-Seed/Seed-OSS-36B-Instruct",
+            "SeedOssForCausalLM",
+            "<seed:think>",
+            "</seed:think>",
+            "",
+        ),
+        (
+            "google/gemma-4-12B-it",
+            "Gemma4UnifiedForConditionalGeneration",
+            "<|channel>",
+            "\n<channel|>",
+            "",
+        ),
+    ] {
+        let dir = home().join("models").join(repo);
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let prompt = tok.encode(open, false).unwrap();
+        assert_eq!(prompt.len(), 1, "{repo}");
+        let mut budget = ThinkBudget::for_family(arch, &tok, 1, &prompt).unwrap();
+        let Control::Force(ids) = budget.check(&prompt) else {
+            panic!("{repo}: nothing forced");
+        };
+        assert_eq!(tok.decode(&ids, false).unwrap(), splice, "{repo}");
+
+        let mut answer = Message::new("assistant", "A");
+        answer.0.insert("reasoning_content".into(), "R".into());
+        let text = ChatTemplate::from_dir(&dir)
+            .unwrap()
+            .with_now(fixed_now())
+            .render(&[Message::new("user", "Q"), answer], false, None)
+            .unwrap();
+        let closed = if closed.is_empty() {
+            format!("R{splice}")
+        } else {
+            closed.to_string()
+        };
+        let at = text
+            .find(&closed)
+            .unwrap_or_else(|| panic!("{repo}: {text:?}"));
+        assert!(text[..at].contains(open), "{repo}: {text:?}");
+    }
+    let tok = Tokenizer::from_dir(&home().join("models/openai/gpt-oss-20b")).unwrap();
+    assert!(matches!(
+        ThinkBudget::for_family("GptOssForCausalLM", &tok, 64, &[]),
+        Err(TurbonnxError::Unsupported(_))
+    ));
 }
 
 /// An extra variable reaches the template and overrides a special token of the same name, as

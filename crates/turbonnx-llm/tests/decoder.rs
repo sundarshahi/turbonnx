@@ -5,8 +5,8 @@ use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 use serde_json::json;
 use turbonnx_llm::{
-    Control, Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, StopStrings, Tokenizer,
-    TurbonnxError,
+    Control, Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, StopStrings, ThinkBudget,
+    Tokenizer, TurbonnxError,
 };
 
 fn greedy() -> SamplerConfig {
@@ -1016,4 +1016,140 @@ fn stop_strings_end_on_the_completing_token() {
     assert_eq!(out.stop, Stop::String(stop.clone()));
     assert_eq!(out.text(tok).unwrap(), text);
     assert!(text.ends_with(&stop), "{text:?} {stop:?}");
+}
+
+/// A thinking budget of 64: a prompt that ends inside a think segment gets 64 model tokens of
+/// thinking, then exactly the forced close, then the model's answer, which is what the model
+/// says when prompted with all of that. A prompt whose thinking is already closed, as
+/// `enable_thinking=false` renders it, gets nothing forced.
+#[test]
+fn a_thinking_budget_forces_the_close_after_n_tokens() {
+    let (_dir, d) = long_model();
+    // greedy never emits 13 from these prompts, so the model opens no segment by itself.
+    const OPEN: u32 = 13;
+    let prompt = [3u32, 4, OPEN];
+    let free = d
+        .generate(&prompt, 100, &mut Sampler::new(greedy()).unwrap(), |_| {
+            Ok(())
+        })
+        .unwrap();
+    // a close marker the model never emits by itself, so only the budget can end the thinking.
+    let close = (0..VOCAB as u32)
+        .find(|id| !free.ids.contains(id) && *id != OPEN)
+        .expect("an id greedy never picks");
+    let splice = vec![9, 10, close];
+    let mut budget =
+        ThinkBudget::new(vec![OPEN], vec![close], splice.clone(), 64, &prompt).unwrap();
+    let mut cache = KvCache::new(&d);
+    let out = d
+        .generate_controlled(
+            &prompt,
+            80,
+            &mut Sampler::new(greedy()).unwrap(),
+            &mut cache,
+            |ids| Ok(budget.check(ids)),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(out.ids.len(), 80);
+    assert_eq!(out.ids[..64], free.ids[..64]);
+    assert_eq!(out.ids[64..67], splice);
+    let spliced: Vec<u32> = prompt.iter().chain(&out.ids[..67]).copied().collect();
+    let answer = d
+        .generate(&spliced, 13, &mut Sampler::new(greedy()).unwrap(), |_| {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(out.ids[67..], answer.ids);
+    let all: Vec<u32> = prompt.iter().chain(&out.ids).copied().collect();
+    assert_eq!(cache.ids(), &all[..all.len() - 1]);
+
+    let off = [3u32, OPEN, close, 4];
+    let mut budget = ThinkBudget::new(vec![OPEN], vec![close], splice, 64, &off).unwrap();
+    let out = d
+        .generate_controlled(
+            &off,
+            80,
+            &mut Sampler::new(greedy()).unwrap(),
+            &mut KvCache::new(&d),
+            |ids| Ok(budget.check(ids)),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let want = d
+        .generate(&off, 80, &mut Sampler::new(greedy()).unwrap(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(out.ids, want.ids);
+}
+
+/// The budget counts think tokens across segments, from an open marker the model emits up to
+/// its close, and forces the close once; forced ids are cut to `max_new_tokens`.
+#[test]
+fn a_thinking_budget_counts_only_think_tokens() {
+    let (open, close, splice) = (5u32, 6u32, vec![9u32, 6]);
+    let mut b = ThinkBudget::new(vec![open], vec![close], splice.clone(), 3, &[1, 2]).unwrap();
+    let mut ids = Vec::new();
+    let mut step = |id: u32, b: &mut ThinkBudget| {
+        ids.push(id);
+        b.check(&ids)
+    };
+    // outside: nothing counts.
+    for id in [1, 2, 3] {
+        assert_eq!(step(id, &mut b), Control::Continue);
+    }
+    // a segment of two that closes by itself.
+    for id in [open, 7, 8, close, 4] {
+        assert_eq!(step(id, &mut b), Control::Continue);
+    }
+    // a second segment: the third think token in all forces the close.
+    assert_eq!(step(open, &mut b), Control::Continue);
+    assert_eq!(step(7, &mut b), Control::Force(splice.clone()));
+    // forced once: a later segment runs unchecked.
+    for id in [4, open, 7, 8, 7, 8] {
+        assert_eq!(step(id, &mut b), Control::Continue);
+    }
+
+    for bad in [
+        ThinkBudget::new(vec![open], vec![close], splice.clone(), 0, &[]),
+        ThinkBudget::new(vec![], vec![close], splice.clone(), 3, &[]),
+        ThinkBudget::new(vec![open], vec![close], vec![], 3, &[]),
+    ] {
+        assert!(matches!(bad, Err(TurbonnxError::Model(_))));
+    }
+
+    // a forced close past max_new_tokens is cut to fit.
+    let (_dir, d) = long_model();
+    let mut b = ThinkBudget::new(vec![open], vec![15], vec![9, 10, 11, 15], 2, &[open]).unwrap();
+    let out = d
+        .generate_controlled(
+            &[3, open],
+            4,
+            &mut Sampler::new(greedy()).unwrap(),
+            &mut KvCache::new(&d),
+            |ids| Ok(b.check(ids)),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        (out.ids[2..].to_vec(), out.stop),
+        (vec![9, 10], Stop::MaxTokens)
+    );
+}
+
+/// The family table: an unknown family, or a family's tokenizer without the markers, is
+/// `Unsupported`, never a guess.
+#[test]
+fn a_thinking_budget_needs_a_known_family() {
+    let (_dir, d) = long_model();
+    match ThinkBudget::for_model(&d, 64, &[]) {
+        Err(TurbonnxError::Unsupported(m)) => {
+            assert!(m.contains("LlamaForCausalLM"), "{m}")
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+    // Qwen3's markers are not single tokens of this tokenizer.
+    match ThinkBudget::for_family("Qwen3ForCausalLM", d.tokenizer().unwrap(), 64, &[]) {
+        Err(TurbonnxError::Unsupported(m)) => assert!(m.contains("markers"), "{m}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
 }

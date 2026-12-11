@@ -11,7 +11,7 @@ pub mod verify;
 mod weights;
 
 pub use config::{Activation, LayerSpec, ModelSpec, spec_from_config};
-pub use control::{StopStrings, first_stop};
+pub use control::{QWEN3_EARLY_STOP, StopStrings, ThinkBudget, first_stop};
 pub use decoder::{Control, Decoder, Generation, Hook, KvCache, Stop};
 pub use error::{Result, TurbonnxError};
 pub use sampler::{Sampler, SamplerConfig};
