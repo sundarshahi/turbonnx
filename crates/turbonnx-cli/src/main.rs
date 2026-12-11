@@ -190,7 +190,8 @@ struct Sampling {
 
 impl Sampling {
     fn config(&self, model: &std::path::Path) -> Result<turbonnx_llm::SamplerConfig, CliError> {
-        let file = if self.greedy {
+        let all_given = self.temperature.is_some() && self.top_k.is_some() && self.top_p.is_some();
+        let file = if self.greedy || all_given {
             turbonnx_llm::SamplerConfig::GREEDY
         } else {
             turbonnx_llm::SamplerConfig::from_model_dir(model)?
@@ -331,5 +332,60 @@ fn main() {
             eprintln!("error: {msg}");
             std::process::exit(3);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sampling;
+    use turbonnx_llm::SamplerConfig;
+
+    fn sampling(temperature: Option<f32>, top_k: Option<usize>, top_p: Option<f32>) -> Sampling {
+        Sampling {
+            temperature,
+            top_k,
+            top_p,
+            min_p: 0.0,
+            seed: 0,
+            greedy: false,
+        }
+    }
+
+    /// Each given flag overrides only its own field of the file's sampling, `--greedy` ignores
+    /// the file, and a file every flag overrides is not read at all.
+    #[test]
+    fn sampling_flags_override_generation_config_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("generation_config.json");
+        let config = r#"{"do_sample": true, "temperature": 0.6, "top_k": 20, "top_p": 0.95}"#;
+        std::fs::write(&file, config).unwrap();
+        let cfg = |s: Sampling| s.config(dir.path()).ok().unwrap();
+        let from_file = SamplerConfig {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            ..SamplerConfig::GREEDY
+        };
+        assert_eq!(cfg(sampling(None, None, None)), from_file);
+        let top_k_5 = SamplerConfig {
+            top_k: 5,
+            ..from_file
+        };
+        assert_eq!(cfg(sampling(None, Some(5), None)), top_k_5);
+        let greedy = Sampling {
+            greedy: true,
+            ..sampling(None, None, None)
+        };
+        assert_eq!(cfg(greedy), SamplerConfig::GREEDY);
+
+        std::fs::write(&file, r#"{"do_sample": true, "top_k": "many"}"#).unwrap();
+        assert!(sampling(None, None, None).config(dir.path()).is_err());
+        let all = SamplerConfig {
+            temperature: 0.7,
+            top_k: 3,
+            top_p: 0.5,
+            ..SamplerConfig::GREEDY
+        };
+        assert_eq!(cfg(sampling(Some(0.7), Some(3), Some(0.5))), all);
     }
 }
