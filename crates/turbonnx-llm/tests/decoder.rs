@@ -1617,3 +1617,77 @@ fn the_model_fingerprint_covers_a_shard_the_index_names() {
     Decoder::load(p).unwrap();
     assert_ne!(ModelFingerprint::of_dir(p).unwrap(), before);
 }
+
+/// The bytes of a prompt cache header before the id count, for a model of `layers` layers.
+fn cache_header_len(layers: usize) -> usize {
+    8 + 4 + 1 + env!("CARGO_PKG_VERSION").len() + 32 + 4 + layers * 8
+}
+
+/// `bytes` with the sha256 at its end made right again.
+fn resealed(mut bytes: Vec<u8>) -> Vec<u8> {
+    let body = bytes.len() - 32;
+    let sum = sha2::Sha256::digest(&bytes[..body]);
+    bytes[body..].copy_from_slice(&sum);
+    bytes
+}
+
+/// A cache written by another turbonnx version, its checksum otherwise right, is refused with
+/// a message that names both versions and says to delete the file.
+#[test]
+fn a_prompt_cache_from_another_turbonnx_version_is_refused() {
+    let (dir, d) = model(&llama_tensors(false), false);
+    let d = d.unwrap();
+    let fp = ModelFingerprint::of_dir(dir.path()).unwrap();
+    let mut cache = KvCache::new(&d);
+    d.forward(&[3, 7, 1], &mut cache, None).unwrap();
+    let mut bytes = saved(&cache, &fp);
+    let ours = env!("CARGO_PKG_VERSION");
+    assert_eq!(&bytes[13..13 + ours.len()], ours.as_bytes());
+    let other: String = ours
+        .chars()
+        .map(|c| if c == '.' { '.' } else { '9' })
+        .collect();
+    assert_ne!(other, ours);
+    bytes[13..13 + ours.len()].copy_from_slice(other.as_bytes());
+    match KvCache::load(&d, &mut resealed(bytes).as_slice(), &fp) {
+        Err(TurbonnxError::Model(m)) => {
+            assert!(m.contains(&format!("written by turbonnx {other}")), "{m}");
+            assert!(m.contains(ours) && m.contains("delete the file"), "{m}");
+        }
+        other => panic!("expected a version error, got {:?}", other.map(|c| c.len())),
+    }
+}
+
+/// An id count past the model's positions is refused by name, before the file's length or any
+/// row is looked at; read from a file, a cache loads as from a stream.
+#[test]
+fn a_prompt_cache_with_more_ids_than_positions_is_refused() {
+    let (dir, d) = model(&llama_tensors(false), false);
+    let d = d.unwrap();
+    let fp = ModelFingerprint::of_dir(dir.path()).unwrap();
+    let mut cache = KvCache::new(&d);
+    d.forward(&[3, 7, 1], &mut cache, None).unwrap();
+    let good = saved(&cache, &fp);
+    let path = dir.path().join("p.cache");
+    std::fs::write(&path, &good).unwrap();
+    let loaded = KvCache::load_file(&d, &mut std::fs::File::open(&path).unwrap(), &fp).unwrap();
+    assert_eq!(saved(&loaded, &fp), good);
+
+    let at = cache_header_len(2);
+    let mut bytes = good;
+    bytes[at..at + 8].copy_from_slice(&65u64.to_le_bytes());
+    let bytes = resealed(bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    let file = KvCache::load_file(&d, &mut std::fs::File::open(&path).unwrap(), &fp);
+    for got in [KvCache::load(&d, &mut bytes.as_slice(), &fp), file] {
+        match got {
+            Err(TurbonnxError::Model(m)) => {
+                assert!(m.contains("65 ids, past the model's 64 positions"), "{m}")
+            }
+            other => panic!(
+                "expected the id count refused, got {:?}",
+                other.map(|c| c.len())
+            ),
+        }
+    }
+}

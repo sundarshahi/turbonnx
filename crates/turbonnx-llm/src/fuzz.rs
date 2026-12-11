@@ -11,16 +11,16 @@ const POSITIONS: usize = 64;
 const VOCAB: usize = 16;
 const FINGERPRINT: ModelFingerprint = ModelFingerprint([7; 32]);
 
-/// Prompt cache bytes -> `KvCache::load` for the fuzz model. Whether they loaded.
+/// Prompt cache bytes -> the loader for the fuzz model, with the length known (as from a file)
+/// and unknown (as from a stream). Whether they loaded; the two must agree, else it panics.
 pub fn kv_cache_load(data: &[u8]) -> bool {
-    KvCache::read(
-        SHAPE.to_vec(),
-        POSITIONS,
-        VOCAB,
-        &mut &data[..],
-        &FINGERPRINT,
-    )
-    .is_ok()
+    let load = |len: Option<u64>| {
+        let shape = SHAPE.to_vec();
+        KvCache::read(shape, POSITIONS, VOCAB, &mut &data[..], len, &FINGERPRINT).is_ok()
+    };
+    let sized = load(Some(data.len() as u64));
+    assert_eq!(sized, load(None), "the loader with and without the length");
+    sized
 }
 
 /// A valid prompt cache of `n` ids (at most 64) for the fuzz model, its values from `seed`.

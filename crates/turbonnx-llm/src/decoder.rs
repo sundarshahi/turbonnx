@@ -191,9 +191,10 @@ impl KvCache {
     }
 
     /// Writes the cache as a prompt cache file of the model `fp` names: [`CACHE_MAGIC`], the
-    /// version, `fp`, the layer count and each layer's `(kv_heads, head_dim)`, the id count, the
-    /// ids, each layer's keys then values (f32, so a load gives back the same bits), and a sha256
-    /// of all of that. Integers are little-endian u32, the id count u64.
+    /// format version, the turbonnx version that computed the keys and values (a length byte
+    /// and the text), `fp`, the layer count and each layer's `(kv_heads, head_dim)`, the id
+    /// count, the ids, each layer's keys then values (f32, so a load gives back the same bits),
+    /// and a sha256 of all of that. Integers are little-endian u32, the id count u64.
     pub fn save(&self, w: &mut impl Write, fp: &ModelFingerprint) -> Result<()> {
         let u32_of = |n: usize| {
             u32::try_from(n).map_err(|_| shape_err(format!("{n} does not fit a prompt cache")))
@@ -201,9 +202,12 @@ impl KvCache {
         let mut w = Hashing {
             io: w,
             sha: Sha256::new(),
+            read: 0,
         };
         w.put(CACHE_MAGIC)?;
         w.put(&CACHE_VERSION.to_le_bytes())?;
+        w.put(&[ENGINE.len() as u8])?;
+        w.put(ENGINE.as_bytes())?;
         w.put(&fp.0)?;
         w.put(&u32_of(self.shape.len())?.to_le_bytes())?;
         for &(heads, dim) in &self.shape {
@@ -236,33 +240,50 @@ impl KvCache {
         Ok(())
     }
 
-    /// Reads a cache [`KvCache::save`] wrote for `model`, whose fingerprint is `fp`. A file for
-    /// another model or of another shape, more ids than the model has positions, an id outside
-    /// the vocabulary, a short or longer file, or any changed byte (the sha256 at its end) is an
-    /// error. Rows are reserved only once the header holds, one layer at a time, so no more than
-    /// a layer is reserved ahead of the bytes read.
+    /// Reads a cache [`KvCache::save`] wrote for `model`, whose fingerprint is `fp`, from a
+    /// stream of unknown length. A file from another turbonnx version, for another model or of
+    /// another shape, more ids than the model has positions, an id outside the vocabulary, a
+    /// short or longer file, or any changed byte (the sha256 at its end) is an error. Rows are
+    /// reserved as their bytes arrive, so memory follows the bytes actually read.
     pub fn load(model: &Decoder, r: &mut impl Read, fp: &ModelFingerprint) -> Result<KvCache> {
         let spec = &model.spec;
-        Self::read(
-            model.cache_shape(),
-            spec.max_position_embeddings,
-            spec.vocab_size,
-            r,
-            fp,
-        )
+        let (max, vocab) = (spec.max_position_embeddings, spec.vocab_size);
+        Self::read(model.cache_shape(), max, vocab, r, None, fp)
     }
 
+    /// [`KvCache::load`] from a file, from its current position: the length the header gives
+    /// is checked against the file's before anything is reserved, and then rows are reserved
+    /// whole.
+    pub fn load_file(
+        model: &Decoder,
+        file: &mut std::fs::File,
+        fp: &ModelFingerprint,
+    ) -> Result<KvCache> {
+        use std::io::Seek;
+        let len = file
+            .metadata()?
+            .len()
+            .saturating_sub(file.stream_position()?);
+        let spec = &model.spec;
+        let (max, vocab) = (spec.max_position_embeddings, spec.vocab_size);
+        let mut r = std::io::BufReader::new(file);
+        Self::read(model.cache_shape(), max, vocab, &mut r, Some(len), fp)
+    }
+
+    /// The loader. `len` is the stream's length when known.
     pub(crate) fn read(
         shape: Vec<(usize, usize)>,
         max_positions: usize,
         vocab: usize,
         r: &mut impl Read,
+        len: Option<u64>,
         fp: &ModelFingerprint,
     ) -> Result<KvCache> {
         let bad = |why: String| TurbonnxError::Model(format!("prompt cache: {why}"));
         let mut r = Hashing {
             io: r,
             sha: Sha256::new(),
+            read: 0,
         };
         let mut magic = [0u8; 8];
         r.take(&mut magic)?;
@@ -270,9 +291,17 @@ impl KvCache {
             return Err(bad("not a turbonnx prompt cache file".into()));
         }
         let version = r.u32()?;
-        if version != CACHE_VERSION {
+        let mut engine = [0u8; 1];
+        r.take(&mut engine)?;
+        let mut engine = vec![0u8; usize::from(engine[0])];
+        r.take(&mut engine)?;
+        if version != CACHE_VERSION || engine != ENGINE.as_bytes() {
+            // ponytail: any other turbonnx version is refused, even one whose forward is
+            // unchanged; reuse across releases is not worth silently wrong keys and values.
             return Err(bad(format!(
-                "format version {version}, this turbonnx reads {CACHE_VERSION}"
+                "written by turbonnx {} (format {version}), this is turbonnx {ENGINE} (format \
+                 {CACHE_VERSION}); caches do not carry over between versions, delete the file",
+                String::from_utf8_lossy(&engine).escape_debug()
             )));
         }
         let mut file_fp = [0u8; 32];
@@ -306,8 +335,30 @@ impl KvCache {
                     "{n} ids, past the model's {max_positions} positions"
                 ))
             })?;
+        // the whole file's length, from the header, before anything is reserved.
+        let expected = (|| {
+            let n = u64::try_from(n).ok()?;
+            let mut total = r.read.checked_add(n.checked_mul(4)?)?;
+            for &(heads, dim) in &shape {
+                let layer = n.checked_mul(u64::try_from(heads).ok()?)?;
+                let layer = layer
+                    .checked_mul(u64::try_from(dim).ok()?)?
+                    .checked_mul(8)?;
+                total = total.checked_add(layer)?;
+            }
+            total.checked_add(32)
+        })();
+        if let Some(len) = len
+            && expected != Some(len)
+        {
+            return Err(bad(match expected {
+                Some(e) => format!("the header gives a file of {e} bytes, the file holds {len}"),
+                None => "the header gives a file too large to address".into(),
+            }));
+        }
+        let whole = len.is_some();
         let mut ids = Vec::new();
-        r.values(n, &mut ids, u32::from_le_bytes)?;
+        r.values(n, &mut ids, u32::from_le_bytes, whole)?;
         if let Some(id) = ids.iter().find(|&&id| id as usize >= vocab) {
             return Err(bad(format!("id {id} is outside the vocabulary of {vocab}")));
         }
@@ -321,7 +372,7 @@ impl KvCache {
             let row = mul(n, mul(heads, dim)?)?;
             for out in [&mut cache.k, &mut cache.v] {
                 let mut rows = Vec::new();
-                r.values(row, &mut rows, f32::from_le_bytes)?;
+                r.values(row, &mut rows, f32::from_le_bytes, whole)?;
                 out.push(rows);
             }
         }
@@ -340,7 +391,9 @@ impl KvCache {
 
 /// The first bytes of a prompt cache file.
 pub const CACHE_MAGIC: &[u8; 8] = b"TNXKVC\r\n";
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
+/// The turbonnx version whose forward computed a cache's keys and values.
+const ENGINE: &str = env!("CARGO_PKG_VERSION");
 /// Values converted per write or read (256 KiB).
 const CHUNK_VALUES: usize = 1 << 16;
 
@@ -352,10 +405,11 @@ fn eof(e: std::io::Error) -> TurbonnxError {
     }
 }
 
-/// A reader or writer that hashes every byte passed through it.
+/// A reader or writer that hashes every byte passed through it; `read` counts those read.
 struct Hashing<'a, T> {
     io: &'a mut T,
     sha: Sha256,
+    read: u64,
 }
 
 impl<T: Write> Hashing<'_, T> {
@@ -369,6 +423,7 @@ impl<T: Read> Hashing<'_, T> {
     fn take(&mut self, out: &mut [u8]) -> Result<()> {
         self.io.read_exact(out).map_err(eof)?;
         self.sha.update(&*out);
+        self.read = self.read.saturating_add(out.len() as u64);
         Ok(())
     }
 
@@ -384,14 +439,30 @@ impl<T: Read> Hashing<'_, T> {
         Ok(u64::from_le_bytes(b))
     }
 
-    /// Appends `n` 4-byte values to `out`, reserved up front with `try_reserve_exact`.
-    fn values<V>(&mut self, n: usize, out: &mut Vec<V>, conv: fn([u8; 4]) -> V) -> Result<()> {
-        out.try_reserve_exact(n)
-            .map_err(|e| shape_err(format!("prompt cache: {n} values: {e}")))?;
+    /// Appends `n` 4-byte values to `out`: reserved up front with `try_reserve_exact` when
+    /// `whole` (the stream's length was checked), else a chunk at a time as bytes arrive.
+    fn values<V>(
+        &mut self,
+        n: usize,
+        out: &mut Vec<V>,
+        conv: fn([u8; 4]) -> V,
+        whole: bool,
+    ) -> Result<()> {
+        let reserve = |out: &mut Vec<V>, k: usize| {
+            out.try_reserve(k)
+                .map_err(|e| shape_err(format!("prompt cache: {n} values: {e}")))
+        };
+        if whole {
+            out.try_reserve_exact(n)
+                .map_err(|e| shape_err(format!("prompt cache: {n} values: {e}")))?;
+        }
         let mut buf = vec![0u8; n.min(CHUNK_VALUES) * 4];
         let mut left = n;
         while left > 0 {
             let len = left.min(CHUNK_VALUES);
+            if !whole {
+                reserve(out, len)?;
+            }
             let bytes = &mut buf[..len * 4];
             self.take(bytes)?;
             out.extend(bytes.as_chunks::<4>().0.iter().map(|b| conv(*b)));
@@ -1144,6 +1215,39 @@ fn load_layer(ld: &mut Loader, spec: &ModelSpec, i: usize, ls: &LayerSpec) -> Re
 #[cfg(test)]
 mod tests {
     use turbonnx_core::{DType, Storage, Tensor};
+
+    /// A header whose id count gives a file far larger than the one read is refused, from a
+    /// file, before anything is reserved: the error is the length one, not an allocation or a
+    /// truncation found after reserving a layer of rows.
+    #[test]
+    fn a_prompt_cache_header_longer_than_its_file_is_refused_before_reserving() {
+        let shape = vec![(1024, 1024); 4];
+        let fp = crate::ModelFingerprint([1; 32]);
+        let empty = super::KvCache {
+            k: vec![Vec::new(); 4],
+            v: vec![Vec::new(); 4],
+            shape: shape.clone(),
+            ids: Vec::new(),
+        };
+        let mut bytes = Vec::new();
+        empty.save(&mut bytes, &fp).unwrap();
+        let at = bytes.len() - 32 - 8;
+        let n: u64 = 1 << 24;
+        bytes[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        let len = Some(bytes.len() as u64);
+        let max = usize::MAX;
+        let got = super::KvCache::read(shape, max, 16, &mut bytes.as_slice(), len, &fp);
+        match got {
+            Err(crate::TurbonnxError::Model(m)) => assert!(
+                m.contains(&format!("the file holds {}", bytes.len())),
+                "{m}"
+            ),
+            other => panic!(
+                "expected the length refused, got {:?}",
+                other.map(|c| c.len())
+            ),
+        }
+    }
 
     /// The chunked head gives each logit the bits one product over the whole widened table
     /// gives, at 1, 2 and 8 threads, for vocabularies whose last chunk is joined to the one

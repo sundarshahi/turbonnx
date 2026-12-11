@@ -14,8 +14,9 @@ use turbonnx_llm::fuzz;
 /// Inputs tried; the seed fixes every one of them.
 const ITERATIONS: usize = 20_000;
 const SEED: u64 = 0x9e5e_ed00_c0c0_0001;
-/// magic, version, fingerprint, layer count, two layers' shapes, id count.
-const HEADER: usize = 8 + 4 + 32 + 4 + 2 * 8 + 8;
+/// magic, format version, turbonnx version (a length byte and the text), fingerprint, layer
+/// count, two layers' shapes, id count.
+const HEADER: usize = 8 + 4 + 1 + env!("CARGO_PKG_VERSION").len() + 32 + 4 + 2 * 8 + 8;
 
 static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
