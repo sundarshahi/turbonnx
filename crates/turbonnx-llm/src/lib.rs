@@ -1,4 +1,5 @@
 mod config;
+mod control;
 mod decoder;
 pub mod error;
 pub mod fetch;
@@ -10,7 +11,8 @@ pub mod verify;
 mod weights;
 
 pub use config::{Activation, LayerSpec, ModelSpec, spec_from_config};
-pub use decoder::{Decoder, Generation, Hook, KvCache, Stop};
+pub use control::{StopStrings, first_stop};
+pub use decoder::{Control, Decoder, Generation, Hook, KvCache, Stop};
 pub use error::{Result, TurbonnxError};
 pub use sampler::{Sampler, SamplerConfig};
 pub use template::{ChatTemplate, Message};

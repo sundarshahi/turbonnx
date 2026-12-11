@@ -189,7 +189,7 @@ impl KvCache {
 }
 
 /// Why generation ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     /// An end-of-sequence id, kept as the last token.
     Eos,
@@ -197,16 +197,29 @@ pub enum Stop {
     MaxTokens,
     /// The next token would sit past `max_position_embeddings`.
     MaxPosition,
+    /// The decoded text holds this stop string; the token that completed it is the last.
+    String(String),
 }
 
 impl Stop {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Stop::Eos => "eos",
             Stop::MaxTokens => "max_tokens",
             Stop::MaxPosition => "max_position",
+            Stop::String(_) => "stop_string",
         }
     }
+}
+
+/// What generation does after a sampled token, as a control hook decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Control {
+    Continue,
+    /// Append these ids as if generated, then go on after them. They run together with the
+    /// sampled token as one multi-row forward, as a prompt does.
+    Force(Vec<u32>),
+    Stop(Stop),
 }
 
 /// Generated tokens (without the prompt), why they ended, and how many prompt tokens were
@@ -216,6 +229,23 @@ pub struct Generation {
     pub ids: Vec<u32>,
     pub stop: Stop,
     pub reused: usize,
+}
+
+impl Generation {
+    /// The generated ids decoded without end-of-sequence ids or skipped special tokens, cut
+    /// after the stop string when one ended generation: the last token can decode past it.
+    pub fn text(&self, tok: &Tokenizer) -> Result<String> {
+        let ids: Vec<u32> = (self.ids.iter().copied())
+            .filter(|id| !tok.eos_ids.contains(id))
+            .collect();
+        let mut text = tok.decode(&ids, true)?;
+        if let Stop::String(s) = &self.stop
+            && let Some(i) = text.find(s.as_str())
+        {
+            text.truncate(i + s.len());
+        }
+        Ok(text)
+    }
 }
 
 fn is_float(d: DType) -> bool {
@@ -716,6 +746,24 @@ impl Decoder {
         max_new_tokens: usize,
         sampler: &mut Sampler,
         cache: &mut KvCache,
+        on_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<Generation> {
+        let go_on = |_: &[u32]| Ok(Control::Continue);
+        self.generate_controlled(prompt, max_new_tokens, sampler, cache, go_on, on_token)
+    }
+
+    /// `generate_with_cache` with a control hook, called with the ids generated so far after
+    /// each sampled token that is not end-of-sequence. `Control::Force` appends ids, which
+    /// count towards `max_new_tokens` (they are cut to fit) and are passed to `on_token`; they
+    /// are not themselves shown to the hook. When generation ends right after forced ids, the
+    /// cache lacks them as it lacks the last token.
+    pub fn generate_controlled(
+        &self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        cache: &mut KvCache,
+        mut control: impl FnMut(&[u32]) -> Result<Control>,
         mut on_token: impl FnMut(u32) -> Result<()>,
     ) -> Result<Generation> {
         let eos_ids = &self.tokenizer()?.eos_ids;
@@ -744,6 +792,7 @@ impl Decoder {
         );
         let mut history = prompt.to_vec();
         let mut logits = self.forward(&prompt[reused..], cache, None)?;
+        let mut next = Vec::new();
         loop {
             let token = sampler.sample(&logits, &history);
             history.push(token);
@@ -753,14 +802,32 @@ impl Decoder {
                 out.stop = Stop::Eos;
                 return Ok(out);
             }
+            next.clear();
+            next.push(token);
+            match control(&out.ids)? {
+                Control::Continue => {}
+                Control::Stop(stop) => {
+                    out.stop = stop;
+                    return Ok(out);
+                }
+                Control::Force(mut ids) => {
+                    ids.truncate(max_new_tokens - out.ids.len());
+                    for &id in &ids {
+                        on_token(id)?;
+                    }
+                    history.extend_from_slice(&ids);
+                    out.ids.extend_from_slice(&ids);
+                    next.extend(ids);
+                }
+            }
             if out.ids.len() == max_new_tokens {
                 return Ok(out);
             }
-            if cache.len() >= self.spec.max_position_embeddings {
+            if cache.len() + next.len() > self.spec.max_position_embeddings {
                 out.stop = Stop::MaxPosition;
                 return Ok(out);
             }
-            logits = self.forward(&[token], cache, None)?;
+            logits = self.forward(&next, cache, None)?;
         }
     }
 }

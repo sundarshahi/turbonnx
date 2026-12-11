@@ -4,7 +4,10 @@ use std::path::Path;
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 use serde_json::json;
-use turbonnx_llm::{Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, TurbonnxError};
+use turbonnx_llm::{
+    Control, Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, StopStrings, Tokenizer,
+    TurbonnxError,
+};
 
 fn greedy() -> SamplerConfig {
     SamplerConfig {
@@ -862,4 +865,155 @@ fn sampling_defaults_come_from_generation_config() {
         let e = defaults(Some(bad.clone())).unwrap_err().to_string();
         assert!(e.contains("generation_config.json"), "{bad}: {e}");
     }
+}
+
+/// The tiny model with room for long generations and no end-of-sequence id.
+fn long_model() -> (tempfile::TempDir, Decoder) {
+    let (dir, _) = model_with(
+        &llama_tensors(false),
+        json!({"max_position_embeddings": 512}),
+    );
+    std::fs::write(
+        dir.path().join("generation_config.json"),
+        r#"{"eos_token_id": []}"#,
+    )
+    .unwrap();
+    let decoder = Decoder::load(dir.path()).unwrap();
+    (dir, decoder)
+}
+
+/// The generation loop as it was before control hooks: sample, run the token, repeat.
+fn reference_generate(d: &Decoder, prompt: &[u32], n: usize, cfg: SamplerConfig) -> Vec<u32> {
+    let mut sampler = Sampler::new(cfg).unwrap();
+    let mut cache = KvCache::new(d);
+    let mut history = prompt.to_vec();
+    let mut logits = d.forward(prompt, &mut cache, None).unwrap();
+    let mut out = Vec::new();
+    loop {
+        let token = sampler.sample(&logits, &history);
+        history.push(token);
+        out.push(token);
+        if out.len() == n {
+            return out;
+        }
+        logits = d.forward(&[token], &mut cache, None).unwrap();
+    }
+}
+
+/// With no controls, generation is token for token what it was: greedy, and seeded sampling,
+/// over 256 tokens, through `generate` and through `generate_controlled` with a hook that only
+/// continues (and with an empty set of stop strings).
+#[test]
+fn no_controls_generate_as_before() {
+    let (_dir, d) = long_model();
+    let tok = d.tokenizer().unwrap();
+    let prompt = [3u32, 7, 1, 12];
+    for cfg in [greedy(), hot(7), hot(8)] {
+        let want = reference_generate(&d, &prompt, 256, cfg);
+        let mut sampler = Sampler::new(cfg).unwrap();
+        let plain = d.generate(&prompt, 256, &mut sampler, |_| Ok(())).unwrap();
+        assert_eq!((&plain.ids, &plain.stop), (&want, &Stop::MaxTokens));
+        let stops = StopStrings::new(tok, Vec::new()).unwrap();
+        let mut sampler = Sampler::new(cfg).unwrap();
+        let mut seen = Vec::new();
+        let controlled = d
+            .generate_controlled(
+                &prompt,
+                256,
+                &mut sampler,
+                &mut KvCache::new(&d),
+                |ids| stops.check(ids),
+                |id| {
+                    seen.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(controlled, plain);
+        assert_eq!(seen, want);
+    }
+    // the sampled runs are not one repeated token.
+    let distinct: std::collections::BTreeSet<_> = reference_generate(&d, &prompt, 256, hot(7))
+        .into_iter()
+        .collect();
+    assert!(distinct.len() > 4, "{distinct:?}");
+}
+
+/// The first `n` ids of `ids` whose decoded text holds `stop`, and that text cut after it.
+fn first_completion(tok: &Tokenizer, ids: &[u32], stop: &str) -> (usize, String) {
+    for n in 1..=ids.len() {
+        let text = tok.decode(&ids[..n], true).unwrap();
+        if let Some(i) = text.find(stop) {
+            return (n, text[..i + stop.len()].to_string());
+        }
+    }
+    panic!("{stop:?} never appears");
+}
+
+/// A stop string ends generation on the token that completes it, whether it spans two tokens or
+/// three, or begins like an earlier stretch of text that did not finish it; the text ends with
+/// the stop string even when the last token decodes past it.
+#[test]
+fn stop_strings_end_on_the_completing_token() {
+    let (_dir, d) = long_model();
+    let tok = d.tokenizer().unwrap();
+    // the tokenizer decodes ids 0..16 as `w0`..`w15`, joined by spaces.
+    let ids = [3u32, 7, 12, 3, 8, 5];
+    assert_eq!(tok.decode(&ids, true).unwrap(), "w3 w7 w12 w3 w8 w5");
+    let stopped = |stop: &str| {
+        let stops = StopStrings::new(tok, vec![stop.to_string()]).unwrap();
+        (1..=ids.len())
+            .find(|&n| stops.check(&ids[..n]).unwrap() != Control::Continue)
+            .map(|n| {
+                let g = turbonnx_llm::Generation {
+                    ids: ids[..n].to_vec(),
+                    stop: Stop::String(stop.into()),
+                    reused: 0,
+                };
+                (n, g.text(tok).unwrap())
+            })
+    };
+    // across two tokens, ending inside the second.
+    assert_eq!(stopped("3 w7"), Some((2, "w3 w7".into())));
+    assert_eq!(stopped("7 w1"), Some((3, "w3 w7 w1".into())));
+    // across three tokens.
+    assert_eq!(stopped("3 w7 w"), Some((3, "w3 w7 w".into())));
+    // `w3 w` first matches inside `w3 w7`, which does not finish `w3 w8`.
+    assert_eq!(stopped("w3 w8"), Some((5, "w3 w7 w12 w3 w8".into())));
+    assert_eq!(stopped("w9"), None);
+    // of two stop strings, the one that ends first.
+    let both = StopStrings::new(tok, vec!["w5".into(), "w12".into()]).unwrap();
+    assert_eq!(
+        both.check(&ids).unwrap(),
+        Control::Stop(Stop::String("w12".into()))
+    );
+    assert!(StopStrings::new(tok, vec![String::new()]).is_err());
+
+    // In a real generation: the output stops at the first token completing a stop string taken
+    // from the middle of an unstopped run, and its text ends with it.
+    let prompt = [3u32, 7, 1, 12];
+    let free = d
+        .generate(&prompt, 40, &mut Sampler::new(hot(3)).unwrap(), |_| Ok(()))
+        .unwrap();
+    let full = tok.decode(&free.ids, true).unwrap();
+    // a stop string that starts in the 20th token's text and ends in the 22nd's.
+    let start = tok.decode(&free.ids[..19], true).unwrap().len() + 2;
+    let end = tok.decode(&free.ids[..21], true).unwrap().len() + 2;
+    let stop = full[start..end].to_string();
+    let (n, text) = first_completion(tok, &free.ids, &stop);
+    let stops = StopStrings::new(tok, vec![stop.clone()]).unwrap();
+    let out = d
+        .generate_controlled(
+            &prompt,
+            40,
+            &mut Sampler::new(hot(3)).unwrap(),
+            &mut KvCache::new(&d),
+            |ids| stops.check(ids),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(out.ids, free.ids[..n]);
+    assert_eq!(out.stop, Stop::String(stop.clone()));
+    assert_eq!(out.text(tok).unwrap(), text);
+    assert!(text.ends_with(&stop), "{text:?} {stop:?}");
 }
