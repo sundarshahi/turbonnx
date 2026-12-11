@@ -1457,12 +1457,25 @@ fn the_model_fingerprint_covers_what_the_cache_depends_on() {
     std::fs::write(p.join("generation_config.json"), r#"{"eos_token_id": [2]}"#).unwrap();
     std::fs::write(p.join("chat_template.jinja"), "{{ messages }}").unwrap();
     assert_eq!(fp(), base);
-    for name in ["config.json", "tokenizer_config.json"] {
+    // each listed file, changed or added (an index that names the same one shard), changes it.
+    let map: serde_json::Map<String, serde_json::Value> = (llama_tensors(false).keys())
+        .map(|n| (n.clone(), json!("model.safetensors")))
+        .collect();
+    let index = json!({ "weight_map": map }).to_string();
+    for name in turbonnx_llm::fetch::FINGERPRINT_FILES {
         let path = p.join(name);
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, format!("{text} ")).unwrap();
+        let old = std::fs::read_to_string(&path).ok();
+        let new = match (&old, name) {
+            (Some(text), _) => format!("{text} "),
+            (None, "model.safetensors.index.json") => index.clone(),
+            (None, _) => "x".to_string(),
+        };
+        std::fs::write(&path, new).unwrap();
         assert_ne!(fp(), base, "{name}");
-        std::fs::write(&path, text).unwrap();
+        match &old {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
         assert_eq!(fp(), base, "{name}");
     }
 }
