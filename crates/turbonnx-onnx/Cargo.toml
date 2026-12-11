@@ -2,7 +2,10 @@
 name = "turbonnx-onnx"
 version = "0.3.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+description = "A pure-Rust ONNX inference engine for the CPU"
+repository.workspace = true
 
 [dependencies]
 gemm = "0.19.0"
