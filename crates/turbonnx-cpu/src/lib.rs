@@ -83,7 +83,19 @@ fn gemv_takes(n: usize, k: usize) -> bool {
 /// rows on Qwen3-0.6B's projection shapes, one pass of `gemm_rows` took 9.8 ms against gemm's
 /// 17.3 ms (Apple M2 Pro, every core). On 2 threads a 16-row forward ran 2.8% slower than on
 /// gemm: compute-bound there, and gemm fuses its multiply-adds, which this order cannot.
-const GEMM_ROWS_MAX: usize = 16;
+// Shared with turbonnx-llm's verify width; not a stable API.
+#[doc(hidden)]
+pub const GEMM_ROWS_MAX: usize = 16;
+
+/// Whether `matmul_f32` runs a product of `m` rows (`k` inputs, `n` outputs) on `gemm_rows`,
+/// where row r has the bits a single-row product of row r gives: 2 to `GEMM_ROWS_MAX` rows on
+/// aarch64, on the single-row path's own condition. A caller that needs those bits for a
+/// product this rejects runs its rows one at a time (turbonnx-llm's verify steps).
+// Shared with turbonnx-llm; the routing rule itself, not a stable API.
+#[doc(hidden)]
+pub fn multi_row_kernel_takes(m: usize, n: usize, k: usize) -> bool {
+    (2..=GEMM_ROWS_MAX).contains(&m) && gemv_takes(n, k)
+}
 
 /// `out[j] = dot_gemm_order(a, b_t[j])` for each row of `b_t` (rows of `a.len()`), on the
 /// calling thread.
@@ -138,7 +150,7 @@ pub fn matmul_f32(
         }
         return Ok(());
     }
-    if (2..=GEMM_ROWS_MAX).contains(&m) && gemv_takes(n, k) {
+    if multi_row_kernel_takes(m, n, k) {
         let neon = isa::caps().neon;
         let parts = par::parts(
             m.saturating_mul(n).saturating_mul(k),

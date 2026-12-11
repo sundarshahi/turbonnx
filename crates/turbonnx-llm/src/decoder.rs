@@ -48,18 +48,20 @@ struct Linear {
 /// Most rows a forward keeps a single-row product's bits for: the token before a draft and
 /// [`MAX_DRAFT`] draft tokens.
 const VERIFY_ROWS: usize = MAX_DRAFT + 1;
+// every verify width runs on `matmul_f32`'s multi-row kernel when the shape allows.
+const _: () = assert!(VERIFY_ROWS <= turbonnx_cpu::GEMM_ROWS_MAX);
 
 /// Whether a product of `m` rows (`k` inputs, `n` outputs) runs one row at a time so that each
 /// row has a single-row product's bits. On aarch64 `matmul_f32` gives 2 to 16 rows those bits
-/// itself above `GEMM_SMALL_OUTPUTS` outputs with `k` over 2; below that gemm's multi-row path
-/// sums in another order, and such products are small. Elsewhere nothing is kept (x86_64's
-/// gemm sums 1 row and many rows in different orders at every size).
+/// itself when `multi_row_kernel_takes`; other shapes go to gemm's multi-row path, which sums
+/// in another order, and are small. Elsewhere nothing is kept (x86_64's gemm sums 1 row and
+/// many rows in different orders at every size).
 fn per_row(m: usize, n: usize, k: usize) -> bool {
     cfg!(target_arch = "aarch64")
         && (2..=VERIFY_ROWS).contains(&m)
         && n > 0
         && k > 0
-        && (n <= GEMM_SMALL_OUTPUTS || k <= 2)
+        && !turbonnx_cpu::multi_row_kernel_takes(m, n, k)
 }
 
 impl Linear {
