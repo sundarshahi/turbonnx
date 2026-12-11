@@ -217,8 +217,10 @@ impl Sampling {
 #[derive(clap::Args)]
 struct Controls {
     /// A chat-template variable (repeatable), as `apply_chat_template(..., NAME=VALUE)`: the
-    /// value is read as JSON, else taken as a string. `enable_thinking=false` turns Qwen3's
-    /// thinking off; `reasoning_effort=high` is gpt-oss's and Granite's knob.
+    /// value is read as JSON (`false`, `512`, `["a"]`), Python's `True`, `False` and `None` as
+    /// `true`, `false` and `null`, and anything else as a string. `enable_thinking=false` (or
+    /// `False`) turns Qwen3's thinking off; `reasoning_effort=high` is gpt-oss's and Granite's
+    /// knob.
     #[arg(long = "template-arg", value_name = "NAME=VALUE", value_parser = llm::parse_template_arg)]
     template_args: Vec<(String, serde_json::Value)>,
     /// A JSON file with the tools the chat template shows the model: an array of tool schemas,

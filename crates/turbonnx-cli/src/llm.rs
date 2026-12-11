@@ -31,8 +31,8 @@ fn template(model: &Decoder) -> Result<&ChatTemplate, CliError> {
         .ok_or_else(|| CliError::Runtime("the model has no chat template".into()))
 }
 
-/// `name=value` for `--template-arg`: the value is JSON when it parses as JSON, else the text
-/// as a string.
+/// `name=value` for `--template-arg`: the value is JSON when it parses as JSON, Python's `True`,
+/// `False` and `None` are `true`, `false` and `null`, and anything else is the text as a string.
 pub(crate) fn parse_template_arg(s: &str) -> Result<(String, Value), String> {
     let (name, value) = s
         .split_once('=')
@@ -40,7 +40,12 @@ pub(crate) fn parse_template_arg(s: &str) -> Result<(String, Value), String> {
     if name.is_empty() {
         return Err(format!("expected NAME=VALUE, got {s:?}"));
     }
-    let value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.into()));
+    let value = match value {
+        "True" => Value::Bool(true),
+        "False" => Value::Bool(false),
+        "None" => Value::Null,
+        _ => serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.into())),
+    };
     Ok((name.to_string(), value))
 }
 

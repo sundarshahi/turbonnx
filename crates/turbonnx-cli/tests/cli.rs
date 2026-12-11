@@ -899,6 +899,39 @@ fn generate_controls_reach_the_template_and_the_loop() {
     assert_eq!(stdout(&streamed), format!("{}\n", &text[..end]));
 }
 
+/// `--template-arg` reads Python's `True`, `False` and `None` as JSON's `true`, `false` and
+/// `null`, so `enable_thinking=False` turns thinking off as it does in Python, where the string
+/// `"False"` would be truthy and leave it on.
+#[test]
+fn template_args_read_python_spellings() {
+    let tmp = TempDir::new("python_spellings");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let prompt = |arg: &str| {
+        generate_json(&[
+            "generate",
+            m,
+            "--chat",
+            "w7",
+            "--max-tokens",
+            "1",
+            "--greedy",
+            "--json",
+            "--template-arg",
+            arg,
+        ])["prompt_ids"]
+            .clone()
+    };
+    let off = serde_json::json!([9, 2, 7, 3]);
+    let on = serde_json::json!([2, 7, 3]);
+    assert_eq!(prompt("enable_thinking=false"), off);
+    assert_eq!(prompt("enable_thinking=False"), off);
+    assert_eq!(prompt("enable_thinking=True"), on);
+    assert_eq!(prompt("enable_thinking=None"), on);
+    // only the exact spellings: `FALSE` stays a (truthy) string.
+    assert_eq!(prompt("enable_thinking=FALSE"), on);
+}
+
 /// Malformed controls fail with a clear message and never a panic: a `--template-arg` without
 /// `=` or with an empty name (a usage error, exit 2); a `--tools` file that is missing, not
 /// JSON, nested past serde_json's limit or not an array of objects; a template variable named
