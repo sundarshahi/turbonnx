@@ -356,23 +356,62 @@ fn an_outside_symlink_is_refused_before_it_is_opened() {
 }
 
 /// A Constant's value tensor stored as external data is read like an initializer's, by both
-/// loaders.
+/// loaders, from beside the model or from a nested directory (`a/b/const.bin`).
 #[test]
 fn constant_attribute_external_data_is_inlined() {
+    use turbonnx_onnx::{Session, Tensor};
+
+    for location in ["const.bin", "a/b/const.bin"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join(location), constant_bytes()).unwrap();
+        let model_path = constant_model_at(dir.path(), location);
+        let heap = Session::new(load_model(&model_path).expect("load")).expect("session");
+        let mapped = Session::from_path(&model_path).expect("mapped session");
+        for s in [heap, mapped] {
+            let out = s.run(vec![]).expect("run");
+            let Tensor::F32(y) = &out[0].1 else {
+                panic!("F32 output expected");
+            };
+            assert_eq!(
+                y.iter().copied().collect::<Vec<_>>(),
+                CONSTANT,
+                "{location}"
+            );
+        }
+    }
+}
+
+/// A tensor still marked as external data (a model built in memory, never through a loader)
+/// is an error that says so, not a length mismatch.
+#[test]
+fn an_unloaded_external_tensor_is_named_as_such() {
+    let t = TensorProto {
+        name: "w".to_string(),
+        data_type: 1,
+        dims: vec![2],
+        data_location: 1,
+        external_data: vec![external_data_entry("location", "w.bin")],
+        ..Default::default()
+    };
+    let err = turbonnx_onnx::Tensor::from_proto(&t).expect_err("no data was loaded");
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("external data")),
+        "{err:?}"
+    );
+}
+
+/// A model whose one node is a Constant of `[3.0, -1.25]`, stored as external data at
+/// `location`, written as `dir/model.onnx`; returns that path.
+fn constant_model_at(dir: &std::path::Path, location: &str) -> std::path::PathBuf {
     use turbonnx_onnx::__private::onnx::{
         AttributeProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
     };
-    use turbonnx_onnx::{Session, Tensor};
-
-    let dir = tempfile::tempdir().unwrap();
-    let values = [3.0f32, -1.25];
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    std::fs::write(dir.path().join("const.bin"), &bytes).unwrap();
     let value = TensorProto {
         data_type: 1,
         dims: vec![2],
         data_location: 1,
-        external_data: vec![external_data_entry("location", "const.bin")],
+        external_data: vec![external_data_entry("location", location)],
         ..Default::default()
     };
     let model = ModelProto {
@@ -401,34 +440,47 @@ fn constant_attribute_external_data_is_inlined() {
         }),
         ..Default::default()
     };
-    let model_path = dir.path().join("model.onnx");
-    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
-    let heap = Session::new(load_model(&model_path).expect("load")).expect("session");
-    let mapped = Session::from_path(&model_path).expect("mapped session");
-    for s in [heap, mapped] {
-        let out = s.run(vec![]).expect("run");
-        let Tensor::F32(y) = &out[0].1 else {
-            panic!("F32 output expected");
-        };
-        assert_eq!(y.iter().copied().collect::<Vec<_>>(), values);
-    }
+    let path = dir.join("model.onnx");
+    std::fs::write(&path, model.encode_to_vec()).unwrap();
+    path
 }
 
-/// A tensor still marked as external data (a model built in memory, never through a loader)
-/// is an error that says so, not a length mismatch.
+const CONSTANT: [f32; 2] = [3.0, -1.25];
+
+fn constant_bytes() -> Vec<u8> {
+    CONSTANT.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A directory on the external data path that is a symbolic link is refused by both loaders,
+/// whether it points within the model directory (the file it reaches is a plain one there) or
+/// out of it.
+#[cfg(unix)]
 #[test]
-fn an_unloaded_external_tensor_is_named_as_such() {
-    let t = TensorProto {
-        name: "w".to_string(),
-        data_type: 1,
-        dims: vec![2],
-        data_location: 1,
-        external_data: vec![external_data_entry("location", "w.bin")],
-        ..Default::default()
-    };
-    let err = turbonnx_onnx::Tensor::from_proto(&t).expect_err("no data was loaded");
-    assert!(
-        matches!(&err, TurbonnxError::Model(m) if m.contains("external data")),
-        "{err:?}"
-    );
+fn a_symlinked_directory_on_the_external_data_path_is_refused() {
+    use turbonnx_onnx::Session;
+    let root = tempfile::tempdir().unwrap();
+    let (model, out) = (root.path().join("model"), root.path().join("out"));
+    for d in [model.join("real"), out.clone()] {
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("const.bin"), constant_bytes()).unwrap();
+    }
+    std::os::unix::fs::symlink(model.join("real"), model.join("inside")).unwrap();
+    std::os::unix::fs::symlink(&out, model.join("outside")).unwrap();
+
+    for (location, says) in [
+        ("inside/const.bin", "symbolic link"),
+        ("outside/const.bin", "outside the model directory"),
+    ] {
+        let model_path = constant_model_at(&model, location);
+        let heap = load_model(&model_path).map(|_| ());
+        let mapped = Session::from_path(&model_path).map(|_| ());
+        for got in [heap, mapped] {
+            assert!(
+                matches!(&got, Err(TurbonnxError::Model(m)) if m.contains(says)),
+                "{location}: {got:?}"
+            );
+        }
+    }
+    let model_path = constant_model_at(&model, "real/const.bin");
+    Session::from_path(&model_path).expect("the same file, without the link");
 }

@@ -25,7 +25,8 @@ use std::sync::Mutex;
 /// bytes read from the referenced external file and inlined into
 /// `raw_data`, with `data_location` reset to `DEFAULT`. The external file's
 /// `location` must be a relative path, with no `..` component and no root,
-/// that stays inside the model's own directory once canonicalized, and name a
+/// that stays inside the model's own directory once canonicalized, with no
+/// symbolic link on it (on Unix; it is opened one component at a time), and name a
 /// regular file with no other hard link (a hard link to a file elsewhere
 /// would pass the path check). The file is checked on the handle the bytes
 /// are then read from, so it cannot be swapped in between. The same inlining
@@ -261,10 +262,10 @@ fn open_external_data(
         ))
     };
     // Checked before the open, so nothing outside the directory and no device or FIFO is
-    // opened, unless the path is swapped between this check and the open. The last component
-    // cannot be swapped for a link (`open_checked` does not follow one), but it can be for a
-    // FIFO (non-blocking, the open returns), and a directory on the path can be swapped for a
-    // link. The checks on the opened file below then refuse the read either way.
+    // opened, unless the path is swapped between this check and the open. On Unix the open
+    // (`open_beneath`) follows no link on the path, so a link swapped in since fails it; a
+    // FIFO swapped in opens without blocking, and the checks on the opened file below refuse
+    // it. Elsewhere the checks on the opened file are what refuse a swap.
     let canonical_target = resolved.canonicalize()?;
     if !canonical_target.starts_with(canonical_model_dir) {
         return Err(outside());
@@ -272,7 +273,16 @@ fn open_external_data(
     if !std::fs::metadata(&canonical_target)?.is_file() {
         return Err(not_a_file());
     }
-    let file = open_checked(&canonical_target)?;
+    #[cfg(unix)]
+    let file = open_beneath(model_dir, rel_path).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP | libc::ENOTDIR) => TurbonnxError::Model(format!(
+            "external_data location '{location}' has a symbolic link on its path, which \
+             turbonnx does not follow inside a model directory; put the file itself there"
+        )),
+        _ => e.into(),
+    })?;
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&canonical_target)?;
     let meta = file.metadata()?;
     // A directory or device is never tensor data either.
     if !meta.is_file() {
@@ -302,15 +312,54 @@ fn open_external_data(
     Ok((canonical_target, file))
 }
 
-/// Opens the path `open_external_data` checked, for reading. On Unix it does not follow a link
-/// in the last component (a link swapped in since the check is an error), and does not block
-/// on a FIFO swapped in, which the checks on the opened file then refuse.
-fn open_checked(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    open.open(path)
+/// Opens `rel` (relative, with no `..`: `open_external_data` checks) for reading, beneath the
+/// directory `dir`, one component at a time from a handle on `dir`, following no symbolic
+/// link: each directory with `O_NOFOLLOW | O_DIRECTORY`, the last component with
+/// `O_NOFOLLOW | O_NONBLOCK`. A link anywhere on the path, even one swapped in while this
+/// runs, fails the open (`ELOOP`, or `ENOTDIR` for a directory) instead of reaching its
+/// target, and a FIFO does not block it.
+#[cfg(unix)]
+fn open_beneath(dir: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let open_at = |at: &OwnedFd, name: &OsStr, flags: libc::c_int| {
+        let name = CString::new(name.as_bytes()).map_err(|_| invalid())?;
+        // SAFETY: `at` is an open directory and `name` is NUL-terminated. There is no
+        // O_CREAT, so no mode argument.
+        let fd = unsafe {
+            libc::openat(
+                at.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened here, and nothing else owns it.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let names: Vec<&OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let (last, dirs) = names.split_last().ok_or_else(invalid)?;
+    let mut at: OwnedFd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)?
+        .into();
+    for name in dirs {
+        at = open_at(&at, name, libc::O_DIRECTORY)?;
+    }
+    Ok(open_at(&at, last, libc::O_NONBLOCK)?.into())
 }
 
 /// Start and end addresses of every file `map_file` mapped that is still
@@ -474,19 +523,55 @@ pub(crate) fn detach_from_file(graph: &mut GraphProto) {
 mod tests {
     use super::*;
 
-    /// The checked path is opened without following a link in its last component, so a link
-    /// swapped in there after the check fails to open instead of reaching its target.
+    /// A FIFO at `path` (`mkfifo`: opened without `O_NONBLOCK`, it would block).
+    #[cfg(unix)]
+    fn fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path.
+        assert_eq!(
+            unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
+            0,
+            "mkfifo {path:?}"
+        );
+    }
+
+    /// `open_beneath` follows no symbolic link, in the last component or in a directory on
+    /// the path, whether it points out of the directory or within it: the open fails before
+    /// it reaches the target (here a FIFO, which the open would return a handle on). A path
+    /// with no link opens, nested or not.
     #[cfg(unix)]
     #[test]
-    fn open_checked_refuses_a_link_in_the_last_component() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("weights.bin");
-        std::fs::write(&file, [0u8; 16]).unwrap();
-        let link = dir.path().join("swapped.bin");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(open_checked(&file).is_ok());
-        let err = open_checked(&link).expect_err("a link in the last component");
-        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+    fn open_beneath_follows_no_link_on_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (model, out) = (root.path().join("model"), root.path().join("out"));
+        for d in [&model, &out, &model.join("a/b")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        fifo(&out.join("w.bin"));
+        fifo(&model.join("a/b/w.bin"));
+        std::fs::write(model.join("a/b/plain.bin"), [0u8; 4]).unwrap();
+        std::os::unix::fs::symlink(&out, model.join("to_out")).unwrap();
+        std::os::unix::fs::symlink(model.join("a"), model.join("to_a")).unwrap();
+        std::os::unix::fs::symlink("b", model.join("a/to_b")).unwrap();
+        std::os::unix::fs::symlink("b/plain.bin", model.join("a/last")).unwrap();
+
+        for rel in [
+            "to_out/w.bin",
+            "to_a/b/w.bin",
+            "a/to_b/w.bin",
+            "a/to_b/plain.bin",
+            "a/last",
+        ] {
+            let err = open_beneath(&model, Path::new(rel)).expect_err(rel);
+            assert!(
+                matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+                "{rel}: {err}"
+            );
+        }
+        for rel in ["a/b/plain.bin", "./a/b/plain.bin", "a/b/w.bin"] {
+            open_beneath(&model, Path::new(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        }
     }
 
     /// The `Rss:` of the `/proc/self/smaps` block whose range holds `addr`.
