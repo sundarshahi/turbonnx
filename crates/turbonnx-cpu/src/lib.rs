@@ -78,8 +78,11 @@ fn gemv_takes(n: usize, k: usize) -> bool {
     cfg!(target_arch = "aarch64") && n > GEMM_SMALL_OUTPUTS && k > 2
 }
 
-/// Most rows of `a` a product runs on `gemm_rows`; more (prefill) go to gemm, whose threaded
-/// GEMM wins once a weight row is reused that many times.
+/// Most rows of `a` a product runs on `gemm_rows`; more (prefill) go to gemm. A cap, not a
+/// measured crossover: a speculative verify step is at most 16 rows (G1 Task 9i, 9j). At 16
+/// rows on Qwen3-0.6B's projection shapes, one pass of `gemm_rows` took 9.8 ms against gemm's
+/// 17.3 ms (Apple M2 Pro, every core). On 2 threads a 16-row forward ran 2.8% slower than on
+/// gemm: compute-bound there, and gemm fuses its multiply-adds, which this order cannot.
 const GEMM_ROWS_MAX: usize = 16;
 
 /// `out[j] = dot_gemm_order(a, b_t[j])` for each row of `b_t` (rows of `a.len()`), on the
@@ -98,9 +101,12 @@ fn gemv_rows(a: &[f32], b_t: &[f32], out: &mut [f32], neon: bool) {
 /// it is split into column blocks, one gemm call per block. Either way each output keeps the
 /// reduction order of the unsplit gemm call, so the result is bit-identical.
 ///
-/// On aarch64, 2 to `GEMM_ROWS_MAX` rows (a short prompt, a verify step) run on `gemm_rows`,
-/// which reads each weight row once for all of them, blocks of `b_t` split over the pool the
-/// same way. Row r of the result has the bits a single-row product of row r gives.
+/// On aarch64, 2 to `GEMM_ROWS_MAX` rows (a short prompt, a verify step) with more than
+/// `GEMM_SMALL_OUTPUTS` outputs and `k` above 2 (the single-row path's own condition) run on
+/// `gemm_rows`, which reads each weight row once for all of them, blocks of `b_t` split over
+/// the pool the same way. Row r of the result has the bits a single-row product of row r gives.
+/// That holds on aarch64 only: on x86_64 every `m` goes to gemm, whose multi-row order is not
+/// its single-row one.
 pub fn matmul_f32(
     a: &[f32],
     b_t: &[f32],
