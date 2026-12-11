@@ -272,14 +272,45 @@ fn think_budget_table_matches_the_local_templates() {
     // Granite 4's prompt opens `<think>\n` itself.
     assert!(starts_inside(granite, "GraniteForCausalLM", "Q", json!({})));
     assert!(!starts_inside(granite, "GraniteForCausalLM", "Q", off));
-    // Gemma 4 opens `<|channel>thought\n` after a tool response.
-    let tok = Tokenizer::from_dir(&home().join("models/google/gemma-4-12B-it")).unwrap();
-    let opened = tok
-        .encode("<turn|>\n<|turn>model\n<|channel>thought\n", false)
+    // Gemma 4's template opens `<|channel>thought\n` after a tool response when thinking is on.
+    let spec: Value = serde_json::from_slice(
+        &fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/template_conversations.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let conv = (spec["conversations"].as_array().unwrap().iter())
+        .find(|c| c["name"] == "tool_call_and_result")
         .unwrap();
-    let mut b =
-        ThinkBudget::for_family("Gemma4UnifiedForConditionalGeneration", &tok, 1, &opened).unwrap();
-    assert!(matches!(b.check(&[opened[0]]), Control::Force(_)));
+    let gemma = |thinking: bool| {
+        let dir = home().join("models/google/gemma-4-12B-it");
+        let text = ChatTemplate::from_dir(&dir)
+            .unwrap()
+            .with_now(fixed_now())
+            .render_with(
+                &messages(&conv["messages"]),
+                true,
+                Some(&spec["tools"]),
+                json!({ "enable_thinking": thinking }).as_object().unwrap(),
+            )
+            .unwrap();
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let prompt = tok.encode(&text, false).unwrap();
+        let arch = "Gemma4UnifiedForConditionalGeneration";
+        let mut b = ThinkBudget::for_family(arch, &tok, 1, &prompt).unwrap();
+        let inside = matches!(b.check(&prompt[prompt.len() - 1..]), Control::Force(_));
+        (text, inside)
+    };
+    let (text, inside) = gemma(true);
+    assert!(
+        text.ends_with("<tool_response|><|channel>thought\n"),
+        "{text:?}"
+    );
+    assert!(inside);
+    let (text, inside) = gemma(false);
+    assert!(text.ends_with("<tool_response|>"), "{text:?}");
+    assert!(!inside);
 
     let tok = Tokenizer::from_dir(&home().join("models/openai/gpt-oss-20b")).unwrap();
     assert!(matches!(
