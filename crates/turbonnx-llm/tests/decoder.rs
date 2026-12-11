@@ -1671,6 +1671,32 @@ fn a_prompt_cache_from_another_turbonnx_version_is_refused() {
     }
 }
 
+/// A cache in the first format (no engine text: the fingerprint follows the format number) gets
+/// the version message, not "truncated", read from a stream or from a file.
+#[test]
+fn a_prompt_cache_in_an_older_format_gets_the_version_message() {
+    let (dir, d) = model(&llama_tensors(false), false);
+    let d = d.unwrap();
+    let fp = ModelFingerprint::of_dir(dir.path()).unwrap();
+    let mut old = saved(&KvCache::new(&d), &fp)[..8].to_vec();
+    old.extend(1u32.to_le_bytes());
+    old.extend([0xC8; 32]);
+    let path = dir.path().join("v1.cache");
+    std::fs::write(&path, &old).unwrap();
+    let from_file = KvCache::load_file(&d, &mut std::fs::File::open(&path).unwrap(), &fp);
+    for got in [KvCache::load(&d, &mut old.as_slice(), &fp), from_file] {
+        match got {
+            Err(TurbonnxError::Model(m)) => {
+                assert!(
+                    m.contains("(format 1)") && m.contains("delete the file"),
+                    "{m}"
+                )
+            }
+            other => panic!("expected a version error, got {:?}", other.map(|c| c.len())),
+        }
+    }
+}
+
 /// An id count past the model's positions is refused by name, before the file's length or any
 /// row is looked at; read from a file, a cache loads as from a stream.
 #[test]

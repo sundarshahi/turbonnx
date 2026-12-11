@@ -290,18 +290,28 @@ impl KvCache {
         if &magic != CACHE_MAGIC {
             return Err(bad("not a turbonnx prompt cache file".into()));
         }
+        // ponytail: any other turbonnx version is refused, even one whose forward is unchanged;
+        // reuse across releases is not worth silently wrong keys and values.
+        let other = |by: String| {
+            bad(format!(
+                "written by {by}, this is turbonnx {ENGINE} (format {CACHE_VERSION}); caches do \
+                 not carry over between versions, delete the file"
+            ))
+        };
+        // the format first: an older one has no engine text where this one reads it.
         let version = r.u32()?;
+        if version != CACHE_VERSION {
+            return Err(other(format!("another turbonnx (format {version})")));
+        }
         let mut engine = [0u8; 1];
         r.take(&mut engine)?;
         let mut engine = vec![0u8; usize::from(engine[0])];
         r.take(&mut engine)?;
-        if version != CACHE_VERSION || engine != ENGINE.as_bytes() {
-            // ponytail: any other turbonnx version is refused, even one whose forward is
-            // unchanged; reuse across releases is not worth silently wrong keys and values.
-            return Err(bad(format!(
-                "written by turbonnx {} (format {version}), this is turbonnx {ENGINE} (format \
-                 {CACHE_VERSION}); caches do not carry over between versions, delete the file",
-                String::from_utf8_lossy(&engine).escape_debug()
+        if engine != ENGINE.as_bytes() {
+            let by = String::from_utf8_lossy(&engine);
+            return Err(other(format!(
+                "turbonnx {} (format {version})",
+                by.escape_debug()
             )));
         }
         let mut file_fp = [0u8; 32];
@@ -347,14 +357,14 @@ impl KvCache {
                 total = total.checked_add(layer)?;
             }
             total.checked_add(32)
-        })();
+        })()
+        .ok_or_else(|| bad("the header gives a file too large to address".into()))?;
         if let Some(len) = len
-            && expected != Some(len)
+            && expected != len
         {
-            return Err(bad(match expected {
-                Some(e) => format!("the header gives a file of {e} bytes, the file holds {len}"),
-                None => "the header gives a file too large to address".into(),
-            }));
+            return Err(bad(format!(
+                "the header gives a file of {expected} bytes, the file holds {len}"
+            )));
         }
         let whole = len.is_some();
         let mut ids = Vec::new();
@@ -1246,6 +1256,37 @@ mod tests {
                 "expected the length refused, got {:?}",
                 other.map(|c| c.len())
             ),
+        }
+    }
+
+    /// A header whose implied length is past u64 is refused as soon as it is read, from a
+    /// stream of unknown length as from a file.
+    #[test]
+    fn a_prompt_cache_header_too_large_to_address_is_refused_from_a_stream() {
+        let shape = vec![(1024, 1024)];
+        let fp = crate::ModelFingerprint([1; 32]);
+        let empty = super::KvCache {
+            k: vec![Vec::new()],
+            v: vec![Vec::new()],
+            shape: shape.clone(),
+            ids: Vec::new(),
+        };
+        let mut bytes = Vec::new();
+        empty.save(&mut bytes, &fp).unwrap();
+        let at = bytes.len() - 32 - 8;
+        let n: u64 = 1 << 44;
+        bytes[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        for len in [None, Some(bytes.len() as u64)] {
+            let (shape, max) = (shape.clone(), usize::MAX);
+            match super::KvCache::read(shape, max, 16, &mut bytes.as_slice(), len, &fp) {
+                Err(crate::TurbonnxError::Model(m)) => {
+                    assert!(m.contains("too large to address"), "{len:?}: {m}")
+                }
+                other => panic!(
+                    "{len:?}: expected refused, got {:?}",
+                    other.map(|c| c.len())
+                ),
+            }
         }
     }
 
