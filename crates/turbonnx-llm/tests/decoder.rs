@@ -1445,8 +1445,7 @@ fn a_damaged_or_foreign_prompt_cache_is_an_error() {
 }
 
 /// The fingerprint covers the weights, the config and the tokenizer, not the generation config
-/// or the chat template. A fetch record's sha256 stands for its file only while the file keeps
-/// the recorded size and is no newer than the record.
+/// or the chat template.
 #[test]
 fn the_model_fingerprint_covers_what_the_cache_depends_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -1466,40 +1465,128 @@ fn the_model_fingerprint_covers_what_the_cache_depends_on() {
         std::fs::write(&path, text).unwrap();
         assert_eq!(fp(), base, "{name}");
     }
+}
 
-    let weights = p.join("model.safetensors");
-    let bytes = std::fs::read(&weights).unwrap();
+/// A model whose fetch record holds the weight file's sha256 and stamp, its fingerprint, and the
+/// weight bytes. An old record without a stamp gets one the first time the file is hashed, and
+/// from then on the record's sha256 is what the fingerprint uses.
+#[cfg(unix)]
+fn stamped_model() -> (tempfile::TempDir, ModelFingerprint, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    write_model(p, &llama_tensors(false), false);
+    let base = ModelFingerprint::of_dir(p).unwrap();
+    let bytes = std::fs::read(p.join("model.safetensors")).unwrap();
     let sha: String = sha2::Sha256::digest(&bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let record = |sha: &str| {
-        let files = json!({"model.safetensors": {"size": bytes.len(), "sha256": sha}});
-        std::fs::write(
-            p.join(".turbonnx-fetch.json"),
-            json!({ "files": files }).to_string(),
-        )
-        .unwrap();
+    let manifest = p.join(".turbonnx-fetch.json");
+    let files = json!({"model.safetensors": {"size": bytes.len(), "sha256": sha}});
+    std::fs::write(&manifest, json!({ "files": files }).to_string()).unwrap();
+    assert_eq!(ModelFingerprint::of_dir(p).unwrap(), base);
+    let set_sha = |sha: &str| {
+        let mut rec: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        rec["files"]["model.safetensors"]["sha256"] = sha.into();
+        std::fs::write(&manifest, rec.to_string()).unwrap();
     };
-    record(&sha);
-    assert_eq!(fp(), base);
     // the record is what is used: a wrong sha256 in it changes the fingerprint.
-    record(&"0".repeat(64));
-    assert_ne!(fp(), base);
-    // a weight file written after the record is hashed again.
-    record(&sha);
-    let mut changed = bytes.clone();
-    *changed.last_mut().unwrap() ^= 1;
-    std::fs::write(&weights, &changed).unwrap();
-    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
-    std::fs::File::options()
-        .write(true)
-        .open(&weights)
-        .unwrap()
-        .set_modified(later)
+    set_sha(&"0".repeat(64));
+    assert_ne!(ModelFingerprint::of_dir(p).unwrap(), base);
+    set_sha(&sha);
+    assert_eq!(ModelFingerprint::of_dir(p).unwrap(), base);
+    (dir, base, bytes)
+}
+
+/// An old fetch record, without stamps, gets the weight file's device, inode and ctime once
+/// the file hashes to the recorded sha256; a record that does not match it stays as it was.
+#[cfg(unix)]
+#[test]
+fn an_old_fetch_record_gets_the_weight_files_stamp() {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, _, _) = stamped_model();
+    let manifest = dir.path().join(".turbonnx-fetch.json");
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let entry = &rec["files"]["model.safetensors"];
+    let meta = std::fs::metadata(dir.path().join("model.safetensors")).unwrap();
+    assert_eq!(entry["ino"], meta.ino(), "{rec}");
+    assert_eq!(entry["dev"], meta.dev(), "{rec}");
+    assert_eq!(
+        entry["ctime"],
+        json!([meta.ctime(), meta.ctime_nsec()]),
+        "{rec}"
+    );
+    let wrong =
+        json!({"files": {"model.safetensors": {"size": meta.len(), "sha256": "0".repeat(64)}}});
+    std::fs::write(&manifest, wrong.to_string()).unwrap();
+    ModelFingerprint::of_dir(dir.path()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        wrong.to_string()
+    );
+}
+
+/// `path` with its modification time set back to 2000, as `touch -t` does.
+#[cfg(unix)]
+fn backdate(path: &Path) {
+    let out = std::process::Command::new("touch")
+        .args(["-t", "200001010000"])
+        .arg(path)
+        .output()
         .unwrap();
-    let edited = fp();
-    assert_ne!(edited, base);
-    std::fs::remove_file(p.join(".turbonnx-fetch.json")).unwrap();
-    assert_eq!(fp(), edited);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// The weights with their last byte flipped: the same size, another sha256.
+fn flipped(bytes: &[u8]) -> Vec<u8> {
+    let mut changed = bytes.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    changed
+}
+
+/// A same-size weight file copied over the recorded one with `cp -p` (an old mtime kept) is
+/// hashed, not taken from the record.
+#[cfg(unix)]
+#[test]
+fn a_fetch_record_misses_a_weight_file_copied_over_it() {
+    let (dir, base, bytes) = stamped_model();
+    let staged = dir.path().join("staged.bin");
+    std::fs::write(&staged, flipped(&bytes)).unwrap();
+    backdate(&staged);
+    let out = std::process::Command::new("cp")
+        .arg("-p")
+        .arg(&staged)
+        .arg(dir.path().join("model.safetensors"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_ne!(ModelFingerprint::of_dir(dir.path()).unwrap(), base);
+}
+
+/// A same-size weight file with an old mtime moved onto the recorded one is hashed.
+#[cfg(unix)]
+#[test]
+fn a_fetch_record_misses_a_weight_file_moved_over_it() {
+    let (dir, base, bytes) = stamped_model();
+    let staged = dir.path().join("staged.bin");
+    std::fs::write(&staged, flipped(&bytes)).unwrap();
+    backdate(&staged);
+    std::fs::rename(&staged, dir.path().join("model.safetensors")).unwrap();
+    assert_ne!(ModelFingerprint::of_dir(dir.path()).unwrap(), base);
+}
+
+/// A weight file written in place and then given an old mtime with `touch -t` is hashed; so is
+/// one only touched, which hashes to the record's sha256 and gets its new stamp recorded.
+#[cfg(unix)]
+#[test]
+fn a_fetch_record_misses_a_weight_file_edited_and_backdated() {
+    let (dir, base, bytes) = stamped_model();
+    let weights = dir.path().join("model.safetensors");
+    backdate(&weights);
+    assert_eq!(ModelFingerprint::of_dir(dir.path()).unwrap(), base);
+    std::fs::write(&weights, flipped(&bytes)).unwrap();
+    backdate(&weights);
+    assert_ne!(ModelFingerprint::of_dir(dir.path()).unwrap(), base);
 }

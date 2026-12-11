@@ -129,11 +129,37 @@ fn identity(meta: &Metadata) -> Identity {
     (dev, ino, meta.len(), meta.modified().ok())
 }
 
+/// A file's device, inode and status-change time (seconds, nanoseconds). User tools cannot set
+/// ctime back, and replacing a file (`cp -p` over it, `mv` onto it, any write) changes it.
+pub(super) type Stamp = (u64, u64, i64, i64);
+
+/// `None` where the platform has no inode or ctime: such a file is always hashed.
+pub(super) fn stamp(meta: &Metadata) -> Option<Stamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// A recorded file: its size and sha256 when written and, once known, its [`Stamp`] then.
+#[derive(Debug, Clone)]
+pub(super) struct Entry {
+    pub(super) size: u64,
+    pub(super) sha256: String,
+    pub(super) stamp: Option<Stamp>,
+}
+
 /// The files fetch wrote in a destination, each with the size and sha256 it had when written,
 /// and what this fetch found at the names it may replace or remove.
 pub(super) struct Record {
     dest: PathBuf,
-    files: BTreeMap<String, (u64, String)>,
+    files: BTreeMap<String, Entry>,
     /// The recorded files `claim` verified, as they were then; any other name must be empty.
     seen: HashMap<String, Identity>,
     /// Recorded files whose sha256 is the listing's, so they need no download.
@@ -176,11 +202,17 @@ impl Record {
 
     /// Moves the finished `from` to `name` and records it with `sha256`. The record is saved
     /// before the rename, so a fetch killed at any point leaves every file at a managed name
-    /// recorded: `name` is empty or holds the recorded file.
+    /// recorded: `name` is empty or holds the recorded file. The file's [`Stamp`] after the
+    /// rename (which changes its ctime) is recorded after it.
     pub(super) fn place(&mut self, from: &Path, name: &str, sha256: String) -> Result<()> {
         self.remove(name)?;
         let size = fs::metadata(from).map_err(|e| path_error(from, e))?.len();
-        self.files.insert(name.to_string(), (size, sha256));
+        let entry = Entry {
+            size,
+            sha256,
+            stamp: None,
+        };
+        self.files.insert(name.to_string(), entry);
         self.save()?;
         if let Err(e) = self.check(name) {
             self.files.remove(name);
@@ -188,14 +220,28 @@ impl Record {
             return Err(e);
         }
         let target = self.dest.join(name);
-        fs::rename(from, &target).map_err(|e| path_error(&target, e))
+        fs::rename(from, &target).map_err(|e| path_error(&target, e))?;
+        if let (Ok(meta), Some(entry)) = (fs::symlink_metadata(&target), self.files.get_mut(name)) {
+            entry.stamp = stamp(&meta);
+            // a record left without the stamp only means the file is hashed once more.
+            let _ = self.save();
+        }
+        Ok(())
     }
 
     fn save(&self) -> Result<()> {
         let files: Map<String, Value> = self
             .files
             .iter()
-            .map(|(name, (size, sha))| (name.clone(), json!({"size": size, "sha256": sha})))
+            .map(|(name, e)| {
+                let mut v = json!({"size": e.size, "sha256": e.sha256});
+                if let Some((dev, ino, sec, nsec)) = e.stamp {
+                    v["dev"] = dev.into();
+                    v["ino"] = ino.into();
+                    v["ctime"] = json!([sec, nsec]);
+                }
+                (name.clone(), v)
+            })
             .collect();
         let json = serde_json::to_vec_pretty(&json!({ "files": files }))
             .map_err(|e| TurbonnxError::Model(format!("cannot write {MANIFEST_FILE}: {e}")))?;
@@ -208,8 +254,45 @@ impl Record {
     }
 }
 
-/// Reads `dest`'s record; an empty one when there is none.
-pub(super) fn read_record(dest: &Path) -> Result<BTreeMap<String, (u64, String)>> {
+/// Records the stamps of files whose sha256 was just computed to be the recorded one, under the
+/// fetch lock; `found` holds `(name, size, sha256, stamp)`. Best effort: a held lock, a changed
+/// entry or any error leaves the record as it was, and the files are hashed again next time.
+pub(super) fn add_stamps(dest: &Path, found: &[(String, u64, String, Stamp)]) {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    let Ok(lock) = no_follow(&mut options).open(dest.join(LOCK_FILE)) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let Ok(mut files) = read_record(dest) else {
+        return;
+    };
+    let mut changed = false;
+    for (name, size, sha, st) in found {
+        if let Some(e) = files.get_mut(name)
+            && e.size == *size
+            && e.sha256 == *sha
+        {
+            e.stamp = Some(*st);
+            changed = true;
+        }
+    }
+    if changed {
+        let record = Record {
+            dest: dest.to_path_buf(),
+            files,
+            seen: HashMap::new(),
+            known_good: HashSet::new(),
+        };
+        let _ = record.save();
+    }
+}
+
+/// Reads `dest`'s record; an empty one when there is none. A stamp that is missing or
+/// malformed is `None`.
+pub(super) fn read_record(dest: &Path) -> Result<BTreeMap<String, Entry>> {
     let path = dest.join(MANIFEST_FILE);
     let raw = match fs::read(&path) {
         Ok(raw) => raw,
@@ -240,7 +323,24 @@ pub(super) fn read_record(dest: &Path) -> Result<BTreeMap<String, (u64, String)>
         let (Some(size), Some(sha)) = (size, sha) else {
             return Err(bad(format!("{name:?} has no size and sha256")));
         };
-        out.insert(name.clone(), (size, sha.to_ascii_lowercase()));
+        let ctime = entry.get("ctime").and_then(Value::as_array);
+        let stamp = match (
+            entry.get("dev").and_then(Value::as_u64),
+            entry.get("ino").and_then(Value::as_u64),
+            ctime.and_then(|t| t.first()?.as_i64()),
+            ctime.and_then(|t| t.get(1)?.as_i64()),
+        ) {
+            (Some(dev), Some(ino), Some(sec), Some(nsec)) if ctime.map(Vec::len) == Some(2) => {
+                Some((dev, ino, sec, nsec))
+            }
+            _ => None,
+        };
+        let entry = Entry {
+            size,
+            sha256: sha.to_ascii_lowercase(),
+            stamp,
+        };
+        out.insert(name.clone(), entry);
     }
     Ok(out)
 }
@@ -282,7 +382,13 @@ pub(super) fn claim(dest: &Path, keep: &[&str], writes: &[(&str, Option<&str>)])
     let mut changed = Vec::new();
     let mut seen = HashMap::new();
     let mut known_good = HashSet::new();
-    for (name, (size, sha)) in &previous {
+    for (
+        name,
+        Entry {
+            size, sha256: sha, ..
+        },
+    ) in &previous
+    {
         let write = writes.iter().find(|(n, _)| n == name);
         if write.is_none() && keep.contains(&name.as_str()) {
             continue;

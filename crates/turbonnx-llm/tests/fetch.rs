@@ -1061,6 +1061,47 @@ fn full_fetch_of_a_sharded_repo_opens_as_weights() {
     assert_eq!(weights.names().len(), 5);
 }
 
+/// A fetch records each weight file's device, inode and ctime after moving it into place, so
+/// the model fingerprint takes the recorded sha256s instead of hashing the weights again.
+#[cfg(unix)]
+#[test]
+fn a_fetch_records_the_stamps_the_model_fingerprint_trusts() {
+    use std::os::unix::fs::MetadataExt;
+    use turbonnx_llm::ModelFingerprint;
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let out = TempDir::new("full-stamps");
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::All,
+        &client(&server.url),
+    )
+    .unwrap();
+    let manifest = out.path().join(".turbonnx-fetch.json");
+    let mut rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let mut weights = 0;
+    for (name, entry) in rec["files"].as_object().unwrap() {
+        if !name.ends_with(".safetensors") {
+            continue;
+        }
+        weights += 1;
+        let meta = std::fs::metadata(out.path().join(name)).unwrap();
+        assert_eq!(entry["ino"], meta.ino(), "{name}");
+        assert_eq!(entry["dev"], meta.dev(), "{name}");
+        let ctime = serde_json::json!([meta.ctime(), meta.ctime_nsec()]);
+        assert_eq!(entry["ctime"], ctime, "{name}");
+    }
+    assert!(weights >= 2, "{rec}");
+    let recorded = ModelFingerprint::of_dir(out.path()).unwrap();
+    for entry in rec["files"].as_object_mut().unwrap().values_mut() {
+        entry["sha256"] = "0".repeat(64).into();
+    }
+    std::fs::write(&manifest, rec.to_string()).unwrap();
+    assert_ne!(ModelFingerprint::of_dir(out.path()).unwrap(), recorded);
+}
+
 #[test]
 fn pickle_only_repo_is_refused() {
     let server = Server::start(hub(

@@ -358,14 +358,14 @@ pub struct ModelFingerprint(pub [u8; 32]);
 
 impl ModelFingerprint {
     /// Hashes `dir`'s files, whole. A weight file whose sha256 a fetch recorded is not read
-    /// again while it keeps the recorded size and is no newer than the record.
-    // ponytail: a recorded sha256 is trusted on size and mtime, so a same-size file put in with
-    // an older mtime (cp -p, mv) passes as the recorded one; hashing every time costs about 1 s
-    // per GB.
+    /// again while it keeps the size, device, inode and ctime recorded with it: a file copied,
+    /// moved or written over it changes its inode or ctime, and ctime cannot be set back. A
+    /// recorded weight file without a stamp (an older record) is hashed, and its stamp is
+    /// added to the record when its sha256 is the recorded one. Where the platform has no
+    /// inode or ctime, every file is hashed.
     pub fn of_dir(dir: &Path) -> Result<ModelFingerprint> {
         // an unreadable record only means every file is hashed.
         let recorded = paths::read_record(dir).unwrap_or_default();
-        let record_time = fs::metadata(dir.join(paths::MANIFEST_FILE)).and_then(|m| m.modified());
         let mut names: Vec<String> = Vec::new();
         for entry in fs::read_dir(dir).map_err(|e| crate::path_error(dir, e))? {
             let name = entry?.file_name().to_string_lossy().into_owned();
@@ -376,22 +376,36 @@ impl ModelFingerprint {
         names.sort();
         let mut all = Sha256::new();
         all.update(b"turbonnx model fingerprint 1\n");
+        let mut stamped = Vec::new();
         for name in &names {
             let path = dir.join(name);
             let meta = fs::metadata(&path).map_err(|e| crate::path_error(&path, e))?;
-            let trusted = recorded.get(name).filter(|(size, _)| {
-                is_root_safetensors(name)
-                    && *size == meta.len()
-                    && matches!((&record_time, meta.modified()), (Ok(r), Ok(m)) if m <= *r)
-            });
-            let sha = match trusted {
-                Some((_, sha)) => sha.clone(),
-                None => sha256_file(&path).map_err(|e| match e {
-                    TurbonnxError::Io(e) => crate::path_error(&path, e),
-                    e => e,
-                })?,
+            let now = paths::stamp(&meta);
+            let record = recorded
+                .get(name)
+                .filter(|e| is_root_safetensors(name) && e.size == meta.len());
+            let sha = match record {
+                Some(e) if now.is_some() && e.stamp == now => e.sha256.clone(),
+                _ => {
+                    let sha = sha256_file(&path).map_err(|e| match e {
+                        TurbonnxError::Io(e) => crate::path_error(&path, e),
+                        e => e,
+                    })?;
+                    // stamped only when the file did not change while it was hashed.
+                    let after = fs::metadata(&path).ok();
+                    if let (Some(e), Some(st)) = (record, now)
+                        && e.sha256 == sha
+                        && after.is_some_and(|m| m.len() == e.size && paths::stamp(&m) == now)
+                    {
+                        stamped.push((name.clone(), e.size, sha.clone(), st));
+                    }
+                    sha
+                }
             };
             all.update(format!("{name}\0{sha}\n").as_bytes());
+        }
+        if !stamped.is_empty() {
+            paths::add_stamps(dir, &stamped);
         }
         Ok(ModelFingerprint(all.finalize().into()))
     }
