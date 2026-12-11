@@ -1225,7 +1225,8 @@ fn prompt_cache_is_saved_under_the_fingerprint_taken_at_load() {
 
 /// The fingerprint is taken before the model loads: weights replaced between the two (held
 /// open by the test pause) get their keys and values saved under the old fingerprint, which
-/// the weights now on disk refuse.
+/// the weights now on disk refuse. Needs `--features test-hooks` for the pause.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn prompt_cache_fingerprint_is_taken_before_the_model_loads() {
     use std::io::{Read, Write};

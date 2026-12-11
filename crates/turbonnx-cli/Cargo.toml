@@ -9,6 +9,11 @@ license.workspace = true
 name = "turbonnx"
 path = "src/main.rs"
 
+[features]
+# Test hooks (the pre-load pause `TURBONNX_TEST_PAUSE_BEFORE_LOAD`). Off by default, so the
+# shipped binary has none; the tests that need it run with `--features test-hooks`.
+test-hooks = []
+
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 serde_json = { workspace = true }

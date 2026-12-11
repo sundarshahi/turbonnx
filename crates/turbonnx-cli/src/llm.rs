@@ -61,8 +61,10 @@ pub(crate) fn read_tools(path: &Path) -> Result<Value, CliError> {
     }
 }
 
-/// Set (to anything) by a test: the run stops between the fingerprint and the model's load
-/// until a line arrives on stdin, so the test can replace the weights in that window.
+/// Test hook, compiled only with the `test-hooks` feature. Set (to anything), the run stops
+/// between the fingerprint and the model's load until a line arrives on stdin, so a test can
+/// replace the weights in that window.
+#[cfg(feature = "test-hooks")]
 const PAUSE_BEFORE_LOAD: &str = "TURBONNX_TEST_PAUSE_BEFORE_LOAD";
 
 /// The model and, with `--prompt-cache`, its fingerprint, taken once and before the load. The
@@ -74,6 +76,7 @@ fn load_model(
     prompt_cache: Option<&Path>,
 ) -> Result<(Decoder, Option<ModelFingerprint>), CliError> {
     let fp = (prompt_cache.map(|_| ModelFingerprint::of_dir(dir))).transpose()?;
+    #[cfg(feature = "test-hooks")]
     if fp.is_some() && std::env::var_os(PAUSE_BEFORE_LOAD).is_some() {
         eprintln!("fingerprinted");
         let mut line = String::new();
