@@ -53,9 +53,10 @@ pub(super) fn check_remote_path(path: &str) -> Result<()> {
 }
 
 /// Creates `dest` and takes an OS lock on its lock file; a second fetch into it fails while
-/// the returned file is open, and so does one that starts while [`add_stamps`] holds the lock. The kernel drops the lock when the process ends, however it ends,
-/// so the file stays (unlinking a locked file would let a waiter lock a dead inode). A symlink
-/// at the lock file's name is refused, not followed.
+/// the returned file is open, and so does one that starts while [`add_stamps`] holds the lock.
+/// The kernel drops the lock when the process ends, however it ends, so the file stays
+/// (unlinking a locked file would let a waiter lock a dead inode). A symlink at the lock file's
+/// name is refused, not followed.
 pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, File)> {
     fs::create_dir_all(dest)?;
     let dest = dest.canonicalize()?;

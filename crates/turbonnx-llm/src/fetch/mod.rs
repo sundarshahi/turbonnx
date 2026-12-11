@@ -351,8 +351,8 @@ pub const FINGERPRINT_FILES: [&str; 7] = [
 ];
 
 /// A sha256 over every file a model's keys and values or its token ids depend on: each weight
-/// file the loader opens, the index, `config.json` and the tokenizer files. Changing any weight value,
-/// the config or the tokenizer changes it.
+/// file the loader opens, the index, `config.json` and the tokenizer files. Changing any weight
+/// value, the config or the tokenizer changes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFingerprint(pub [u8; 32]);
 
