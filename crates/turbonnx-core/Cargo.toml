@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 description = "Tensor, dtype and error types shared by the turbonnx crates"
 repository.workspace = true
+readme.workspace = true
 
 [dependencies]
 half = { workspace = true }

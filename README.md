@@ -138,9 +138,8 @@ fixture, the same as ORT x86 itself, and misses that fixture's 1.0000 bar as 0.2
 ## The M1 op set
 
 61 ops: see `tools/m1_ops.txt` for the exact list, which is kept equal to
-the engine's own supported-op list (`turbonnx_onnx::ops::SUPPORTED`).
-`turbonnx info <model>` reports which, if any, a given model needs beyond
-that set.
+the engine's own supported-op list (`turbonnx info <model>` lists any op
+this build can't run).
 
 ## Testing
 

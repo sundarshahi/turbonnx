@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 description = "The turbonnx command line: run, bench and inspect ONNX models, and generate text with language models"
 repository.workspace = true
+readme.workspace = true
 
 [[bin]]
 name = "turbonnx"

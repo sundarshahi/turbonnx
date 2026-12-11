@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 description = "CPU kernels for turbonnx: GEMM, int8 GEMM, convolution, pooling and elementwise ops with run-time ISA dispatch"
 repository.workspace = true
+readme.workspace = true
 
 [dependencies]
 gemm = "0.19.0"

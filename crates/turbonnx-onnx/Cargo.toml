@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "A pure-Rust ONNX inference engine for the CPU"
 repository.workspace = true
+readme.workspace = true
+# The conformance data is for this repo's own tests, not for users of the crate.
+exclude = ["tests/data"]
 
 [dependencies]
 gemm = "0.19.0"
