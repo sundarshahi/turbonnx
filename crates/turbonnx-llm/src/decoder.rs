@@ -753,10 +753,11 @@ impl Decoder {
     }
 
     /// `generate_with_cache` with a control hook, called with the ids generated so far after
-    /// each sampled token that is not end-of-sequence. `Control::Force` appends ids, which
-    /// count towards `max_new_tokens` (they are cut to fit) and are passed to `on_token`; they
-    /// are not themselves shown to the hook. When generation ends right after forced ids, the
-    /// cache lacks them as it lacks the last token.
+    /// each sampled token that is not end-of-sequence. `Control::Force` appends ids, which are
+    /// passed to `on_token` but not themselves shown to the hook. They count towards
+    /// `max_new_tokens` and must fit the model's context: they are cut to both, and when the
+    /// context cuts them generation ends there with `Stop::MaxPosition`. When generation ends
+    /// right after forced ids, the cache lacks them as it lacks the last token.
     pub fn generate_controlled(
         &self,
         prompt: &[u32],
@@ -793,6 +794,7 @@ impl Decoder {
         let mut history = prompt.to_vec();
         let mut logits = self.forward(&prompt[reused..], cache, None)?;
         let mut next = Vec::new();
+        let mut past_context = false;
         loop {
             let token = sampler.sample(&logits, &history);
             history.push(token);
@@ -811,7 +813,10 @@ impl Decoder {
                     return Ok(out);
                 }
                 Control::Force(mut ids) => {
-                    ids.truncate(max_new_tokens - out.ids.len());
+                    // positions left after the sampled token's.
+                    let room = (self.spec.max_position_embeddings).saturating_sub(cache.len() + 1);
+                    past_context = ids.len() > room;
+                    ids.truncate((max_new_tokens - out.ids.len()).min(room));
                     for &id in &ids {
                         on_token(id)?;
                     }
@@ -823,7 +828,7 @@ impl Decoder {
             if out.ids.len() == max_new_tokens {
                 return Ok(out);
             }
-            if cache.len() + next.len() > self.spec.max_position_embeddings {
+            if past_context || cache.len() + next.len() > self.spec.max_position_embeddings {
                 out.stop = Stop::MaxPosition;
                 return Ok(out);
             }

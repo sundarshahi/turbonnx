@@ -1207,3 +1207,48 @@ fn a_thinking_budget_starts_inside_only_when_the_generation_prompt_opens_thinkin
     assert_eq!(b.check(&[3]), Control::Continue);
     assert!(matches!(b.check(&[3, 1]), Control::Force(_)));
 }
+
+/// Forced ids never pass the model's context: near its end they are cut to the positions left
+/// and generation stops with `MaxPosition`; a close that just fits runs, and the model goes on
+/// until the context is full.
+#[test]
+fn forced_ids_fit_the_context() {
+    let open = 13u32;
+    let splice = vec![9u32, 10, 0];
+    let run = |max_position: usize| {
+        let (dir, _) = model_with(
+            &llama_tensors(false),
+            json!({"max_position_embeddings": max_position}),
+        );
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"eos_token_id": []}"#,
+        )
+        .unwrap();
+        let d = Decoder::load(dir.path()).unwrap();
+        let mut b = ThinkBudget::new(vec![open], vec![0], splice.clone(), 3, true).unwrap();
+        let mut cache = KvCache::new(&d);
+        let out = d
+            .generate_controlled(
+                &[3, 4, open],
+                20,
+                &mut Sampler::new(greedy()).unwrap(),
+                &mut cache,
+                |ids| Ok(b.check(ids)),
+                |_| Ok(()),
+            )
+            .unwrap();
+        (out, cache.len())
+    };
+    // when the 3rd think token is sampled the cache holds 3 prompt + 2 think positions of 8,
+    // which leaves room for that token and 2 of the 3 forced ids.
+    let (out, held) = run(8);
+    assert_eq!(out.stop, Stop::MaxPosition);
+    assert_eq!((out.ids.len(), &out.ids[3..]), (5, &splice[..2]));
+    assert_eq!(held, 5);
+    // with 9 positions the whole close fits and runs; one answer token fills the context.
+    let (out, held) = run(9);
+    assert_eq!(out.stop, Stop::MaxPosition);
+    assert_eq!((out.ids.len(), &out.ids[3..6]), (7, &splice[..]));
+    assert_eq!(held, 9);
+}
