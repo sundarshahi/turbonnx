@@ -76,9 +76,11 @@ impl Sampler {
             *x /= c.temperature;
         }
         if c.top_k > 0 && c.top_k < l.len() {
-            let mut sorted = l.clone();
-            sorted.sort_unstable_by(|a, b| b.total_cmp(a));
-            let kth = sorted[c.top_k - 1];
+            // The k-th largest value, where a full descending sort would put it: a partial
+            // selection finds the same value without sorting the vocabulary.
+            let mut values = l.clone();
+            let (_, kth, _) = values.select_nth_unstable_by(c.top_k - 1, |a, b| b.total_cmp(a));
+            let kth = *kth;
             for x in &mut l {
                 if *x < kth {
                     *x = f32::NEG_INFINITY;
@@ -88,6 +90,8 @@ impl Sampler {
         if c.top_p < 1.0 {
             // As TopPLogitsWarper: ascending order, drop while the cumulative probability is
             // <= 1 - top_p, always keep the most likely token.
+            // ponytail: one full stable sort of the vocabulary; a walk that sorted only the
+            // nucleus lost on flat logits (G1 Task 9e), so it waits for a real-checkpoint bench.
             let probs = softmax(&l);
             let mut order: Vec<usize> = (0..l.len()).collect();
             order.sort_by(|&a, &b| l[a].total_cmp(&l[b]));
