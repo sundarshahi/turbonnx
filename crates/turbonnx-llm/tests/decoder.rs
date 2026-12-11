@@ -1252,3 +1252,40 @@ fn forced_ids_fit_the_context() {
     assert_eq!((out.ids.len(), &out.ids[3..6]), (7, &splice[..]));
     assert_eq!(held, 9);
 }
+
+/// A stop string whose last character arrives as byte tokens (`€` as `<0xE2> <0x82> <0xAC>`,
+/// decoded through ByteFallback) stops on the byte that completes it, never on the bytes before,
+/// while those still decode to U+FFFD.
+#[test]
+fn a_stop_string_completed_by_byte_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokenizer = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": null, "post_processor": null,
+        "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]},
+        "model": {"type": "WordLevel", "unk_token": "x", "vocab": {
+            "x": 0, "<0xE2>": 1, "<0x82>": 2, "<0xAC>": 3, "y": 4}}
+    });
+    std::fs::write(dir.path().join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"tokenizer_class": "TokenizersBackend"}"#,
+    )
+    .unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    let ids = [0u32, 1, 2, 3, 4];
+    assert_eq!(tok.decode(&ids[..3], true).unwrap(), "x\u{FFFD}\u{FFFD}");
+    assert_eq!(tok.decode(&ids, true).unwrap(), "x\u{20AC}y");
+    for (stop, n) in [("x\u{20AC}", 4), ("\u{20AC}", 4), ("\u{20AC}y", 5)] {
+        let stops = StopStrings::new(&tok, vec![stop.to_string()]).unwrap();
+        let first = (1..=ids.len()).find(|&k| stops.check(&ids[..k]).unwrap() != Control::Continue);
+        assert_eq!(first, Some(n), "{stop:?}");
+        let g = turbonnx_llm::Generation {
+            ids: ids[..n].to_vec(),
+            stop: Stop::String(stop.into()),
+            reused: 0,
+        };
+        let text = g.text(&tok).unwrap();
+        assert!(text.ends_with(stop), "{text:?}");
+    }
+}
