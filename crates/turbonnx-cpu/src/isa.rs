@@ -8,7 +8,9 @@
 //! depthwise, pooling) run their portable versions below `neon`, which give the same bits. One
 //! binary serves every level, so a forced mode is the code that ships. The third-party `gemm`
 //! crate is outside the cap: products routed to it (DQL-feeding weight layers, the largest f32
-//! products, the LLM's `matmul_f32`) keep its own detection and NEON even at `scalar`.
+//! products, the LLM's `matmul_f32` of several rows) keep its own detection and NEON even at
+//! `scalar`. A single-row `matmul_f32` on aarch64 runs turbonnx's own `dot_gemm_order`, under
+//! the cap.
 //!
 //! `Caps` holds only the features a kernel uses; `unused_detected` lists the ones present that
 //! none does (`turbonnx isa` shows them), since masking those would prove nothing.

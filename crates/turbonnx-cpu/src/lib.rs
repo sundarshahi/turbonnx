@@ -65,11 +65,30 @@ fn expect_len(what: &str, got: usize, want: usize) -> Result<()> {
 /// well above that and takes the same matrix-vector path as the whole row would.
 const MIN_BLOCK_COLUMNS: usize = 512;
 
+/// gemm's single-row product runs its matrix-vector path, where each output is
+/// `dot_gemm_order` on aarch64, above this many outputs and with `k` over 2.
+const GEMM_SMALL_OUTPUTS: usize = 256;
+
+/// Whether a single-row product runs on `gemv_rows`: on aarch64, where it gives gemm's bits.
+fn gemv_takes(n: usize, k: usize) -> bool {
+    cfg!(target_arch = "aarch64") && n > GEMM_SMALL_OUTPUTS && k > 2
+}
+
+/// `out[j] = dot_gemm_order(a, b_t[j])` for each row of `b_t` (rows of `a.len()`), on the
+/// calling thread.
+fn gemv_rows(a: &[f32], b_t: &[f32], out: &mut [f32], neon: bool) {
+    for (o, row) in out.iter_mut().zip(b_t.chunks_exact(a.len())) {
+        *o = dot_gemm_order(a, row, neon);
+    }
+}
+
 /// `out[m, n] = a[m, k] . b_t[n, k]^T`: weights stay in HF Linear's `[out, in]` layout.
 ///
 /// gemm threads products of several rows itself, but runs a single row (every decode step)
-/// on one core; that row is split here into column blocks, one gemm call per thread. Each
-/// output keeps the reduction order of the unsplit call, so the result is bit-identical.
+/// on one core. On aarch64 that row runs here instead, rows of `b_t` split over the whole pool
+/// by `par::parts`, each output summed whole in gemm's own order (`dot_gemm_order`); elsewhere
+/// it is split into column blocks, one gemm call per block. Either way each output keeps the
+/// reduction order of the unsplit gemm call, so the result is bit-identical.
 pub fn matmul_f32(
     a: &[f32],
     b_t: &[f32],
@@ -86,6 +105,19 @@ pub fn matmul_f32(
         return Ok(());
     }
     if out.is_empty() {
+        return Ok(());
+    }
+    if m == 1 && gemv_takes(n, k) {
+        let neon = isa::caps().neon;
+        let parts = par::parts(n.saturating_mul(k), par::Work::Macs, n);
+        if parts > 1 {
+            let rows = n.div_ceil(parts);
+            out.par_chunks_mut(rows)
+                .zip(b_t.par_chunks(rows * k))
+                .for_each(|(o, b)| gemv_rows(a, b, o, neon));
+        } else {
+            gemv_rows(a, b_t, out, neon);
+        }
         return Ok(());
     }
     let blocks = if m == 1 {
@@ -121,7 +153,9 @@ pub fn matvec_f32(a: &[f32], b_t: &[f32], out: &mut [f32]) -> Result<()> {
         out.fill(0.0);
         return Ok(());
     }
-    if !out.is_empty() {
+    if gemv_takes(out.len(), k) {
+        gemv_rows(a, b_t, out, isa::caps().neon);
+    } else if !out.is_empty() {
         gemm_checked(a, b_t, 1, k, out, gemm::Parallelism::None);
     }
     Ok(())
@@ -510,6 +544,49 @@ mod tests {
                         g.to_bits(),
                         "k {k}: gemm {g}, ours {portable}"
                     );
+                }
+            }
+        }
+    }
+
+    /// A single row split over the pool, and `matvec_f32` on one thread, give each output the
+    /// bits of one unsplit gemm call, at 1, 2 and 8 threads, around gemm's own path switches
+    /// (256 outputs, `k` of 2).
+    #[test]
+    fn single_row_products_keep_gemms_bits_at_any_split() {
+        let mut s = 3u32;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for (n, k) in [
+            (256, 64),
+            (257, 64),
+            (1000, 2),
+            (1000, 3),
+            (4096, 99),
+            (513, 1027),
+        ] {
+            let a: Vec<f32> = (0..k).map(|_| next()).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let mut want = vec![0f32; n];
+            super::gemm_checked(&a, &b, 1, k, &mut want, gemm::Parallelism::None);
+            for threads in [1, 2, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let (mut split, mut one) = (vec![0f32; n], vec![0f32; n]);
+                pool.install(|| super::matmul_f32(&a, &b, 1, k, n, &mut split))
+                    .unwrap();
+                pool.install(|| super::matvec_f32(&a, &b, &mut one))
+                    .unwrap();
+                for got in [&split, &one] {
+                    let same = got
+                        .iter()
+                        .zip(&want)
+                        .all(|(x, y)| x.to_bits() == y.to_bits());
+                    assert!(same, "n {n}, k {k}, {threads} threads");
                 }
             }
         }
