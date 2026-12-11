@@ -163,7 +163,8 @@ enum Command {
 }
 
 /// Sampling flags. A flag left out takes the model's `generation_config.json` value when that
-/// file samples (`"do_sample": true`), else greedy's: temperature 0, every token kept.
+/// file samples (`"do_sample": true`), with transformers' defaults (temperature 1, top-k 50,
+/// top-p 1) for values the file leaves out; else greedy's: temperature 0, every token kept.
 #[derive(clap::Args)]
 struct Sampling {
     /// Divides the logits before the draw; 0 is greedy (a plain argmax). [default: the model's
@@ -171,7 +172,7 @@ struct Sampling {
     #[arg(long)]
     temperature: Option<f32>,
     /// Keep only the k most likely tokens; 0 keeps every token. [default: the model's
-    /// generation_config.json, else 0]
+    /// generation_config.json (50 when it samples but sets none), else 0]
     #[arg(long)]
     top_k: Option<usize>,
     /// Keep the fewest most likely tokens whose probabilities sum to p; 1 keeps every token.

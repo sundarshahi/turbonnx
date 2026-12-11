@@ -805,7 +805,8 @@ fn chat_rolls_back_when_the_template_rewrites_an_earlier_turn() {
 }
 
 /// generation_config.json's sampling is the default only when it samples; a value it leaves out
-/// changes nothing, and one of the wrong type is an error.
+/// or sets to null takes transformers' global default (temperature 1, top_k 50, top_p 1), and one
+/// of the wrong type is an error.
 #[test]
 fn sampling_defaults_come_from_generation_config() {
     let dir = tempfile::tempdir().unwrap();
@@ -834,12 +835,22 @@ fn sampling_defaults_come_from_generation_config() {
     assert_eq!(defaults(Some(no_sample)).unwrap(), SamplerConfig::GREEDY);
     let unset = json!({"temperature": 0.6, "top_p": 0.9});
     assert_eq!(defaults(Some(unset)).unwrap(), SamplerConfig::GREEDY);
-    let partial = json!({"do_sample": true, "top_p": 0.8, "top_k": null});
+    let null_k = json!({"do_sample": true, "top_p": 0.8, "top_k": null});
     assert_eq!(
-        defaults(Some(partial)).unwrap(),
+        defaults(Some(null_k)).unwrap(),
         SamplerConfig {
             temperature: 1.0,
+            top_k: 50,
             top_p: 0.8,
+            ..SamplerConfig::GREEDY
+        }
+    );
+    assert_eq!(
+        defaults(Some(json!({"do_sample": true}))).unwrap(),
+        SamplerConfig {
+            temperature: 1.0,
+            top_k: 50,
+            top_p: 1.0,
             ..SamplerConfig::GREEDY
         }
     );

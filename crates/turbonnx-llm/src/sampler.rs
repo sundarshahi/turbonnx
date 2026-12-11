@@ -38,9 +38,10 @@ impl SamplerConfig {
     };
 
     /// The sampling `dir/generation_config.json` asks for. With `"do_sample": true` it is that
-    /// file's `temperature`, `top_k` and `top_p`, each one it leaves out taking the value that
-    /// changes nothing (temperature 1, every token kept), as transformers does; otherwise, and
-    /// with no file, `GREEDY`. The other fields are always `GREEDY`'s.
+    /// file's `temperature`, `top_k` and `top_p`, each one it leaves out or sets to null taking
+    /// transformers' global default (`GenerationConfig._get_default_generation_params`:
+    /// temperature 1, top_k 50, top_p 1); otherwise, and with no file, `GREEDY`. The other fields
+    /// are always `GREEDY`'s.
     pub fn from_model_dir(dir: &Path) -> Result<SamplerConfig> {
         let Some(g) = read_json(&dir.join("generation_config.json"))? else {
             return Ok(Self::GREEDY);
@@ -49,22 +50,21 @@ impl SamplerConfig {
             return Ok(Self::GREEDY);
         }
         let field = |key: &str| g.get(key).filter(|v| !v.is_null());
-        let bad = |key: &str| {
+        let bad = |key: &str, v: &Value| {
             TurbonnxError::Model(format!(
-                "generation_config.json: {key} is {}, not a number",
-                g[key]
+                "generation_config.json: {key} is {v}, not a number"
             ))
         };
         let float = |key: &str, unset: f32| match field(key) {
             None => Ok(unset),
-            Some(v) => v.as_f64().map(|x| x as f32).ok_or_else(|| bad(key)),
+            Some(v) => v.as_f64().map(|x| x as f32).ok_or_else(|| bad(key, v)),
         };
         let top_k = match field("top_k") {
-            None => 0,
+            None => 50,
             Some(v) => v
                 .as_u64()
                 .and_then(|k| usize::try_from(k).ok())
-                .ok_or_else(|| bad("top_k"))?,
+                .ok_or_else(|| bad("top_k", v))?,
         };
         Ok(SamplerConfig {
             temperature: float("temperature", 1.0)?,
