@@ -14,7 +14,7 @@ use super::{INDEX_FILE, NON_WEIGHT_FILES, is_root_safetensors, sha256_file};
 use crate::path_error;
 
 const LOCK_FILE: &str = ".turbonnx-fetch.lock";
-const MANIFEST_FILE: &str = ".turbonnx-fetch.json";
+pub(super) const MANIFEST_FILE: &str = ".turbonnx-fetch.json";
 
 /// `owner/name`, each part `[A-Za-z0-9._-]+`, not starting with `.` or `-`,
 /// and no `..` anywhere.
@@ -209,7 +209,7 @@ impl Record {
 }
 
 /// Reads `dest`'s record; an empty one when there is none.
-fn read_record(dest: &Path) -> Result<BTreeMap<String, (u64, String)>> {
+pub(super) fn read_record(dest: &Path) -> Result<BTreeMap<String, (u64, String)>> {
     let path = dest.join(MANIFEST_FILE);
     let raw = match fs::read(&path) {
         Ok(raw) => raw,

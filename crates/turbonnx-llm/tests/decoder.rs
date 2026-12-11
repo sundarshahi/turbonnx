@@ -4,9 +4,10 @@ use std::path::Path;
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 use serde_json::json;
+use sha2::Digest;
 use turbonnx_llm::{
-    Control, Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, StopStrings, ThinkBudget,
-    Tokenizer, TurbonnxError,
+    Control, Decoder, KvCache, Message, ModelFingerprint, Sampler, SamplerConfig, Stop,
+    StopStrings, ThinkBudget, Tokenizer, TurbonnxError,
 };
 
 fn greedy() -> SamplerConfig {
@@ -1288,4 +1289,217 @@ fn a_stop_string_completed_by_byte_tokens() {
         let text = g.text(&tok).unwrap();
         assert!(text.ends_with(stop), "{text:?}");
     }
+}
+
+fn saved(cache: &KvCache, fp: &ModelFingerprint) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    cache.save(&mut bytes, fp).unwrap();
+    bytes
+}
+
+/// A prompt cache read back gives, for the next tokens, the logits of the cache it was saved
+/// from bit for bit, and saves to the same bytes again; an empty cache reads back empty.
+#[test]
+fn a_loaded_prompt_cache_gives_the_saved_caches_logits() {
+    let (dir, d) = model(&llama_tensors(false), false);
+    let d = d.unwrap();
+    let fp = ModelFingerprint::of_dir(dir.path()).unwrap();
+    let mut cache = KvCache::new(&d);
+    d.forward(&[3, 7, 1, 12, 5], &mut cache, None).unwrap();
+    d.forward(&[9], &mut cache, None).unwrap();
+    let bytes = saved(&cache, &fp);
+    let loaded = KvCache::load(&d, &mut bytes.as_slice(), &fp).unwrap();
+    assert_eq!(loaded.ids(), cache.ids());
+    assert_eq!(saved(&loaded, &fp), bytes);
+    for next in [&[2u32][..], &[4, 6, 8]] {
+        let want = d.forward(next, &mut cache.clone(), None).unwrap();
+        let got = d.forward(next, &mut loaded.clone(), None).unwrap();
+        let same = want
+            .iter()
+            .zip(&got)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(same && want.len() == got.len(), "{next:?}");
+    }
+    let empty = saved(&KvCache::new(&d), &fp);
+    assert!(
+        KvCache::load(&d, &mut empty.as_slice(), &fp)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A run from a warm prompt cache file generates token for token what the cold run did, for
+/// 64 greedy and 64 seeded-sampled tokens, and with a stop string and a thinking budget in the
+/// control hook; only the last prompt token runs again.
+#[test]
+fn a_warm_prompt_cache_generates_what_the_cold_run_did() {
+    let (dir, d) = long_model();
+    let tok = d.tokenizer().unwrap();
+    let fp = ModelFingerprint::of_dir(dir.path()).unwrap();
+    let prompt: Vec<u32> = (0..24).map(|i| (i * 5 + 3) % VOCAB as u32).collect();
+    for cfg in [greedy(), hot(5)] {
+        let run = |cache: &mut KvCache, stops: &[String], budget: Option<u32>| {
+            let stops = StopStrings::new(tok, stops.to_vec()).unwrap();
+            let mut think = budget
+                .map(|close| ThinkBudget::new(vec![3], vec![close], vec![9, close], 8, true))
+                .transpose()
+                .unwrap();
+            d.generate_controlled(
+                &prompt,
+                64,
+                &mut Sampler::new(cfg).unwrap(),
+                cache,
+                |ids| match stops.check(ids)? {
+                    Control::Continue => {
+                        Ok(think.as_mut().map_or(Control::Continue, |b| b.check(ids)))
+                    }
+                    stop => Ok(stop),
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+        };
+        let mut cold_cache = KvCache::new(&d);
+        let cold = run(&mut cold_cache, &[], None);
+        assert_eq!((cold.ids.len(), cold.reused), (64, 0));
+        let file = saved(&cold_cache, &fp);
+        let mut warm_cache = KvCache::load(&d, &mut file.as_slice(), &fp).unwrap();
+        let warm = run(&mut warm_cache, &[], None);
+        assert_eq!(warm.ids, cold.ids, "{cfg:?}");
+        assert_eq!((&warm.stop, warm.reused), (&cold.stop, prompt.len() - 1));
+        assert_eq!(warm_cache.ids(), cold_cache.ids());
+
+        // a stop string from the middle of the run, and a budget of 8 closing with an id not in the
+        // first 10.
+        let stop = [tok.decode(&cold.ids[30..32], true).unwrap()];
+        let close = (0..VOCAB as u32).find(|id| !cold.ids[..10].contains(id) && *id != 3);
+        assert!(close.is_some());
+        for (stops, budget) in [(&stop[..], None), (&[][..], close)] {
+            let cold = run(&mut KvCache::new(&d), stops, budget);
+            assert!(budget.is_none_or(|c| cold.ids[8..10] == [9, c]), "{cfg:?}");
+            assert_eq!(matches!(cold.stop, Stop::String(_)), !stops.is_empty());
+            let mut warm_cache = KvCache::load(&d, &mut file.as_slice(), &fp).unwrap();
+            let warm = run(&mut warm_cache, stops, budget);
+            assert_eq!((&warm.ids, &warm.stop), (&cold.ids, &cold.stop), "{cfg:?}");
+            assert_eq!(warm.reused, prompt.len() - 1);
+        }
+    }
+}
+
+/// A truncated file, any one bit flipped, a byte added, and a file from a model with the same
+/// shapes but another weight value, or the same weights but another tokenizer: each is an
+/// error, never a panic or a cache.
+#[test]
+fn a_damaged_or_foreign_prompt_cache_is_an_error() {
+    let tensors = llama_tensors(false);
+    let (dir, d) = model(&tensors, false);
+    let d = d.unwrap();
+    let fp = ModelFingerprint::of_dir(dir.path()).unwrap();
+    let mut cache = KvCache::new(&d);
+    d.forward(&[3, 7, 1, 12, 5, 9], &mut cache, None).unwrap();
+    let bytes = saved(&cache, &fp);
+    let load = |b: &[u8], d: &Decoder, fp: &ModelFingerprint| KvCache::load(d, &mut &b[..], fp);
+    for n in 0..bytes.len() {
+        assert!(load(&bytes[..n], &d, &fp).is_err(), "cut at {n}");
+    }
+    for bit in 0..bytes.len() * 8 {
+        let mut b = bytes.clone();
+        b[bit / 8] ^= 1 << (bit % 8);
+        assert!(load(&b, &d, &fp).is_err(), "bit {bit} flipped");
+    }
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(load(&longer, &d, &fp).is_err());
+
+    let mut other = tensors.clone();
+    let w = other
+        .get_mut("model.layers.1.mlp.down_proj.weight")
+        .unwrap();
+    w.2[0] ^= 1;
+    let (other_dir, other_d) = model(&other, false);
+    let other_d = other_d.unwrap();
+    let other_fp = ModelFingerprint::of_dir(other_dir.path()).unwrap();
+    assert_ne!(other_fp, fp);
+    match load(&bytes, &other_d, &other_fp) {
+        Err(TurbonnxError::Model(m)) => assert!(m.contains("another model"), "{m}"),
+        other => panic!(
+            "expected the other model's cache refused, got {:?}",
+            other.map(|c| c.len())
+        ),
+    }
+
+    let tok_dir = tempfile::tempdir().unwrap();
+    write_model(tok_dir.path(), &tensors, false);
+    let path = tok_dir.path().join("tokenizer.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("\"w2\":2,\"w3\":3", "\"w2\":3,\"w3\":2"),
+    )
+    .unwrap();
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), text);
+    let tok_d = Decoder::load(tok_dir.path()).unwrap();
+    let tok_fp = ModelFingerprint::of_dir(tok_dir.path()).unwrap();
+    assert_ne!(tok_fp, fp);
+    assert!(load(&bytes, &tok_d, &tok_fp).is_err());
+}
+
+/// The fingerprint covers the weights, the config and the tokenizer, not the generation config
+/// or the chat template. A fetch record's sha256 stands for its file only while the file keeps
+/// the recorded size and is no newer than the record.
+#[test]
+fn the_model_fingerprint_covers_what_the_cache_depends_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    write_model(p, &llama_tensors(false), false);
+    let fp = || ModelFingerprint::of_dir(p).unwrap();
+    let base = fp();
+    assert_eq!(fp(), base);
+    std::fs::write(p.join("generation_config.json"), r#"{"eos_token_id": [2]}"#).unwrap();
+    std::fs::write(p.join("chat_template.jinja"), "{{ messages }}").unwrap();
+    assert_eq!(fp(), base);
+    for name in ["config.json", "tokenizer_config.json"] {
+        let path = p.join(name);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text} ")).unwrap();
+        assert_ne!(fp(), base, "{name}");
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(fp(), base, "{name}");
+    }
+
+    let weights = p.join("model.safetensors");
+    let bytes = std::fs::read(&weights).unwrap();
+    let sha: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let record = |sha: &str| {
+        let files = json!({"model.safetensors": {"size": bytes.len(), "sha256": sha}});
+        std::fs::write(
+            p.join(".turbonnx-fetch.json"),
+            json!({ "files": files }).to_string(),
+        )
+        .unwrap();
+    };
+    record(&sha);
+    assert_eq!(fp(), base);
+    // the record is what is used: a wrong sha256 in it changes the fingerprint.
+    record(&"0".repeat(64));
+    assert_ne!(fp(), base);
+    // a weight file written after the record is hashed again.
+    record(&sha);
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    std::fs::write(&weights, &changed).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options()
+        .write(true)
+        .open(&weights)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let edited = fp();
+    assert_ne!(edited, base);
+    std::fs::remove_file(p.join(".turbonnx-fetch.json")).unwrap();
+    assert_eq!(fp(), edited);
 }

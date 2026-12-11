@@ -339,6 +339,64 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 
+/// Besides the weights, what a model's keys and values or its token ids depend on.
+const FINGERPRINT_FILES: [&str; 7] = [
+    INDEX_FILE,
+    "config.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "tiktoken.model",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+];
+
+/// A sha256 over every file a model's keys and values or its token ids depend on: each root
+/// `*.safetensors`, the index, `config.json` and the tokenizer files. Changing any weight value,
+/// the config or the tokenizer changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelFingerprint(pub [u8; 32]);
+
+impl ModelFingerprint {
+    /// Hashes `dir`'s files, whole. A weight file whose sha256 a fetch recorded is not read
+    /// again while it keeps the recorded size and is no newer than the record.
+    // ponytail: a recorded sha256 is trusted on size and mtime, so a same-size file put in with
+    // an older mtime (cp -p, mv) passes as the recorded one; hashing every time costs about 1 s
+    // per GB.
+    pub fn of_dir(dir: &Path) -> Result<ModelFingerprint> {
+        // an unreadable record only means every file is hashed.
+        let recorded = paths::read_record(dir).unwrap_or_default();
+        let record_time = fs::metadata(dir.join(paths::MANIFEST_FILE)).and_then(|m| m.modified());
+        let mut names: Vec<String> = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|e| crate::path_error(dir, e))? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if is_root_safetensors(&name) || FINGERPRINT_FILES.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        let mut all = Sha256::new();
+        all.update(b"turbonnx model fingerprint 1\n");
+        for name in &names {
+            let path = dir.join(name);
+            let meta = fs::metadata(&path).map_err(|e| crate::path_error(&path, e))?;
+            let trusted = recorded.get(name).filter(|(size, _)| {
+                is_root_safetensors(name)
+                    && *size == meta.len()
+                    && matches!((&record_time, meta.modified()), (Ok(r), Ok(m)) if m <= *r)
+            });
+            let sha = match trusted {
+                Some((_, sha)) => sha.clone(),
+                None => sha256_file(&path).map_err(|e| match e {
+                    TurbonnxError::Io(e) => crate::path_error(&path, e),
+                    e => e,
+                })?,
+            };
+            all.update(format!("{name}\0{sha}\n").as_bytes());
+        }
+        Ok(ModelFingerprint(all.finalize().into()))
+    }
+}
+
 pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
