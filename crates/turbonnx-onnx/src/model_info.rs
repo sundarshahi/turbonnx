@@ -48,6 +48,7 @@ pub struct ValueInfo {
 
 /// One dimension of a declared shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Dim {
     /// A fixed size (`dim_value`).
     Fixed(i64),
@@ -58,12 +59,14 @@ pub enum Dim {
 }
 
 impl ModelInfo {
-    /// Reads the model at `path` (and its external data, as `Session::from_path` does) and
-    /// describes it. Unlike `Session::from_path` it does not fail on an op turbonnx can't run:
+    /// Reads the model at `path` (and checks its external data, as `Session::from_path`
+    /// does) and describes it. The file is mapped, not read: the weights are never copied,
+    /// and the mapping is gone once this returns. Unlike `Session::from_path` it does not fail on an op turbonnx can't run:
     /// those are listed in `unsupported`. A file that can't be read or decoded, or a model
     /// with no graph, is an error.
     pub fn from_path(path: &Path) -> Result<ModelInfo> {
-        ModelInfo::of(&onnx::load_model(path)?)
+        // The mapped model is dropped here, before anything can truncate the file under it.
+        ModelInfo::of(&onnx::load_model_mapped(path)?)
     }
 
     fn of(model: &ModelProto) -> Result<ModelInfo> {
