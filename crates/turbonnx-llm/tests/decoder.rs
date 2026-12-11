@@ -6,8 +6,8 @@ use safetensors::tensor::TensorView;
 use serde_json::json;
 use sha2::Digest;
 use turbonnx_llm::{
-    Control, Decoder, KvCache, Message, ModelFingerprint, Sampler, SamplerConfig, Stop,
-    StopStrings, ThinkBudget, Tokenizer, TurbonnxError,
+    Control, Decoder, KvCache, LookupStats, Message, ModelFingerprint, Sampler, SamplerConfig,
+    Stop, StopStrings, ThinkBudget, Tokenizer, TurbonnxError,
 };
 
 fn greedy() -> SamplerConfig {
@@ -970,6 +970,7 @@ fn stop_strings_end_on_the_completing_token() {
                     ids: ids[..n].to_vec(),
                     stop: Stop::String(stop.into()),
                     reused: 0,
+                    lookup: None,
                 };
                 (n, g.text(tok).unwrap())
             })
@@ -1285,6 +1286,7 @@ fn a_stop_string_completed_by_byte_tokens() {
             ids: ids[..n].to_vec(),
             stop: Stop::String(stop.into()),
             reused: 0,
+            lookup: None,
         };
         let text = g.text(&tok).unwrap();
         assert!(text.ends_with(stop), "{text:?}");
@@ -1914,4 +1916,120 @@ fn verify_rows_have_single_step_bits_on_a_model_dir() {
     let dir = std::env::var_os("TURBONNX_LOOKUP_MODEL").expect("TURBONNX_LOOKUP_MODEL");
     let d = Decoder::load(Path::new(&dir)).unwrap();
     verify_rows_have_single_step_bits(&d, 523, "model dir");
+    let stats = lookup_generates_a_plain_runs_ids(&d, 523, 128);
+    println!("{stats:?}");
+}
+
+/// A greedy generation with lookup gives a plain run's ids, stop, cache (saved bytes), and
+/// `on_token` and hook streams; returns what lookup did. On aarch64 only: each verify row has a
+/// plain step's bits (bar vi).
+#[cfg(target_arch = "aarch64")]
+fn lookup_generates_a_plain_runs_ids(d: &Decoder, prompt_len: usize, n: usize) -> LookupStats {
+    let fp = ModelFingerprint([7; 32]);
+    let vocab = d.spec().vocab_size;
+    // a prompt that repeats itself, so drafts start early.
+    let mut prompt = some_ids(prompt_len.div_ceil(2), vocab, 9);
+    prompt.extend_from_within(..prompt_len - prompt.len());
+    let run = |lookup: usize| {
+        let mut cache = KvCache::new(d);
+        let (mut tokens, mut hooks) = (Vec::new(), Vec::new());
+        let mut sampler = Sampler::new(greedy()).unwrap();
+        let g = d
+            .generate_lookup(
+                &prompt,
+                n,
+                &mut sampler,
+                &mut cache,
+                lookup,
+                |ids| {
+                    hooks.push(ids.to_vec());
+                    Ok(Control::Continue)
+                },
+                |id| {
+                    tokens.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (g, saved(&cache, &fp), tokens, hooks)
+    };
+    let plain = run(0);
+    let spec = run(15);
+    assert_eq!((&spec.0.ids, &spec.0.stop), (&plain.0.ids, &plain.0.stop));
+    assert!(spec.1 == plain.1, "the caches differ");
+    assert_eq!((&spec.2, &spec.3), (&plain.2, &plain.3));
+    spec.0.lookup.unwrap()
+}
+
+/// Bar (vi) end to end on the Qwen3-shaped model: 160 greedy tokens with lookup are a plain
+/// run's, cache included, across accepted and rejected drafts.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn lookup_generates_a_plain_runs_ids_on_a_small_model() {
+    let (_dir, d) = qwen3_shaped();
+    let stats = lookup_generates_a_plain_runs_ids(&d, 40, 160);
+    assert!(
+        stats.accepted > 0 && stats.accepted < stats.drafted,
+        "needs accepted and rejected drafts: {stats:?}"
+    );
+}
+
+/// Lookup is greedy only: temperature, top-k, top-p, min-p or a repetition penalty is an error
+/// that says so (a seed alone is greedy), as is a draft past 15; nothing is generated.
+#[test]
+fn lookup_refuses_sampling() {
+    let (_dir, d) = long_model();
+    let generate = |cfg: SamplerConfig, lookup: usize| {
+        let mut sampler = Sampler::new(cfg).unwrap();
+        let mut seen = 0;
+        let r = d.generate_lookup(
+            &[3, 7],
+            8,
+            &mut sampler,
+            &mut KvCache::new(&d),
+            lookup,
+            |_| Ok(Control::Continue),
+            |_| {
+                seen += 1;
+                Ok(())
+            },
+        );
+        (r, seen)
+    };
+    for cfg in [
+        hot(7),
+        SamplerConfig {
+            top_k: 5,
+            ..greedy()
+        },
+        SamplerConfig {
+            top_p: 0.9,
+            ..greedy()
+        },
+        SamplerConfig {
+            min_p: 0.1,
+            ..greedy()
+        },
+        SamplerConfig {
+            repetition_penalty: 1.1,
+            ..greedy()
+        },
+    ] {
+        match generate(cfg, 4) {
+            (Err(TurbonnxError::Model(m)), 0) => assert!(m.contains("greedy"), "{m}"),
+            (other, seen) => panic!("{cfg:?}: {:?} after {seen} tokens", other.map(|g| g.ids)),
+        }
+        assert!(generate(cfg, 0).0.is_ok(), "{cfg:?} without lookup");
+    }
+    let seeded = SamplerConfig {
+        seed: 9,
+        ..greedy()
+    };
+    let g = generate(seeded, 4).0.unwrap();
+    assert_eq!(g.ids.len(), 8);
+    assert!(g.lookup.is_some());
+    assert!(matches!(
+        generate(greedy(), 16).0,
+        Err(TurbonnxError::Model(_))
+    ));
 }

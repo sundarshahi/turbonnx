@@ -15,6 +15,7 @@ use turbonnx_cpu::{
 };
 
 use crate::config::{Activation, LayerSpec, ModelSpec, spec_from_config};
+use crate::lookup::{Lookup, LookupStats, MAX_DRAFT};
 use crate::{ChatTemplate, ModelFingerprint, Result, Sampler, Tokenizer, TurbonnxError, Weights};
 
 /// Rows of the output head widened to f32 at a time (2 MiB at hidden 1024): of 512 to 4096,
@@ -44,8 +45,9 @@ struct Linear {
     n_in: usize,
 }
 
-/// Most rows a forward keeps a single-row product's bits for: a speculative verify step's.
-const VERIFY_ROWS: usize = 16;
+/// Most rows a forward keeps a single-row product's bits for: the token before a draft and
+/// [`MAX_DRAFT`] draft tokens.
+const VERIFY_ROWS: usize = MAX_DRAFT + 1;
 
 /// Whether a product of `m` rows (`k` inputs, `n` outputs) runs one row at a time so that each
 /// row has a single-row product's bits. On aarch64 `matmul_f32` gives 2 to 16 rows those bits
@@ -548,6 +550,8 @@ pub struct Generation {
     pub ids: Vec<u32>,
     pub stop: Stop,
     pub reused: usize,
+    /// What prompt lookup did, when it was on.
+    pub lookup: Option<LookupStats>,
 }
 
 impl Generation {
@@ -1145,10 +1149,92 @@ impl Decoder {
         max_new_tokens: usize,
         sampler: &mut Sampler,
         cache: &mut KvCache,
+        control: impl FnMut(&[u32]) -> Result<Control>,
+        on_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<Generation> {
+        self.generate_lookup(prompt, max_new_tokens, sampler, cache, 0, control, on_token)
+    }
+
+    /// `generate_controlled` with prompt lookup: after each token, up to `lookup` (at most
+    /// [`MAX_DRAFT`]) tokens that followed the latest earlier occurrence of the text's last 3, 2
+    /// or 1 tokens are verified in the same forward, and the ones greedy decoding would have
+    /// chosen are taken at once. Greedy only: any other sampler setting is an error. The
+    /// draft's length adapts, and drafting stops when too few drafts are accepted. The hook and
+    /// `on_token` see the taken tokens in order, as in a plain run, and the cache ends as a plain
+    /// run's would. On aarch64 each row of a verify step has a plain step's bits, so the ids are
+    /// a plain greedy run's; elsewhere a near-tie can go another way (x86_64's gemm sums one row
+    /// and several rows in different orders).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_lookup(
+        &self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        cache: &mut KvCache,
+        lookup: usize,
+        control: impl FnMut(&[u32]) -> Result<Control>,
+        on_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<Generation> {
+        if lookup > MAX_DRAFT {
+            return Err(TurbonnxError::Model(format!(
+                "prompt lookup drafts at most {MAX_DRAFT} tokens, not {lookup}"
+            )));
+        }
+        if lookup > 0 && !sampler.is_greedy() {
+            return Err(TurbonnxError::Model(
+                "prompt lookup needs greedy decoding: temperature 0 and no top-k, top-p, min-p \
+                 or repetition penalty"
+                    .into(),
+            ));
+        }
+        let eos_ids = &self.tokenizer()?.eos_ids;
+        let run = Run {
+            max_pos: self.spec.max_position_embeddings,
+            eos_ids,
+            lookup,
+        };
+        let forward = |ids: &[u32], cache: &mut KvCache, from| self.forward_rows(ids, cache, from);
+        run.generate(
+            forward,
+            prompt,
+            max_new_tokens,
+            sampler,
+            cache,
+            control,
+            on_token,
+        )
+    }
+}
+
+/// The generation loop's model-independent settings.
+pub(crate) struct Run<'a> {
+    pub max_pos: usize,
+    pub eos_ids: &'a [u32],
+    /// Most draft tokens per step; 0 drafts none.
+    pub lookup: usize,
+}
+
+impl Run<'_> {
+    /// The generation loop over `forward` (`Decoder::forward_rows`'s contract).
+    ///
+    /// Each forward runs `next` (the sampled token and any forced ids, which the cache lacks)
+    /// and then a draft; its rows give the logits after the last of `next` and after each
+    /// draft token. A draft token equal to the token sampled there is taken without a forward,
+    /// as its keys and values are already in the cache; the first that differs (or the row
+    /// after the last draft token) gives the next token as sampled, and the cache is cut back
+    /// to the positions taken before the next forward and before returning.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate(
+        &self,
+        mut forward: impl FnMut(&[u32], &mut KvCache, usize) -> Result<Vec<f32>>,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        cache: &mut KvCache,
         mut control: impl FnMut(&[u32]) -> Result<Control>,
         mut on_token: impl FnMut(u32) -> Result<()>,
     ) -> Result<Generation> {
-        let eos_ids = &self.tokenizer()?.eos_ids;
+        let max_pos = self.max_pos;
         // At least one prompt token runs, for the logits of the first new token.
         let reused = cache
             .ids
@@ -1161,41 +1247,42 @@ impl Decoder {
             ids: Vec::new(),
             stop: Stop::MaxTokens,
             reused,
+            lookup: (self.lookup > 0).then(LookupStats::default),
         };
         if max_new_tokens == 0 {
             return Ok(out);
         }
         cache.truncate(reused);
-        cache.reserve(
-            prompt
-                .len()
-                .saturating_add(max_new_tokens)
-                .min(self.spec.max_position_embeddings),
-        );
+        cache.reserve(prompt.len().saturating_add(max_new_tokens).min(max_pos));
         let mut history = prompt.to_vec();
-        let mut logits = self.forward(&prompt[reused..], cache, None)?;
+        let from = prompt.len().saturating_sub(reused + 1);
+        let mut rows = forward(&prompt[reused..], cache, from)?;
+        let vocab = rows.len();
+        let mut spec = Lookup::new(self.lookup);
+        // the draft the rows were verified against, and the row the next token comes from.
+        let (mut draft, mut at) = (Vec::new(), 0);
         let mut next = Vec::new();
         let mut past_context = false;
-        loop {
-            let token = sampler.sample(&logits, &history);
+        let stop = loop {
+            let token = sampler.sample(&rows[at * vocab..][..vocab], &history);
             history.push(token);
             out.ids.push(token);
-            on_token(token)?;
-            if eos_ids.contains(&token) {
-                out.stop = Stop::Eos;
-                return Ok(out);
-            }
             next.clear();
             next.push(token);
+            on_token(token)?;
+            let hit = draft.get(at) == Some(&token);
+            if hit {
+                spec.stats.accepted += 1;
+            }
+            if self.eos_ids.contains(&token) {
+                break Stop::Eos;
+            }
             match control(&out.ids)? {
                 Control::Continue => {}
-                Control::Stop(stop) => {
-                    out.stop = stop;
-                    return Ok(out);
-                }
+                Control::Stop(stop) => break stop,
                 Control::Force(mut ids) => {
                     // positions left after the sampled token's.
-                    let room = (self.spec.max_position_embeddings).saturating_sub(cache.len() + 1);
+                    let room = max_pos.saturating_sub(history.len());
                     past_context = ids.len() > room;
                     ids.truncate((max_new_tokens - out.ids.len()).min(room));
                     for &id in &ids {
@@ -1207,14 +1294,39 @@ impl Decoder {
                 }
             }
             if out.ids.len() == max_new_tokens {
-                return Ok(out);
+                break Stop::MaxTokens;
             }
-            if past_context || cache.len() + next.len() > self.spec.max_position_embeddings {
-                out.stop = Stop::MaxPosition;
-                return Ok(out);
+            if past_context || history.len() > max_pos {
+                break Stop::MaxPosition;
             }
-            logits = self.forward(&next, cache, None)?;
+            if hit && next.len() == 1 {
+                at += 1;
+                continue;
+            }
+            if !draft.is_empty() {
+                spec.adapt(at + usize::from(hit) == draft.len());
+            }
+            // forced ids cancel what is left of the draft.
+            cache.truncate(history.len() - next.len());
+            let limit = (VERIFY_ROWS.saturating_sub(next.len()))
+                .min(max_new_tokens - out.ids.len() - 1)
+                .min(max_pos - history.len());
+            draft = spec.draft(&history, limit);
+            if !draft.is_empty() {
+                spec.stats.drafted += draft.len();
+                spec.stats.verifies += 1;
+            }
+            let ids = [&next[..], &draft[..]].concat();
+            rows = forward(&ids, cache, next.len() - 1)?;
+            at = 0;
+        };
+        // nothing past the last token is kept, as in a plain run.
+        cache.truncate(history.len() - next.len());
+        out.stop = stop;
+        if let Some(stats) = &mut out.lookup {
+            *stats = spec.stats;
         }
+        Ok(out)
     }
 }
 
@@ -1414,5 +1526,250 @@ mod tests {
                 assert!(same, "vocab {vocab}, {threads} threads");
             }
         }
+    }
+
+    use super::{Control, Generation, KvCache, Run, Stop};
+    use crate::{Result, Sampler, SamplerConfig};
+    use std::cell::{Cell, RefCell};
+
+    const FAKE_VOCAB: usize = 40;
+    const FAKE_EOS: u32 = 39;
+
+    /// One forward of the fake: the draft tokens it carried and the tokens emitted before it.
+    #[derive(Debug, Clone, Copy)]
+    struct Step {
+        draft: usize,
+        emitted: usize,
+    }
+
+    /// What a generation over the fake gave: the result, the cache's ids, every id `on_token`
+    /// saw, every id list the hook saw, and the forwards.
+    struct Seen {
+        g: Generation,
+        cache: Vec<u32>,
+        tokens: Vec<u32>,
+        hooks: Vec<Vec<u32>>,
+        steps: Vec<Step>,
+    }
+
+    /// The generation loop over a fake model whose token after a context is `next(context)`
+    /// (one-hot logits) and whose cache holds only ids, greedy.
+    fn fake(
+        next: &dyn Fn(&[u32]) -> u32,
+        prompt: &[u32],
+        max_new: usize,
+        max_pos: usize,
+        lookup: usize,
+        control: &mut dyn FnMut(&[u32]) -> Result<Control>,
+    ) -> Seen {
+        let emitted = Cell::new(0);
+        let steps = RefCell::new(Vec::new());
+        let forward = |ids: &[u32], cache: &mut KvCache, from: usize| -> Result<Vec<f32>> {
+            assert!(
+                cache.ids.len() + ids.len() <= max_pos,
+                "a forward past max_pos"
+            );
+            steps.borrow_mut().push(Step {
+                draft: ids.len() - from - 1,
+                emitted: emitted.get(),
+            });
+            let mut ctx = cache.ids.clone();
+            let mut rows = Vec::new();
+            for (j, &id) in ids.iter().enumerate() {
+                ctx.push(id);
+                if j >= from {
+                    let mut row = vec![0f32; FAKE_VOCAB];
+                    row[next(&ctx) as usize] = 1.0;
+                    rows.extend(row);
+                }
+            }
+            cache.ids.extend_from_slice(ids);
+            Ok(rows)
+        };
+        let mut cache = KvCache {
+            k: Vec::new(),
+            v: Vec::new(),
+            shape: Vec::new(),
+            ids: Vec::new(),
+        };
+        let (mut tokens, mut hooks) = (Vec::new(), Vec::new());
+        let run = Run {
+            max_pos,
+            eos_ids: &[FAKE_EOS],
+            lookup,
+        };
+        let mut sampler = Sampler::new(SamplerConfig::GREEDY).unwrap();
+        let g = run
+            .generate(
+                forward,
+                prompt,
+                max_new,
+                &mut sampler,
+                &mut cache,
+                |ids| {
+                    hooks.push(ids.to_vec());
+                    control(ids)
+                },
+                |id| {
+                    emitted.set(emitted.get() + 1);
+                    tokens.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        Seen {
+            g,
+            cache: cache.ids,
+            tokens,
+            hooks,
+            steps: steps.into_inner(),
+        }
+    }
+
+    /// The prompt `1 2 .. 20` copied over and over, except that every 11th position goes
+    /// elsewhere, which no draft foresees.
+    fn copying(ctx: &[u32]) -> u32 {
+        let last = *ctx.last().unwrap();
+        if ctx.len().is_multiple_of(11) {
+            (last * 7 + 3) % 20 + 1
+        } else {
+            last % 20 + 1
+        }
+    }
+
+    /// Ids 1 to 8 from a hash of the whole context: drafts find matches but rarely the token.
+    fn noisy(ctx: &[u32]) -> u32 {
+        let h = ctx.iter().fold(0x9E37_79B9u32, |h, &t| {
+            (h ^ t).wrapping_mul(0x85EB_CA6B).rotate_left(13)
+        });
+        h % 8 + 1
+    }
+
+    const PROMPT: [u32; 20] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    ];
+
+    /// Asserts that `lookup` and a plain run give the same ids, stop, cache ids, `on_token`
+    /// stream and hook calls; returns the lookup run.
+    fn same_as_plain(
+        next: &dyn Fn(&[u32]) -> u32,
+        max_new: usize,
+        max_pos: usize,
+        control: &dyn Fn(&[u32]) -> Result<Control>,
+        what: &str,
+    ) -> Seen {
+        let plain = fake(next, &PROMPT, max_new, max_pos, 0, &mut |ids| control(ids));
+        let spec = fake(next, &PROMPT, max_new, max_pos, 15, &mut |ids| control(ids));
+        assert_eq!(
+            (&spec.g.ids, &spec.g.stop),
+            (&plain.g.ids, &plain.g.stop),
+            "{what}"
+        );
+        assert_eq!(spec.cache, plain.cache, "{what}: cache ids");
+        assert_eq!(spec.tokens, plain.tokens, "{what}: on_token");
+        assert_eq!(spec.hooks, plain.hooks, "{what}: hook");
+        assert!(plain.steps.iter().all(|s| s.draft == 0), "{what}");
+        assert_eq!(plain.g.lookup, None);
+        spec
+    }
+
+    /// Each verify step's (draft length, accepted count): the tokens emitted before the next
+    /// forward, less the one the rows gave after the draft or at a miss.
+    fn verifies(s: &Seen) -> Vec<(usize, usize)> {
+        (s.steps.windows(2))
+            .filter(|w| w[0].draft > 0)
+            .map(|w| (w[0].draft, w[1].emitted - w[0].emitted - 1))
+            .collect()
+    }
+
+    /// Bar (i): with lookup on, the ids, the cache and what the hook and `on_token` see equal a
+    /// plain greedy run's, over a fake model, across misses, full accepts (k growing past 1)
+    /// and the floor turning drafting off; at every max_new_tokens and context length, and
+    /// with an end-of-sequence id inside an accepted run.
+    #[test]
+    fn lookup_gives_a_plain_greedy_runs_ids_and_cache() {
+        let go = |_: &[u32]| Ok(Control::Continue);
+        let s = same_as_plain(&copying, 120, 400, &go, "copying");
+        let v = verifies(&s);
+        assert!(
+            v.iter().any(|&(d, a)| a == d && d > 2),
+            "no full accept past k 2: {v:?}"
+        );
+        assert!(v.iter().any(|&(d, a)| a < d), "no miss: {v:?}");
+        let stats = s.g.lookup.unwrap();
+        assert!(
+            !stats.off && stats.accepted > stats.drafted / 2,
+            "{stats:?}"
+        );
+        // the last verify step has no forward after it to count from.
+        assert!(stats.accepted >= v.iter().map(|x| x.1).sum::<usize>());
+
+        let s = same_as_plain(&noisy, 120, 400, &go, "noisy");
+        let stats = s.g.lookup.unwrap();
+        assert!(stats.off && stats.drafted >= 16, "{stats:?}");
+        let last = s.steps.iter().rposition(|st| st.draft > 0).unwrap();
+        assert!(last < s.steps.len() / 2, "drafting went on: {:?}", s.steps);
+
+        for max_new in 1..=45 {
+            for max_pos in [PROMPT.len() + 1, PROMPT.len() + 9, PROMPT.len() + 23, 400] {
+                let what = format!("max_new {max_new}, max_pos {max_pos}");
+                same_as_plain(&copying, max_new, max_pos, &go, &what);
+            }
+        }
+        for eos_at in 24..40 {
+            let next = |ctx: &[u32]| {
+                if ctx.len() == eos_at {
+                    FAKE_EOS
+                } else {
+                    copying(ctx)
+                }
+            };
+            let s = same_as_plain(&next, 60, 400, &go, &format!("eos at {eos_at}"));
+            assert_eq!(s.g.stop, Stop::Eos);
+        }
+    }
+
+    /// A verify step that accepted at least 3 draft tokens: the tokens emitted before it.
+    fn long_accept(s: &Seen) -> usize {
+        let i = (s.steps.windows(2))
+            .position(|w| w[0].draft >= 3 && w[1].emitted - w[0].emitted > 3)
+            .unwrap();
+        s.steps[i].emitted
+    }
+
+    /// Task 9f: a hook `Stop` on the second token of an accepted run ends generation there,
+    /// with nothing after it emitted or cached; forced ids there cancel the rest of the draft.
+    /// Both as a plain run.
+    #[test]
+    fn a_stop_or_forced_ids_inside_an_accepted_run_act_as_in_a_plain_run() {
+        let go = |_: &[u32]| Ok(Control::Continue);
+        let at = long_accept(&same_as_plain(&copying, 120, 400, &go, "copying")) + 2;
+        let stop = move |ids: &[u32]| {
+            Ok(if ids.len() == at {
+                Control::Stop(Stop::String("x".into()))
+            } else {
+                Control::Continue
+            })
+        };
+        let s = same_as_plain(&copying, 120, 400, &stop, "stop");
+        assert_eq!(s.g.ids.len(), at);
+        assert_eq!(s.tokens.len(), at);
+        assert_eq!(s.cache.len(), PROMPT.len() + at - 1);
+
+        let force = move |ids: &[u32]| {
+            Ok(if ids.len() == at {
+                Control::Force(vec![33, 34])
+            } else {
+                Control::Continue
+            })
+        };
+        let s = same_as_plain(&copying, 120, 400, &force, "force");
+        assert_eq!(s.g.ids[at..at + 2], [33, 34]);
+        // a forward follows the forced ids at once: the rest of the draft is dropped.
+        assert!(
+            s.steps.iter().any(|st| st.emitted == at + 2),
+            "{:?}",
+            s.steps
+        );
     }
 }

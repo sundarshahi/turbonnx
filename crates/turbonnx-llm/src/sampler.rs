@@ -105,6 +105,14 @@ impl Sampler {
         })
     }
 
+    /// Whether every token is a plain argmax: [`SamplerConfig::GREEDY`] with any seed.
+    pub fn is_greedy(&self) -> bool {
+        SamplerConfig {
+            seed: SamplerConfig::GREEDY.seed,
+            ..self.cfg
+        } == SamplerConfig::GREEDY
+    }
+
     /// The next token for `logits`; `history` (prompt and generated ids) feeds the repetition
     /// penalty. NaN logits are never picked; empty logits give 0.
     pub fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32 {
