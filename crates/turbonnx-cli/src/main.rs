@@ -29,7 +29,7 @@ mod run;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use turbonnx_onnx::TurbonnxError;
 
 #[derive(Parser)]
@@ -73,12 +73,14 @@ enum Command {
     /// interleaved, and prints each m's median and its ratio to the first m's.
     Bench {
         model: PathBuf,
-        /// Model directory only: the token counts of one forward call.
-        #[arg(long, value_delimiter = ',', default_values_t = [1, 2, 4, 8, 16])]
-        rows: Vec<usize>,
-        /// Model directory only: the cached positions each forward follows.
-        #[arg(long, default_value_t = 512)]
-        context: usize,
+        /// Model directory only: the token counts of one forward call
+        /// [default: 1,2,4,8,16].
+        #[arg(long, value_delimiter = ',')]
+        rows: Option<Vec<usize>>,
+        /// Model directory only: the cached positions each forward follows
+        /// [default: 512].
+        #[arg(long)]
+        context: Option<usize>,
         /// `dim_param=value,...`, required for every dynamic dim the
         /// model has.
         #[arg(long, value_parser = bench::parse_dims)]
@@ -326,24 +328,6 @@ fn main() {
             model,
             rows,
             context,
-            iters,
-            warmup,
-            seed,
-            json,
-            ..
-        } if model.is_dir() => bench::rows_cmd(
-            &model,
-            &rows,
-            context,
-            bench::RowsArgs {
-                iters,
-                warmup,
-                seed,
-                json,
-            },
-        ),
-        Command::Bench {
-            model,
             dims,
             iters,
             warmup,
@@ -352,20 +336,54 @@ fn main() {
             inputs,
             profile,
             prefer_speed,
-            ..
-        } => bench::bench_cmd(
-            &model,
-            bench::BenchArgs {
-                dims_map: dims.unwrap_or_default(),
-                iters,
-                warmup,
-                seed,
-                json,
-                inputs,
-                profile,
-                prefer_speed,
-            },
-        ),
+        } => {
+            let dir = model.is_dir();
+            let (misplaced, applies) = if dir {
+                let onnx_only = [
+                    ("--dims", dims.is_some()),
+                    ("--inputs", inputs.is_some()),
+                    ("--profile", profile),
+                    ("--prefer-speed", prefer_speed),
+                ];
+                (onnx_only.into_iter().find(|f| f.1), "an .onnx file")
+            } else {
+                let dir_only = [("--rows", rows.is_some()), ("--context", context.is_some())];
+                (dir_only.into_iter().find(|f| f.1), "a model directory")
+            };
+            if let Some((flag, _)) = misplaced {
+                let msg = format!("{flag} applies only to {applies}, and {model:?} is not one");
+                Cli::command()
+                    .error(clap::error::ErrorKind::ArgumentConflict, msg)
+                    .exit();
+            }
+            if dir {
+                bench::rows_cmd(
+                    &model,
+                    &rows.unwrap_or_else(|| vec![1, 2, 4, 8, 16]),
+                    context.unwrap_or(512),
+                    bench::RowsArgs {
+                        iters,
+                        warmup,
+                        seed,
+                        json,
+                    },
+                )
+            } else {
+                bench::bench_cmd(
+                    &model,
+                    bench::BenchArgs {
+                        dims_map: dims.unwrap_or_default(),
+                        iters,
+                        warmup,
+                        seed,
+                        json,
+                        inputs,
+                        profile,
+                        prefer_speed,
+                    },
+                )
+            }
+        }
         Command::Fetch {
             repo,
             revision,

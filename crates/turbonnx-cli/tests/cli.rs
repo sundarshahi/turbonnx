@@ -1302,3 +1302,41 @@ fn bench_on_a_model_dir_times_forward_per_row_count() {
     let out = turbonnx(&["bench", m, "--rows", "0"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
 }
+
+/// Each ONNX-only flag on a model directory is a usage error naming the flag and what it
+/// applies to, never silently ignored.
+#[test]
+fn bench_on_a_model_dir_refuses_onnx_only_flags() {
+    let tmp = TempDir::new("bench_rows_onnx_flags");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    for flag in [
+        &["--dims", "n=1"][..],
+        &["--inputs", m],
+        &["--profile"],
+        &["--prefer-speed"],
+    ] {
+        let out = turbonnx(&[&["bench", m, "--iters", "1"][..], flag].concat());
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{flag:?}: {err}");
+        assert!(
+            err.contains(flag[0]) && err.contains("applies only to an .onnx file"),
+            "{flag:?}: {err}"
+        );
+    }
+}
+
+/// `--rows` or `--context` on an .onnx file is a usage error naming the flag, never silently
+/// ignored.
+#[test]
+fn bench_on_an_onnx_file_refuses_model_dir_flags() {
+    for flag in [["--rows", "1,2"], ["--context", "8"]] {
+        let out = turbonnx(&[&["bench", TEST_ADD_MODEL, "--iters", "1"][..], &flag].concat());
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{flag:?}: {err}");
+        assert!(
+            err.contains(flag[0]) && err.contains("applies only to a model directory"),
+            "{flag:?}: {err}"
+        );
+    }
+}
