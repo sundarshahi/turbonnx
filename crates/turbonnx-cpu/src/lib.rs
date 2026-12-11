@@ -112,6 +112,21 @@ pub fn matmul_f32(
     Ok(())
 }
 
+/// `out[n] = a[k] . b_t[n, k]^T` on the calling thread alone: `matmul_f32` with `m = 1`, the
+/// same bits, for a caller that already runs one of these per rayon task.
+pub fn matvec_f32(a: &[f32], b_t: &[f32], out: &mut [f32]) -> Result<()> {
+    let k = a.len();
+    expect_len("matvec b_t", b_t.len(), len_of("matvec b_t", out.len(), k)?)?;
+    if k == 0 {
+        out.fill(0.0);
+        return Ok(());
+    }
+    if !out.is_empty() {
+        gemm_checked(a, b_t, 1, k, out, gemm::Parallelism::None);
+    }
+    Ok(())
+}
+
 /// `a . b_t[j]` in sixteen multiply-add lanes (fused where the target can, `fmadd`), folded
 /// in halves (8, 4, 2, 1), then the tail in order: a fixed order the compiler vectorises.
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {

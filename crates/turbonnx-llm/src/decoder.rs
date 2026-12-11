@@ -8,15 +8,16 @@ use std::path::Path;
 use rayon::prelude::*;
 use turbonnx_core::{DType, Tensor};
 use turbonnx_cpu::{
-    AttnOpts, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, matmul_f32, rms_norm,
-    rope_apply, silu,
+    AttnOpts, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, matmul_f32, matvec_f32,
+    rms_norm, rope_apply, silu,
 };
 
 use crate::config::{Activation, LayerSpec, ModelSpec, spec_from_config};
 use crate::{ChatTemplate, Result, Sampler, Tokenizer, TurbonnxError, Weights};
 
-/// Rows of the output head widened to f32 at a time.
-const HEAD_CHUNK: usize = 4096;
+/// Rows of the output head widened to f32 at a time (2 MiB at hidden 1024): of 512 to 4096,
+/// Qwen3-0.6B decoded fastest at 512 (G1 Task 9e). Above 256, for `head_logits`' bits.
+const HEAD_CHUNK: usize = 512;
 
 /// Called with each oracle capture point: `embed`, `layer.<i>`, `final_norm` (each token-major
 /// `[T, hidden]`) and `logits` (`[vocab]` for the last position).
@@ -325,6 +326,54 @@ fn widen(t: &Tensor, start: usize, out: &mut [f32]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+thread_local! {
+    /// The head rows this thread widened last, kept so the next token widens into them without
+    /// zero-filling a fresh buffer.
+    // ponytail: up to (HEAD_CHUNK + 256) x hidden f32 per pool thread for the life of the
+    // thread (2.5 MiB at hidden 1024, 12.5 MiB at 5120); K1's bf16 kernels drop it.
+    static HEAD_ROWS: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// `table[vocab, x.len()] . x` (the output head), widened HEAD_CHUNK rows at a time, one rayon
+/// task per chunk. A last chunk of 256 rows or fewer joins the one before it, so every chunk
+/// takes gemm's matrix-vector path, as one product over the whole table would: each logit has
+/// that product's bits at any thread count.
+fn head_logits(table: &Tensor, x: &[f32], vocab: usize) -> Result<Vec<f32>> {
+    let h = x.len();
+    let mut logits = vec![0f32; vocab];
+    let mut chunks = Vec::with_capacity(vocab / HEAD_CHUNK + 1);
+    let (mut rest, mut start) = (logits.as_mut_slice(), 0);
+    while !rest.is_empty() {
+        let len = if rest.len() <= HEAD_CHUNK + 256 {
+            rest.len()
+        } else {
+            HEAD_CHUNK
+        };
+        let (out, next) = rest.split_at_mut(len);
+        chunks.push((start, out));
+        (rest, start) = (next, start + len);
+    }
+    chunks.into_par_iter().try_for_each(|(start, out)| {
+        HEAD_ROWS.with(|cell| {
+            let mut rows = cell.take();
+            let need = out.len() * h;
+            let done = rows
+                .try_reserve_exact(need.saturating_sub(rows.len()))
+                .map_err(|e| shape_err(format!("output head rows: {e}")))
+                .and_then(|()| {
+                    if rows.len() < need {
+                        rows.resize(need, 0.0);
+                    }
+                    widen(table, start * h, &mut rows[..need])?;
+                    matvec_f32(x, &rows[..need], out)
+                });
+            cell.set(rows);
+            done
+        })
+    })?;
+    Ok(logits)
 }
 
 impl Decoder {
@@ -637,21 +686,9 @@ impl Decoder {
     }
 
     /// Logits for one row, HEAD_CHUNK vocabulary rows per task.
-    // ponytail: each busy thread holds one widened chunk, HEAD_CHUNK x hidden f32 (16 MiB at
-    // hidden 1024, 80 MiB at 5120); K1's bf16 kernels read the stored rows instead.
     fn head(&self, x: &[f32]) -> Result<Vec<f32>> {
         let table = self.lm_head.as_ref().unwrap_or(&self.embed);
-        let h = self.spec.hidden_size;
-        let mut logits = vec![0f32; self.spec.vocab_size];
-        logits
-            .par_chunks_mut(HEAD_CHUNK)
-            .enumerate()
-            .try_for_each_init(Vec::new, |rows, (c, out)| {
-                rows.resize(out.len() * h, 0.0);
-                widen(table, c * HEAD_CHUNK * h, rows)?;
-                matmul_f32(x, rows, 1, h, out.len(), out)
-            })?;
-        Ok(logits)
+        head_logits(table, x, self.spec.vocab_size)
     }
 
     /// Generates up to `max_new_tokens` after `prompt`, stopping after any end-of-sequence id
@@ -816,4 +853,47 @@ fn load_layer(ld: &mut Loader, spec: &ModelSpec, i: usize, ls: &LayerSpec) -> Re
         down,
         scalar,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use turbonnx_core::{DType, Storage, Tensor};
+
+    /// The chunked head gives each logit the bits one product over the whole widened table
+    /// gives, at 1, 2 and 8 threads, for vocabularies whose last chunk is joined to the one
+    /// before it (a tail of 1 or 256 rows) or kept (257 rows), and one below a chunk.
+    #[test]
+    fn head_logits_match_one_product_over_the_table() {
+        let h = 99;
+        let mut s = 1u32;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        let x: Vec<f32> = (0..h).map(|_| next()).collect();
+        let chunk = super::HEAD_CHUNK;
+        for vocab in [300, chunk * 3 + 1, chunk * 3 + 256, chunk * 3 + 257] {
+            let bytes: Vec<u8> = (0..vocab * h)
+                .flat_map(|_| half::bf16::from_f32(next()).to_le_bytes())
+                .collect();
+            let table = Tensor::new(DType::BF16, vec![vocab, h], Storage::Owned(bytes)).unwrap();
+            let wide = table.to_f32_vec().unwrap();
+            let mut want = vec![0f32; vocab];
+            turbonnx_cpu::matmul_f32(&x, &wide, 1, h, vocab, &mut want).unwrap();
+            for threads in [1, 2, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let got = pool
+                    .install(|| super::head_logits(&table, &x, vocab))
+                    .unwrap();
+                let same = got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "vocab {vocab}, {threads} threads");
+            }
+        }
+    }
 }
