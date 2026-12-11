@@ -224,7 +224,7 @@ pub(crate) fn dot_gemm_order(a: &[f32], b: &[f32], neon: bool) -> f32 {
     let s = sums8(a8, b8, neon);
     let mut acc = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
     for (&x, &y) in a[whole..n].iter().zip(&b[whole..n]) {
-        acc = x * y + acc;
+        acc += x * y;
     }
     acc
 }
@@ -240,7 +240,7 @@ fn sums8(a: &[f32], b: &[f32], neon: bool) -> [f32; 8] {
     let mut s = [0f32; 8];
     for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
         for j in 0..8 {
-            s[j] = x[j] * y[j] + s[j];
+            s[j] += x[j] * y[j];
         }
     }
     s
