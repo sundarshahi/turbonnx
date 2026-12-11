@@ -736,3 +736,13 @@ fn fetch_refuses_a_bad_repo_id_before_touching_disk() {
     }
     assert!(!tmp.path().join("models").exists());
 }
+
+/// `--greedy` overrides generation_config.json as a whole, so it cannot be mixed with the
+/// sampling flags it would ignore.
+#[test]
+fn greedy_refuses_sampling_flags() {
+    for flag in ["--temperature", "--top-k", "--top-p"] {
+        let out = turbonnx(&["generate", "m", "--prompt", "x", "--greedy", flag, "1"]);
+        assert_eq!(out.status.code(), Some(2), "{flag}");
+    }
+}

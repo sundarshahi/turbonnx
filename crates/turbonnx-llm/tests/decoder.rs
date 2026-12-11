@@ -803,3 +803,52 @@ fn chat_rolls_back_when_the_template_rewrites_an_earlier_turn() {
     }
     assert!(rolled_back, "no turn left the cache part-way through");
 }
+
+/// generation_config.json's sampling is the default only when it samples; a value it leaves out
+/// changes nothing, and one of the wrong type is an error.
+#[test]
+fn sampling_defaults_come_from_generation_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let defaults = |config: Option<serde_json::Value>| {
+        let path = dir.path().join("generation_config.json");
+        match config {
+            Some(c) => std::fs::write(&path, c.to_string()).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        SamplerConfig::from_model_dir(dir.path())
+    };
+    assert_eq!(defaults(None).unwrap(), SamplerConfig::GREEDY);
+    let qwen = json!({"do_sample": true, "temperature": 0.6, "top_k": 20, "top_p": 0.95});
+    assert_eq!(
+        defaults(Some(qwen)).unwrap(),
+        SamplerConfig {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            ..SamplerConfig::GREEDY
+        }
+    );
+    let no_sample = json!({"do_sample": false, "temperature": 0.6, "top_k": 20});
+    assert_eq!(defaults(Some(no_sample)).unwrap(), SamplerConfig::GREEDY);
+    let unset = json!({"temperature": 0.6, "top_p": 0.9});
+    assert_eq!(defaults(Some(unset)).unwrap(), SamplerConfig::GREEDY);
+    let partial = json!({"do_sample": true, "top_p": 0.8, "top_k": null});
+    assert_eq!(
+        defaults(Some(partial)).unwrap(),
+        SamplerConfig {
+            temperature: 1.0,
+            top_p: 0.8,
+            ..SamplerConfig::GREEDY
+        }
+    );
+    for bad in [
+        json!({"do_sample": true, "top_k": -1}),
+        json!({"do_sample": true, "top_k": 2.5}),
+        json!({"do_sample": true, "temperature": "hot"}),
+    ] {
+        let e = defaults(Some(bad.clone())).unwrap_err().to_string();
+        assert!(e.contains("generation_config.json"), "{bad}: {e}");
+    }
+}

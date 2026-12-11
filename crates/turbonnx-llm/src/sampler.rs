@@ -4,6 +4,11 @@
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::tokenizer::read_json;
 use crate::{Result, TurbonnxError};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +24,55 @@ pub struct SamplerConfig {
     /// 1 is no penalty.
     pub repetition_penalty: f32,
     pub seed: u64,
+}
+
+impl SamplerConfig {
+    /// A plain argmax.
+    pub const GREEDY: SamplerConfig = SamplerConfig {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        seed: 0,
+    };
+
+    /// The sampling `dir/generation_config.json` asks for. With `"do_sample": true` it is that
+    /// file's `temperature`, `top_k` and `top_p`, each one it leaves out taking the value that
+    /// changes nothing (temperature 1, every token kept), as transformers does; otherwise, and
+    /// with no file, `GREEDY`. The other fields are always `GREEDY`'s.
+    pub fn from_model_dir(dir: &Path) -> Result<SamplerConfig> {
+        let Some(g) = read_json(&dir.join("generation_config.json"))? else {
+            return Ok(Self::GREEDY);
+        };
+        if g.get("do_sample").and_then(Value::as_bool) != Some(true) {
+            return Ok(Self::GREEDY);
+        }
+        let field = |key: &str| g.get(key).filter(|v| !v.is_null());
+        let bad = |key: &str| {
+            TurbonnxError::Model(format!(
+                "generation_config.json: {key} is {}, not a number",
+                g[key]
+            ))
+        };
+        let float = |key: &str, unset: f32| match field(key) {
+            None => Ok(unset),
+            Some(v) => v.as_f64().map(|x| x as f32).ok_or_else(|| bad(key)),
+        };
+        let top_k = match field("top_k") {
+            None => 0,
+            Some(v) => v
+                .as_u64()
+                .and_then(|k| usize::try_from(k).ok())
+                .ok_or_else(|| bad("top_k"))?,
+        };
+        Ok(SamplerConfig {
+            temperature: float("temperature", 1.0)?,
+            top_k,
+            top_p: float("top_p", 1.0)?,
+            ..Self::GREEDY
+        })
+    }
 }
 
 pub struct Sampler {

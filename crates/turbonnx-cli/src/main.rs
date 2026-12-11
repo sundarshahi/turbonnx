@@ -119,6 +119,8 @@ enum Command {
     /// Generate text from a local safetensors model directory. Stops at any
     /// end-of-sequence token, after `--max-tokens`, or at the model's
     /// `max_position_embeddings`.
+    /// Samples as the model's `generation_config.json` asks (greedy when it
+    /// does not sample, or has no such file); `--greedy` forces a plain argmax.
     Generate {
         model: PathBuf,
         /// Raw prompt text, encoded with the tokenizer's special tokens.
@@ -137,6 +139,7 @@ enum Command {
     },
     /// Chat with a local model through its chat template: one user turn per
     /// line; blank lines are skipped and end of input (Ctrl-D) quits.
+    /// Samples as `generate` does.
     Chat {
         model: PathBuf,
         #[arg(long, default_value_t = 512)]
@@ -159,32 +162,46 @@ enum Command {
     Isa,
 }
 
-/// Sampling flags; the defaults are greedy (temperature 0, a plain argmax).
+/// Sampling flags. A flag left out takes the model's `generation_config.json` value when that
+/// file samples (`"do_sample": true`), else greedy's: temperature 0, every token kept.
 #[derive(clap::Args)]
 struct Sampling {
-    #[arg(long, default_value_t = 0.0)]
-    temperature: f32,
-    /// 0 keeps every token.
-    #[arg(long, default_value_t = 0)]
-    top_k: usize,
-    #[arg(long, default_value_t = 1.0)]
-    top_p: f32,
+    /// Divides the logits before the draw; 0 is greedy (a plain argmax). [default: the model's
+    /// generation_config.json, else 0]
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Keep only the k most likely tokens; 0 keeps every token. [default: the model's
+    /// generation_config.json, else 0]
+    #[arg(long)]
+    top_k: Option<usize>,
+    /// Keep the fewest most likely tokens whose probabilities sum to p; 1 keeps every token.
+    /// [default: the model's generation_config.json, else 1]
+    #[arg(long)]
+    top_p: Option<f32>,
     #[arg(long, default_value_t = 0.0)]
     min_p: f32,
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// Plain argmax, whatever generation_config.json says.
+    #[arg(long, conflicts_with_all = ["temperature", "top_k", "top_p"])]
+    greedy: bool,
 }
 
 impl Sampling {
-    fn config(&self) -> turbonnx_llm::SamplerConfig {
-        turbonnx_llm::SamplerConfig {
-            temperature: self.temperature,
-            top_k: self.top_k,
-            top_p: self.top_p,
+    fn config(&self, model: &std::path::Path) -> Result<turbonnx_llm::SamplerConfig, CliError> {
+        let file = if self.greedy {
+            turbonnx_llm::SamplerConfig::GREEDY
+        } else {
+            turbonnx_llm::SamplerConfig::from_model_dir(model)?
+        };
+        Ok(turbonnx_llm::SamplerConfig {
+            temperature: self.temperature.unwrap_or(file.temperature),
+            top_k: self.top_k.unwrap_or(file.top_k),
+            top_p: self.top_p.unwrap_or(file.top_p),
             min_p: self.min_p,
             repetition_penalty: 1.0,
             seed: self.seed,
-        }
+        })
     }
 }
 
@@ -277,21 +294,25 @@ fn main() {
             max_tokens,
             sampling,
             json,
-        } => llm::generate_cmd(
-            &model,
-            llm::GenerateArgs {
-                prompt: prompt.as_deref(),
-                chat: chat.as_deref(),
-                max_tokens,
-                sampler: sampling.config(),
-                json,
-            },
-        ),
+        } => sampling.config(&model).and_then(|sampler| {
+            llm::generate_cmd(
+                &model,
+                llm::GenerateArgs {
+                    prompt: prompt.as_deref(),
+                    chat: chat.as_deref(),
+                    max_tokens,
+                    sampler,
+                    json,
+                },
+            )
+        }),
         Command::Chat {
             model,
             max_tokens,
             sampling,
-        } => llm::chat_cmd(&model, max_tokens, sampling.config()),
+        } => sampling
+            .config(&model)
+            .and_then(|sampler| llm::chat_cmd(&model, max_tokens, sampler)),
         Command::Verify {
             model,
             oracle,
