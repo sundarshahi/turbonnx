@@ -285,9 +285,6 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
             if a.json { Ok(()) } else { streamer.push(id) }
         },
     )?;
-    if let Some(path) = a.prompt_cache {
-        save_prompt_cache(dir, path, &cache, fp)?;
-    }
     if a.json {
         let stop_reason = match &generation.stop {
             Stop::String(s) => json!(s),
@@ -309,7 +306,11 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
             eprintln!("(stopped: the model's max_position_embeddings is reached)");
         }
     }
-    Ok(())
+    // after the output, so a cache that cannot be written loses only itself.
+    match a.prompt_cache {
+        Some(path) => save_prompt_cache(dir, path, &cache, fp),
+        None => Ok(()),
+    }
 }
 
 /// A REPL: each line is a user turn, and end of input quits; blank lines are skipped. Every

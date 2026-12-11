@@ -1031,7 +1031,8 @@ fn chat_with(args: &[&str], input: &str) -> Output {
 /// next run reuses all of the prompt but its last token and generates the same ids, greedy and
 /// seeded, as a run without the flag; `--json` reports `reused` and `ttft_ms`. A file for another
 /// model, a damaged file and a file that is not a cache each exit 1 naming the file, and are left
-/// as they were. `chat` reads and writes the file too.
+/// as they were; a file that cannot be written exits 1 after the output. `chat` reads and writes
+/// the file too.
 #[test]
 fn prompt_cache_reuses_a_prompt_across_runs() {
     let tmp = TempDir::new("prompt_cache");
@@ -1108,6 +1109,23 @@ fn prompt_cache_reuses_a_prompt_across_runs() {
     assert_eq!(std::fs::read(&cache).unwrap(), damaged);
     std::fs::write(&cache, "not a cache").unwrap();
     check(run(m), "not a turbonnx prompt cache");
+    // a cache that cannot be written exits 1, after the output is printed.
+    let nowhere = tmp.path().join("missing").join("p.cache");
+    let out = turbonnx(&[
+        "generate",
+        m,
+        "--prompt",
+        "w7",
+        "--max-tokens",
+        "3",
+        "--json",
+        "--prompt-cache",
+        nowhere.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let printed: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(printed["ids"].as_array().unwrap().len(), 3);
+    assert!(stderr(&out).contains("missing"), "{}", stderr(&out));
 
     std::fs::remove_file(&cache).unwrap();
     let chat = |input: &str| {
