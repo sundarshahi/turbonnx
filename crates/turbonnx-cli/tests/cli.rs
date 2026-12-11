@@ -1272,3 +1272,33 @@ fn prompt_cache_fingerprint_is_taken_before_the_model_loads() {
     assert_eq!(run.status.code(), Some(1), "{err}");
     assert!(err.contains("another model"), "{err}");
 }
+
+/// `bench` on a model directory times one forward per row count after `--context` positions
+/// and reports each count's median and its ratio to the first; a count of 0 is refused.
+#[test]
+fn bench_on_a_model_dir_times_forward_per_row_count() {
+    let tmp = TempDir::new("bench_rows");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let json = bench_json(&[
+        "bench",
+        m,
+        "--rows",
+        "1,3",
+        "--context",
+        "5",
+        "--iters",
+        "2",
+        "--warmup",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(json["context"], 5);
+    let rows = json["forward"].as_array().unwrap();
+    let counts: Vec<_> = rows.iter().map(|r| r["rows"].as_u64().unwrap()).collect();
+    assert_eq!(counts, [1, 3]);
+    assert_eq!(rows[0]["ratio"], 1.0);
+    assert!(rows.iter().all(|r| r["median_ms"].as_f64().unwrap() > 0.0));
+    let out = turbonnx(&["bench", m, "--rows", "0"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}

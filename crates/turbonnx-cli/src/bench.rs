@@ -138,6 +138,123 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
     Ok(())
 }
 
+pub(crate) struct RowsArgs {
+    pub(crate) iters: u32,
+    pub(crate) warmup: u32,
+    pub(crate) seed: u64,
+    pub(crate) json: bool,
+}
+
+/// `turbonnx bench <model dir>`: one forward of m seeded ids after `context` cached positions,
+/// for each m in `rows`. Each iteration runs every m once, starting at a rotated m, and rolls
+/// the cache back to `context` after each; the medians are per m.
+pub(crate) fn rows_cmd(
+    dir: &Path,
+    rows: &[usize],
+    context: usize,
+    args: RowsArgs,
+) -> Result<(), CliError> {
+    let RowsArgs {
+        iters,
+        warmup,
+        seed,
+        json,
+    } = args;
+    if rows.is_empty() || rows.contains(&0) {
+        return Err(CliError::Runtime(
+            "--rows needs one or more counts above 0".into(),
+        ));
+    }
+    let model = turbonnx_llm::Decoder::load(dir)?;
+    let vocab = model.spec().vocab_size;
+    let mut rng = SplitMix64::new(seed);
+    let mut ids = |n: usize| -> Vec<u32> {
+        (0..n)
+            .map(|_| (rng.next_unit() * vocab as f64) as u32)
+            .collect()
+    };
+    let mut cache = turbonnx_llm::KvCache::new(&model);
+    if context > 0 {
+        model.forward(&ids(context), &mut cache, None)?;
+    }
+    let load_before = load_average();
+    let mut samples = vec![Vec::with_capacity(iters as usize); rows.len()];
+    for it in 0..warmup + iters {
+        for j in 0..rows.len() {
+            let r = (j + it as usize) % rows.len();
+            let step = ids(rows[r]);
+            let start = Instant::now();
+            model.forward(&step, &mut cache, None)?;
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            cache.truncate(context);
+            if it >= warmup {
+                samples[r].push(ms);
+            }
+        }
+    }
+    let load_after = load_average();
+    let medians: Vec<f64> = samples
+        .iter_mut()
+        .map(|s| {
+            s.sort_by(f64::total_cmp);
+            median(s)
+        })
+        .collect();
+    if json {
+        let per: Vec<_> = rows
+            .iter()
+            .zip(&medians)
+            .zip(&samples)
+            .map(|((&m, &med), s)| {
+                serde_json::json!({
+                    "rows": m,
+                    "median_ms": med,
+                    "p90_ms": percentile(s, 0.9),
+                    "ratio": med / medians[0],
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "context": context,
+            "iters": iters,
+            "warmup": warmup,
+            "load_before": load_before,
+            "load_after": load_after,
+            "forward": per,
+        });
+        println!("{out}");
+    } else {
+        println!("context: {context}  iters: {iters}  warmup: {warmup}");
+        println!(
+            "{:>6} {:>12} {:>12} {:>8}",
+            "rows", "median ms", "p90 ms", "ratio"
+        );
+        for ((&m, &med), s) in rows.iter().zip(&medians).zip(&samples) {
+            let p90 = percentile(s, 0.9);
+            println!("{m:>6} {med:>12.3} {p90:>12.3} {:>8.3}", med / medians[0]);
+        }
+        println!("load: {load_before:.2} before, {load_after:.2} after");
+    }
+    Ok(())
+}
+
+/// The one-minute load average, or 0 where it can't be read.
+#[cfg(unix)]
+fn load_average() -> f64 {
+    let mut load = [0f64; 3];
+    // SAFETY: `getloadavg` writes at most the one sample it is asked for into `load`.
+    if unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1 {
+        load[0]
+    } else {
+        0.0
+    }
+}
+
+#[cfg(not(unix))]
+fn load_average() -> f64 {
+    0.0
+}
+
 const MIB: f64 = 1024.0 * 1024.0;
 
 /// The bucket for time spent in `Session::run` outside every node's kernel

@@ -67,8 +67,18 @@ enum Command {
     /// process's `ru_maxrss`; on Linux a process started straight from a
     /// large parent (fork, then exec) starts from that parent's high-water
     /// mark, so start bench from a small shell there to measure its own.
+    ///
+    /// Given a safetensors model directory instead, it times one forward of m
+    /// tokens after `--context` cached positions, for each m in `--rows`,
+    /// interleaved, and prints each m's median and its ratio to the first m's.
     Bench {
         model: PathBuf,
+        /// Model directory only: the token counts of one forward call.
+        #[arg(long, value_delimiter = ',', default_values_t = [1, 2, 4, 8, 16])]
+        rows: Vec<usize>,
+        /// Model directory only: the cached positions each forward follows.
+        #[arg(long, default_value_t = 512)]
+        context: usize,
         /// `dim_param=value,...`, required for every dynamic dim the
         /// model has.
         #[arg(long, value_parser = bench::parse_dims)]
@@ -314,6 +324,26 @@ fn main() {
         Command::Run { model, inputs, out } => run::run_cmd(&model, &inputs, &out),
         Command::Bench {
             model,
+            rows,
+            context,
+            iters,
+            warmup,
+            seed,
+            json,
+            ..
+        } if model.is_dir() => bench::rows_cmd(
+            &model,
+            &rows,
+            context,
+            bench::RowsArgs {
+                iters,
+                warmup,
+                seed,
+                json,
+            },
+        ),
+        Command::Bench {
+            model,
             dims,
             iters,
             warmup,
@@ -322,6 +352,7 @@ fn main() {
             inputs,
             profile,
             prefer_speed,
+            ..
         } => bench::bench_cmd(
             &model,
             bench::BenchArgs {
