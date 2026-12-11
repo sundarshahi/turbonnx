@@ -592,6 +592,14 @@ fn matmul_matches_naive() {
         (7, 33, 5),
         (16, 128, 96),
         (3, 1000, 2),
+        // On aarch64 the multi-row kernel (2 to 16 rows, n > 256, k > 2), including a 1-row
+        // tile and a lone last weight row; then each of its edges, which go to gemm.
+        (5, 64, 300),
+        (16, 1027, 257),
+        (3, 3, 301),
+        (17, 64, 300),
+        (2, 64, 256),
+        (3, 2, 300),
     ] {
         let a: Vec<f32> = (0..m * k).map(|_| rand()).collect();
         let b_t: Vec<f32> = (0..n * k).map(|_| rand()).collect();
@@ -1118,6 +1126,9 @@ fn softmax_threads_do_not_change_bits() {
 /// multi-row kernel sums every output in the single-row order, so a verify step agrees exactly
 /// with plain decoding. At 1 and 8 threads and at `neon` and `scalar`, for `k` odd, a whole
 /// number of eights and below eight, and `n` odd and past the single-row kernel's switch (256).
+/// aarch64 only: on x86_64 every row count goes to gemm, whose multi-row order is not its
+/// single-row one.
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn multi_row_products_keep_each_rows_single_row_bits() {
     let mut rand = unit_rng(0x5851_f42d_4c95_7f2d);
@@ -1157,5 +1168,54 @@ fn multi_row_products_keep_each_rows_single_row_bits() {
                 }
             }
         });
+    }
+}
+
+/// `dot_gemm_order`'s documented sum, written out: eight running sums over the whole eights
+/// (multiply, round, add), folded `((0 + 1) + (2 + 3)) + ((4 + 5) + (6 + 7))`, then the rest in
+/// order.
+#[cfg(target_arch = "aarch64")]
+fn gemm_order_dot(a: &[f32], b: &[f32]) -> f32 {
+    let whole = a.len() / 8 * 8;
+    let mut s = [0f32; 8];
+    for i in 0..whole {
+        s[i % 8] += a[i] * b[i];
+    }
+    let mut acc = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for i in whole..a.len() {
+        acc += a[i] * b[i];
+    }
+    acc
+}
+
+/// Which products the multi-row kernel takes, seen through its bits: there every output is
+/// `gemm_order_dot`; gemm's multi-row path sums in another order (fused, in blocks of k), so
+/// some output differs. 2 and 16 rows with 257 outputs, and `k` of 3, take the kernel; 17 rows
+/// or 256 outputs do not. A `k` of 2 also goes to gemm, but two products leave gemm's sum the
+/// same bits as this order, so that edge is not visible here (`matmul_matches_naive` checks
+/// its values).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn multi_row_kernel_takes_2_to_16_rows_past_256_outputs() {
+    let mut rand = unit_rng(0x9e37_79b9_7f4a_7c15);
+    for (m, k, n, on_kernel) in [
+        (2, 1027, 257, true),
+        (16, 1027, 257, true),
+        (2, 3, 300, true),
+        (17, 1027, 257, false),
+        (2, 1027, 256, false),
+    ] {
+        let a: Vec<f32> = (0..m * k).map(|_| rand() * 2.0 - 1.0).collect();
+        let b_t: Vec<f32> = (0..n * k).map(|_| rand() * 2.0 - 1.0).collect();
+        let mut out = vec![f32::NAN; m * n];
+        matmul_f32(&a, &b_t, m, k, n, &mut out).unwrap();
+        let in_order = out.iter().enumerate().all(|(i, o)| {
+            let (r, j) = (i / n, i % n);
+            o.to_bits() == gemm_order_dot(&a[r * k..][..k], &b_t[j * k..][..k]).to_bits()
+        });
+        assert_eq!(
+            in_order, on_kernel,
+            "m {m}, k {k}, n {n}: on the multi-row kernel"
+        );
     }
 }
