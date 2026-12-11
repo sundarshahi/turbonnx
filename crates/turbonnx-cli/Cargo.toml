@@ -20,4 +20,5 @@ libc = "0.2.191"
 
 [dev-dependencies]
 safetensors = { workspace = true }
+sha2 = "0.11.3"
 tempfile = "3.27.0"

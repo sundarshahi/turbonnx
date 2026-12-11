@@ -1139,4 +1139,86 @@ fn prompt_cache_reuses_a_prompt_across_runs() {
     let first = chat("w7 w8\n");
     assert!(cache.is_file());
     assert_eq!(chat("w7 w8\n"), first);
+    // the cache is used, not just read: the same file with every key and value changed (its
+    // checksum made right) changes the reply, and the file as written gives the first reply again.
+    let good = std::fs::read(&cache).unwrap();
+    std::fs::write(&cache, with_rows_set(&good, 5.0)).unwrap();
+    assert_ne!(chat("w7 w8\n"), first);
+    std::fs::write(&cache, &good).unwrap();
+    assert_eq!(chat("w7 w8\n"), first);
+}
+
+/// A prompt cache file with every key and value set to `x` and its sha256 made right.
+fn with_rows_set(file: &[u8], x: f32) -> Vec<u8> {
+    use sha2::Digest;
+    // magic, format, turbonnx version (length byte + text), fingerprint, layer count, shapes.
+    let version = usize::from(file[12]);
+    let layers_at = 13 + version + 32;
+    let layers = u32::from_le_bytes(file[layers_at..layers_at + 4].try_into().unwrap()) as usize;
+    let n_at = layers_at + 4 + layers * 8;
+    let n = u64::from_le_bytes(file[n_at..n_at + 8].try_into().unwrap()) as usize;
+    let rows = n_at + 8 + 4 * n;
+    let body = file.len() - 32;
+    let mut out = file.to_vec();
+    for v in out[rows..body].as_chunks_mut::<4>().0 {
+        v.copy_from_slice(&x.to_le_bytes());
+    }
+    let sum = sha2::Sha256::digest(&out[..body]);
+    out[body..].copy_from_slice(&sum);
+    out
+}
+
+/// The fingerprint a cache is saved under is the one taken when the model loaded: weights
+/// replaced while `chat` runs do not get the old weights' keys and values saved as theirs, so
+/// the new weights refuse the file.
+#[test]
+fn prompt_cache_is_saved_under_the_fingerprint_taken_at_load() {
+    use std::io::{Read, Write};
+    let tmp = TempDir::new("prompt_cache_mid_run");
+    let model = tmp.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    tiny_llm(&model);
+    let m = model.to_str().unwrap();
+    let cache = tmp.path().join("p.cache");
+    let c = cache.to_str().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
+        .args([
+            "chat",
+            m,
+            "--greedy",
+            "--max-tokens",
+            "4",
+            "--prompt-cache",
+            c,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"w7 w8\n").unwrap();
+    stdin.flush().unwrap();
+    // the turn is done once the second prompt is printed.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while seen.windows(2).filter(|w| w == b"> ").count() < 2 {
+        assert_eq!(stdout.read(&mut byte).unwrap(), 1, "{seen:?}");
+        seen.push(byte[0]);
+    }
+    let weights = model.join("model.safetensors");
+    let mut bytes = std::fs::read(&weights).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let staged = model.join("staged.bin");
+    std::fs::write(&staged, bytes).unwrap();
+    std::fs::rename(&staged, &weights).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(cache.is_file());
+    let run = turbonnx(&["generate", m, "--prompt", "w7", "--prompt-cache", c]);
+    let err = stderr(&run);
+    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert!(err.contains("another model"), "{err}");
 }

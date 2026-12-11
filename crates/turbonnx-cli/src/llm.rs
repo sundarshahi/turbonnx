@@ -61,9 +61,14 @@ pub(crate) fn read_tools(path: &Path) -> Result<Value, CliError> {
     }
 }
 
-/// `--prompt-cache FILE`: the cache in FILE when it exists, else an empty one, and the
-/// model's fingerprint when it was needed. A file for another model, a damaged file or one
-/// that is not a cache is an error, never ignored: its keys and values would give wrong output.
+/// `--prompt-cache FILE`, called right after the model loads: the model's fingerprint, taken
+/// once here and used both to check FILE and to save the cache later, so weights replaced
+/// during the run never label the old weights' keys and values; and the cache in FILE when it
+/// exists, else an empty one. A file for another model or turbonnx version, a damaged file or
+/// one that is not a cache is an error, never ignored: its keys and values would give wrong
+/// output.
+// ponytail: weights replaced between `Decoder::load` and this fingerprint are still missed;
+// closing that needs the fingerprint of the mapped bytes, a full hash per run.
 fn open_prompt_cache(
     dir: &Path,
     model: &Decoder,
@@ -72,54 +77,61 @@ fn open_prompt_cache(
     let Some(path) = path else {
         return Ok((KvCache::new(model), None));
     };
+    let fp = ModelFingerprint::of_dir(dir)?;
     let bad = |e: String| {
-        CliError::Runtime(format!(
-            "--prompt-cache {}: {e}; delete the file to start a new cache",
-            path.display()
-        ))
+        let delete = if e.contains("delete the file") {
+            ""
+        } else {
+            "; delete the file to start a new cache"
+        };
+        CliError::Runtime(format!("--prompt-cache {}: {e}{delete}", path.display()))
     };
-    let file = match std::fs::File::open(path) {
+    let mut file = match std::fs::File::open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((KvCache::new(model), None));
+            return Ok((KvCache::new(model), Some(fp)));
         }
         file => file.map_err(|e| bad(e.to_string()))?,
     };
-    let fp = ModelFingerprint::of_dir(dir)?;
-    let cache = KvCache::load(model, &mut std::io::BufReader::new(file), &fp)
-        .map_err(|e| bad(e.to_string()))?;
+    let cache = KvCache::load_file(model, &mut file, &fp).map_err(|e| bad(e.to_string()))?;
     Ok((cache, Some(fp)))
 }
 
-/// Writes `cache` to `path` through a temp file in the same directory, synced and renamed over
-/// it, so `path` always holds a whole cache or none.
-fn save_prompt_cache(
-    dir: &Path,
-    path: &Path,
-    cache: &KvCache,
-    fp: Option<ModelFingerprint>,
-) -> Result<(), CliError> {
+/// Writes `cache` to `path` through a temp file of a name no other run uses, in the same
+/// directory, synced and renamed over it (and the directory synced after, on unix), so `path`
+/// always holds a whole cache or none. A run killed while writing leaves its `FILE.tmp*`.
+fn save_prompt_cache(path: &Path, cache: &KvCache, fp: &ModelFingerprint) -> Result<(), CliError> {
     let fail = |e: String| CliError::Runtime(format!("--prompt-cache {}: {e}", path.display()));
-    let fp = match fp {
-        Some(fp) => fp,
-        None => ModelFingerprint::of_dir(dir)?,
-    };
     let name = path
         .file_name()
         .ok_or_else(|| fail("not a file name".into()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let mut tmp_name = name.to_os_string();
-    tmp_name.push(format!(".tmp{}", std::process::id()));
+    tmp_name.push(format!(".tmp{}-{nanos}", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
     let write = || -> Result<(), TurbonnxError> {
         let file = std::fs::File::create_new(&tmp)?;
         let mut w = std::io::BufWriter::new(file);
-        cache.save(&mut w, &fp)?;
+        cache.save(&mut w, fp)?;
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         Ok(std::fs::rename(&tmp, path)?)
     };
     write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         fail(e.to_string())
-    })
+    })?;
+    // the rename's durability, not its atomicity: best effort.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 /// Chat-template variables and tools, a thinking budget and stop strings.
@@ -255,6 +267,7 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
     let mut sampler = Sampler::new(a.sampler)?;
     let model = Decoder::load(dir)?;
     let start = Instant::now();
+    let (mut cache, fp) = open_prompt_cache(dir, &model, a.prompt_cache)?;
     let tok = model.tokenizer()?;
     let prompt_ids = match (a.prompt, a.chat) {
         // A raw prompt gets the tokenizer's special tokens, as HF's tokenizer(prompt) does; a
@@ -272,7 +285,6 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
     };
     let hook = c.hook(&model, tok, &prompt_ids)?;
     let mut streamer = Streamer::new(tok, std::io::stdout(), &c.stops);
-    let (mut cache, fp) = open_prompt_cache(dir, &model, a.prompt_cache)?;
     let mut ttft = None;
     let generation = model.generate_controlled(
         &prompt_ids,
@@ -307,8 +319,8 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
         }
     }
     // after the output, so a cache that cannot be written loses only itself.
-    match a.prompt_cache {
-        Some(path) => save_prompt_cache(dir, path, &cache, fp),
+    match a.prompt_cache.zip(fp) {
+        Some((path, fp)) => save_prompt_cache(path, &cache, &fp),
         None => Ok(()),
     }
 }
@@ -326,12 +338,12 @@ pub(crate) fn chat_cmd(
 ) -> Result<(), CliError> {
     let mut sampler = Sampler::new(sampler)?;
     let model = Decoder::load(dir)?;
+    let (mut cache, fp) = open_prompt_cache(dir, &model, prompt_cache)?;
     let tok = model.tokenizer()?;
     let template = template(&model)?;
     // an unsupported family or a bad stop string fails before the first turn.
     drop(controls.hook(&model, tok, &[])?);
     let mut messages: Vec<Message> = Vec::new();
-    let (mut cache, fp) = open_prompt_cache(dir, &model, prompt_cache)?;
     let stdin = std::io::stdin();
     loop {
         print!("> ");
@@ -340,8 +352,8 @@ pub(crate) fn chat_cmd(
         if stdin.lock().read_until(b'\n', &mut line).map_err(io)? == 0 {
             println!();
             // ponytail: written once, at the end of input; a killed chat keeps the old file.
-            return match prompt_cache {
-                Some(path) => save_prompt_cache(dir, path, &cache, fp),
+            return match prompt_cache.zip(fp) {
+                Some((path, fp)) => save_prompt_cache(path, &cache, &fp),
                 None => Ok(()),
             };
         }
