@@ -1274,7 +1274,8 @@ fn prompt_cache_fingerprint_is_taken_before_the_model_loads() {
 }
 
 /// `bench` on a model directory times one forward per row count after `--context` positions
-/// and reports each count's median and its ratio to the first; a count of 0 is refused.
+/// and reports each count's median and its ratio to the first. The cache is rolled back to
+/// `--context` after every call, so each count is timed after the same positions.
 #[test]
 fn bench_on_a_model_dir_times_forward_per_row_count() {
     let tmp = TempDir::new("bench_rows");
@@ -1299,8 +1300,21 @@ fn bench_on_a_model_dir_times_forward_per_row_count() {
     assert_eq!(counts, [1, 3]);
     assert_eq!(rows[0]["ratio"], 1.0);
     assert!(rows.iter().all(|r| r["median_ms"].as_f64().unwrap() > 0.0));
-    let out = turbonnx(&["bench", m, "--rows", "0"]);
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(json["context_after"], 5, "the cache was not rolled back");
+}
+
+/// A row count of 0, alone or in a list, is a usage error, as `--iters 0` is.
+#[test]
+fn bench_rows_zero_is_a_usage_error() {
+    let tmp = TempDir::new("bench_rows_zero");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    for rows in ["0", "1,0,2"] {
+        let out = turbonnx(&["bench", m, "--rows", rows]);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{rows}: {err}");
+        assert!(err.contains("--rows"), "{rows}: {err}");
+    }
 }
 
 /// Each ONNX-only flag on a model directory is a usage error naming the flag and what it
@@ -1338,5 +1352,6 @@ fn bench_on_an_onnx_file_refuses_model_dir_flags() {
             err.contains(flag[0]) && err.contains("applies only to a model directory"),
             "{flag:?}: {err}"
         );
+        assert!(err.contains("Usage: turbonnx bench "), "{flag:?}: {err}");
     }
 }

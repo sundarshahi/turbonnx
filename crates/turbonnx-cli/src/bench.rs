@@ -220,6 +220,7 @@ pub(crate) fn rows_cmd(
             "warmup": warmup,
             "load_before": load_before,
             "load_after": load_after,
+            "context_after": cache.len(),
             "forward": per,
         });
         println!("{out}");

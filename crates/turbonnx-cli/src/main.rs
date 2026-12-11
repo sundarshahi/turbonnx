@@ -75,8 +75,8 @@ enum Command {
         model: PathBuf,
         /// Model directory only: the token counts of one forward call
         /// [default: 1,2,4,8,16].
-        #[arg(long, value_delimiter = ',')]
-        rows: Option<Vec<usize>>,
+        #[arg(long, value_delimiter = ',', num_args = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        rows: Option<Vec<u32>>,
         /// Model directory only: the cached positions each forward follows
         /// [default: 512].
         #[arg(long)]
@@ -352,14 +352,22 @@ fn main() {
             };
             if let Some((flag, _)) = misplaced {
                 let msg = format!("{flag} applies only to {applies}, and {model:?} is not one");
-                Cli::command()
-                    .error(clap::error::ErrorKind::ArgumentConflict, msg)
-                    .exit();
+                // built, so the subcommand's usage line carries the `turbonnx bench` name.
+                let mut cli = Cli::command();
+                cli.build();
+                let kind = clap::error::ErrorKind::ArgumentConflict;
+                match cli.find_subcommand_mut("bench") {
+                    Some(bench) => bench.error(kind, msg).exit(),
+                    None => cli.error(kind, msg).exit(),
+                }
             }
             if dir {
                 bench::rows_cmd(
                     &model,
-                    &rows.unwrap_or_else(|| vec![1, 2, 4, 8, 16]),
+                    &rows.map_or_else(
+                        || vec![1, 2, 4, 8, 16],
+                        |r| r.into_iter().map(|m| m as usize).collect(),
+                    ),
                     context.unwrap_or(512),
                     bench::RowsArgs {
                         iters,
