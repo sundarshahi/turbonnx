@@ -1,6 +1,7 @@
-# cargo-fuzz targets for turbonnx-onnx (`cargo +nightly fuzz run load_and_run`). Not a member of
-# the turbonnx workspace: cargo fuzz builds it on its own. The targets' bodies live in
-# `turbonnx_onnx::fuzz`, which the regular test suite also runs (`tests/fuzz_smoke.rs`).
+# cargo-fuzz targets for turbonnx-onnx and turbonnx-llm (`cargo +nightly fuzz run load_and_run`).
+# Not a member of the turbonnx workspace: cargo fuzz builds it on its own. The targets' bodies live
+# in `turbonnx_onnx::fuzz` and `turbonnx_llm::fuzz`, which the regular test suite also runs (each
+# crate's `tests/fuzz_smoke.rs`).
 [package]
 name = "turbonnx-fuzz"
 version = "0.0.0"
@@ -13,10 +14,15 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+turbonnx-llm = { path = "../crates/turbonnx-llm" }
 turbonnx-onnx = { path = "../crates/turbonnx-onnx" }
 
 [workspace]
 members = ["."]
+
+# turbonnx-llm builds on the vendored minijinja, as in the main workspace.
+[patch.crates-io]
+minijinja = { path = "../vendor/minijinja" }
 
 [[bin]]
 name = "parse"
@@ -28,6 +34,13 @@ bench = false
 [[bin]]
 name = "load_and_run"
 path = "fuzz_targets/load_and_run.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kv_cache_load"
+path = "fuzz_targets/kv_cache_load.rs"
 test = false
 doc = false
 bench = false

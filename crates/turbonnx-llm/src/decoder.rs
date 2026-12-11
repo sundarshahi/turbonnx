@@ -124,11 +124,11 @@ pub struct Decoder {
 // window no longer sees; K1's cache drops both.
 #[derive(Clone)]
 pub struct KvCache {
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    pub(crate) k: Vec<Vec<f32>>,
+    pub(crate) v: Vec<Vec<f32>>,
     /// `(n_kv_heads, head_dim)` per layer: the shape of the model the cache was built for.
-    shape: Vec<(usize, usize)>,
-    ids: Vec<u32>,
+    pub(crate) shape: Vec<(usize, usize)>,
+    pub(crate) ids: Vec<u32>,
 }
 
 impl KvCache {

@@ -3,6 +3,8 @@ mod control;
 mod decoder;
 pub mod error;
 pub mod fetch;
+#[doc(hidden)]
+pub mod fuzz;
 mod pyjinja;
 mod sampler;
 mod template;

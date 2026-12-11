@@ -1781,6 +1781,7 @@ dependencies = [
  "fancy-regex",
  "half",
  "jiff",
+ "libc",
  "memmap2",
  "minijinja",
  "minijinja-contrib",
