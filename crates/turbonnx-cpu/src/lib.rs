@@ -78,6 +78,10 @@ fn gemv_takes(n: usize, k: usize) -> bool {
     cfg!(target_arch = "aarch64") && n > GEMM_SMALL_OUTPUTS && k > 2
 }
 
+/// Most rows of `a` a product runs on `gemm_rows`; more (prefill) go to gemm, whose threaded
+/// GEMM wins once a weight row is reused that many times.
+const GEMM_ROWS_MAX: usize = 16;
+
 /// `out[j] = dot_gemm_order(a, b_t[j])` for each row of `b_t` (rows of `a.len()`), on the
 /// calling thread.
 fn gemv_rows(a: &[f32], b_t: &[f32], out: &mut [f32], neon: bool) {
@@ -93,6 +97,10 @@ fn gemv_rows(a: &[f32], b_t: &[f32], out: &mut [f32], neon: bool) {
 /// by `par::parts`, each output summed whole in gemm's own order (`dot_gemm_order`); elsewhere
 /// it is split into column blocks, one gemm call per block. Either way each output keeps the
 /// reduction order of the unsplit gemm call, so the result is bit-identical.
+///
+/// On aarch64, 2 to `GEMM_ROWS_MAX` rows (a short prompt, a verify step) run on `gemm_rows`,
+/// which reads each weight row once for all of them, blocks of `b_t` split over the pool the
+/// same way. Row r of the result has the bits a single-row product of row r gives.
 pub fn matmul_f32(
     a: &[f32],
     b_t: &[f32],
@@ -122,6 +130,29 @@ pub fn matmul_f32(
         } else {
             gemv_rows(a, b_t, out, neon);
         }
+        return Ok(());
+    }
+    if (2..=GEMM_ROWS_MAX).contains(&m) && gemv_takes(n, k) {
+        let neon = isa::caps().neon;
+        let parts = par::parts(
+            m.saturating_mul(n).saturating_mul(k),
+            par::Work::Macs,
+            n / 2,
+        );
+        // Even, so only the last block has a lone weight row.
+        let cols = n.div_ceil(parts).next_multiple_of(2);
+        let mut blocks: Vec<Vec<&mut [f32]>> = (0..n.div_ceil(cols))
+            .map(|_| Vec::with_capacity(m))
+            .collect();
+        for row in out.chunks_exact_mut(n) {
+            for (block, o) in blocks.iter_mut().zip(row.chunks_mut(cols)) {
+                block.push(o);
+            }
+        }
+        blocks
+            .into_par_iter()
+            .zip(b_t.par_chunks(cols * k))
+            .for_each(|(mut o, b)| gemm_rows(a, k, b, &mut o, neon));
         return Ok(());
     }
     let blocks = if m == 1 {
@@ -222,15 +253,48 @@ pub fn gemv_f32(a: &[f32], b_t: &[f32], out: &mut [f32]) -> Result<()> {
 /// rest added in order. The NEON arm (two four-lane sums) and the portable one give the same
 /// bits; `neon` is the caller's `isa::caps()` read.
 pub(crate) fn dot_gemm_order(a: &[f32], b: &[f32], neon: bool) -> f32 {
+    let whole = a.len().min(b.len()) / 8 * 8;
+    fold_tail(sums8(&a[..whole], &b[..whole], neon), a, b)
+}
+
+/// `dot_gemm_order`'s last steps, given the eight running sums `s` of `a . b`'s whole eights:
+/// the sums folded, then the rest added in order.
+fn fold_tail(s: [f32; 8], a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let whole = n / 8 * 8;
-    let (a8, b8) = (&a[..whole], &b[..whole]);
-    let s = sums8(a8, b8, neon);
     let mut acc = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
-    for (&x, &y) in a[whole..n].iter().zip(&b[whole..n]) {
+    for (&x, &y) in a[n / 8 * 8..n].iter().zip(&b[n / 8 * 8..n]) {
         acc += x * y;
     }
     acc
+}
+
+/// `out[r][j] = dot_gemm_order(a_r, b_t[j])` for each row `a_r` of `a` (`out.len()` rows of
+/// `k`, `k > 0`) and each row of `b_t`, on the calling thread. The NEON arm reads each weight
+/// row from memory once for every row of `a`, a tile of four rows of `a` by two weight rows at
+/// a time, and sums each pair in `dot_gemm_order`'s own order, so row r gets the bits the
+/// single-row product gives it. The portable arm is `dot_gemm_order` per pair.
+fn gemm_rows(a: &[f32], k: usize, b_t: &[f32], out: &mut [&mut [f32]], neon: bool) {
+    assert!(
+        k > 0
+            && out.len().checked_mul(k) == Some(a.len())
+            && out
+                .iter()
+                .all(|o| o.len().checked_mul(k) == Some(b_t.len())),
+        "gemm_rows: buffers do not match k = {k}"
+    );
+    #[cfg(target_arch = "aarch64")]
+    if neon {
+        // SAFETY: NEON is part of the aarch64 base ISA; `neon` is the caller's `caps()` read;
+        // the assert above checked the lengths `neon::gemm_rows` needs.
+        unsafe { neon::gemm_rows(a, k, b_t, out) };
+        return;
+    }
+    let _ = neon;
+    for (j, w) in b_t.chunks_exact(k).enumerate() {
+        for (o, x) in out.iter_mut().zip(a.chunks_exact(k)) {
+            o[j] = dot_gemm_order(x, w, false);
+        }
+    }
 }
 
 /// The eight running sums of `dot_gemm_order` over blocks of eight.
@@ -274,6 +338,88 @@ mod neon {
             vst1q_f32(s.as_mut_ptr().add(4), hi);
         }
         s
+    }
+
+    /// `super::gemm_rows`'s NEON arm, in tiles of up to four rows of `a` by two weight rows.
+    ///
+    /// # Safety
+    /// `k > 0`, `a` holds `out.len()` rows of `k` and `b_t` holds whole rows of `k`, one per
+    /// value of each `out[r]`.
+    pub(super) unsafe fn gemm_rows(a: &[f32], k: usize, b_t: &[f32], out: &mut [&mut [f32]]) {
+        let m = out.len();
+        for (jc, w) in b_t.chunks(2 * k).enumerate() {
+            for r0 in (0..m).step_by(4) {
+                let x = &a[r0 * k..(r0 + (m - r0).min(4)) * k];
+                let at = (r0, 2 * jc);
+                // SAFETY: `x` is whole rows of `k`, `w` one or two of them.
+                unsafe {
+                    match (x.len() / k, w.len() / k) {
+                        (4, 2) => put::<4, 2>(x, w, k, out, at),
+                        (3, 2) => put::<3, 2>(x, w, k, out, at),
+                        (2, 2) => put::<2, 2>(x, w, k, out, at),
+                        (1, 2) => put::<1, 2>(x, w, k, out, at),
+                        (4, _) => put::<4, 1>(x, w, k, out, at),
+                        (3, _) => put::<3, 1>(x, w, k, out, at),
+                        (2, _) => put::<2, 1>(x, w, k, out, at),
+                        _ => put::<1, 1>(x, w, k, out, at),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `out[r0 + r][j0 + c] = dot_gemm_order(x_r, w_c)` for the `R` rows of `x` and `C` of `w`:
+    /// every pair keeps its own two four-lane sums, as `sums8` does, then `fold_tail`.
+    ///
+    /// # Safety
+    /// `x` holds `R` rows of `k` and `w` holds `C`; `out[r0 + r]` exists and holds `j0 + c`.
+    #[inline(always)]
+    unsafe fn put<const R: usize, const C: usize>(
+        x: &[f32],
+        w: &[f32],
+        k: usize,
+        out: &mut [&mut [f32]],
+        (r0, j0): (usize, usize),
+    ) {
+        let whole = k / 8 * 8;
+        let mut s = [[[0f32; 8]; C]; R];
+        // SAFETY: every load reads four values at `r * k + i` or `+ 4` with `i + 8 <= whole
+        // <= k`, inside row r of `x` (or c of `w`).
+        unsafe {
+            let (xp, wp) = (x.as_ptr(), w.as_ptr());
+            let mut lo = [[vdupq_n_f32(0.0); C]; R];
+            let mut hi = [[vdupq_n_f32(0.0); C]; R];
+            let mut i = 0;
+            while i < whole {
+                let mut wl = [vdupq_n_f32(0.0); C];
+                let mut wh = [vdupq_n_f32(0.0); C];
+                for c in 0..C {
+                    wl[c] = vld1q_f32(wp.add(c * k + i));
+                    wh[c] = vld1q_f32(wp.add(c * k + i + 4));
+                }
+                for r in 0..R {
+                    let xl = vld1q_f32(xp.add(r * k + i));
+                    let xh = vld1q_f32(xp.add(r * k + i + 4));
+                    for c in 0..C {
+                        lo[r][c] = vaddq_f32(vmulq_f32(xl, wl[c]), lo[r][c]);
+                        hi[r][c] = vaddq_f32(vmulq_f32(xh, wh[c]), hi[r][c]);
+                    }
+                }
+                i += 8;
+            }
+            for r in 0..R {
+                for c in 0..C {
+                    vst1q_f32(s[r][c].as_mut_ptr(), lo[r][c]);
+                    vst1q_f32(s[r][c].as_mut_ptr().add(4), hi[r][c]);
+                }
+            }
+        }
+        for (r, sr) in s.iter().enumerate() {
+            for (c, &sc) in sr.iter().enumerate() {
+                let (xr, wc) = (&x[r * k..(r + 1) * k], &w[c * k..(c + 1) * k]);
+                out[r0 + r][j0 + c] = super::fold_tail(sc, xr, wc);
+            }
+        }
     }
 }
 

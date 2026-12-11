@@ -1113,3 +1113,49 @@ fn softmax_threads_do_not_change_bits() {
     assert!(softmax_rows_f32(&mut [], 0, false).is_ok());
     assert!(softmax_rows_f32(&mut [], 5, false).is_ok());
 }
+
+/// Each row of a 2 to 16-row product has the bits a single-row product of that row gives: the
+/// multi-row kernel sums every output in the single-row order, so a verify step agrees exactly
+/// with plain decoding. At 1 and 8 threads and at `neon` and `scalar`, for `k` odd, a whole
+/// number of eights and below eight, and `n` odd and past the single-row kernel's switch (256).
+#[test]
+fn multi_row_products_keep_each_rows_single_row_bits() {
+    let mut rand = unit_rng(0x5851_f42d_4c95_7f2d);
+    let pools = [1, 8].map(|t| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build()
+            .unwrap()
+    });
+    for (k, n) in [(1027, 513), (64, 300), (5, 257)] {
+        let a: Vec<f32> = (0..16 * k).map(|_| rand() * 2.0 - 1.0).collect();
+        let b_t: Vec<f32> = (0..n * k).map(|_| rand() * 2.0 - 1.0).collect();
+        at_levels(&both_bodies(), |level| {
+            let want: Vec<Vec<u32>> = a
+                .chunks(k)
+                .map(|row| {
+                    let mut o = vec![f32::NAN; n];
+                    matmul_f32(row, &b_t, 1, k, n, &mut o).unwrap();
+                    bits(&o)
+                })
+                .collect();
+            for m in [2, 3, 8, 16] {
+                for pool in &pools {
+                    let mut out = vec![f32::NAN; m * n];
+                    pool.install(|| matmul_f32(&a[..m * k], &b_t, m, k, n, &mut out))
+                        .unwrap();
+                    for (r, row) in out.chunks(n).enumerate() {
+                        let first_diff = bits(row).iter().zip(&want[r]).position(|(x, y)| x != y);
+                        assert_eq!(
+                            first_diff,
+                            None,
+                            "m {m}, k {k}, n {n}, row {r}, {level:?}, {} threads: first column \
+                             whose bits differ",
+                            pool.current_num_threads()
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
