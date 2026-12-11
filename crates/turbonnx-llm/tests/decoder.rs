@@ -1730,3 +1730,188 @@ fn a_prompt_cache_with_more_ids_than_positions_is_refused() {
         }
     }
 }
+
+/// A Qwen3-shaped model past gemm's small products, as the synthetic Qwen3-0.6B is: hidden 320,
+/// 4 heads of 80 (q and o: 320 rows, on the multi-row kernel), 2 kv heads (k and v: 160 rows, one
+/// row at a time), intermediate 640, 2 layers, q/k norms, and a tied bf16 vocabulary of 1300
+/// (head chunks of 512, 512 and 276). Small layer weights (|w| < 0.04) make greedy text repeat
+/// tokens in runs, as the synthetic Qwen3-0.6B's does. No end-of-sequence id.
+fn qwen3_shaped() -> (tempfile::TempDir, Decoder) {
+    let (h, heads, kv, dim, inter, vocab) =
+        (320usize, 4usize, 2usize, 80usize, 640usize, 1300usize);
+    let mut rng = Rng(5);
+    let mut t = Tensors::new();
+    let mut put = |name: String, shape: Vec<usize>, scale: f32, rng: &mut Rng| {
+        let n = shape.iter().product();
+        let v: Vec<f32> = (0..n).map(|_| rng.next() * scale).collect();
+        t.insert(name, f32_tensor(shape, &v));
+    };
+    let embed: Vec<u8> = (0..vocab * h)
+        .flat_map(|_| half::bf16::from_f32(rng.next() * 0.1).to_le_bytes())
+        .collect();
+    let ones = |n: usize| f32_tensor(vec![n], &vec![1.0; n]);
+    for l in 0..2 {
+        let p = format!("model.layers.{l}.");
+        put(
+            format!("{p}self_attn.q_proj.weight"),
+            vec![heads * dim, h],
+            0.1,
+            &mut rng,
+        );
+        put(
+            format!("{p}self_attn.k_proj.weight"),
+            vec![kv * dim, h],
+            0.1,
+            &mut rng,
+        );
+        put(
+            format!("{p}self_attn.v_proj.weight"),
+            vec![kv * dim, h],
+            0.1,
+            &mut rng,
+        );
+        put(
+            format!("{p}self_attn.o_proj.weight"),
+            vec![h, heads * dim],
+            0.1,
+            &mut rng,
+        );
+        put(
+            format!("{p}mlp.gate_proj.weight"),
+            vec![inter, h],
+            0.1,
+            &mut rng,
+        );
+        put(
+            format!("{p}mlp.up_proj.weight"),
+            vec![inter, h],
+            0.1,
+            &mut rng,
+        );
+        put(
+            format!("{p}mlp.down_proj.weight"),
+            vec![h, inter],
+            0.1,
+            &mut rng,
+        );
+    }
+    for l in 0..2 {
+        for (name, n) in [
+            ("self_attn.q_norm", dim),
+            ("self_attn.k_norm", dim),
+            ("input_layernorm", h),
+            ("post_attention_layernorm", h),
+        ] {
+            t.insert(format!("model.layers.{l}.{name}.weight"), ones(n));
+        }
+    }
+    t.insert("model.norm.weight".into(), ones(h));
+    t.insert(
+        "model.embed_tokens.weight".into(),
+        (Dtype::BF16, vec![vocab, h], embed),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let config = json!({
+        "architectures": ["Qwen3ForCausalLM"], "hidden_size": h, "intermediate_size": inter,
+        "num_hidden_layers": 2, "num_attention_heads": heads, "num_key_value_heads": kv,
+        "head_dim": dim, "vocab_size": vocab, "rms_norm_eps": 1e-6, "hidden_act": "silu",
+        "max_position_embeddings": 512, "rope_theta": 1000000.0, "tie_word_embeddings": true,
+        "attention_bias": false
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    let words: serde_json::Map<String, serde_json::Value> =
+        (0..vocab).map(|i| (format!("w{i}"), json!(i))).collect();
+    let tokenizer = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": words, "unk_token": "w0"}
+    });
+    std::fs::write(dir.path().join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"tokenizer_class": "TokenizersBackend"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("generation_config.json"),
+        r#"{"eos_token_id": []}"#,
+    )
+    .unwrap();
+    let views: Vec<(String, TensorView)> = t
+        .iter()
+        .map(|(n, (d, s, b))| (n.clone(), TensorView::new(*d, s.clone(), b).unwrap()))
+        .collect();
+    safetensors::serialize_to_file(views, None, &dir.path().join("model.safetensors")).unwrap();
+    let d = Decoder::load(dir.path()).unwrap();
+    (dir, d)
+}
+
+/// Seeded ids below `vocab`.
+fn some_ids(n: usize, vocab: usize, seed: u64) -> Vec<u32> {
+    let mut rng = Rng(seed);
+    (0..n)
+        .map(|_| ((rng.next() / 0.8 + 0.5) * vocab as f32) as u32 % vocab as u32)
+        .collect()
+}
+
+/// Bar (vi): each row of a verify forward of m tokens (`forward_rows`) has the logits, bit for
+/// bit, that running the tokens one `forward` at a time gives, and the cache the same keys and
+/// values; for m = 2, 5 and 16 after `context` cached positions.
+#[cfg(target_arch = "aarch64")]
+fn verify_rows_have_single_step_bits(d: &Decoder, context: usize, what: &str) {
+    let vocab = d.spec().vocab_size;
+    let fp = ModelFingerprint([7; 32]);
+    let ids = some_ids(context + 16, vocab, 3);
+    let mut base = KvCache::new(d);
+    d.forward(&ids[..context], &mut base, None).unwrap();
+    for m in [2, 5, 16] {
+        let step = &ids[context..context + m];
+        let mut rows_cache = base.clone();
+        let rows = d.forward_rows(step, &mut rows_cache, 0).unwrap();
+        assert_eq!(rows.len(), m * vocab);
+        let mut one_cache = base.clone();
+        for (r, &id) in step.iter().enumerate() {
+            let one = d.forward(&[id], &mut one_cache, None).unwrap();
+            let row = &rows[r * vocab..][..vocab];
+            let first = (row.iter().zip(&one)).position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(
+                first, None,
+                "{what}: m {m}, row {r}: first logit whose bits differ"
+            );
+        }
+        assert!(
+            saved(&rows_cache, &fp) == saved(&one_cache, &fp),
+            "{what}: m {m}: keys and values differ"
+        );
+        // rows from the middle on are the same rows.
+        let tail = d.forward_rows(step, &mut base.clone(), m - 1).unwrap();
+        assert!(
+            tail.iter()
+                .zip(&rows[(m - 1) * vocab..])
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+}
+
+/// Bar (vi) on the Qwen3-shaped model (multi-row kernel, per-row products and a three-chunk
+/// head) and on the tiny Llama (every product per row), after 37 cached positions: not a
+/// multiple of any block or chunk size.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn verify_rows_have_single_step_bits_on_small_models() {
+    let (_dir, d) = qwen3_shaped();
+    verify_rows_have_single_step_bits(&d, 37, "qwen3-shaped");
+    let (_dir, d) = model(&llama_tensors(false), false);
+    verify_rows_have_single_step_bits(&d.unwrap(), 37, "tiny llama");
+}
+
+/// Bar (vi) on a model directory, `TURBONNX_LOOKUP_MODEL` (the full-depth synthetic Qwen3-0.6B
+/// of G1 Task 9j), after 523 cached positions.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "needs TURBONNX_LOOKUP_MODEL, a model directory"]
+fn verify_rows_have_single_step_bits_on_a_model_dir() {
+    let dir = std::env::var_os("TURBONNX_LOOKUP_MODEL").expect("TURBONNX_LOOKUP_MODEL");
+    let d = Decoder::load(Path::new(&dir)).unwrap();
+    verify_rows_have_single_step_bits(&d, 523, "model dir");
+}

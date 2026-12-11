@@ -44,10 +44,35 @@ struct Linear {
     n_in: usize,
 }
 
+/// Most rows a forward keeps a single-row product's bits for: a speculative verify step's.
+const VERIFY_ROWS: usize = 16;
+
+/// Whether a product of `m` rows (`k` inputs, `n` outputs) runs one row at a time so that each
+/// row has a single-row product's bits. On aarch64 `matmul_f32` gives 2 to 16 rows those bits
+/// itself above `GEMM_SMALL_OUTPUTS` outputs with `k` over 2; below that gemm's multi-row path
+/// sums in another order, and such products are small. Elsewhere nothing is kept (x86_64's
+/// gemm sums 1 row and many rows in different orders at every size).
+fn per_row(m: usize, n: usize, k: usize) -> bool {
+    cfg!(target_arch = "aarch64")
+        && (2..=VERIFY_ROWS).contains(&m)
+        && n > 0
+        && k > 0
+        && (n <= GEMM_SMALL_OUTPUTS || k <= 2)
+}
+
 impl Linear {
     fn apply(&self, x: &[f32], rows: usize) -> Result<Vec<f32>> {
         let mut out = zeros(rows, self.n_out)?;
-        matmul_f32(x, &self.w, rows, self.n_in, self.n_out, &mut out)?;
+        if per_row(rows, self.n_out, self.n_in) {
+            for (x, o) in x
+                .chunks_exact(self.n_in)
+                .zip(out.chunks_exact_mut(self.n_out))
+            {
+                matmul_f32(x, &self.w, 1, self.n_in, self.n_out, o)?;
+            }
+        } else {
+            matmul_f32(x, &self.w, rows, self.n_in, self.n_out, &mut out)?;
+        }
         if let Some(b) = &self.b {
             for row in out.chunks_exact_mut(self.n_out) {
                 for (o, &bias) in row.iter_mut().zip(b) {
@@ -661,29 +686,53 @@ thread_local! {
     static HEAD_ROWS: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
-/// `table[vocab, x.len()] . x` (the output head), widened HEAD_CHUNK rows at a time, one rayon
-/// task per chunk. A last chunk of `GEMM_SMALL_OUTPUTS` rows or fewer joins the one before it,
-/// so every chunk takes gemm's matrix-vector path, as one product over the whole table would:
-/// each logit has that product's bits at any thread count.
+/// `x[m, h] . table[vocab, h]^T` (the output head, `[m, vocab]`), widened HEAD_CHUNK rows at a
+/// time, one rayon task per chunk, each chunk widened once for all m rows. A last chunk of
+/// `GEMM_SMALL_OUTPUTS` rows or fewer joins the one before it, so every chunk takes gemm's
+/// matrix-vector path, as one product over the whole table would: each logit of a single row
+/// has that product's bits at any thread count. On aarch64 each of 2 to 16 rows has them too:
+/// a chunk's product runs on `matmul_f32`'s multi-row kernel, or one row at a time (`per_row`).
 fn head_logits(table: &Tensor, x: &[f32], vocab: usize) -> Result<Vec<f32>> {
-    let h = x.len();
-    let mut logits = vec![0f32; vocab];
-    let mut chunks = Vec::with_capacity(vocab / HEAD_CHUNK + 1);
-    let (mut rest, mut start) = (logits.as_mut_slice(), 0);
-    while !rest.is_empty() {
-        let len = if rest.len() <= HEAD_CHUNK + GEMM_SMALL_OUTPUTS {
-            rest.len()
+    let h = table.shape().get(1).copied().unwrap_or(0);
+    if h == 0 || !x.len().is_multiple_of(h) || vocab == 0 {
+        return Err(shape_err(format!(
+            "output head: {} values are not rows of a {:?} table",
+            x.len(),
+            table.shape()
+        )));
+    }
+    let m = x.len() / h;
+    let mut logits = zeros(m, vocab)?;
+    let mut lens = Vec::with_capacity(vocab / HEAD_CHUNK + 1);
+    let mut rest = vocab;
+    while rest > 0 {
+        let len = if rest <= HEAD_CHUNK + GEMM_SMALL_OUTPUTS {
+            rest
         } else {
             HEAD_CHUNK
         };
-        let (out, next) = rest.split_at_mut(len);
-        chunks.push((start, out));
-        (rest, start) = (next, start + len);
+        lens.push(len);
+        rest -= len;
     }
-    chunks.into_par_iter().try_for_each(|(start, out)| {
+    // each chunk's start and its slice of every row.
+    let mut chunks: Vec<(usize, Vec<&mut [f32]>)> = (lens.iter())
+        .scan(0, |start, &len| {
+            *start += len;
+            Some((*start - len, Vec::with_capacity(m)))
+        })
+        .collect();
+    for mut row in logits.chunks_exact_mut(vocab) {
+        for (chunk, &len) in chunks.iter_mut().zip(&lens) {
+            let (out, next) = row.split_at_mut(len);
+            chunk.1.push(out);
+            row = next;
+        }
+    }
+    chunks.into_par_iter().try_for_each(|(start, mut outs)| {
         HEAD_ROWS.with(|cell| {
             let mut rows = cell.take();
-            let need = out.len() * h;
+            let len = outs[0].len();
+            let need = len * h;
             let done = rows
                 .try_reserve_exact(need.saturating_sub(rows.len()))
                 .map_err(|e| shape_err(format!("output head rows: {e}")))
@@ -692,7 +741,19 @@ fn head_logits(table: &Tensor, x: &[f32], vocab: usize) -> Result<Vec<f32>> {
                         rows.resize(need, 0.0);
                     }
                     widen(table, start * h, &mut rows[..need])?;
-                    matvec_f32(x, &rows[..need], out)
+                    let w = &rows[..need];
+                    if m == 1 || per_row(m, len, h) {
+                        for (x, out) in x.chunks_exact(h).zip(outs.iter_mut()) {
+                            matvec_f32(x, w, out)?;
+                        }
+                        return Ok(());
+                    }
+                    let mut block = zeros(m, len)?;
+                    matmul_f32(x, w, m, h, len, &mut block)?;
+                    for (out, b) in outs.iter_mut().zip(block.chunks_exact(len)) {
+                        out.copy_from_slice(b);
+                    }
+                    Ok(())
                 });
             cell.set(rows);
             done
@@ -824,10 +885,34 @@ impl Decoder {
         &self,
         ids: &[u32],
         cache: &mut KvCache,
+        hooks: Option<Hook>,
+    ) -> Result<Vec<f32>> {
+        self.forward_from(ids, cache, ids.len().saturating_sub(1), hooks)
+    }
+
+    /// `forward` that returns the logits of every position from `ids[from]` on, row after row
+    /// (`[ids.len() - from, vocab]`), as a speculative verify step needs. On aarch64, for up to
+    /// 16 ids, each row's logits, keys and values have the bits that running the ids one
+    /// `forward` at a time gives.
+    pub fn forward_rows(&self, ids: &[u32], cache: &mut KvCache, from: usize) -> Result<Vec<f32>> {
+        self.forward_from(ids, cache, from, None)
+    }
+
+    fn forward_from(
+        &self,
+        ids: &[u32],
+        cache: &mut KvCache,
+        from: usize,
         mut hooks: Option<Hook>,
     ) -> Result<Vec<f32>> {
         if ids.is_empty() {
             return Err(shape_err("forward needs at least one token".into()));
+        }
+        if from >= ids.len() {
+            return Err(shape_err(format!(
+                "logits from row {from} of a forward of {} tokens",
+                ids.len()
+            )));
         }
         if cache.shape != self.cache_shape() {
             return Err(shape_err(format!(
@@ -854,7 +939,7 @@ impl Decoder {
                 self.spec.max_position_embeddings
             )));
         }
-        match self.run(ids, cache, pos, &mut hooks) {
+        match self.run(ids, cache, pos, from, &mut hooks) {
             Ok(logits) => {
                 cache.ids.extend_from_slice(ids);
                 Ok(logits)
@@ -871,6 +956,7 @@ impl Decoder {
         ids: &[u32],
         cache: &mut KvCache,
         pos: usize,
+        from: usize,
         hooks: &mut Option<Hook>,
     ) -> Result<Vec<f32>> {
         let mut emit = |name: &str, v: &[f32]| {
@@ -896,7 +982,7 @@ impl Decoder {
         let mut normed = zeros(t, h)?;
         rms_norm(&x, &self.norm, eps, false, &mut normed)?;
         emit("final_norm", &normed);
-        let mut logits = self.head(&normed[(t - 1) * h..])?;
+        let mut logits = self.head(&normed[from * h..])?;
         if let Some(s) = self.spec.logits_scaling {
             logits.iter_mut().for_each(|v| *v /= s);
         }
@@ -908,7 +994,8 @@ impl Decoder {
         // overflow; the sampler must never see it.
         if let Some(i) = logits.iter().position(|v| !v.is_finite()) {
             return Err(TurbonnxError::Model(format!(
-                "forward produced non-finite logits (first at token {i}: {})",
+                "forward produced non-finite logits (first at token {}: {})",
+                i % self.spec.vocab_size,
                 logits[i]
             )));
         }
@@ -1010,7 +1097,7 @@ impl Decoder {
         l.o.apply(&o, t)
     }
 
-    /// Logits for one row, HEAD_CHUNK vocabulary rows per task.
+    /// Logits for each row of `x`, HEAD_CHUNK vocabulary rows per task.
     fn head(&self, x: &[f32]) -> Result<Vec<f32>> {
         let table = self.lm_head.as_ref().unwrap_or(&self.embed);
         head_logits(table, x, self.spec.vocab_size)
