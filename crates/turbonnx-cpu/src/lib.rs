@@ -69,6 +69,8 @@ const MIN_BLOCK_COLUMNS: usize = 512;
 /// `dot_gemm_order` on aarch64, above this many outputs and with `k` over 2. At or below it a
 /// single-row product sums in another order, so `matmul_f32` / `matvec_f32` callers that split
 /// one product into several keep every part above it to keep the bits.
+// Shared with turbonnx-llm's output head; a gemm detail, not a stable API.
+#[doc(hidden)]
 pub const GEMM_SMALL_OUTPUTS: usize = 256;
 
 /// Whether a single-row product runs on `gemv_rows`: on aarch64, where it gives gemm's bits.

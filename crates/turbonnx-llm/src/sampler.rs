@@ -11,6 +11,10 @@ use serde_json::Value;
 use crate::tokenizer::read_json;
 use crate::{Result, TurbonnxError};
 
+/// top_k for a sampling generation_config.json that leaves it unset, as transformers'
+/// `GenerationConfig._get_default_generation_params` gives it.
+const TRANSFORMERS_DEFAULT_TOP_K: usize = 50;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplerConfig {
     /// 0 is greedy: a plain argmax.
@@ -60,7 +64,7 @@ impl SamplerConfig {
             Some(v) => v.as_f64().map(|x| x as f32).ok_or_else(|| bad(key, v)),
         };
         let top_k = match field("top_k") {
-            None => 50,
+            None => TRANSFORMERS_DEFAULT_TOP_K,
             Some(v) => v
                 .as_u64()
                 .and_then(|k| usize::try_from(k).ok())
