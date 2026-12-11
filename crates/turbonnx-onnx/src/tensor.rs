@@ -128,7 +128,7 @@ impl Tensor {
         if p.data_location() == crate::onnx::tensor_proto::DataLocation::External {
             return Err(TurbonnxError::Model(format!(
                 "tensor '{}' is stored as external data, which was not loaded: load the \
-                 model with onnx::load_model or Session::from_path",
+                 model with Session::from_path",
                 p.name
             )));
         }
@@ -244,18 +244,16 @@ impl Tensor {
         }
     }
 
-    /// Decodes a tensor from the raw bytes of a serialized `TensorProto`
-    /// (e.g. a `.pb` fixture file on disk), wrapping the wire-format decode
-    /// a caller outside this crate has no other way to do (downstream
-    /// crates don't depend on `prost` themselves) around `from_proto`.
+    /// Decodes a tensor from the bytes of an ONNX `TensorProto` message
+    /// (e.g. a `.pb` test data file on disk).
     pub fn from_pb_bytes(bytes: &[u8]) -> Result<Tensor> {
         let proto = TensorProto::decode(bytes)
             .map_err(|e| TurbonnxError::Model(format!("invalid TensorProto: {e}")))?;
         Tensor::from_proto(&proto)
     }
 
-    /// Encodes this tensor as a serialized `TensorProto` named `name` (see
-    /// `to_proto`), ready to write to a `.pb` file.
+    /// Encodes this tensor as an ONNX `TensorProto` message named `name`,
+    /// its values in `raw_data` (little-endian), ready to write to a `.pb` file.
     pub fn to_pb_bytes(&self, name: &str) -> Vec<u8> {
         self.to_proto(name).encode_to_vec()
     }
