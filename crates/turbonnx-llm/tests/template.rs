@@ -241,6 +241,46 @@ fn think_budget_table_matches_the_local_templates() {
             .unwrap_or_else(|| panic!("{repo}: {text:?}"));
         assert!(text[..at].contains(open), "{repo}: {text:?}");
     }
+    // Generation starts inside a think segment only when the generation prompt opens one.
+    let starts_inside = |repo: &str, arch: &str, user: &str, args: Value| {
+        let dir = home().join("models").join(repo);
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let text = ChatTemplate::from_dir(&dir)
+            .unwrap()
+            .with_now(fixed_now())
+            .render_with(
+                &[Message::new("user", user)],
+                true,
+                None,
+                args.as_object().unwrap(),
+            )
+            .unwrap();
+        let prompt = tok.encode(&text, false).unwrap();
+        let mut b = ThinkBudget::for_family(arch, &tok, 1, &prompt).unwrap();
+        matches!(b.check(&prompt[prompt.len() - 1..]), Control::Force(_))
+    };
+    let (qwen, granite) = ("Qwen/Qwen3-0.6B", "ibm-granite/granite-4.2-3b");
+    // Qwen3-0.6B's prompt leaves `<think>` to the model, even after a user's literal one.
+    assert!(!starts_inside(
+        qwen,
+        "Qwen3ForCausalLM",
+        "Q <think>",
+        json!({})
+    ));
+    let off = json!({"enable_thinking": false});
+    assert!(!starts_inside(qwen, "Qwen3ForCausalLM", "Q", off.clone()));
+    // Granite 4's prompt opens `<think>\n` itself.
+    assert!(starts_inside(granite, "GraniteForCausalLM", "Q", json!({})));
+    assert!(!starts_inside(granite, "GraniteForCausalLM", "Q", off));
+    // Gemma 4 opens `<|channel>thought\n` after a tool response.
+    let tok = Tokenizer::from_dir(&home().join("models/google/gemma-4-12B-it")).unwrap();
+    let opened = tok
+        .encode("<turn|>\n<|turn>model\n<|channel>thought\n", false)
+        .unwrap();
+    let mut b =
+        ThinkBudget::for_family("Gemma4UnifiedForConditionalGeneration", &tok, 1, &opened).unwrap();
+    assert!(matches!(b.check(&[opened[0]]), Control::Force(_)));
+
     let tok = Tokenizer::from_dir(&home().join("models/openai/gpt-oss-20b")).unwrap();
     assert!(matches!(
         ThinkBudget::for_family("GptOssForCausalLM", &tok, 64, &[]),

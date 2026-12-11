@@ -1018,10 +1018,10 @@ fn stop_strings_end_on_the_completing_token() {
     assert!(text.ends_with(&stop), "{text:?} {stop:?}");
 }
 
-/// A thinking budget of 64: a prompt that ends inside a think segment gets 64 model tokens of
-/// thinking, then exactly the forced close, then the model's answer, which is what the model
-/// says when prompted with all of that. A prompt whose thinking is already closed, as
-/// `enable_thinking=false` renders it, gets nothing forced.
+/// A thinking budget of 64: generation that starts inside a think segment gets 64 model tokens
+/// of thinking, then exactly the forced close, then the model's answer, which is what the model
+/// says when prompted with all of that. Generation that starts outside one, and whose model
+/// never opens one, gets nothing forced.
 #[test]
 fn a_thinking_budget_forces_the_close_after_n_tokens() {
     let (_dir, d) = long_model();
@@ -1038,8 +1038,7 @@ fn a_thinking_budget_forces_the_close_after_n_tokens() {
         .find(|id| !free.ids.contains(id) && *id != OPEN)
         .expect("an id greedy never picks");
     let splice = vec![9, 10, close];
-    let mut budget =
-        ThinkBudget::new(vec![OPEN], vec![close], splice.clone(), 64, &prompt).unwrap();
+    let mut budget = ThinkBudget::new(vec![OPEN], vec![close], splice.clone(), 64, true).unwrap();
     let mut cache = KvCache::new(&d);
     let out = d
         .generate_controlled(
@@ -1065,7 +1064,7 @@ fn a_thinking_budget_forces_the_close_after_n_tokens() {
     assert_eq!(cache.ids(), &all[..all.len() - 1]);
 
     let off = [3u32, OPEN, close, 4];
-    let mut budget = ThinkBudget::new(vec![OPEN], vec![close], splice, 64, &off).unwrap();
+    let mut budget = ThinkBudget::new(vec![OPEN], vec![close], splice, 64, false).unwrap();
     let out = d
         .generate_controlled(
             &off,
@@ -1087,7 +1086,7 @@ fn a_thinking_budget_forces_the_close_after_n_tokens() {
 #[test]
 fn a_thinking_budget_counts_only_think_tokens() {
     let (open, close, splice) = (5u32, 6u32, vec![9u32, 6]);
-    let mut b = ThinkBudget::new(vec![open], vec![close], splice.clone(), 3, &[1, 2]).unwrap();
+    let mut b = ThinkBudget::new(vec![open], vec![close], splice.clone(), 3, false).unwrap();
     let mut ids = Vec::new();
     let mut step = |id: u32, b: &mut ThinkBudget| {
         ids.push(id);
@@ -1110,16 +1109,16 @@ fn a_thinking_budget_counts_only_think_tokens() {
     }
 
     for bad in [
-        ThinkBudget::new(vec![open], vec![close], splice.clone(), 0, &[]),
-        ThinkBudget::new(vec![], vec![close], splice.clone(), 3, &[]),
-        ThinkBudget::new(vec![open], vec![close], vec![], 3, &[]),
+        ThinkBudget::new(vec![open], vec![close], splice.clone(), 0, false),
+        ThinkBudget::new(vec![], vec![close], splice.clone(), 3, false),
+        ThinkBudget::new(vec![open], vec![close], vec![], 3, false),
     ] {
         assert!(matches!(bad, Err(TurbonnxError::Model(_))));
     }
 
     // a forced close past max_new_tokens is cut to fit.
     let (_dir, d) = long_model();
-    let mut b = ThinkBudget::new(vec![open], vec![15], vec![9, 10, 11, 15], 2, &[open]).unwrap();
+    let mut b = ThinkBudget::new(vec![open], vec![15], vec![9, 10, 11, 15], 2, true).unwrap();
     let out = d
         .generate_controlled(
             &[3, open],
@@ -1152,4 +1151,59 @@ fn a_thinking_budget_needs_a_known_family() {
         Err(TurbonnxError::Unsupported(m)) => assert!(m.contains("markers"), "{m}"),
         other => panic!("expected Unsupported, got {other:?}"),
     }
+}
+
+/// A tokenizer holding Qwen3's think markers as added tokens: `hi` 1, `assistant` 2, `<think>`
+/// 3, `</think>` 4, `<|im_end|>` 5 (special), a newline 6.
+fn think_tokenizer() -> (tempfile::TempDir, Tokenizer) {
+    let dir = tempfile::tempdir().unwrap();
+    let added = |id: u32, content: &str, special: bool| {
+        json!({"id": id, "content": content, "single_word": false, "lstrip": false,
+               "rstrip": false, "normalized": false, "special": special})
+    };
+    let tokenizer = json!({
+        "version": "1.0", "truncation": null, "padding": null,
+        "added_tokens": [added(3, "<think>", false), added(4, "</think>", false),
+                         added(5, "<|im_end|>", true), added(6, "\n", false)],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null,
+        "model": {"type": "WordLevel", "unk_token": "<unk>",
+                  "vocab": {"<unk>": 0, "hi": 1, "assistant": 2}}
+    });
+    std::fs::write(dir.path().join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"tokenizer_class": "TokenizersBackend"}"#,
+    )
+    .unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    (dir, tok)
+}
+
+/// Generation starts inside a think segment only when the generation prompt opens one: the
+/// prompt ends with the open marker and then whitespace at most. An open marker earlier in the
+/// prompt, as a user turn's literal `<think>` encodes, does not start one, nor does thinking the
+/// prompt opens and closes (`enable_thinking=false`).
+#[test]
+fn a_thinking_budget_starts_inside_only_when_the_generation_prompt_opens_thinking() {
+    let (_dir, tok) = think_tokenizer();
+    assert_eq!(tok.encode("hi <think>\n", false).unwrap(), [1, 3, 6]);
+    let inside = |prompt: &[u32]| {
+        let mut b = ThinkBudget::for_family("Qwen3ForCausalLM", &tok, 1, prompt).unwrap();
+        // with a budget of 1, the first token inside a segment forces the close.
+        matches!(b.check(&[1]), Control::Force(_))
+    };
+    assert!(inside(&[1, 3]));
+    assert!(inside(&[1, 3, 6]));
+    assert!(inside(&[1, 3, 4, 6, 2, 6, 3, 6]));
+    // a user turn ending in a literal `<think>`, then the generation prompt.
+    assert!(!inside(&[1, 3, 5, 6, 2, 6]));
+    assert!(!inside(&[3, 1, 5, 6, 2, 6]));
+    // thinking off: `<think>\n\n</think>\n\n`.
+    assert!(!inside(&[2, 6, 3, 6, 6, 4, 6, 6]));
+    assert!(!inside(&[]));
+    // outside, a segment the model opens itself still counts.
+    let mut b = ThinkBudget::for_family("Qwen3ForCausalLM", &tok, 1, &[1, 3, 5, 6, 2, 6]).unwrap();
+    assert_eq!(b.check(&[3]), Control::Continue);
+    assert!(matches!(b.check(&[3, 1]), Control::Force(_)));
 }

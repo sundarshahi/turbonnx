@@ -51,25 +51,51 @@ pub fn first_stop<'s>(text: &str, stops: &'s [String]) -> Option<(usize, &'s Str
 /// (<https://github.com/QwenLM/Qwen3/blob/main/docs/source/getting_started/thinking_budget.md>).
 pub const QWEN3_EARLY_STOP: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n";
 
-/// Each family's think markers and the text forced when the budget runs out, keyed by
-/// `config.json` architecture. Qwen3's is Qwen's documented early-stop text; the others are
-/// the text their own chat template renders between a turn's reasoning and its answer.
-/// Families not listed (Llama, Mistral, Phi-3, and gpt-oss's Harmony channels) are refused.
-const THINK_FORMATS: [(&str, &str, &str, &str); 4] = [
-    ("Qwen3ForCausalLM", "<think>", "</think>", QWEN3_EARLY_STOP),
-    ("GraniteForCausalLM", "<think>", "</think>", "\n</think>\n"),
-    (
-        "SeedOssForCausalLM",
-        "<seed:think>",
-        "</seed:think>",
-        "</seed:think>",
-    ),
-    (
-        "Gemma4UnifiedForConditionalGeneration",
-        "<|channel>",
-        "<channel|>",
-        "\n<channel|>",
-    ),
+/// One family's thinking format.
+struct ThinkFormat {
+    /// `config.json` architecture.
+    arch: &'static str,
+    open: &'static str,
+    close: &'static str,
+    /// What a generation prompt that opens thinking itself may write after `open`, besides
+    /// whitespace (Gemma 4: `<|channel>thought\n`).
+    opened: &'static str,
+    /// Forced when the budget runs out.
+    splice: &'static str,
+}
+
+/// Qwen3's forced text is Qwen's documented early stop; the others are the text their own chat
+/// template renders between a turn's reasoning and its answer. Families not listed (Llama,
+/// Mistral, Phi-3, and gpt-oss's Harmony channels) are refused.
+const THINK_FORMATS: [ThinkFormat; 4] = [
+    ThinkFormat {
+        arch: "Qwen3ForCausalLM",
+        open: "<think>",
+        close: "</think>",
+        opened: "",
+        splice: QWEN3_EARLY_STOP,
+    },
+    ThinkFormat {
+        arch: "GraniteForCausalLM",
+        open: "<think>",
+        close: "</think>",
+        opened: "",
+        splice: "\n</think>\n",
+    },
+    ThinkFormat {
+        arch: "SeedOssForCausalLM",
+        open: "<seed:think>",
+        close: "</seed:think>",
+        opened: "",
+        splice: "</seed:think>",
+    },
+    ThinkFormat {
+        arch: "Gemma4UnifiedForConditionalGeneration",
+        open: "<|channel>",
+        close: "<channel|>",
+        opened: "thought",
+        splice: "\n<channel|>",
+    },
 ];
 
 /// Caps the tokens a model thinks for. Once `budget` tokens have been generated inside think
@@ -95,6 +121,11 @@ impl ThinkBudget {
     /// The markers and text from the family table for `architecture` (`config.json`'s),
     /// tokenized by `tok`. `Unsupported` for a family not in the table, or a tokenizer that
     /// does not hold each marker as one token (a model of the family trained without them).
+    ///
+    /// Generation starts inside a think segment only when the generation prompt opens one:
+    /// `prompt` ends with the open marker and, after it, nothing but whitespace (or the
+    /// family's own channel name and whitespace). An open marker anywhere earlier (a user turn holding a
+    /// literal `<think>`, a past turn's thinking) does not count.
     pub fn for_family(
         architecture: &str,
         tok: &Tokenizer,
@@ -106,36 +137,41 @@ impl ThinkBudget {
                 "unsupported: a thinking budget for {architecture}: {why}"
             ))
         };
-        let (_, open, close, splice) = THINK_FORMATS
+        let f = THINK_FORMATS
             .iter()
-            .find(|f| f.0 == architecture)
+            .find(|f| f.arch == architecture)
             .ok_or_else(|| unsupported("its thinking format is not known"))?;
-        let (open, close) = (tok.encode(open, false)?, tok.encode(close, false)?);
-        if open.len() != 1 || close.len() != 1 {
+        let (open, close) = (tok.encode(f.open, false)?, tok.encode(f.close, false)?);
+        let [open_id] = open[..] else {
+            return Err(unsupported("its tokenizer lacks the think markers"));
+        };
+        if close.len() != 1 {
             return Err(unsupported("its tokenizer lacks the think markers"));
         }
-        ThinkBudget::new(open, close, tok.encode(splice, false)?, budget, prompt)
+        let inside = match prompt.iter().rposition(|&id| id == open_id) {
+            Some(at) => {
+                let tail = tok.decode(&prompt[at + 1..], false)?;
+                [f.opened, ""].contains(&tail.trim())
+            }
+            None => false,
+        };
+        ThinkBudget::new(open, close, tok.encode(f.splice, false)?, budget, inside)
     }
 
-    /// A budget over explicit marker ids. A prompt whose last open marker is not followed by a
-    /// close starts inside a think segment. A zero budget or empty marker is a `Model` error.
+    /// A budget over explicit marker ids; `inside` when generation starts inside a think
+    /// segment. A zero budget or empty marker is a `Model` error.
     pub fn new(
         open: Vec<u32>,
         close: Vec<u32>,
         splice: Vec<u32>,
         budget: usize,
-        prompt: &[u32],
+        inside: bool,
     ) -> Result<ThinkBudget> {
         if budget == 0 || open.is_empty() || close.is_empty() || splice.is_empty() {
             return Err(TurbonnxError::Model(
                 "a thinking budget needs at least one token and non-empty markers".into(),
             ));
         }
-        let last = |m: &[u32]| prompt.windows(m.len()).rposition(|w| w == m);
-        let inside = match (last(&open), last(&close)) {
-            (Some(o), Some(c)) => o > c,
-            (open, _) => open.is_some(),
-        };
         Ok(ThinkBudget {
             open,
             close,
