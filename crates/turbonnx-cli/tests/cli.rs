@@ -1222,3 +1222,52 @@ fn prompt_cache_is_saved_under_the_fingerprint_taken_at_load() {
     assert_eq!(run.status.code(), Some(1), "{err}");
     assert!(err.contains("another model"), "{err}");
 }
+
+/// The fingerprint is taken before the model loads: weights replaced between the two (held
+/// open by the test pause) get their keys and values saved under the old fingerprint, which
+/// the weights now on disk refuse.
+#[test]
+fn prompt_cache_fingerprint_is_taken_before_the_model_loads() {
+    use std::io::{Read, Write};
+    let tmp = TempDir::new("prompt_cache_before_load");
+    let model = tmp.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    tiny_llm(&model);
+    let m = model.to_str().unwrap();
+    let cache = tmp.path().join("p.cache");
+    let c = cache.to_str().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
+        .args(["generate", m, "--prompt", "w7 w8", "--max-tokens", "4"])
+        .args(["--prompt-cache", c])
+        .env("TURBONNX_TEST_PAUSE_BEFORE_LOAD", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while !seen.ends_with(b"fingerprinted\n") {
+        assert_eq!(err.read(&mut byte).unwrap(), 1, "{seen:?}");
+        seen.push(byte[0]);
+    }
+    let weights = model.join("model.safetensors");
+    let mut bytes = std::fs::read(&weights).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let staged = model.join("staged.bin");
+    std::fs::write(&staged, bytes).unwrap();
+    std::fs::rename(&staged, &weights).unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    err.read_to_end(&mut seen).unwrap();
+    let said = String::from_utf8_lossy(&seen);
+    assert!(out.status.success(), "{said}");
+    assert!(cache.is_file());
+    let run = turbonnx(&["generate", m, "--prompt", "w7", "--prompt-cache", c]);
+    let err = stderr(&run);
+    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert!(err.contains("another model"), "{err}");
+}

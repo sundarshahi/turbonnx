@@ -61,23 +61,41 @@ pub(crate) fn read_tools(path: &Path) -> Result<Value, CliError> {
     }
 }
 
-/// `--prompt-cache FILE`, called right after the model loads: the model's fingerprint, taken
-/// once here and used both to check FILE and to save the cache later, so weights replaced
-/// during the run never label the old weights' keys and values; and the cache in FILE when it
-/// exists, else an empty one. A file for another model or turbonnx version, a damaged file or
-/// one that is not a cache is an error, never ignored: its keys and values would give wrong
-/// output.
-// ponytail: weights replaced between `Decoder::load` and this fingerprint are still missed;
-// closing that needs the fingerprint of the mapped bytes, a full hash per run.
-fn open_prompt_cache(
+/// Set (to anything) by a test: the run stops between the fingerprint and the model's load
+/// until a line arrives on stdin, so the test can replace the weights in that window.
+const PAUSE_BEFORE_LOAD: &str = "TURBONNX_TEST_PAUSE_BEFORE_LOAD";
+
+/// The model and, with `--prompt-cache`, its fingerprint, taken once and before the load. The
+/// same value checks FILE and labels the cache saved later, so weights replaced at any point
+/// after it can only label the new weights' keys and values with the old fingerprint, which a
+/// run on the weights then on disk refuses.
+fn load_model(
     dir: &Path,
+    prompt_cache: Option<&Path>,
+) -> Result<(Decoder, Option<ModelFingerprint>), CliError> {
+    let fp = (prompt_cache.map(|_| ModelFingerprint::of_dir(dir))).transpose()?;
+    if fp.is_some() && std::env::var_os(PAUSE_BEFORE_LOAD).is_some() {
+        eprintln!("fingerprinted");
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(TurbonnxError::from)?;
+    }
+    Ok((Decoder::load(dir)?, fp))
+}
+
+/// `--prompt-cache FILE`: the cache in FILE, checked against the fingerprint [`load_model`]
+/// took, when it exists, else an empty one. A file for another model or turbonnx version, a
+/// damaged file or one that is not a cache is an error, never ignored: its keys and values
+/// would give wrong output.
+fn open_prompt_cache(
     model: &Decoder,
     path: Option<&Path>,
-) -> Result<(KvCache, Option<ModelFingerprint>), CliError> {
-    let Some(path) = path else {
-        return Ok((KvCache::new(model), None));
+    fp: Option<&ModelFingerprint>,
+) -> Result<KvCache, CliError> {
+    let (Some(path), Some(fp)) = (path, fp) else {
+        return Ok(KvCache::new(model));
     };
-    let fp = ModelFingerprint::of_dir(dir)?;
     let bad = |e: String| {
         let delete = if e.contains("delete the file") {
             ""
@@ -88,12 +106,11 @@ fn open_prompt_cache(
     };
     let mut file = match std::fs::File::open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((KvCache::new(model), Some(fp)));
+            return Ok(KvCache::new(model));
         }
         file => file.map_err(|e| bad(e.to_string()))?,
     };
-    let cache = KvCache::load_file(model, &mut file, &fp).map_err(|e| bad(e.to_string()))?;
-    Ok((cache, Some(fp)))
+    KvCache::load_file(model, &mut file, fp).map_err(|e| bad(e.to_string()))
 }
 
 /// Writes `cache` to `path` through a temp file of a name no other run uses, in the same
@@ -265,9 +282,9 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
         ));
     }
     let mut sampler = Sampler::new(a.sampler)?;
-    let model = Decoder::load(dir)?;
+    let (model, fp) = load_model(dir, a.prompt_cache)?;
     let start = Instant::now();
-    let (mut cache, fp) = open_prompt_cache(dir, &model, a.prompt_cache)?;
+    let mut cache = open_prompt_cache(&model, a.prompt_cache, fp.as_ref())?;
     let tok = model.tokenizer()?;
     let prompt_ids = match (a.prompt, a.chat) {
         // A raw prompt gets the tokenizer's special tokens, as HF's tokenizer(prompt) does; a
@@ -337,8 +354,8 @@ pub(crate) fn chat_cmd(
     prompt_cache: Option<&Path>,
 ) -> Result<(), CliError> {
     let mut sampler = Sampler::new(sampler)?;
-    let model = Decoder::load(dir)?;
-    let (mut cache, fp) = open_prompt_cache(dir, &model, prompt_cache)?;
+    let (model, fp) = load_model(dir, prompt_cache)?;
+    let mut cache = open_prompt_cache(&model, prompt_cache, fp.as_ref())?;
     let tok = model.tokenizer()?;
     let template = template(&model)?;
     // an unsupported family or a bad stop string fails before the first turn.
