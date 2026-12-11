@@ -1,0 +1,109 @@
+{
+ "meta": {
+  "python": "3.13.15",
+  "transformers": "5.26.0",
+  "tokenizers": "0.23.3",
+  "jinja2": "3.1.6",
+  "source": "template_args_cases.json",
+  "source_sha256": "24075d8de674c731664be6615c4e0d4568c981afa05d08c39db6b7fdbf693c29"
+ },
+ "conversations_sha256": "2784bdc5757140ccaf8441a31872196b8bf7b0d4b3dcb3315beb597bdb0dedb0",
+ "renders": [
+  {
+   "repo": "Qwen/Qwen3-0.6B",
+   "conversation": "user_only",
+   "args": {
+    "enable_thinking": false
+   },
+   "text": "<|im_start|>user\nWhat is the capital of Nepal?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "repo": "Qwen/Qwen3-0.6B",
+   "conversation": "multi_turn_no_system",
+   "args": {
+    "enable_thinking": false
+   },
+   "text": "<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\nHello. How can I help?<|im_end|>\n<|im_start|>user\nCount to three.<|im_end|>\n<|im_start|>assistant\nOne, two, three.<|im_end|>\n<|im_start|>user\nNow backwards.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "repo": "Qwen/Qwen3-0.6B",
+   "conversation": "tools_user",
+   "args": {
+    "enable_thinking": false
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name, e.g. Pokhara\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_docs\", \"description\": \"Search the manual and return the best passages.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"What to look for\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Most results to return\", \"default\": 5}, \"boost\": {\"type\": \"number\", \"description\": \"Weight for recent pages\", \"default\": 0.5}, \"exact\": {\"type\": \"boolean\", \"description\": \"Match the whole phrase\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"Only pages with these tags\"}, \"filters\": {\"type\": \"object\", \"description\": \"Narrow the search\", \"properties\": {\"lang\": {\"type\": \"string\", \"description\": \"ISO language code\"}, \"after\": {\"type\": \"string\", \"description\": \"ISO date\"}}}}, \"required\": [\"query\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather in Pokhara?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "repo": "Qwen/Qwen3-0.6B",
+   "conversation": "user_only",
+   "args": {
+    "enable_thinking": true
+   },
+   "text": "<|im_start|>user\nWhat is the capital of Nepal?<|im_end|>\n<|im_start|>assistant\n"
+  },
+  {
+   "repo": "ibm-granite/granite-4.2-3b",
+   "conversation": "user_only",
+   "args": {
+    "enable_thinking": false
+   },
+   "text": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nWhat is the capital of Nepal?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "repo": "ibm-granite/granite-4.2-3b",
+   "conversation": "tools_user",
+   "args": {
+    "reasoning_effort": "low"
+   },
+   "text": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name, e.g. Pokhara\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}\n{\"name\": \"search_docs\", \"description\": \"Search the manual and return the best passages.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"What to look for\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Most results to return\", \"default\": 5}, \"boost\": {\"type\": \"number\", \"description\": \"Weight for recent pages\", \"default\": 0.5}, \"exact\": {\"type\": \"boolean\", \"description\": \"Match the whole phrase\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"Only pages with these tags\"}, \"filters\": {\"type\": \"object\", \"description\": \"Narrow the search\", \"properties\": {\"lang\": {\"type\": \"string\", \"description\": \"ISO language code\"}, \"after\": {\"type\": \"string\", \"description\": \"ISO date\"}}}}, \"required\": [\"query\"]}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT><|im_end|>\n<|im_start|>user\nWhat's the weather in Pokhara?\n\n{reasoning effort: low}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "repo": "google/gemma-4-12B-it",
+   "conversation": "user_only",
+   "args": {
+    "enable_thinking": true
+   },
+   "text": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhat is the capital of Nepal?<turn|>\n<|turn>model\n"
+  },
+  {
+   "repo": "ByteDance-Seed/Seed-OSS-36B-Instruct",
+   "conversation": "user_only",
+   "args": {
+    "thinking_budget": 512
+   },
+   "text": "<seed:bos>system\nYou are an intelligent assistant with reflective ability. In the process of thinking and reasoning, you need to strictly follow the thinking budget, which is 512. That is, you need to complete your thinking within 512 tokens and start answering the user's questions. You will reflect on your thinking process every 128 tokens, stating how many tokens have been used and how many are left.\n<seed:eos><seed:bos>user\nWhat is the capital of Nepal?<seed:eos><seed:bos>assistant\n"
+  },
+  {
+   "repo": "ByteDance-Seed/Seed-OSS-36B-Instruct",
+   "conversation": "user_only",
+   "args": {
+    "thinking_budget": 0
+   },
+   "text": "<seed:bos>system\nYou are an intelligent assistant that can answer questions in one step without the need for reasoning and thinking, that is, your thinking budget is 0. Next, please skip the thinking process and directly start answering the user's questions.\n<seed:eos><seed:bos>user\nWhat is the capital of Nepal?<seed:eos><seed:bos>assistant\n<seed:think>\n<seed:cot_budget_reflect>The current thinking budget is 0, so I will directly start answering the question.</seed:cot_budget_reflect>\n</seed:think>"
+  },
+  {
+   "repo": "openai/gpt-oss-20b",
+   "conversation": "user_only",
+   "args": {
+    "reasoning_effort": "high"
+   },
+   "text": "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: 2026-03-14\n\nReasoning: high\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>What is the capital of Nepal?<|end|><|start|>assistant"
+  },
+  {
+   "repo": "openai/gpt-oss-20b",
+   "conversation": "user_only",
+   "args": {
+    "model_identity": "You are a test model."
+   },
+   "text": "<|start|>system<|message|>You are a test model.\nKnowledge cutoff: 2024-06\nCurrent date: 2026-03-14\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>user<|message|>What is the capital of Nepal?<|end|><|start|>assistant"
+  },
+  {
+   "repo": "google/gemma-4-12B-it",
+   "conversation": "user_only",
+   "args": {
+    "bos_token": "<override>"
+   },
+   "text": "<override><|turn>user\nWhat is the capital of Nepal?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  }
+ ]
+}

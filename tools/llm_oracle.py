@@ -2,6 +2,7 @@
 
     tools/.venv/bin/python -I tools/llm_oracle.py tokenize [repo ...]
     tools/.venv/bin/python -I tools/llm_oracle.py template [repo ...]
+    tools/.venv/bin/python -I tools/llm_oracle.py template-args
     tools/.venv/bin/python -I tools/llm_oracle.py kernels
     tools/.venv/bin/python -I tools/llm_oracle.py dump --model <dir> --prompt-file <txt> --out <file> [--generate 64] [--low-memory]
 
@@ -10,7 +11,10 @@ activations for `turbonnx verify`; see dump(). Reads tokenizer files from $TURBO
 `turbonnx fetch <repo> --no-weights`) and writes $TURBONNX_HOME/oracle/<repo>/tokens.json
 or templates.json. `kernels` needs only gemma-4's config.json (no weights): it runs transformers' own
 RoPE, norm, activation and eager-attention code on small seeded inputs and writes the committed fixture
-crates/turbonnx-cpu/tests/fixtures/kernels.safetensors. Never contacts the hub.
+crates/turbonnx-cpu/tests/fixtures/kernels.safetensors. `template-args` renders the cases in
+tools/template_args_cases.json (a conversation plus extra template variables such as
+`enable_thinking`) and writes the committed crates/turbonnx-llm/tests/data/template_args.json.
+Never contacts the hub.
 """
 
 import os
@@ -154,6 +158,36 @@ def template(repo):
         "now": FIXED_NOW.isoformat(),
         "renders": rows,
     })
+
+
+ARG_CASES = TOOLS / "template_args_cases.json"
+ARG_RENDERS = TOOLS.parent / "crates/turbonnx-llm/tests/data/template_args.json"
+
+
+def template_args():
+    """apply_chat_template(..., **args) for each case: what ChatTemplate::render_with must match."""
+    chat_template_utils.datetime = FixedDatetime
+    spec = json.loads(CONVERSATIONS.read_text(encoding="utf-8"))
+    conversations = {c["name"]: c for c in spec["conversations"]}
+    tokenizers_by_repo = {}
+    rows = []
+    for case in json.loads(ARG_CASES.read_text(encoding="utf-8"))["cases"]:
+        repo = case["repo"]
+        if repo not in tokenizers_by_repo:
+            tokenizers_by_repo[repo] = load(repo)[1]
+        conv = conversations[case["conversation"]]
+        text = tokenizers_by_repo[repo].apply_chat_template(
+            conv["messages"],
+            tools=spec["tools"] if conv.get("tools") else None,
+            add_generation_prompt=conv["add_generation_prompt"],
+            tokenize=False,
+            **case["args"],
+        )
+        rows.append({**case, "text": text})
+    ARG_RENDERS.parent.mkdir(parents=True, exist_ok=True)
+    data = {"meta": meta(ARG_CASES), "conversations_sha256": sha256(CONVERSATIONS), "renders": rows}
+    ARG_RENDERS.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    print(f"wrote {ARG_RENDERS}")
 
 
 GEMMA = "google/gemma-4-12B-it"
@@ -547,7 +581,7 @@ def dump(model_dir, prompt_file, out, generate, low_memory=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("what", choices=["tokenize", "template", "kernels", "dump"])
+    parser.add_argument("what", choices=["tokenize", "template", "template-args", "kernels", "dump"])
     parser.add_argument("repos", nargs="*", default=MODELS)
     parser.add_argument("--model", help="dump: model directory (config, safetensors, tokenizer)")
     parser.add_argument("--prompt-file", help="dump: UTF-8 prompt text, encoded as is")
@@ -563,6 +597,9 @@ def main():
         return
     if args.what == "kernels":
         kernels()
+        return
+    if args.what == "template-args":
+        template_args()
         return
     for repo in args.repos:
         (tokenize if args.what == "tokenize" else template)(repo)

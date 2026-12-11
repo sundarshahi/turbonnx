@@ -130,6 +130,28 @@ pub struct ChatTemplate {
 }
 
 const DEFAULT: &str = "default";
+
+/// `apply_chat_template`'s and `render_jinja_template`'s own parameters (transformers 5.26): an
+/// extra variable by one of these names never reaches the template there.
+const RESERVED: [&str; 17] = [
+    "conversation",
+    "conversations",
+    "messages",
+    "tools",
+    "documents",
+    "chat_template",
+    "add_generation_prompt",
+    "continue_final_message",
+    "tokenize",
+    "sanitize_control_tokens",
+    "padding",
+    "truncation",
+    "max_length",
+    "return_tensors",
+    "return_dict",
+    "return_assistant_tokens_mask",
+    "tokenizer_kwargs",
+];
 const TOOL_USE: &str = "tool_use";
 
 impl ChatTemplate {
@@ -224,7 +246,27 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         tools: Option<&Value>,
     ) -> Result<String> {
+        self.render_with(messages, add_generation_prompt, tools, &Map::new())
+    }
+
+    /// `render` with extra template variables, as `apply_chat_template(..., **extra)`:
+    /// `enable_thinking`, `reasoning_effort` and the like. One named like a special token
+    /// replaces it. A name `apply_chat_template` takes as its own parameter (`messages`,
+    /// `tools`, `tokenize`, ...) is a `Model` error: transformers never hands it to the template.
+    pub fn render_with(
+        &self,
+        messages: &[Message],
+        add_generation_prompt: bool,
+        tools: Option<&Value>,
+        extra: &Map<String, Value>,
+    ) -> Result<String> {
+        if let Some(name) = extra.keys().find(|k| RESERVED.contains(&k.as_str())) {
+            return Err(TurbonnxError::Model(format!(
+                "template variable {name} is a parameter of apply_chat_template, not a template variable"
+            )));
+        }
         let mut ctx = self.specials.clone();
+        ctx.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
         ctx.insert(
             "messages".into(),
             Value::Array(messages.iter().map(normalize).collect()),

@@ -1,0 +1,16 @@
+{
+ "cases": [
+  {"repo": "Qwen/Qwen3-0.6B", "conversation": "user_only", "args": {"enable_thinking": false}},
+  {"repo": "Qwen/Qwen3-0.6B", "conversation": "multi_turn_no_system", "args": {"enable_thinking": false}},
+  {"repo": "Qwen/Qwen3-0.6B", "conversation": "tools_user", "args": {"enable_thinking": false}},
+  {"repo": "Qwen/Qwen3-0.6B", "conversation": "user_only", "args": {"enable_thinking": true}},
+  {"repo": "ibm-granite/granite-4.2-3b", "conversation": "user_only", "args": {"enable_thinking": false}},
+  {"repo": "ibm-granite/granite-4.2-3b", "conversation": "tools_user", "args": {"reasoning_effort": "low"}},
+  {"repo": "google/gemma-4-12B-it", "conversation": "user_only", "args": {"enable_thinking": true}},
+  {"repo": "ByteDance-Seed/Seed-OSS-36B-Instruct", "conversation": "user_only", "args": {"thinking_budget": 512}},
+  {"repo": "ByteDance-Seed/Seed-OSS-36B-Instruct", "conversation": "user_only", "args": {"thinking_budget": 0}},
+  {"repo": "openai/gpt-oss-20b", "conversation": "user_only", "args": {"reasoning_effort": "high"}},
+  {"repo": "openai/gpt-oss-20b", "conversation": "user_only", "args": {"model_identity": "You are a test model."}},
+  {"repo": "google/gemma-4-12B-it", "conversation": "user_only", "args": {"bos_token": "<override>"}}
+ ]
+}

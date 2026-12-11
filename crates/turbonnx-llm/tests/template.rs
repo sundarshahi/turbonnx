@@ -73,10 +73,17 @@ fn template_matches_hf() {
                 .as_bool()
                 .unwrap_or(false)
                 .then_some(&spec["tools"]);
-            let got = template.render(
-                &messages(&conv["messages"]),
+            let (msgs, prompt) = (
+                messages(&conv["messages"]),
                 conv["add_generation_prompt"].as_bool().unwrap(),
-                tools,
+            );
+            let got = template.render(&msgs, prompt, tools);
+            // no extra variables renders exactly as `render`.
+            let with = template.render_with(&msgs, prompt, tools, &serde_json::Map::new());
+            assert_eq!(
+                format!("{with:?}"),
+                format!("{got:?}"),
+                "{repo} {name}: render_with differs from render"
             );
             match (got, want["text"].as_str()) {
                 (Ok(got), Some(want)) if got == want => {}
@@ -96,6 +103,113 @@ fn template_matches_hf() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Extra template variables (`enable_thinking`, `reasoning_effort`, `thinking_budget`, a
+/// special token's override) render as transformers 5.26's `apply_chat_template(..., **args)`.
+/// The expected text is committed: `tools/llm_oracle.py template-args` renders the cases in
+/// `tools/template_args_cases.json` from the local tokenizer files.
+#[test]
+#[ignore = "needs $TURBONNX_HOME tokenizer files"]
+fn template_args_match_hf() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sha = |p: &Path| -> String {
+        Sha256::digest(fs::read(p).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let spec: Value = serde_json::from_slice(
+        &fs::read(root.join("../../tools/template_conversations.json")).unwrap(),
+    )
+    .unwrap();
+    let oracle: Value =
+        serde_json::from_slice(&fs::read(root.join("tests/data/template_args.json")).unwrap())
+            .unwrap();
+    let stale = "rerun `tools/.venv/bin/python -I tools/llm_oracle.py template-args`";
+    assert_eq!(
+        oracle["meta"]["source_sha256"].as_str(),
+        Some(sha(&root.join("../../tools/template_args_cases.json")).as_str()),
+        "{stale}"
+    );
+    assert_eq!(
+        oracle["conversations_sha256"].as_str(),
+        Some(sha(&root.join("../../tools/template_conversations.json")).as_str()),
+        "{stale}"
+    );
+    let renders = oracle["renders"].as_array().unwrap();
+    assert!(renders.len() >= 3);
+    for case in renders {
+        let repo = case["repo"].as_str().unwrap();
+        let conv = spec["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == case["conversation"])
+            .unwrap();
+        let tools = conv["tools"]
+            .as_bool()
+            .unwrap_or(false)
+            .then_some(&spec["tools"]);
+        let got = ChatTemplate::from_dir(&home().join("models").join(repo))
+            .unwrap()
+            .with_now(fixed_now())
+            .render_with(
+                &messages(&conv["messages"]),
+                conv["add_generation_prompt"].as_bool().unwrap(),
+                tools,
+                case["args"].as_object().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            got,
+            case["text"].as_str().unwrap(),
+            "{repo} {}",
+            case["args"]
+        );
+    }
+}
+
+/// An extra variable reaches the template and overrides a special token of the same name, as
+/// transformers' `{**special_tokens_map, **kwargs}` does; the names `apply_chat_template` takes
+/// for itself are refused, where transformers would never pass them to the template.
+#[test]
+fn extra_template_variables() {
+    let dir = template_dir(
+        "{{ bos_token }}{% if enable_thinking is defined and enable_thinking is false %}off{% endif %}\
+         {{ effort | default('none') }}",
+        json!({"bos_token": "<s>"}),
+    );
+    let t = ChatTemplate::from_dir(dir.path()).unwrap();
+    let extra = |v: Value| v.as_object().unwrap().clone();
+    let msgs = [Message::new("user", "hi")];
+    assert_eq!(t.render(&msgs, true, None).unwrap(), "<s>none");
+    assert_eq!(
+        t.render_with(&msgs, true, None, &serde_json::Map::new())
+            .unwrap(),
+        "<s>none"
+    );
+    let got = t
+        .render_with(
+            &msgs,
+            true,
+            None,
+            &extra(json!({"enable_thinking": false, "effort": "high", "bos_token": "<B>"})),
+        )
+        .unwrap();
+    assert_eq!(got, "<B>offhigh");
+    for name in [
+        "messages",
+        "tools",
+        "documents",
+        "add_generation_prompt",
+        "tokenize",
+    ] {
+        match t.render_with(&msgs, true, None, &extra(json!({ name: 1 }))) {
+            Err(TurbonnxError::Model(m)) => assert!(m.contains(name), "{m}"),
+            other => panic!("{name}: expected a Model error, got {other:?}"),
+        }
+    }
 }
 
 fn want_error(oracle: &Value, name: &str) -> String {
