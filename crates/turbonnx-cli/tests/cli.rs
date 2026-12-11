@@ -746,3 +746,229 @@ fn greedy_refuses_sampling_flags() {
         assert_eq!(out.status.code(), Some(2), "{flag}");
     }
 }
+
+/// A tiny random Llama (hidden 8, one layer, vocab 16, words `w0`..`w15`, no end-of-sequence
+/// id) with a chat template that prints `enable_thinking` and the tool names.
+fn tiny_llm(dir: &Path) {
+    use safetensors::{Dtype, tensor::TensorView};
+    let (h, v, inter) = (8usize, 16usize, 12usize);
+    let mut seed = 11u64;
+    let mut values = |n: usize| -> Vec<u8> {
+        (0..n)
+            .flat_map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.8).to_le_bytes()
+            })
+            .collect()
+    };
+    let shapes = [
+        ("model.embed_tokens.weight", vec![v, h]),
+        ("model.norm.weight", vec![h]),
+        ("lm_head.weight", vec![v, h]),
+        ("model.layers.0.input_layernorm.weight", vec![h]),
+        ("model.layers.0.post_attention_layernorm.weight", vec![h]),
+        ("model.layers.0.self_attn.q_proj.weight", vec![8, h]),
+        ("model.layers.0.self_attn.k_proj.weight", vec![4, h]),
+        ("model.layers.0.self_attn.v_proj.weight", vec![4, h]),
+        ("model.layers.0.self_attn.o_proj.weight", vec![h, 8]),
+        ("model.layers.0.mlp.gate_proj.weight", vec![inter, h]),
+        ("model.layers.0.mlp.up_proj.weight", vec![inter, h]),
+        ("model.layers.0.mlp.down_proj.weight", vec![h, inter]),
+    ];
+    let data: Vec<(&str, Vec<usize>, Vec<u8>)> = shapes
+        .into_iter()
+        .map(|(n, s)| {
+            let bytes = values(s.iter().product());
+            (n, s, bytes)
+        })
+        .collect();
+    let views: Vec<(&str, TensorView)> = data
+        .iter()
+        .map(|(n, s, b)| (*n, TensorView::new(Dtype::F32, s.clone(), b).unwrap()))
+        .collect();
+    safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"], "hidden_size": h, "intermediate_size": inter,
+        "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
+        "vocab_size": v, "rms_norm_eps": 1e-6, "hidden_act": "silu",
+        "max_position_embeddings": 256, "rope_theta": 10000.0, "tie_word_embeddings": false
+    });
+    let vocab: serde_json::Map<String, serde_json::Value> =
+        (0..v).map(|i| (format!("w{i}"), i.into())).collect();
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "w0"}
+    });
+    let files = [
+        ("config.json", config.to_string()),
+        ("tokenizer.json", tokenizer.to_string()),
+        (
+            "tokenizer_config.json",
+            r#"{"tokenizer_class": "TokenizersBackend"}"#.into(),
+        ),
+        ("generation_config.json", r#"{"eos_token_id": []}"#.into()),
+        (
+            "chat_template.jinja",
+            "{% if enable_thinking is defined and enable_thinking is false %}w9 {% endif %}\
+             {% for t in tools or [] %}{{ t.name }} {% endfor %}\
+             {% for m in messages %}w2 {{ m.content }} {% endfor %}w3"
+                .into(),
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+fn generate_json(args: &[&str]) -> serde_json::Value {
+    let out = turbonnx(args);
+    assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    serde_json::from_str(&stdout(&out)).unwrap()
+}
+
+/// `--template-arg` and `--tools` reach the chat template; `--stop` ends generation on the
+/// token that completes the text and cuts the text after it, with `stop_reason` naming it,
+/// streamed or in `--json`.
+#[test]
+fn generate_controls_reach_the_template_and_the_loop() {
+    let tmp = TempDir::new("generate_controls");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let tools = tmp.path().join("tools.json");
+    std::fs::write(&tools, r#"[{"name": "w5"}, {"name": "w6"}]"#).unwrap();
+    let base = [
+        "generate",
+        m,
+        "--chat",
+        "w7 w8",
+        "--max-tokens",
+        "24",
+        "--greedy",
+        "--json",
+    ];
+    let plain = generate_json(&base);
+    assert_eq!(plain["prompt_ids"], serde_json::json!([2, 7, 8, 3]));
+    assert_eq!(
+        (&plain["stop"], &plain["stop_reason"]),
+        (&"max_tokens".into(), &serde_json::Value::Null)
+    );
+    let with = generate_json(
+        &[
+            &base[..],
+            &[
+                "--template-arg",
+                "enable_thinking=false",
+                "--tools",
+                tools.to_str().unwrap(),
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(with["prompt_ids"], serde_json::json!([9, 5, 6, 2, 7, 8, 3]));
+
+    // a stop string spanning the 3rd and 4th generated tokens, ending inside the 4th.
+    let ids: Vec<u64> = (plain["ids"].as_array().unwrap().iter())
+        .map(|x| x.as_u64().unwrap())
+        .collect();
+    let (a, b) = (ids[2], ids[3]);
+    let stop = format!("{a} w{}", &b.to_string()[..1]);
+    let text = plain["text"].as_str().unwrap();
+    let end = text.find(&stop).unwrap() + stop.len();
+    let stopped = generate_json(&[&base[..], &["--stop", &stop, "--stop", "never"]].concat());
+    assert_eq!(stopped["text"].as_str().unwrap(), &text[..end]);
+    assert_eq!(stopped["stop"], "stop_string");
+    assert_eq!(stopped["stop_reason"], stop.as_str());
+    let n = stopped["ids"].as_array().unwrap().len();
+    assert!(n <= 4, "{stopped}");
+    // streamed text stops at the same place.
+    let streamed = turbonnx(&[
+        "generate",
+        m,
+        "--chat",
+        "w7 w8",
+        "--max-tokens",
+        "24",
+        "--greedy",
+        "--stop",
+        &stop,
+    ]);
+    assert!(streamed.status.success(), "{}", stderr(&streamed));
+    assert_eq!(stdout(&streamed), format!("{}\n", &text[..end]));
+}
+
+/// Malformed controls fail with a clear message and never a panic: a `--template-arg` without
+/// `=` or with an empty name (a usage error, exit 2); a `--tools` file that is missing, not
+/// JSON, nested past serde_json's limit or not an array of objects; a template variable named
+/// like one of `apply_chat_template`'s own parameters; template controls on a raw `--prompt`;
+/// an empty `--stop`; a zero `--think-budget`; and a thinking budget for a family without a
+/// known format (exit 3).
+#[test]
+fn malformed_controls_fail_cleanly() {
+    let tmp = TempDir::new("malformed_controls");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let chat = |extra: &[&str]| {
+        turbonnx(
+            &[
+                &["generate", m, "--chat", "w7", "--max-tokens", "2"][..],
+                extra,
+            ]
+            .concat(),
+        )
+    };
+    let check = |out: Output, code: i32, says: &str| {
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        assert!(err.contains(says), "{says:?} not in {err}");
+        assert!(!err.contains("panicked"), "{err}");
+    };
+    check(
+        chat(&["--template-arg", "enable_thinking"]),
+        2,
+        "NAME=VALUE",
+    );
+    check(chat(&["--template-arg", "=1"]), 2, "NAME=VALUE");
+    check(chat(&["--think-budget", "0"]), 2, "think-budget");
+    let file = |name: &str, text: &str| {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let missing = tmp.path().join("nope.json");
+    check(chat(&["--tools", missing.to_str().unwrap()]), 1, "--tools");
+    check(
+        chat(&["--tools", &file("a.json", "[{\"name\": ")]),
+        1,
+        "not JSON",
+    );
+    check(
+        chat(&["--tools", &file("b.json", &"[".repeat(100_000))]),
+        1,
+        "not JSON",
+    );
+    check(
+        chat(&["--tools", &file("c.json", r#"{"name": "w5"}"#)]),
+        1,
+        "array of tool objects",
+    );
+    check(
+        chat(&["--tools", &file("d.json", r#"["w5"]"#)]),
+        1,
+        "array of tool objects",
+    );
+    check(chat(&["--template-arg", "messages=[]"]), 1, "messages");
+    check(
+        turbonnx(&["generate", m, "--prompt", "w7", "--template-arg", "x=1"]),
+        1,
+        "--chat only",
+    );
+    check(chat(&["--stop", ""]), 1, "stop string is empty");
+    check(chat(&["--think-budget", "64"]), 3, "LlamaForCausalLM");
+    // a value that is not JSON is a string; one nested past serde_json's limit is one too.
+    let deep = format!("x={}", "[".repeat(200));
+    let out = chat(&["--template-arg", &deep, "--template-arg", "y=not json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}

@@ -133,7 +133,11 @@ enum Command {
         max_tokens: usize,
         #[command(flatten)]
         sampling: Sampling,
-        /// Print `{prompt_ids, ids, text, stop}` instead of streaming text.
+        #[command(flatten)]
+        controls: Controls,
+        /// Print `{prompt_ids, ids, text, stop, stop_reason}` instead of streaming text. `stop`
+        /// is `eos`, `max_tokens`, `max_position` or `stop_string`; `stop_reason` is the stop
+        /// string that ended generation, else null.
         #[arg(long)]
         json: bool,
     },
@@ -146,6 +150,8 @@ enum Command {
         max_tokens: usize,
         #[command(flatten)]
         sampling: Sampling,
+        #[command(flatten)]
+        controls: Controls,
     },
     /// Compare every layer of a local model with an oracle dump from
     /// `tools/llm_oracle.py dump`; exits 1 if any layer misses the bar.
@@ -203,6 +209,39 @@ impl Sampling {
             min_p: self.min_p,
             repetition_penalty: 1.0,
             seed: self.seed,
+        })
+    }
+}
+
+/// Chat-template variables and tools, a thinking budget and stop strings.
+#[derive(clap::Args)]
+struct Controls {
+    /// A chat-template variable (repeatable), as `apply_chat_template(..., NAME=VALUE)`: the
+    /// value is read as JSON, else taken as a string. `enable_thinking=false` turns Qwen3's
+    /// thinking off; `reasoning_effort=high` is gpt-oss's and Granite's knob.
+    #[arg(long = "template-arg", value_name = "NAME=VALUE", value_parser = llm::parse_template_arg)]
+    template_args: Vec<(String, serde_json::Value)>,
+    /// A JSON file with the tools the chat template shows the model: an array of tool schemas,
+    /// as transformers' `tools`.
+    #[arg(long, value_name = "FILE")]
+    tools: Option<PathBuf>,
+    /// After N tokens of thinking, force the model family's own end of thinking (for Qwen3,
+    /// Qwen's documented early-stop text) so that it answers. Qwen3, Granite, Seed-OSS and
+    /// Gemma 4; other families exit 3.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    think_budget: Option<u32>,
+    /// Stop once the generated text holds TEXT, which then ends the output (repeatable).
+    #[arg(long = "stop", value_name = "TEXT")]
+    stops: Vec<String>,
+}
+
+impl Controls {
+    fn load(self) -> Result<llm::Controls, CliError> {
+        Ok(llm::Controls {
+            template_args: self.template_args.into_iter().collect(),
+            tools: self.tools.as_deref().map(llm::read_tools).transpose()?,
+            think_budget: self.think_budget.map(|n| n as usize),
+            stops: self.stops,
         })
     }
 }
@@ -295,8 +334,10 @@ fn main() {
             chat,
             max_tokens,
             sampling,
+            controls,
             json,
-        } => sampling.config(&model).and_then(|sampler| {
+        } => controls.load().and_then(|controls| {
+            let sampler = sampling.config(&model)?;
             llm::generate_cmd(
                 &model,
                 llm::GenerateArgs {
@@ -305,6 +346,7 @@ fn main() {
                     max_tokens,
                     sampler,
                     json,
+                    controls,
                 },
             )
         }),
@@ -312,9 +354,11 @@ fn main() {
             model,
             max_tokens,
             sampling,
-        } => sampling
-            .config(&model)
-            .and_then(|sampler| llm::chat_cmd(&model, max_tokens, sampler)),
+            controls,
+        } => controls.load().and_then(|controls| {
+            let sampler = sampling.config(&model)?;
+            llm::chat_cmd(&model, max_tokens, sampler, controls)
+        }),
         Command::Verify {
             model,
             oracle,

@@ -3,10 +3,11 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use turbonnx_llm::verify::compare;
 use turbonnx_llm::{
-    ChatTemplate, Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, Tokenizer, TurbonnxError,
+    ChatTemplate, Control, Decoder, KvCache, Message, Sampler, SamplerConfig, Stop, StopStrings,
+    ThinkBudget, Tokenizer, TurbonnxError, first_stop,
 };
 
 use crate::CliError;
@@ -30,23 +31,86 @@ fn template(model: &Decoder) -> Result<&ChatTemplate, CliError> {
         .ok_or_else(|| CliError::Runtime("the model has no chat template".into()))
 }
 
+/// `name=value` for `--template-arg`: the value is JSON when it parses as JSON, else the text
+/// as a string.
+pub(crate) fn parse_template_arg(s: &str) -> Result<(String, Value), String> {
+    let (name, value) = s
+        .split_once('=')
+        .ok_or_else(|| format!("expected NAME=VALUE, got {s:?}"))?;
+    if name.is_empty() {
+        return Err(format!("expected NAME=VALUE, got {s:?}"));
+    }
+    let value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.into()));
+    Ok((name.to_string(), value))
+}
+
+/// The `--tools` file: a JSON array of tool objects, as transformers takes `tools`.
+pub(crate) fn read_tools(path: &Path) -> Result<Value, CliError> {
+    let bad = |why: String| CliError::Runtime(format!("--tools {}: {why}", path.display()));
+    let text = std::fs::read_to_string(path).map_err(|e| bad(e.to_string()))?;
+    let tools: Value = serde_json::from_str(&text).map_err(|e| bad(format!("not JSON: {e}")))?;
+    match tools.as_array() {
+        Some(list) if list.iter().all(Value::is_object) => Ok(tools),
+        _ => Err(bad("expected a JSON array of tool objects".into())),
+    }
+}
+
+/// Chat-template variables and tools, a thinking budget and stop strings.
+#[derive(Default)]
+pub(crate) struct Controls {
+    pub template_args: Map<String, Value>,
+    pub tools: Option<Value>,
+    pub think_budget: Option<usize>,
+    pub stops: Vec<String>,
+}
+
+impl Controls {
+    fn render(
+        &self,
+        template: &ChatTemplate,
+        messages: &[Message],
+    ) -> Result<String, TurbonnxError> {
+        template.render_with(messages, true, self.tools.as_ref(), &self.template_args)
+    }
+
+    /// The control hook for one generation from `prompt`: stop strings first, then the budget.
+    fn hook<'a>(
+        &self,
+        model: &Decoder,
+        tok: &'a Tokenizer,
+        prompt: &[u32],
+    ) -> Result<impl FnMut(&[u32]) -> Result<Control, TurbonnxError> + use<'a>, TurbonnxError> {
+        let stops = StopStrings::new(tok, self.stops.clone())?;
+        let mut budget = (self.think_budget)
+            .map(|n| ThinkBudget::for_model(model, n, prompt))
+            .transpose()?;
+        Ok(move |ids: &[u32]| match stops.check(ids)? {
+            Control::Continue => Ok(budget.as_mut().map_or(Control::Continue, |b| b.check(ids))),
+            stop => Ok(stop),
+        })
+    }
+}
+
 /// Writes the decoded text of `ids` as it grows. Token-by-token decoding can split a character
 /// across tokens, so the whole tail is decoded each time and only the new suffix is written.
+/// Nothing past the first stop string is written.
 // ponytail: O(n^2) decoding over the reply; fine for chat-length replies.
 struct Streamer<'a, W: Write> {
     tok: &'a Tokenizer,
     out: W,
     ids: Vec<u32>,
     shown: String,
+    stops: &'a [String],
 }
 
 impl<'a, W: Write> Streamer<'a, W> {
-    fn new(tok: &'a Tokenizer, out: W) -> Self {
+    fn new(tok: &'a Tokenizer, out: W, stops: &'a [String]) -> Self {
         Streamer {
             tok,
             out,
             ids: Vec::new(),
             shown: String::new(),
+            stops,
         }
     }
 
@@ -69,10 +133,15 @@ impl<'a, W: Write> Streamer<'a, W> {
             .take_while(|&&id| self.tok.is_byte_token(id) || self.tok.is_skipped_special(id))
             .count();
         let text = self.tok.decode(&self.ids[..self.ids.len() - run], true)?;
-        let ready = text.trim_end_matches('\u{FFFD}');
-        let ready = ready
-            .rfind(char::is_whitespace)
-            .map_or(ready, |i| &ready[..i]);
+        let ready = match first_stop(&text, self.stops) {
+            Some((end, _)) => &text[..end],
+            None => {
+                let ready = text.trim_end_matches('\u{FFFD}');
+                ready
+                    .rfind(char::is_whitespace)
+                    .map_or(ready, |i| &ready[..i])
+            }
+        };
         if let Some(new) = ready.strip_prefix(self.shown.as_str())
             && !new.is_empty()
         {
@@ -86,7 +155,10 @@ impl<'a, W: Write> Streamer<'a, W> {
     /// Writes the rest of the reply, then ends the line. Returns the reply. If a decoder rewrote
     /// text already written (no rule above foresees it), the whole reply follows on a new line.
     fn finish(mut self) -> Result<String, TurbonnxError> {
-        let text = self.tok.decode(&self.ids, true)?;
+        let mut text = self.tok.decode(&self.ids, true)?;
+        if let Some((end, _)) = first_stop(&text, self.stops) {
+            text.truncate(end);
+        }
         match text.strip_prefix(self.shown.as_str()) {
             Some(rest) => write!(self.out, "{rest}")?,
             None => write!(self.out, "\n{text}")?,
@@ -102,9 +174,16 @@ pub(crate) struct GenerateArgs<'a> {
     pub max_tokens: usize,
     pub sampler: SamplerConfig,
     pub json: bool,
+    pub controls: Controls,
 }
 
 pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> {
+    let c = &a.controls;
+    if a.chat.is_none() && (!c.template_args.is_empty() || c.tools.is_some()) {
+        return Err(CliError::Runtime(
+            "--template-arg and --tools apply to --chat only".into(),
+        ));
+    }
     let mut sampler = Sampler::new(a.sampler)?;
     let model = Decoder::load(dir)?;
     let tok = model.tokenizer()?;
@@ -112,8 +191,8 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
         // A raw prompt gets the tokenizer's special tokens, as HF's tokenizer(prompt) does; a
         // rendered chat already holds them, as apply_chat_template(tokenize=True).
         (Some(p), None) => tok.encode(p, true)?,
-        (None, Some(c)) => {
-            let text = template(&model)?.render(&[Message::new("user", c)], true, None)?;
+        (None, Some(chat)) => {
+            let text = c.render(template(&model)?, &[Message::new("user", chat)])?;
             tok.encode(&text, false)?
         }
         _ => {
@@ -122,22 +201,28 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
             ));
         }
     };
-    let mut streamer = Streamer::new(tok, std::io::stdout());
-    let generation = model.generate(&prompt_ids, a.max_tokens, &mut sampler, |id| {
-        if a.json { Ok(()) } else { streamer.push(id) }
-    })?;
+    let hook = c.hook(&model, tok, &prompt_ids)?;
+    let mut streamer = Streamer::new(tok, std::io::stdout(), &c.stops);
+    let mut cache = KvCache::new(&model);
+    let generation = model.generate_controlled(
+        &prompt_ids,
+        a.max_tokens,
+        &mut sampler,
+        &mut cache,
+        hook,
+        |id| if a.json { Ok(()) } else { streamer.push(id) },
+    )?;
     if a.json {
-        let text_ids: Vec<u32> = generation
-            .ids
-            .iter()
-            .copied()
-            .filter(|id| !tok.eos_ids.contains(id))
-            .collect();
+        let stop_reason = match &generation.stop {
+            Stop::String(s) => json!(s),
+            _ => Value::Null,
+        };
         let out = json!({
             "prompt_ids": prompt_ids,
             "ids": generation.ids,
-            "text": tok.decode(&text_ids, true)?,
+            "text": generation.text(tok)?,
             "stop": generation.stop.as_str(),
+            "stop_reason": stop_reason,
         });
         println!("{out}");
     } else {
@@ -157,11 +242,14 @@ pub(crate) fn chat_cmd(
     dir: &Path,
     max_tokens: usize,
     sampler: SamplerConfig,
+    controls: Controls,
 ) -> Result<(), CliError> {
     let mut sampler = Sampler::new(sampler)?;
     let model = Decoder::load(dir)?;
     let tok = model.tokenizer()?;
     let template = template(&model)?;
+    // an unsupported family or a bad stop string fails before the first turn.
+    drop(controls.hook(&model, tok, &[])?);
     let mut messages: Vec<Message> = Vec::new();
     let mut cache = KvCache::new(&model);
     let stdin = std::io::stdin();
@@ -182,13 +270,18 @@ pub(crate) fn chat_cmd(
         }
         messages.push(Message::new("user", line.trim_end_matches(['\n', '\r'])));
         let mut turn = || -> Result<String, TurbonnxError> {
-            let text = template.render(&messages, true, None)?;
+            let text = controls.render(template, &messages)?;
             let ids = tok.encode(&text, false)?;
-            let mut streamer = Streamer::new(tok, std::io::stdout());
-            let generation =
-                model.generate_with_cache(&ids, max_tokens, &mut sampler, &mut cache, |id| {
-                    streamer.push(id)
-                })?;
+            let hook = controls.hook(&model, tok, &ids)?;
+            let mut streamer = Streamer::new(tok, std::io::stdout(), &controls.stops);
+            let generation = model.generate_controlled(
+                &ids,
+                max_tokens,
+                &mut sampler,
+                &mut cache,
+                hook,
+                |id| streamer.push(id),
+            )?;
             let reply = streamer.finish()?;
             if generation.stop == Stop::MaxPosition {
                 eprintln!("(stopped: the model's max_position_embeddings is reached)");
@@ -279,7 +372,7 @@ mod tests {
 
     fn stream(tok: &Tokenizer, ids: &[u32]) -> (String, String) {
         let mut out = Vec::new();
-        let mut s = Streamer::new(tok, &mut out);
+        let mut s = Streamer::new(tok, &mut out, &[]);
         for &id in ids {
             s.push(id).unwrap();
         }
