@@ -177,6 +177,68 @@ pub fn gemv_f32(a: &[f32], b_t: &[f32], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// `a . b` (equal lengths) summed the way gemm 0.19 sums one output of its single-row product
+/// on aarch64 (`mixed_gemv_rowmajor` over its `Scalar` SIMD type): eight running sums, sum `j`
+/// taking `a[i] * b[i]` (rounded, then added: no fused multiply-add) for every `i % 8 == j`
+/// below the last whole eight, folded as `((0 + 1) + (2 + 3)) + ((4 + 5) + (6 + 7))`, then the
+/// rest added in order. The NEON arm (two four-lane sums) and the portable one give the same
+/// bits; `neon` is the caller's `isa::caps()` read.
+pub(crate) fn dot_gemm_order(a: &[f32], b: &[f32], neon: bool) -> f32 {
+    let n = a.len().min(b.len());
+    let whole = n / 8 * 8;
+    let (a8, b8) = (&a[..whole], &b[..whole]);
+    let s = sums8(a8, b8, neon);
+    let mut acc = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for (&x, &y) in a[whole..n].iter().zip(&b[whole..n]) {
+        acc = x * y + acc;
+    }
+    acc
+}
+
+/// The eight running sums of `dot_gemm_order` over blocks of eight.
+fn sums8(a: &[f32], b: &[f32], neon: bool) -> [f32; 8] {
+    #[cfg(target_arch = "aarch64")]
+    if neon {
+        // SAFETY: NEON is part of the aarch64 base ISA; `neon` is the caller's `caps()` read.
+        return unsafe { neon::sums8(a, b) };
+    }
+    let _ = neon;
+    let mut s = [0f32; 8];
+    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for j in 0..8 {
+            s[j] = x[j] * y[j] + s[j];
+        }
+    }
+    s
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    //! NEON is part of the aarch64 base ISA, so no feature check is needed.
+
+    use core::arch::aarch64::*;
+
+    /// `sums8` in two four-lane sums.
+    ///
+    /// # Safety
+    /// None beyond NEON, which aarch64 always has.
+    pub(super) unsafe fn sums8(a: &[f32], b: &[f32]) -> [f32; 8] {
+        let mut s = [0f32; 8];
+        // SAFETY: each load reads four values inside one eight-value block.
+        unsafe {
+            let (mut lo, mut hi) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+                let (x, y) = (x.as_ptr(), y.as_ptr());
+                lo = vaddq_f32(vmulq_f32(vld1q_f32(x), vld1q_f32(y)), lo);
+                hi = vaddq_f32(vmulq_f32(vld1q_f32(x.add(4)), vld1q_f32(y.add(4))), hi);
+            }
+            vst1q_f32(s.as_mut_ptr(), lo);
+            vst1q_f32(s.as_mut_ptr().add(4), hi);
+        }
+        s
+    }
+}
+
 /// gemm over `a: [m, k]`, `b_t: [out.len() / m, k]` and `out: [m, out.len() / m]`, with
 /// `m > 0` and `k > 0`. It checks that itself with a real `assert!`, not a debug one, its
 /// products checked so none can wrap to match a short buffer: the gemm crate gets raw
@@ -417,6 +479,40 @@ mod tests {
             &mut out,
             gemm::Parallelism::None,
         );
+    }
+
+    /// `dot_gemm_order` gives the same bits in its NEON and portable arms, and on aarch64 the
+    /// bits gemm gives each output of a single-row product on its matrix-vector path (over 256
+    /// outputs, `k` over 2), for lengths around the blocks of eight and values of mixed
+    /// magnitude and both zeros.
+    #[test]
+    fn dot_gemm_order_is_gemms_single_row_sum() {
+        let mut s = 7u32;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let m = (s >> 8) as f32 / (1 << 24) as f32 - 0.5;
+            m * [1.0, 1e-3, 1e3, 0.0, -0.0][(s % 5) as usize]
+        };
+        let neon = super::isa::caps().neon;
+        for k in [1, 3, 7, 8, 9, 15, 16, 17, 64, 99, 128, 1000] {
+            let n = 300;
+            let a: Vec<f32> = (0..k).map(|_| next()).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let mut gemm_out = vec![0f32; n];
+            super::gemm_checked(&a, &b, 1, k, &mut gemm_out, gemm::Parallelism::None);
+            for (row, &g) in b.chunks(k).zip(&gemm_out) {
+                let portable = super::dot_gemm_order(&a, row, false);
+                let fast = super::dot_gemm_order(&a, row, neon);
+                assert_eq!(portable.to_bits(), fast.to_bits(), "k {k}");
+                if cfg!(target_arch = "aarch64") && k > 2 {
+                    assert_eq!(
+                        portable.to_bits(),
+                        g.to_bits(),
+                        "k {k}: gemm {g}, ours {portable}"
+                    );
+                }
+            }
+        }
     }
 
     /// `m * k` here wraps to 0 in a release build, so an unchecked product would match the
