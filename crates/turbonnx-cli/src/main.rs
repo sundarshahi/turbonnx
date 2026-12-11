@@ -168,9 +168,9 @@ enum Command {
         /// `reused` counts the prompt tokens the prompt cache already held; `ttft_ms` is the time
         /// from the loaded model to the first token (null when none), `decode_ms` from the first
         /// token to the last; `lookup` (null without `--lookup`) is `{k, drafted, accepted,
-        /// acceptance, verifies, off}`: tokens drafted and accepted, their ratio (null when none
-        /// were drafted), forwards that carried a draft, and whether too few accepts turned
-        /// drafting off.
+        /// acceptance, verifies, cool_downs}`: draft tokens compared with the model's choice and
+        /// those accepted, their ratio (null when none were compared), forwards that carried a
+        /// draft, and times too few accepts paused drafting.
         #[arg(long)]
         json: bool,
     },

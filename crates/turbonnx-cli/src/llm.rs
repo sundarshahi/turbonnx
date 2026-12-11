@@ -348,7 +348,7 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
                 "accepted": l.accepted,
                 "acceptance": (l.drafted > 0).then(|| l.accepted as f64 / l.drafted as f64),
                 "verifies": l.verifies,
-                "off": l.off,
+                "cool_downs": l.cool_downs,
             })),
         });
         println!("{out}");

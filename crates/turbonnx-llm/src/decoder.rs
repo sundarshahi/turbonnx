@@ -700,7 +700,7 @@ thread_local! {
 /// a chunk's product runs on `matmul_f32`'s multi-row kernel, or one row at a time (`per_row`).
 fn head_logits(table: &Tensor, x: &[f32], vocab: usize) -> Result<Vec<f32>> {
     let h = table.shape().get(1).copied().unwrap_or(0);
-    if h == 0 || !x.len().is_multiple_of(h) || vocab == 0 {
+    if h == 0 || x.is_empty() || !x.len().is_multiple_of(h) || vocab == 0 {
         return Err(shape_err(format!(
             "output head: {} values are not rows of a {:?} table",
             x.len(),
@@ -1265,66 +1265,68 @@ impl Run<'_> {
         let (mut draft, mut at) = (Vec::new(), 0);
         let mut next = Vec::new();
         let mut past_context = false;
-        let stop = loop {
-            let token = sampler.sample(&rows[at * vocab..][..vocab], &history);
-            history.push(token);
-            out.ids.push(token);
-            next.clear();
-            next.push(token);
-            on_token(token)?;
-            let hit = draft.get(at) == Some(&token);
-            if hit {
-                spec.stats.accepted += 1;
-            }
-            if self.eos_ids.contains(&token) {
-                break Stop::Eos;
-            }
-            match control(&out.ids)? {
-                Control::Continue => {}
-                Control::Stop(stop) => break stop,
-                Control::Force(mut ids) => {
-                    // positions left after the sampled token's.
-                    let room = max_pos.saturating_sub(history.len());
-                    past_context = ids.len() > room;
-                    ids.truncate((max_new_tokens - out.ids.len()).min(room));
-                    for &id in &ids {
-                        on_token(id)?;
-                    }
-                    history.extend_from_slice(&ids);
-                    out.ids.extend_from_slice(&ids);
-                    next.extend(ids);
+        // a closure, so an error from `on_token`, the hook or a forward still cuts the cache.
+        let stop = (|| -> Result<Stop> {
+            Ok(loop {
+                let token = sampler.sample(&rows[at * vocab..][..vocab], &history);
+                history.push(token);
+                out.ids.push(token);
+                next.clear();
+                next.push(token);
+                let hit = draft.get(at) == Some(&token);
+                if at < draft.len() {
+                    spec.compared(hit);
                 }
-            }
-            if out.ids.len() == max_new_tokens {
-                break Stop::MaxTokens;
-            }
-            if past_context || history.len() > max_pos {
-                break Stop::MaxPosition;
-            }
-            if hit && next.len() == 1 {
-                at += 1;
-                continue;
-            }
-            if !draft.is_empty() {
-                spec.adapt(at + usize::from(hit) == draft.len());
-            }
-            // forced ids cancel what is left of the draft.
-            cache.truncate(history.len() - next.len());
-            let limit = (VERIFY_ROWS.saturating_sub(next.len()))
-                .min(max_new_tokens - out.ids.len() - 1)
-                .min(max_pos - history.len());
-            draft = spec.draft(&history, limit);
-            if !draft.is_empty() {
-                spec.stats.drafted += draft.len();
-                spec.stats.verifies += 1;
-            }
-            let ids = [&next[..], &draft[..]].concat();
-            rows = forward(&ids, cache, next.len() - 1)?;
-            at = 0;
-        };
-        // nothing past the last token is kept, as in a plain run.
+                on_token(token)?;
+                if self.eos_ids.contains(&token) {
+                    break Stop::Eos;
+                }
+                match control(&out.ids)? {
+                    Control::Continue => {}
+                    Control::Stop(stop) => break stop,
+                    Control::Force(mut ids) => {
+                        // positions left after the sampled token's.
+                        let room = max_pos.saturating_sub(history.len());
+                        past_context = ids.len() > room;
+                        ids.truncate((max_new_tokens - out.ids.len()).min(room));
+                        for &id in &ids {
+                            on_token(id)?;
+                        }
+                        history.extend_from_slice(&ids);
+                        out.ids.extend_from_slice(&ids);
+                        next.extend(ids);
+                    }
+                }
+                if out.ids.len() == max_new_tokens {
+                    break Stop::MaxTokens;
+                }
+                if past_context || history.len() > max_pos {
+                    break Stop::MaxPosition;
+                }
+                if hit && next.len() == 1 {
+                    at += 1;
+                    continue;
+                }
+                if !draft.is_empty() {
+                    spec.adapt(at + usize::from(hit) == draft.len());
+                }
+                // forced ids cancel what is left of the draft.
+                cache.truncate(history.len() - next.len());
+                let limit = (VERIFY_ROWS.saturating_sub(next.len()))
+                    .min(max_new_tokens - out.ids.len() - 1)
+                    .min(max_pos - history.len());
+                draft = spec.draft(&history, limit);
+                if !draft.is_empty() {
+                    spec.stats.verifies += 1;
+                }
+                let ids = [&next[..], &draft[..]].concat();
+                rows = forward(&ids, cache, next.len() - 1)?;
+                at = 0;
+            })
+        })();
+        // nothing past the last token is kept, as in a plain run, even on an error.
         cache.truncate(history.len() - next.len());
-        out.stop = stop;
+        out.stop = stop?;
         if let Some(stats) = &mut out.lookup {
             *stats = spec.stats;
         }
@@ -1527,6 +1529,8 @@ mod tests {
                     .all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same, "vocab {vocab}, {threads} threads");
             }
+            // no rows: an error, not a panic.
+            assert!(super::head_logits(&table, &[], vocab).is_err());
         }
     }
 
@@ -1544,10 +1548,12 @@ mod tests {
         emitted: usize,
     }
 
-    /// What a generation over the fake gave: the result, the cache's ids, every id `on_token`
-    /// saw, every id list the hook saw, and the forwards.
+    /// What a generation over the fake gave: the result (an empty one on an error, kept in
+    /// `err`), the cache's ids, every id `on_token` saw, every id list the hook saw, and the
+    /// forwards.
     struct Seen {
         g: Generation,
+        err: Option<String>,
         cache: Vec<u32>,
         tokens: Vec<u32>,
         hooks: Vec<Vec<u32>>,
@@ -1618,9 +1624,17 @@ mod tests {
                     Ok(())
                 },
             )
-            .unwrap();
+            .map_err(|e| e.to_string());
+        let empty = Generation {
+            ids: Vec::new(),
+            stop: Stop::MaxTokens,
+            reused: 0,
+            lookup: None,
+        };
+        let (g, err) = g.map_or_else(|e| (empty, Some(e)), |g| (g, None));
         Seen {
             g,
+            err,
             cache: cache.ids,
             tokens,
             hooks,
@@ -1667,12 +1681,32 @@ mod tests {
             (&plain.g.ids, &plain.g.stop),
             "{what}"
         );
+        assert_eq!(spec.err, plain.err, "{what}: error");
         assert_eq!(spec.cache, plain.cache, "{what}: cache ids");
         assert_eq!(spec.tokens, plain.tokens, "{what}: on_token");
         assert_eq!(spec.hooks, plain.hooks, "{what}: hook");
         assert!(plain.steps.iter().all(|s| s.draft == 0), "{what}");
         assert_eq!(plain.g.lookup, None);
+        // the hook sees each sampled token but an end-of-sequence id, and no forced one.
+        let eos = usize::from(spec.g.stop == Stop::Eos);
+        let forced = spec.tokens.len() - spec.hooks.len() - eos;
+        if plain.err.is_none() && forced == 0 {
+            // every compared draft token is counted, and only those.
+            let stats = spec.g.lookup.unwrap();
+            assert_eq!(stats.drafted, compared(&spec), "{what}: {stats:?}");
+        }
         spec
+    }
+
+    /// The draft tokens a run without forced ids compared: per verify step, the tokens its
+    /// rows gave (one per row read) up to the draft's length.
+    fn compared(s: &Seen) -> usize {
+        let ends = (s.steps.iter().skip(1))
+            .map(|st| st.emitted)
+            .chain([s.tokens.len()]);
+        (s.steps.iter().zip(ends))
+            .map(|(st, end)| (end - st.emitted).min(st.draft))
+            .sum()
     }
 
     /// Each verify step's (draft length, accepted count): the tokens emitted before the next
@@ -1700,7 +1734,7 @@ mod tests {
         assert!(v.iter().any(|&(d, a)| a < d), "no miss: {v:?}");
         let stats = s.g.lookup.unwrap();
         assert!(
-            !stats.off && stats.accepted > stats.drafted / 2,
+            stats.cool_downs == 0 && stats.accepted > stats.drafted / 2,
             "{stats:?}"
         );
         // the last verify step has no forward after it to count from.
@@ -1708,9 +1742,13 @@ mod tests {
 
         let s = same_as_plain(&noisy, 120, 400, &go, "noisy");
         let stats = s.g.lookup.unwrap();
-        assert!(stats.off && stats.drafted >= 16, "{stats:?}");
-        let last = s.steps.iter().rposition(|st| st.draft > 0).unwrap();
-        assert!(last < s.steps.len() / 2, "drafting went on: {:?}", s.steps);
+        assert!(stats.cool_downs > 0 && stats.drafted >= 16, "{stats:?}");
+        let verifies = s.steps.iter().filter(|st| st.draft > 0).count();
+        assert!(
+            verifies * 2 < s.steps.len(),
+            "drafting went on: {:?}",
+            s.steps
+        );
 
         for max_new in 1..=45 {
             for max_pos in [PROMPT.len() + 1, PROMPT.len() + 9, PROMPT.len() + 23, 400] {
@@ -1729,6 +1767,49 @@ mod tests {
             let s = same_as_plain(&next, 60, 400, &go, &format!("eos at {eos_at}"));
             assert_eq!(s.g.stop, Stop::Eos);
         }
+    }
+
+    /// Text that turns to copying late is speculated again: noise first pauses drafting (a run
+    /// of plain steps as long as the cool-down), and after the switch to copying the prompt a
+    /// verify step accepts 3 draft tokens or more, all as a plain run.
+    #[test]
+    fn copying_that_starts_late_is_speculated_again() {
+        let switch = PROMPT.len() + 120;
+        let late = move |ctx: &[u32]| {
+            if ctx.len() < switch {
+                noisy(ctx)
+            } else {
+                ctx.last().unwrap() % 20 + 1
+            }
+        };
+        let go = |_: &[u32]| Ok(Control::Continue);
+        let s = same_as_plain(&late, 240, 400, &go, "late copying");
+        assert!(s.g.lookup.unwrap().cool_downs > 0, "{:?}", s.g.lookup);
+        let pause = (s.steps)
+            .chunk_by(|a, b| a.draft == 0 && b.draft == 0)
+            .map(<[Step]>::len)
+            .max()
+            .unwrap();
+        assert!(pause >= 64, "no cool-down: {:?}", s.steps);
+        assert!(long_accept(&s) >= 120, "{:?}", s.steps);
+    }
+
+    /// An error from `on_token` or the hook inside an accepted run still leaves the cache a
+    /// plain run's: the draft rows past the last token taken are cut.
+    #[test]
+    fn an_error_inside_an_accepted_run_leaves_a_plain_runs_cache() {
+        let go = |_: &[u32]| Ok(Control::Continue);
+        let at = long_accept(&same_as_plain(&copying, 120, 400, &go, "copying")) + 2;
+        let fail = move |ids: &[u32]| {
+            if ids.len() == at {
+                Err(crate::TurbonnxError::Model("hook failed".into()))
+            } else {
+                Ok(Control::Continue)
+            }
+        };
+        let s = same_as_plain(&copying, 120, 400, &fail, "hook error");
+        assert!(s.err.unwrap().contains("hook failed"));
+        assert_eq!(s.cache.len(), PROMPT.len() + at - 1);
     }
 
     /// A verify step that accepted at least 3 draft tokens: the tokens emitted before it.

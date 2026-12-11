@@ -8,31 +8,38 @@
 pub const MAX_DRAFT: usize = 15;
 /// The longest suffix matched.
 const MAX_NGRAM: usize = 3;
-/// Speculation stops for the rest of a generation once at least `FLOOR_AFTER` tokens were
-/// drafted and fewer than `FLOOR` of them were accepted. A verify step of d drafts costs more
-/// than a plain step (forward(1 + d) against forward(1)), so a low acceptance rate is a loss.
-// ponytail: off for the rest of the generation, so a reply that turns to copying late keeps
-// it off; a cool-down that retries after some tokens if such replies matter.
+/// Acceptance is judged per window of at least `FLOOR_AFTER` compared draft tokens: below
+/// `FLOOR` accepted, drafting pauses for `COOL_DOWN` plain steps, then starts again at k = 1
+/// with a fresh window. A verify step of d drafts costs more than a plain step (forward(1 + d)
+/// against forward(1)): 0.4 is the highest break-even measured (16 rows on 2 threads, G1 Task
+/// 9j), and with every draft missing a window costs 16 two-row verifies, at most 16 x 0.126
+/// forward(1) on 2 threads, which a 64-step pause keeps to 2.5% of the 80 tokens of a cycle.
 const FLOOR_AFTER: usize = 16;
-const FLOOR: f64 = 0.2;
+const FLOOR: f64 = 0.4;
+const COOL_DOWN: usize = 64;
 
 /// What prompt lookup did in one generation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LookupStats {
-    /// Draft tokens sent to a verify step.
+    /// Draft tokens compared with the token the model chose there (not ones a miss, a stop or
+    /// forced ids left unread).
     pub drafted: usize,
     /// Draft tokens equal to the token the model chose there.
     pub accepted: usize,
     /// Forwards that carried a draft.
     pub verifies: usize,
-    /// Whether the acceptance floor turned speculation off.
-    pub off: bool,
+    /// Times the acceptance floor paused drafting.
+    pub cool_downs: usize,
 }
 
 pub(crate) struct Lookup {
     max: usize,
     /// The next draft's length: 1 at first, halved after a miss, doubled after a full accept.
     k: usize,
+    /// Compared and accepted draft tokens in the current window.
+    window: (usize, usize),
+    /// Plain steps left before drafting starts again.
+    cool: usize,
     pub(crate) stats: LookupStats,
 }
 
@@ -42,18 +49,25 @@ impl Lookup {
         Lookup {
             max,
             k: max.min(1),
+            window: (0, 0),
+            cool: 0,
             stats: LookupStats::default(),
         }
     }
 
-    /// Up to `limit` (and the current k) tokens that followed an earlier occurrence of the
-    /// longest suffix of `history`, 3 tokens down to 1: the latest one with k tokens after it,
-    /// else the latest. Empty when none occurs or speculation is off.
+    /// The draft for the next step: up to `limit` (and the current k) tokens that followed an
+    /// earlier occurrence of the longest suffix of `history`, 3 tokens down to 1: the latest
+    /// one with k tokens after it, else the latest. Empty when none occurs, and during a
+    /// cool-down, which this counts down.
     // ponytail: a backwards scan per step, O(history) (well under the forward's cost at 40k
     // positions); an n-gram index if contexts grow far past that.
-    pub(crate) fn draft(&self, history: &[u32], limit: usize) -> Vec<u32> {
+    pub(crate) fn draft(&mut self, history: &[u32], limit: usize) -> Vec<u32> {
+        if self.cool > 0 {
+            self.cool -= 1;
+            return Vec::new();
+        }
         let k = self.k.min(limit);
-        if self.stats.off || k == 0 {
+        if k == 0 {
             return Vec::new();
         }
         let len = history.len();
@@ -74,6 +88,15 @@ impl Lookup {
         Vec::new()
     }
 
+    /// A draft token was compared with the token chosen there: `hit` when they are equal.
+    pub(crate) fn compared(&mut self, hit: bool) {
+        let a = usize::from(hit);
+        self.stats.drafted += 1;
+        self.stats.accepted += a;
+        self.window.0 += 1;
+        self.window.1 += a;
+    }
+
     /// A verify step ended: every draft token was accepted (`full`) or one missed.
     pub(crate) fn adapt(&mut self, full: bool) {
         self.k = if full {
@@ -81,16 +104,21 @@ impl Lookup {
         } else {
             (self.k / 2).max(1)
         };
-        let s = &mut self.stats;
-        if s.drafted >= FLOOR_AFTER && (s.accepted as f64) < FLOOR * s.drafted as f64 {
-            s.off = true;
+        let (drafted, accepted) = self.window;
+        if drafted >= FLOOR_AFTER {
+            if (accepted as f64) < FLOOR * drafted as f64 {
+                self.cool = COOL_DOWN;
+                self.k = self.max.min(1);
+                self.stats.cool_downs += 1;
+            }
+            self.window = (0, 0);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Lookup;
+    use super::{COOL_DOWN, Lookup};
 
     /// The longest suffix wins; its latest earlier occurrence with k tokens after it is used,
     /// else its latest; and a draft stops at the end of the history, at k and at the limit.
@@ -111,33 +139,44 @@ mod tests {
         assert!(Lookup::new(0).draft(&[5, 6, 5], 9).is_empty());
     }
 
-    /// k halves on a miss (to 1 at least) and doubles on a full accept (to the max at most);
-    /// the floor turns drafting off only after enough drafted tokens.
+    /// k halves on a miss (to 1 at least) and doubles on a full accept (to the max at most). A
+    /// window of 16 compared tokens with fewer than 40% accepted pauses drafting for
+    /// `COOL_DOWN` steps, then drafting starts again at k = 1 with a fresh window; a window
+    /// at 40% or more does not.
     #[test]
-    fn k_adapts_and_the_floor_turns_drafting_off() {
+    fn k_adapts_and_the_floor_pauses_drafting() {
         let mut l = Lookup::new(8);
         assert_eq!(l.k, 1);
-        l.adapt(true);
-        l.adapt(true);
-        l.adapt(true);
-        l.adapt(true);
+        for _ in 0..4 {
+            l.adapt(true);
+        }
         assert_eq!(l.k, 8);
         l.adapt(false);
         assert_eq!(l.k, 4);
-        l.adapt(false);
-        l.adapt(false);
-        l.adapt(false);
+        for _ in 0..3 {
+            l.adapt(false);
+        }
         assert_eq!(l.k, 1);
-        l.stats.drafted = 15;
-        l.adapt(false);
-        assert!(!l.stats.off);
-        l.stats.drafted = 16;
-        l.stats.accepted = 4;
-        l.adapt(false);
-        assert!(!l.stats.off);
-        l.stats.accepted = 3;
+
+        // 7 of 16 (43.75%): no pause, and the window starts over.
+        for i in 0..16 {
+            l.compared(i < 7);
+        }
         l.adapt(true);
-        assert!(l.stats.off);
-        assert!(l.draft(&[5, 6, 5], 9).is_empty());
+        assert_eq!((l.stats.cool_downs, l.window, l.k), (0, (0, 0), 2));
+        // 6 of 15, then a miss: 6 of 16 (37.5%) pauses.
+        for i in 0..15 {
+            l.compared(i < 6);
+        }
+        l.adapt(false);
+        assert_eq!(l.stats.cool_downs, 0);
+        l.compared(false);
+        l.adapt(false);
+        assert_eq!((l.stats.cool_downs, l.window, l.k), (1, (0, 0), 1));
+        assert_eq!((l.stats.drafted, l.stats.accepted), (32, 13));
+        for _ in 0..COOL_DOWN {
+            assert!(l.draft(&[5, 6, 5], 9).is_empty());
+        }
+        assert_eq!(l.draft(&[5, 6, 5], 9), [6]);
     }
 }

@@ -1417,7 +1417,7 @@ fn generate_lookup_gives_the_plain_greedy_run() {
         accepted as f64 / drafted as f64
     );
     assert!(
-        l["verifies"].as_u64().unwrap() > 0 && l["off"].is_boolean(),
+        l["verifies"].as_u64().unwrap() > 0 && l["cool_downs"].is_u64(),
         "{with}"
     );
     assert!(with["decode_ms"].as_f64().unwrap() >= 0.0, "{with}");
