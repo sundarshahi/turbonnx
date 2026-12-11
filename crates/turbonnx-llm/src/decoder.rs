@@ -8,15 +8,16 @@ use std::path::Path;
 use rayon::prelude::*;
 use turbonnx_core::{DType, Tensor};
 use turbonnx_cpu::{
-    AttnOpts, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, matmul_f32, matvec_f32,
-    rms_norm, rope_apply, silu,
+    AttnOpts, GEMM_SMALL_OUTPUTS, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh,
+    matmul_f32, matvec_f32, rms_norm, rope_apply, silu,
 };
 
 use crate::config::{Activation, LayerSpec, ModelSpec, spec_from_config};
 use crate::{ChatTemplate, Result, Sampler, Tokenizer, TurbonnxError, Weights};
 
 /// Rows of the output head widened to f32 at a time (2 MiB at hidden 1024): of 512 to 4096,
-/// Qwen3-0.6B decoded fastest at 512 (G1 Task 9e). Above 256, for `head_logits`' bits.
+/// Qwen3-0.6B decoded fastest at 512 (G1 Task 9e). Above `GEMM_SMALL_OUTPUTS`, for
+/// `head_logits`' bits.
 const HEAD_CHUNK: usize = 512;
 
 /// Called with each oracle capture point: `embed`, `layer.<i>`, `final_norm` (each token-major
@@ -331,22 +332,22 @@ fn widen(t: &Tensor, start: usize, out: &mut [f32]) -> Result<()> {
 thread_local! {
     /// The head rows this thread widened last, kept so the next token widens into them without
     /// zero-filling a fresh buffer.
-    // ponytail: up to (HEAD_CHUNK + 256) x hidden f32 per pool thread for the life of the
-    // thread (2.5 MiB at hidden 1024, 12.5 MiB at 5120); K1's bf16 kernels drop it.
+    // ponytail: up to (HEAD_CHUNK + GEMM_SMALL_OUTPUTS) x hidden f32 per pool thread for the
+    // life of the thread (3 MiB at hidden 1024, 15 MiB at 5120); K1's bf16 kernels drop it.
     static HEAD_ROWS: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// `table[vocab, x.len()] . x` (the output head), widened HEAD_CHUNK rows at a time, one rayon
-/// task per chunk. A last chunk of 256 rows or fewer joins the one before it, so every chunk
-/// takes gemm's matrix-vector path, as one product over the whole table would: each logit has
-/// that product's bits at any thread count.
+/// task per chunk. A last chunk of `GEMM_SMALL_OUTPUTS` rows or fewer joins the one before it,
+/// so every chunk takes gemm's matrix-vector path, as one product over the whole table would:
+/// each logit has that product's bits at any thread count.
 fn head_logits(table: &Tensor, x: &[f32], vocab: usize) -> Result<Vec<f32>> {
     let h = x.len();
     let mut logits = vec![0f32; vocab];
     let mut chunks = Vec::with_capacity(vocab / HEAD_CHUNK + 1);
     let (mut rest, mut start) = (logits.as_mut_slice(), 0);
     while !rest.is_empty() {
-        let len = if rest.len() <= HEAD_CHUNK + 256 {
+        let len = if rest.len() <= HEAD_CHUNK + GEMM_SMALL_OUTPUTS {
             rest.len()
         } else {
             HEAD_CHUNK
@@ -872,7 +873,8 @@ mod tests {
         };
         let x: Vec<f32> = (0..h).map(|_| next()).collect();
         let chunk = super::HEAD_CHUNK;
-        for vocab in [300, chunk * 3 + 1, chunk * 3 + 256, chunk * 3 + 257] {
+        let small = turbonnx_cpu::GEMM_SMALL_OUTPUTS;
+        for vocab in [300, chunk * 3 + 1, chunk * 3 + small, chunk * 3 + small + 1] {
             let bytes: Vec<u8> = (0..vocab * h)
                 .flat_map(|_| half::bf16::from_f32(next()).to_le_bytes())
                 .collect();

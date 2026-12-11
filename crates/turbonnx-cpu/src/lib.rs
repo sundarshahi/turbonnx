@@ -66,8 +66,10 @@ fn expect_len(what: &str, got: usize, want: usize) -> Result<()> {
 const MIN_BLOCK_COLUMNS: usize = 512;
 
 /// gemm's single-row product runs its matrix-vector path, where each output is
-/// `dot_gemm_order` on aarch64, above this many outputs and with `k` over 2.
-const GEMM_SMALL_OUTPUTS: usize = 256;
+/// `dot_gemm_order` on aarch64, above this many outputs and with `k` over 2. At or below it a
+/// single-row product sums in another order, so `matmul_f32` / `matvec_f32` callers that split
+/// one product into several keep every part above it to keep the bits.
+pub const GEMM_SMALL_OUTPUTS: usize = 256;
 
 /// Whether a single-row product runs on `gemv_rows`: on aarch64, where it gives gemm's bits.
 fn gemv_takes(n: usize, k: usize) -> bool {
