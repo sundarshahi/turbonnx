@@ -471,8 +471,11 @@ pub(crate) fn chat_cmd(
         };
         match turn() {
             Ok(reply) => messages.push(Message::new("assistant", &reply)),
+            // as `generate --json`: the error on stderr only, nothing on stdout.
             Err(e) => {
-                println!();
+                if !json {
+                    println!();
+                }
                 eprintln!("error: {e}");
                 messages.pop();
             }

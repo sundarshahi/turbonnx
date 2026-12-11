@@ -1492,39 +1492,47 @@ fn generate_lookup_gives_the_plain_greedy_run() {
     refused(&sampled, "generation_config.json");
 }
 
+/// A `chat --json` session over stdin `input`, greedy, at most 40 tokens per turn.
+fn chat_json(m: &str, input: &[u8], extra: &[&str]) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
+        .args(["chat", m, "--max-tokens", "40", "--json"])
+        .args(extra)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// Every stdout line of a `chat --json` session parsed, after asserting it succeeded.
+fn chat_turns(m: &str, input: &[u8], extra: &[&str]) -> Vec<serde_json::Value> {
+    let out = chat_json(m, input, &[&["--greedy"][..], extra].concat());
+    assert!(out.status.success(), "{}", stderr(&out));
+    (stdout(&out).lines())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l:?}")))
+        .collect()
+}
+
 /// `chat --lookup K --json`: one object per turn, `lookup` counting drafts; on aarch64 each
-/// turn's ids, text and stop are the plain greedy chat's. With sampling it exits 1 saying
-/// greedy is needed, before the first turn.
+/// turn's ids, text, stop and reused prompt equal the plain greedy chat's, and the prompt cache
+/// saved at the end is byte for byte the plain chat's, also when a stop string ends a turn
+/// inside an accepted run (rejected draft rows left past the last token). With sampling it
+/// exits 1 saying greedy is needed, before the first turn.
 #[test]
 fn chat_lookup_gives_the_plain_greedy_turns() {
-    use std::io::Write;
     let tmp = TempDir::new("chat_lookup");
     tiny_llm(tmp.path());
     let m = tmp.path().to_str().unwrap();
-    let chat = |extra: &[&str]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
-            .args(["chat", m, "--max-tokens", "40", "--json"])
-            .args(extra)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        stdin
-            .write_all(b"w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w1 w2 w3\nw4 w5 w6 w4 w5\n")
-            .unwrap();
-        drop(stdin);
-        child.wait_with_output().unwrap()
-    };
-    let turns = |extra: &[&str]| -> Vec<serde_json::Value> {
-        let out = chat(&[&["--greedy"][..], extra].concat());
-        assert!(out.status.success(), "{}", stderr(&out));
-        let turns: Vec<_> = (stdout(&out).lines())
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(turns.len(), 2, "{}", stdout(&out));
-        turns
+    let input = b"w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w1 w2 w3\nw4 w5 w6 w4 w5\n";
+    let turns = |extra: &[&str]| {
+        let t = chat_turns(m, input, extra);
+        assert_eq!(t.len(), 2, "{t:?}");
+        t
     };
     let plain = turns(&[]);
     let with = turns(&["--lookup", "8"]);
@@ -1536,21 +1544,66 @@ fn chat_lookup_gives_the_plain_greedy_turns() {
     assert!(drafted > 0, "{with:?}");
     #[cfg(target_arch = "aarch64")]
     {
-        for (p, w) in plain.iter().zip(&with) {
-            for key in ["prompt_ids", "ids", "text", "stop"] {
-                assert_eq!(w[key], p[key], "{key}");
+        let same = |plain: &[serde_json::Value], with: &[serde_json::Value]| {
+            for (p, w) in plain.iter().zip(with) {
+                for key in ["prompt_ids", "ids", "text", "stop", "reused"] {
+                    assert_eq!(w[key], p[key], "{key}");
+                }
             }
-        }
+        };
+        same(&plain, &with);
+        // a stop string from the first turn's 12th token, inside an accepted run.
+        let ids = plain[0]["ids"].as_array().unwrap();
+        let stop = format!("w{} w", ids[11]);
         // the cache saved at the end holds only the positions taken, as after a plain chat.
         let (a, b) = (tmp.path().join("a.cache"), tmp.path().join("b.cache"));
-        turns(&["--prompt-cache", a.to_str().unwrap()]);
-        turns(&["--prompt-cache", b.to_str().unwrap(), "--lookup", "8"]);
-        assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap());
+        for extra in [&[][..], &["--stop", &stop]] {
+            let p = turns(&[extra, &["--prompt-cache", a.to_str().unwrap()]].concat());
+            let w = turns(
+                &[
+                    extra,
+                    &["--prompt-cache", b.to_str().unwrap(), "--lookup", "8"],
+                ]
+                .concat(),
+            );
+            same(&p, &w);
+            assert!(
+                std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(),
+                "{extra:?}"
+            );
+            std::fs::remove_file(&a).unwrap();
+            std::fs::remove_file(&b).unwrap();
+            if !extra.is_empty() {
+                assert_eq!(p[0]["stop"], "stop_string", "{p:?}");
+            }
+        }
     }
 
-    let out = chat(&["--lookup", "4", "--temperature", "1"]);
+    let out = chat_json(m, input, &["--lookup", "4", "--temperature", "1"]);
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("--lookup needs greedy"), "{err}");
     assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+}
+
+/// A `chat --json` turn that fails (a prompt past the model's 256 positions) prints nothing
+/// on stdout, as `generate --json` does, and its error on stderr: every stdout line is still
+/// one JSON object, one per turn that ran, and the chat goes on after it.
+#[test]
+fn a_failed_chat_json_turn_prints_no_stdout_line() {
+    let tmp = TempDir::new("chat_json_error");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let long = vec!["w5"; 300].join(" ");
+    let input = format!("w1 w2\n{long}\nw3 w4\n");
+    let out = chat_json(m, input.as_bytes(), &["--greedy"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("error: "), "{}", stderr(&out));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
+    assert_eq!(lines.len(), 2, "{text:?}");
+    for line in lines {
+        let turn: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(turn["ids"].is_array(), "{line}");
+    }
 }

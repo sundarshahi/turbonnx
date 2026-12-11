@@ -195,7 +195,8 @@ enum Command {
         #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..=turbonnx_llm::MAX_DRAFT as i64))]
         lookup: Option<u32>,
         /// Print each turn as `generate --json`'s object, one per line, instead of streaming the
-        /// reply; no `> ` prompt is printed.
+        /// reply; no `> ` prompt is printed, and a turn that fails prints nothing on stdout, only
+        /// its error on stderr.
         #[arg(long)]
         json: bool,
     },
