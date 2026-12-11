@@ -81,6 +81,10 @@ enum Command {
         /// [default: 512].
         #[arg(long)]
         context: Option<usize>,
+        /// Model directory only: time forwards that return the logits of every row, as a
+        /// `generate --lookup` verify step does, instead of the last row's.
+        #[arg(long)]
+        all_logits: bool,
         /// `dim_param=value,...`, required for every dynamic dim the
         /// model has.
         #[arg(long, value_parser = bench::parse_dims)]
@@ -152,11 +156,21 @@ enum Command {
         /// A FILE from another model's weights, config or tokenizer, or a damaged one, exits 1.
         #[arg(long, value_name = "FILE")]
         prompt_cache: Option<PathBuf>,
-        /// Print `{prompt_ids, ids, text, stop, stop_reason, reused, ttft_ms}` instead of
-        /// streaming text. `stop` is `eos`, `max_tokens`, `max_position` or `stop_string`;
-        /// `stop_reason` is the stop string that ended generation, else null; `reused` counts the
-        /// prompt tokens the prompt cache already held; `ttft_ms` is the time from the loaded
-        /// model to the first token (null when none).
+        /// Prompt lookup: after each token, check up to K (1 to 15) tokens copied from the
+        /// prompt or the reply so far in the same forward, and take the ones the model itself
+        /// would have chosen. Faster when the reply repeats its input (copying, editing,
+        /// extraction); the output is a plain greedy run's. Greedy only: with sampling it exits 1.
+        #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..=turbonnx_llm::MAX_DRAFT as i64))]
+        lookup: Option<u32>,
+        /// Print `{prompt_ids, ids, text, stop, stop_reason, reused, ttft_ms, decode_ms, lookup}`
+        /// instead of streaming text. `stop` is `eos`, `max_tokens`, `max_position` or
+        /// `stop_string`; `stop_reason` is the stop string that ended generation, else null;
+        /// `reused` counts the prompt tokens the prompt cache already held; `ttft_ms` is the time
+        /// from the loaded model to the first token (null when none), `decode_ms` from the first
+        /// token to the last; `lookup` (null without `--lookup`) is `{k, drafted, accepted,
+        /// acceptance, verifies, off}`: tokens drafted and accepted, their ratio (null when none
+        /// were drafted), forwards that carried a draft, and whether too few accepts turned
+        /// drafting off.
         #[arg(long)]
         json: bool,
     },
@@ -328,6 +342,7 @@ fn main() {
             model,
             rows,
             context,
+            all_logits,
             dims,
             iters,
             warmup,
@@ -347,7 +362,11 @@ fn main() {
                 ];
                 (onnx_only.into_iter().find(|f| f.1), "an .onnx file")
             } else {
-                let dir_only = [("--rows", rows.is_some()), ("--context", context.is_some())];
+                let dir_only = [
+                    ("--rows", rows.is_some()),
+                    ("--context", context.is_some()),
+                    ("--all-logits", all_logits),
+                ];
                 (dir_only.into_iter().find(|f| f.1), "a model directory")
             };
             if let Some((flag, _)) = misplaced {
@@ -374,6 +393,7 @@ fn main() {
                         warmup,
                         seed,
                         json,
+                        all_logits,
                     },
                 )
             } else {
@@ -407,6 +427,7 @@ fn main() {
             sampling,
             controls,
             prompt_cache,
+            lookup,
             json,
         } => controls.load().and_then(|controls| {
             let sampler = sampling.config(&model)?;
@@ -420,6 +441,7 @@ fn main() {
                     json,
                     controls,
                     prompt_cache: prompt_cache.as_deref(),
+                    lookup: lookup.map_or(0, |k| k as usize),
                 },
             )
         }),

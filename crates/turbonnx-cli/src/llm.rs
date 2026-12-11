@@ -275,6 +275,8 @@ pub(crate) struct GenerateArgs<'a> {
     pub json: bool,
     pub controls: Controls,
     pub prompt_cache: Option<&'a Path>,
+    /// `--lookup K`; 0 is off.
+    pub lookup: usize,
 }
 
 pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> {
@@ -285,6 +287,13 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
         ));
     }
     let mut sampler = Sampler::new(a.sampler)?;
+    if a.lookup > 0 && !sampler.is_greedy() {
+        return Err(CliError::Runtime(
+            "--lookup needs greedy decoding: add --greedy, or drop the sampling flags (and \
+             generation_config.json samples)"
+                .into(),
+        ));
+    }
     let (model, fp) = load_model(dir, a.prompt_cache)?;
     let start = Instant::now();
     let mut cache = open_prompt_cache(&model, a.prompt_cache, fp.as_ref())?;
@@ -305,15 +314,17 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
     };
     let hook = c.hook(&model, tok, &prompt_ids)?;
     let mut streamer = Streamer::new(tok, std::io::stdout(), &c.stops);
-    let mut ttft = None;
-    let generation = model.generate_controlled(
+    let (mut ttft, mut last) = (None, 0.0);
+    let generation = model.generate_lookup(
         &prompt_ids,
         a.max_tokens,
         &mut sampler,
         &mut cache,
+        a.lookup,
         hook,
         |id| {
-            ttft.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1e3);
+            last = start.elapsed().as_secs_f64() * 1e3;
+            ttft.get_or_insert(last);
             if a.json { Ok(()) } else { streamer.push(id) }
         },
     )?;
@@ -330,6 +341,15 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
             "stop_reason": stop_reason,
             "reused": generation.reused,
             "ttft_ms": ttft,
+            "decode_ms": ttft.map(|t| last - t),
+            "lookup": generation.lookup.map(|l| json!({
+                "k": a.lookup,
+                "drafted": l.drafted,
+                "accepted": l.accepted,
+                "acceptance": (l.drafted > 0).then(|| l.accepted as f64 / l.drafted as f64),
+                "verifies": l.verifies,
+                "off": l.off,
+            })),
         });
         println!("{out}");
     } else {

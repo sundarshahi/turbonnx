@@ -143,6 +143,8 @@ pub(crate) struct RowsArgs {
     pub(crate) warmup: u32,
     pub(crate) seed: u64,
     pub(crate) json: bool,
+    /// Every row's logits (`forward_rows`), not the last row's.
+    pub(crate) all_logits: bool,
 }
 
 /// `turbonnx bench <model dir>`: one forward of m seeded ids after `context` cached positions,
@@ -159,6 +161,7 @@ pub(crate) fn rows_cmd(
         warmup,
         seed,
         json,
+        all_logits,
     } = args;
     if rows.is_empty() || rows.contains(&0) {
         return Err(CliError::Runtime(
@@ -184,7 +187,11 @@ pub(crate) fn rows_cmd(
             let r = (j + it as usize) % rows.len();
             let step = ids(rows[r]);
             let start = Instant::now();
-            model.forward(&step, &mut cache, None)?;
+            if all_logits {
+                model.forward_rows(&step, &mut cache, 0)?;
+            } else {
+                model.forward(&step, &mut cache, None)?;
+            }
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             cache.truncate(context);
             if it >= warmup {
@@ -218,6 +225,7 @@ pub(crate) fn rows_cmd(
             "context": context,
             "iters": iters,
             "warmup": warmup,
+            "all_logits": all_logits,
             "load_before": load_before,
             "load_after": load_after,
             "context_after": cache.len(),

@@ -1301,6 +1301,23 @@ fn bench_on_a_model_dir_times_forward_per_row_count() {
     assert_eq!(rows[0]["ratio"], 1.0);
     assert!(rows.iter().all(|r| r["median_ms"].as_f64().unwrap() > 0.0));
     assert_eq!(json["context_after"], 5, "the cache was not rolled back");
+    assert_eq!(json["all_logits"], false);
+    let json = bench_json(&[
+        "bench",
+        m,
+        "--rows",
+        "4",
+        "--context",
+        "5",
+        "--iters",
+        "1",
+        "--all-logits",
+        "--json",
+    ]);
+    assert_eq!(
+        (&json["all_logits"], &json["context_after"]),
+        (&true.into(), &5.into())
+    );
 }
 
 /// A row count of 0, alone or in a list, is a usage error, as `--iters 0` is.
@@ -1340,12 +1357,16 @@ fn bench_on_a_model_dir_refuses_onnx_only_flags() {
     }
 }
 
-/// `--rows` or `--context` on an .onnx file is a usage error naming the flag, never silently
-/// ignored.
+/// `--rows`, `--context` or `--all-logits` on an .onnx file is a usage error naming the flag,
+/// never silently ignored.
 #[test]
 fn bench_on_an_onnx_file_refuses_model_dir_flags() {
-    for flag in [["--rows", "1,2"], ["--context", "8"]] {
-        let out = turbonnx(&[&["bench", TEST_ADD_MODEL, "--iters", "1"][..], &flag].concat());
+    for flag in [
+        &["--rows", "1,2"][..],
+        &["--context", "8"],
+        &["--all-logits"],
+    ] {
+        let out = turbonnx(&[&["bench", TEST_ADD_MODEL, "--iters", "1"][..], flag].concat());
         let err = stderr(&out);
         assert_eq!(out.status.code(), Some(2), "{flag:?}: {err}");
         assert!(
@@ -1354,4 +1375,119 @@ fn bench_on_an_onnx_file_refuses_model_dir_flags() {
         );
         assert!(err.contains("Usage: turbonnx bench "), "{flag:?}: {err}");
     }
+}
+
+/// `--lookup K`: off by default (`lookup` null in `--json`). With it, a greedy run counts its
+/// drafts in `lookup`, and on aarch64 (where each verify row keeps a plain step's bits) gives the
+/// plain run's ids, text and stop, with a stop string too, streams the same text, and leaves a
+/// prompt cache file byte for byte the plain run's. 0 or 16 is a usage error; with sampling
+/// (flags, or a generation_config.json that samples) it exits 1 saying greedy is needed.
+#[test]
+fn generate_lookup_gives_the_plain_greedy_run() {
+    let tmp = TempDir::new("generate_lookup");
+    let model = tmp.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    tiny_llm(&model);
+    let m = model.to_str().unwrap();
+    let base = [
+        "generate",
+        m,
+        "--prompt",
+        "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w1 w2 w3",
+        "--max-tokens",
+        "40",
+        "--greedy",
+    ];
+    let json = |extra: &[&str]| generate_json(&[&base[..], &["--json"], extra].concat());
+    let plain = json(&[]);
+    assert!(plain["lookup"].is_null(), "{plain}");
+    let with = json(&["--lookup", "8"]);
+    let l = &with["lookup"];
+    assert_eq!(l["k"], 8);
+    let (drafted, accepted) = (
+        l["drafted"].as_u64().unwrap(),
+        l["accepted"].as_u64().unwrap(),
+    );
+    assert!(
+        accepted > 0 && accepted < drafted,
+        "needs accepts and misses: {with}"
+    );
+    assert_eq!(
+        l["acceptance"].as_f64().unwrap(),
+        accepted as f64 / drafted as f64
+    );
+    assert!(
+        l["verifies"].as_u64().unwrap() > 0 && l["off"].is_boolean(),
+        "{with}"
+    );
+    assert!(with["decode_ms"].as_f64().unwrap() >= 0.0, "{with}");
+    #[cfg(target_arch = "aarch64")]
+    {
+        for key in ["ids", "text", "stop"] {
+            assert_eq!(with[key], plain[key], "{key}");
+        }
+        // a stop string from the 12th generated token.
+        let ids = plain["ids"].as_array().unwrap();
+        let stop = format!("w{} w", ids[11]);
+        let stopped = json(&["--stop", &stop]);
+        assert_eq!(stopped["stop"], "stop_string");
+        let stopped_with = json(&["--stop", &stop, "--lookup", "8"]);
+        for key in ["ids", "text", "stop", "stop_reason"] {
+            assert_eq!(stopped_with[key], stopped[key], "{key}");
+        }
+        let streamed = |extra: &[&str]| {
+            let out = turbonnx(&[&base[..], extra].concat());
+            assert!(out.status.success(), "{}", stderr(&out));
+            stdout(&out)
+        };
+        assert_eq!(streamed(&["--lookup", "8"]), streamed(&[]));
+        // Task 9g: the prompt cache holds only the positions taken, as after a plain run.
+        for extra in [&[][..], &["--stop", &stop]] {
+            let (a, b) = (tmp.path().join("a.cache"), tmp.path().join("b.cache"));
+            json(&[extra, &["--prompt-cache", a.to_str().unwrap()]].concat());
+            json(
+                &[
+                    extra,
+                    &["--prompt-cache", b.to_str().unwrap(), "--lookup", "8"],
+                ]
+                .concat(),
+            );
+            assert!(
+                std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(),
+                "{extra:?}"
+            );
+            std::fs::remove_file(a).unwrap();
+            std::fs::remove_file(b).unwrap();
+        }
+    }
+
+    for k in ["0", "16"] {
+        let out = turbonnx(&[&base[..], &["--lookup", k]].concat());
+        assert_eq!(out.status.code(), Some(2), "{k}: {}", stderr(&out));
+    }
+    let refused = |args: &[&str], what: &str| {
+        let out = turbonnx(args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{what}: {err}");
+        assert!(err.contains("--lookup needs greedy"), "{what}: {err}");
+    };
+    let sampled = ["generate", m, "--prompt", "w7", "--lookup", "4"];
+    refused(
+        &[&sampled[..], &["--temperature", "1"]].concat(),
+        "temperature",
+    );
+    refused(
+        &[&sampled[..], &["--temperature", "0", "--top-k", "5"]].concat(),
+        "top-k",
+    );
+    refused(
+        &[&sampled[..], &["--temperature", "1", "--seed", "3"]].concat(),
+        "seed",
+    );
+    std::fs::write(
+        model.join("generation_config.json"),
+        r#"{"eos_token_id": [], "do_sample": true}"#,
+    )
+    .unwrap();
+    refused(&sampled, "generation_config.json");
 }
