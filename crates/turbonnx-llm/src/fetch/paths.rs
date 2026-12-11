@@ -53,7 +53,7 @@ pub(super) fn check_remote_path(path: &str) -> Result<()> {
 }
 
 /// Creates `dest` and takes an OS lock on its lock file; a second fetch into it fails while
-/// the returned file is open. The kernel drops the lock when the process ends, however it ends,
+/// the returned file is open, and so does one that starts while [`add_stamps`] holds the lock. The kernel drops the lock when the process ends, however it ends,
 /// so the file stays (unlinking a locked file would let a waiter lock a dead inode). A symlink
 /// at the lock file's name is refused, not followed.
 pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, File)> {
@@ -68,7 +68,8 @@ pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, File)> {
     match lock.try_lock() {
         Ok(()) => Ok((dest, lock)),
         Err(TryLockError::WouldBlock) => Err(TurbonnxError::Io(io::Error::other(format!(
-            "another turbonnx fetch is writing to {}",
+            "another turbonnx fetch is writing to {}, or a prompt-cache fingerprint is \
+             recording its files' stamps there for a moment; try again once it is done",
             dest.display()
         )))),
         Err(TryLockError::Error(e)) => Err(path_error(&path, e)),
@@ -131,6 +132,8 @@ fn identity(meta: &Metadata) -> Identity {
 
 /// A file's device, inode and status-change time (seconds, nanoseconds). User tools cannot set
 /// ctime back, and replacing a file (`cp -p` over it, `mv` onto it, any write) changes it.
+/// On a filesystem with coarse timestamps (1 s on HFS+ and ext3) a write within the same tick
+/// as the recorded stamp keeps the ctime; the inode and size still have to match.
 pub(super) type Stamp = (u64, u64, i64, i64);
 
 /// `None` where the platform has no inode or ctime: such a file is always hashed.
@@ -257,6 +260,7 @@ impl Record {
 /// Records the stamps of files whose sha256 was just computed to be the recorded one, under the
 /// fetch lock; `found` holds `(name, size, sha256, stamp)`. Best effort: a held lock, a changed
 /// entry or any error leaves the record as it was, and the files are hashed again next time.
+/// A `turbonnx fetch` into `dest` that starts while this holds the lock fails, saying so.
 pub(super) fn add_stamps(dest: &Path, found: &[(String, u64, String, Stamp)]) {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
