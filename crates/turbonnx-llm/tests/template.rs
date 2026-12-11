@@ -177,14 +177,18 @@ fn template_args_match_hf() {
 #[test]
 #[ignore = "needs $TURBONNX_HOME tokenizer files"]
 fn think_budget_table_matches_the_local_templates() {
-    let qwen_stop = turbonnx_llm::QWEN3_EARLY_STOP;
+    // Qwen's recipe (Qwen3 thinking_budget.md): the early-stop sentence after a blank line, then
+    // the close its template writes after reasoning, `\n</think>\n\n`.
+    let qwen_stop = "\n\nConsidering the limited time by the user, I have to give the solution \
+                     based on the thinking directly now.\n</think>\n\n";
+    assert_eq!(turbonnx_llm::QWEN3_EARLY_STOP, qwen_stop);
     for (repo, arch, open, splice, closed) in [
         (
             "Qwen/Qwen3-0.6B",
             "Qwen3ForCausalLM",
             "<think>",
             qwen_stop,
-            "R\n</think>",
+            "R\n</think>\n\n",
         ),
         (
             "ibm-granite/granite-4.2-3b",
@@ -228,6 +232,8 @@ fn think_budget_table_matches_the_local_templates() {
         let closed = if closed.is_empty() {
             format!("R{splice}")
         } else {
+            // the forced text closes thinking as the template closes a turn's reasoning.
+            assert!(splice.ends_with(&closed[1..]), "{repo}");
             closed.to_string()
         };
         let at = text

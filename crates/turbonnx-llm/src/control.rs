@@ -45,8 +45,11 @@ pub fn first_stop<'s>(text: &str, stops: &'s [String]) -> Option<(usize, &'s Str
         .min_by_key(|&(end, _)| end)
 }
 
-/// Qwen's early-stop text for a thinking budget (Qwen3 `thinking_budget.md`).
-pub const QWEN3_EARLY_STOP: &str = "Considering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>.\n\n";
+/// Qwen's early-stop text for a thinking budget: what its recipe appends to the truncated
+/// reasoning, `"\n\nConsidering ... directly now."`, then closes as `"\n</think>\n\n"`. From
+/// QwenLM/Qwen3 `docs/source/getting_started/thinking_budget.md`
+/// (<https://github.com/QwenLM/Qwen3/blob/main/docs/source/getting_started/thinking_budget.md>).
+pub const QWEN3_EARLY_STOP: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n";
 
 /// Each family's think markers and the text forced when the budget runs out, keyed by
 /// `config.json` architecture. Qwen3's is Qwen's documented early-stop text; the others are
