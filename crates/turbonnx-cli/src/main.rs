@@ -190,6 +190,14 @@ enum Command {
         /// A FILE from another model's weights, config or tokenizer, or a damaged one, exits 1.
         #[arg(long, value_name = "FILE")]
         prompt_cache: Option<PathBuf>,
+        /// Prompt lookup, as `generate --lookup`: each reply is a plain greedy run's. Greedy
+        /// only: with sampling it exits 1.
+        #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..=turbonnx_llm::MAX_DRAFT as i64))]
+        lookup: Option<u32>,
+        /// Print each turn as `generate --json`'s object, one per line, instead of streaming the
+        /// reply; no `> ` prompt is printed.
+        #[arg(long)]
+        json: bool,
     },
     /// Compare every layer of a local model with an oracle dump from
     /// `tools/llm_oracle.py dump`; exits 1 if any layer misses the bar.
@@ -451,6 +459,8 @@ fn main() {
             sampling,
             controls,
             prompt_cache,
+            lookup,
+            json,
         } => controls.load().and_then(|controls| {
             let sampler = sampling.config(&model)?;
             llm::chat_cmd(
@@ -459,6 +469,8 @@ fn main() {
                 sampler,
                 controls,
                 prompt_cache.as_deref(),
+                lookup.map_or(0, |k| k as usize),
+                json,
             )
         }),
         Command::Verify {

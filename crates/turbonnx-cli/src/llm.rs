@@ -7,8 +7,8 @@ use std::time::Instant;
 use serde_json::{Map, Value, json};
 use turbonnx_llm::verify::compare;
 use turbonnx_llm::{
-    ChatTemplate, Control, Decoder, KvCache, Message, ModelFingerprint, Sampler, SamplerConfig,
-    Stop, StopStrings, ThinkBudget, Tokenizer, TurbonnxError, first_stop,
+    ChatTemplate, Control, Decoder, Generation, KvCache, Message, ModelFingerprint, Sampler,
+    SamplerConfig, Stop, StopStrings, ThinkBudget, Tokenizer, TurbonnxError, first_stop,
 };
 
 use crate::CliError;
@@ -279,6 +279,53 @@ pub(crate) struct GenerateArgs<'a> {
     pub lookup: usize,
 }
 
+/// `config`'s sampler, refused with `--lookup` unless it is greedy.
+fn sampler_for(config: SamplerConfig, lookup: usize) -> Result<Sampler, CliError> {
+    let sampler = Sampler::new(config)?;
+    if lookup > 0 && !sampler.is_greedy() {
+        return Err(CliError::Runtime(
+            "--lookup needs greedy decoding: add --greedy, or drop the sampling flags (and \
+             generation_config.json samples)"
+                .into(),
+        ));
+    }
+    Ok(sampler)
+}
+
+/// `--json`'s object for one generation; `ttft` and `last` are ms from the start to the first
+/// and last tokens, `lookup` is `--lookup K`.
+fn generation_json(
+    prompt_ids: &[u32],
+    generation: &Generation,
+    tok: &Tokenizer,
+    ttft: Option<f64>,
+    last: f64,
+    lookup: usize,
+) -> Result<Value, TurbonnxError> {
+    let stop_reason = match &generation.stop {
+        Stop::String(s) => json!(s),
+        _ => Value::Null,
+    };
+    Ok(json!({
+        "prompt_ids": prompt_ids,
+        "ids": generation.ids,
+        "text": generation.text(tok)?,
+        "stop": generation.stop.as_str(),
+        "stop_reason": stop_reason,
+        "reused": generation.reused,
+        "ttft_ms": ttft,
+        "decode_ms": ttft.map(|t| last - t),
+        "lookup": generation.lookup.map(|l| json!({
+            "k": lookup,
+            "drafted": l.drafted,
+            "accepted": l.accepted,
+            "acceptance": (l.drafted > 0).then(|| l.accepted as f64 / l.drafted as f64),
+            "verifies": l.verifies,
+            "cool_downs": l.cool_downs,
+        })),
+    }))
+}
+
 pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> {
     let c = &a.controls;
     if a.chat.is_none() && (!c.template_args.is_empty() || c.tools.is_some()) {
@@ -286,14 +333,7 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
             "--template-arg and --tools apply to --chat only".into(),
         ));
     }
-    let mut sampler = Sampler::new(a.sampler)?;
-    if a.lookup > 0 && !sampler.is_greedy() {
-        return Err(CliError::Runtime(
-            "--lookup needs greedy decoding: add --greedy, or drop the sampling flags (and \
-             generation_config.json samples)"
-                .into(),
-        ));
-    }
+    let mut sampler = sampler_for(a.sampler, a.lookup)?;
     let (model, fp) = load_model(dir, a.prompt_cache)?;
     let start = Instant::now();
     let mut cache = open_prompt_cache(&model, a.prompt_cache, fp.as_ref())?;
@@ -329,28 +369,7 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
         },
     )?;
     if a.json {
-        let stop_reason = match &generation.stop {
-            Stop::String(s) => json!(s),
-            _ => Value::Null,
-        };
-        let out = json!({
-            "prompt_ids": prompt_ids,
-            "ids": generation.ids,
-            "text": generation.text(tok)?,
-            "stop": generation.stop.as_str(),
-            "stop_reason": stop_reason,
-            "reused": generation.reused,
-            "ttft_ms": ttft,
-            "decode_ms": ttft.map(|t| last - t),
-            "lookup": generation.lookup.map(|l| json!({
-                "k": a.lookup,
-                "drafted": l.drafted,
-                "accepted": l.accepted,
-                "acceptance": (l.drafted > 0).then(|| l.accepted as f64 / l.drafted as f64),
-                "verifies": l.verifies,
-                "cool_downs": l.cool_downs,
-            })),
-        });
+        let out = generation_json(&prompt_ids, &generation, tok, ttft, last, a.lookup)?;
         println!("{out}");
     } else {
         streamer.finish()?;
@@ -368,15 +387,19 @@ pub(crate) fn generate_cmd(dir: &Path, a: GenerateArgs) -> Result<(), CliError> 
 /// A REPL: each line is a user turn, and end of input quits; blank lines are skipped. Every
 /// turn renders the whole conversation through the chat template; the KV cache keeps the
 /// positions the new render starts with, so only the rest runs. A turn that fails is reported
-/// and dropped from the conversation.
+/// and dropped from the conversation. With `json`, each turn prints `generate --json`'s object
+/// on one line instead of the streamed reply, and no `> ` prompt is printed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn chat_cmd(
     dir: &Path,
     max_tokens: usize,
     sampler: SamplerConfig,
     controls: Controls,
     prompt_cache: Option<&Path>,
+    lookup: usize,
+    json: bool,
 ) -> Result<(), CliError> {
-    let mut sampler = Sampler::new(sampler)?;
+    let mut sampler = sampler_for(sampler, lookup)?;
     let (model, fp) = load_model(dir, prompt_cache)?;
     let mut cache = open_prompt_cache(&model, prompt_cache, fp.as_ref())?;
     let tok = model.tokenizer()?;
@@ -386,11 +409,15 @@ pub(crate) fn chat_cmd(
     let mut messages: Vec<Message> = Vec::new();
     let stdin = std::io::stdin();
     loop {
-        print!("> ");
-        std::io::stdout().flush().map_err(io)?;
+        if !json {
+            print!("> ");
+            std::io::stdout().flush().map_err(io)?;
+        }
         let mut line = Vec::new();
         if stdin.lock().read_until(b'\n', &mut line).map_err(io)? == 0 {
-            println!();
+            if !json {
+                println!();
+            }
             // ponytail: written once, at the end of input; a killed chat keeps the old file.
             return match prompt_cache.zip(fp) {
                 Some((path, fp)) => save_prompt_cache(path, &cache, &fp),
@@ -409,16 +436,34 @@ pub(crate) fn chat_cmd(
             let text = controls.render(template, &messages)?;
             let ids = tok.encode(&text, false)?;
             let hook = controls.hook(&model, tok, &ids)?;
-            let mut streamer = Streamer::new(tok, std::io::stdout(), &controls.stops);
-            let generation = model.generate_controlled(
+            // with --json the reply is still cut as the streamed one is, but not shown.
+            let shown: Box<dyn Write> = if json {
+                Box::new(std::io::sink())
+            } else {
+                Box::new(std::io::stdout())
+            };
+            let mut streamer = Streamer::new(tok, shown, &controls.stops);
+            let start = Instant::now();
+            let (mut ttft, mut last) = (None, 0.0);
+            let generation = model.generate_lookup(
                 &ids,
                 max_tokens,
                 &mut sampler,
                 &mut cache,
+                lookup,
                 hook,
-                |id| streamer.push(id),
+                |id| {
+                    last = start.elapsed().as_secs_f64() * 1e3;
+                    ttft.get_or_insert(last);
+                    streamer.push(id)
+                },
             )?;
             let reply = streamer.finish()?;
+            if json {
+                let out = generation_json(&ids, &generation, tok, ttft, last, lookup)?;
+                println!("{out}");
+                return Ok(reply);
+            }
             if generation.stop == Stop::MaxPosition {
                 eprintln!("(stopped: the model's max_position_embeddings is reached)");
             }
