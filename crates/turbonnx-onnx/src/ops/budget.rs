@@ -50,6 +50,7 @@ impl Budget {
                     needed: bytes as u64,
                     used: used as u64,
                     limit: self.limit as u64,
+                    kind: crate::error::BudgetKind::Session,
                 });
             };
             match self
@@ -359,7 +360,8 @@ mod tests {
         b.charge("a", 60).expect("fits");
         let err = b.charge("big", 41).expect_err("over");
         assert!(
-            matches!(&err, TurbonnxError::Budget { what, needed: 41, used: 60, limit: 100 }
+            matches!(&err, TurbonnxError::Budget { what, needed: 41, used: 60, limit: 100,
+                kind: crate::BudgetKind::Session }
                 if what == "big"),
             "{err:?}"
         );

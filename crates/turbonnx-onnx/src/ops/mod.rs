@@ -863,7 +863,8 @@ fn max_tensor_bytes() -> Result<usize> {
 /// per-tensor cap (default 4 GiB, `TURBONNX_MAX_TENSOR_BYTES` overrides
 /// it), and, on the thread running a session's nodes, that session's
 /// memory budget (`budget`), which the bytes are charged to until the op
-/// returns. Checked before allocating, because the allocator on macOS grants
+/// returns. Over the cap or the budget is `Err(TurbonnxError::Budget)`, its `kind`
+/// saying which. Checked before allocating, because the allocator on macOS grants
 /// reservations of many terabytes and the failure only shows up as swap
 /// once the buffer is written.
 pub fn check_tensor_bytes(op: &str, len: usize, elem_size: usize) -> Result<()> {
@@ -871,16 +872,14 @@ pub fn check_tensor_bytes(op: &str, len: usize, elem_size: usize) -> Result<()> 
     let bytes = len.checked_mul(elem_size);
     match bytes {
         Some(b) if b <= cap && b <= isize::MAX as usize => budget::charge_pending(op, b),
-        _ => {
-            let size = match bytes {
-                Some(b) => format!("{b} bytes"),
-                None => format!("{len} elements of {elem_size} bytes"),
-            };
-            Err(TurbonnxError::Shape(format!(
-                "{op}: a tensor of {size} exceeds the per-tensor limit of {cap} bytes \
-                 (set {MAX_TENSOR_BYTES_ENV} to raise it)"
-            )))
-        }
+        _ => Err(TurbonnxError::Budget {
+            what: op.to_string(),
+            // A product past `usize` is past any cap: report it saturated.
+            needed: u64::try_from(len as u128 * elem_size as u128).unwrap_or(u64::MAX),
+            used: 0,
+            limit: cap.min(isize::MAX as usize) as u64,
+            kind: crate::error::BudgetKind::Tensor,
+        }),
     }
 }
 
@@ -1314,6 +1313,19 @@ mod tests {
     #[test]
     fn a_terabyte_request_is_refused_by_the_byte_cap() {
         let err = try_reserved_vec::<f32>("Test", 1usize << 38).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::TurbonnxError::Budget {
+                    needed: 1099511627776,
+                    used: 0,
+                    limit: 4294967296,
+                    kind: crate::BudgetKind::Tensor,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("1099511627776 bytes"), "{msg}");
         assert!(msg.contains("4294967296 bytes"), "{msg}");

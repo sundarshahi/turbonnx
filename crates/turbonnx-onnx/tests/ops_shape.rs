@@ -335,7 +335,13 @@ fn model_sized_outputs_are_refused_by_the_byte_cap() {
         let start = std::time::Instant::now();
         let err = run_node(op, 13, attrs, inputs, 1).expect_err(op);
         assert!(
-            matches!(&err, TurbonnxError::Shape(m) if m.contains("TURBONNX_MAX_TENSOR_BYTES")),
+            matches!(
+                &err,
+                TurbonnxError::Budget {
+                    kind: turbonnx_onnx::BudgetKind::Tensor,
+                    ..
+                }
+            ) && err.to_string().contains("TURBONNX_MAX_TENSOR_BYTES"),
             "{op}: {err:?}"
         );
         assert!(

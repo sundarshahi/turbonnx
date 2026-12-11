@@ -8,7 +8,7 @@ mod optimize;
 pub mod session;
 pub mod tensor;
 
-pub use error::{Result, TurbonnxError};
+pub use error::{BudgetKind, Result, TurbonnxError};
 pub use model_info::{Dim, ModelInfo, ValueInfo};
 pub use ops::{MAX_SESSION_BYTES_ENV, MAX_TENSOR_BYTES_ENV, check_tensor_bytes};
 pub use optimize::{DISABLE_OPT_ENV, OptStats};

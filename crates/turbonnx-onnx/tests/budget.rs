@@ -59,7 +59,12 @@ fn feeds(list: Vec<(&str, Tensor)>) -> Vec<(String, Tensor)> {
 /// `err` is the budget's refusal, and what asked names `names`; returns the budget's limit.
 fn assert_over_budget(err: TurbonnxError, names: &str) -> u64 {
     match err {
-        TurbonnxError::Budget { what, limit, .. } => {
+        TurbonnxError::Budget {
+            what,
+            limit,
+            kind: turbonnx_onnx::BudgetKind::Session,
+            ..
+        } => {
             assert!(
                 what.contains(names),
                 "expected a budget refusal naming {names:?}, got: {what:?}"
@@ -405,6 +410,7 @@ fn assert_refused_small(copies: usize, budget: Option<u64>) {
     assert!(
         stdout.contains("LOAD_OK=false")
             && stdout.contains("LOAD_ERR=Budget {")
+            && stdout.contains("kind: Session")
             && stdout.contains("sparse initializer 's"),
         "{copies} x 4 GiB under {budget:?}: {stdout}"
     );
@@ -471,7 +477,8 @@ fn run_time_refusal_comes_before_the_allocation() {
     assert!(
         out.status.success()
             && stdout.contains("RUN_OK=false")
-            && stdout.contains("RUN_ERR=Budget {"),
+            && stdout.contains("RUN_ERR=Budget {")
+            && stdout.contains("kind: Session"),
         "{stdout}"
     );
     let peak: u64 = stdout

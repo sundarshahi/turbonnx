@@ -2095,7 +2095,13 @@ fn resize_to_a_terabyte_is_refused_by_the_byte_cap() {
     )
     .expect_err("a 1 TiB Resize output must be refused");
     assert!(
-        matches!(&err, TurbonnxError::Shape(m) if m.contains("TURBONNX_MAX_TENSOR_BYTES")),
+        matches!(
+            &err,
+            TurbonnxError::Budget {
+                kind: turbonnx_onnx::BudgetKind::Tensor,
+                ..
+            }
+        ) && err.to_string().contains("TURBONNX_MAX_TENSOR_BYTES"),
         "{err:?}"
     );
     assert!(start.elapsed().as_secs() < 2, "took {:?}", start.elapsed());
