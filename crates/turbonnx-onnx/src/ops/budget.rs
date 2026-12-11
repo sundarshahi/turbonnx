@@ -45,13 +45,12 @@ impl Budget {
         let mut used = self.used.load(Ordering::Relaxed);
         loop {
             let Some(new) = used.checked_add(bytes).filter(|&n| n <= self.limit) else {
-                return Err(TurbonnxError::Shape(format!(
-                    "{}: {bytes} bytes more would take this session past its memory budget \
-                     of {} bytes ({used} in use; raise it with \
-                     SessionOptions::max_session_bytes or {MAX_SESSION_BYTES_ENV})",
-                    what(),
-                    self.limit
-                )));
+                return Err(TurbonnxError::Budget {
+                    what: what(),
+                    needed: bytes as u64,
+                    used: used as u64,
+                    limit: self.limit as u64,
+                });
             };
             match self
                 .used
@@ -358,10 +357,11 @@ mod tests {
     fn a_charge_over_the_limit_is_refused_and_leaves_the_count() {
         let b = Budget::new(100);
         b.charge("a", 60).expect("fits");
-        let err = b.charge("big", 41).expect_err("over").to_string();
+        let err = b.charge("big", 41).expect_err("over");
         assert!(
-            err.contains("big") && err.contains("budget of 100 bytes"),
-            "{err}"
+            matches!(&err, TurbonnxError::Budget { what, needed: 41, used: 60, limit: 100 }
+                if what == "big"),
+            "{err:?}"
         );
         assert_eq!(b.used(), 60);
         b.release(60);

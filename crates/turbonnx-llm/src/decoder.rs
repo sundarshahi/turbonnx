@@ -870,6 +870,7 @@ impl Decoder {
             TurbonnxError::Shape(m) => TurbonnxError::Shape(m.clone()),
             TurbonnxError::Type(m) => TurbonnxError::Type(m.clone()),
             TurbonnxError::Network(m) => TurbonnxError::Network(m.clone()),
+            other => TurbonnxError::Model(other.to_string()),
         })
     }
 

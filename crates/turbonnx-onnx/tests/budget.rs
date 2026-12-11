@@ -11,7 +11,7 @@ use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
     TensorProto, ValueInfoProto,
 };
-use turbonnx_onnx::{Session, SessionOptions, Tensor};
+use turbonnx_onnx::{Session, SessionOptions, Tensor, TurbonnxError};
 
 const MIB: u64 = 1 << 20;
 
@@ -56,12 +56,18 @@ fn feeds(list: Vec<(&str, Tensor)>) -> Vec<(String, Tensor)> {
     list.into_iter().map(|(n, t)| (n.to_string(), t)).collect()
 }
 
-fn assert_over_budget(err: turbonnx_onnx::TurbonnxError, names: &str) {
-    let msg = err.to_string();
-    assert!(
-        msg.contains("memory budget") && msg.contains(names),
-        "expected a budget error naming {names:?}, got: {msg}"
-    );
+/// `err` is the budget's refusal, and what asked names `names`; returns the budget's limit.
+fn assert_over_budget(err: TurbonnxError, names: &str) -> u64 {
+    match err {
+        TurbonnxError::Budget { what, limit, .. } => {
+            assert!(
+                what.contains(names),
+                "expected a budget refusal naming {names:?}, got: {what:?}"
+            );
+            limit
+        }
+        other => panic!("expected a Budget error naming {names:?}, got: {other:?}"),
+    }
 }
 
 /// A run that goes over the budget fails, leaves the session's charge where it was after load,
@@ -286,7 +292,7 @@ fn the_weights_count_against_the_runs() {
     let err = s
         .run(feeds(vec![("shape", t_i64(&[2], vec![2, 1 << 18]))]))
         .expect_err("1 MiB of weights + 2 MiB out under 2.5 MiB");
-    assert_over_budget(err, "budget of 2621440 bytes");
+    assert_eq!(assert_over_budget(err, "Expand"), 5 * MIB / 2);
     s.run(feeds(vec![("shape", t_i64(&[2], vec![1, 1 << 18]))]))
         .expect("1 MiB of weights + 1 MiB out");
 }
@@ -366,7 +372,7 @@ fn huge_sparse_child() {
     let got = Session::with_options(sparse_model(copies.parse().expect("copies")), opts);
     println!("LOAD_OK={}", got.is_ok());
     if let Err(e) = got {
-        println!("LOAD_ERR={e}");
+        println!("LOAD_ERR={e:?}");
     }
     println!("PEAK_RSS={}", common::peak_rss_bytes());
 }
@@ -398,8 +404,8 @@ fn assert_refused_small(copies: usize, budget: Option<u64>) {
     let (stdout, peak) = sparse_child(copies, budget);
     assert!(
         stdout.contains("LOAD_OK=false")
-            && stdout.contains("sparse initializer 's")
-            && stdout.contains("memory budget"),
+            && stdout.contains("LOAD_ERR=Budget {")
+            && stdout.contains("sparse initializer 's"),
         "{copies} x 4 GiB under {budget:?}: {stdout}"
     );
     assert!(
@@ -446,6 +452,9 @@ fn big_run_child() {
     let s = Session::with_options(m, budget(16 * MIB)).expect("load");
     let got = s.run(feeds(vec![("shape", t_i64(&[1], vec![1 << 28]))]));
     println!("RUN_OK={}", got.is_ok());
+    if let Err(e) = got {
+        println!("RUN_ERR={e:?}");
+    }
     println!("PEAK_RSS={}", common::peak_rss_bytes());
 }
 
@@ -460,7 +469,9 @@ fn run_time_refusal_comes_before_the_allocation() {
         .expect("spawn child");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && stdout.contains("RUN_OK=false"),
+        out.status.success()
+            && stdout.contains("RUN_OK=false")
+            && stdout.contains("RUN_ERR=Budget {"),
         "{stdout}"
     );
     let peak: u64 = stdout
