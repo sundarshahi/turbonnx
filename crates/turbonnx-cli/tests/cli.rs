@@ -869,7 +869,8 @@ fn generate_controls_reach_the_template_and_the_loop() {
     );
     assert_eq!(with["prompt_ids"], serde_json::json!([9, 5, 6, 2, 7, 8, 3]));
 
-    // a stop string spanning the 3rd and 4th generated tokens, ending inside the 4th.
+    // a stop string from the end of the 3rd generated token (`<id> w`) through the first digit
+    // of the 4th: it ends inside the 4th when that id has two digits, at its end when one.
     let ids: Vec<u64> = (plain["ids"].as_array().unwrap().iter())
         .map(|x| x.as_u64().unwrap())
         .collect();
