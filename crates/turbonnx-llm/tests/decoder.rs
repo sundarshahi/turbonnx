@@ -1590,3 +1590,30 @@ fn a_fetch_record_misses_a_weight_file_edited_and_backdated() {
     backdate(&weights);
     assert_ne!(ModelFingerprint::of_dir(dir.path()).unwrap(), base);
 }
+
+/// The fingerprint covers each shard the index names, as the loader opens it, even one whose
+/// name lacks the `.safetensors` suffix.
+#[test]
+fn the_model_fingerprint_covers_a_shard_the_index_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let tensors = llama_tensors(false);
+    write_model(p, &tensors, false);
+    std::fs::rename(p.join("model.safetensors"), p.join("shard1")).unwrap();
+    let map: serde_json::Map<String, serde_json::Value> = tensors
+        .keys()
+        .map(|n| (n.clone(), json!("shard1")))
+        .collect();
+    std::fs::write(
+        p.join("model.safetensors.index.json"),
+        json!({ "weight_map": map }).to_string(),
+    )
+    .unwrap();
+    Decoder::load(p).unwrap();
+    let before = ModelFingerprint::of_dir(p).unwrap();
+    let mut bytes = std::fs::read(p.join("shard1")).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(p.join("shard1"), bytes).unwrap();
+    Decoder::load(p).unwrap();
+    assert_ne!(ModelFingerprint::of_dir(p).unwrap(), before);
+}

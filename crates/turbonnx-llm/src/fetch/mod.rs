@@ -340,7 +340,7 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
 }
 
 /// Besides the weights, what a model's keys and values or its token ids depend on.
-const FINGERPRINT_FILES: [&str; 7] = [
+pub const FINGERPRINT_FILES: [&str; 7] = [
     INDEX_FILE,
     "config.json",
     "tokenizer.json",
@@ -350,14 +350,16 @@ const FINGERPRINT_FILES: [&str; 7] = [
     "special_tokens_map.json",
 ];
 
-/// A sha256 over every file a model's keys and values or its token ids depend on: each root
-/// `*.safetensors`, the index, `config.json` and the tokenizer files. Changing any weight value,
+/// A sha256 over every file a model's keys and values or its token ids depend on: each weight
+/// file the loader opens, the index, `config.json` and the tokenizer files. Changing any weight value,
 /// the config or the tokenizer changes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFingerprint(pub [u8; 32]);
 
 impl ModelFingerprint {
-    /// Hashes `dir`'s files, whole. A weight file whose sha256 a fetch recorded is not read
+    /// Hashes `dir`'s files, whole: the weight files exactly as [`crate::Weights::open`] finds
+    /// them (the shards the index names, else every `*.safetensors`), and each of
+    /// [`FINGERPRINT_FILES`] that exists. A weight file whose sha256 a fetch recorded is not read
     /// again while it keeps the size, device, inode and ctime recorded with it: a file copied,
     /// moved or written over it changes its inode or ctime, and ctime cannot be set back. A
     /// recorded weight file without a stamp (an older record) is hashed, and its stamp is
@@ -366,20 +368,20 @@ impl ModelFingerprint {
     pub fn of_dir(dir: &Path) -> Result<ModelFingerprint> {
         // an unreadable record only means every file is hashed.
         let recorded = paths::read_record(dir).unwrap_or_default();
-        let mut names: Vec<String> = Vec::new();
-        for entry in fs::read_dir(dir).map_err(|e| crate::path_error(dir, e))? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if is_root_safetensors(&name) || FINGERPRINT_FILES.contains(&name.as_str()) {
-                names.push(name);
+        let mut files = crate::weights::weight_files(dir)?;
+        for name in FINGERPRINT_FILES {
+            let path = dir.join(name);
+            if path.exists() && !files.iter().any(|(n, _)| n == name) {
+                files.push((name.to_string(), path));
             }
         }
-        names.sort();
+        files.sort();
         let mut all = Sha256::new();
-        all.update(b"turbonnx model fingerprint 1\n");
+        all.update(b"turbonnx model fingerprint 2\n");
         let mut stamped = Vec::new();
-        for name in &names {
-            let path = dir.join(name);
-            let meta = fs::metadata(&path).map_err(|e| crate::path_error(&path, e))?;
+        for (name, path) in &files {
+            let path = path.as_path();
+            let meta = fs::metadata(path).map_err(|e| crate::path_error(path, e))?;
             let now = paths::stamp(&meta);
             let record = recorded
                 .get(name)
@@ -387,12 +389,12 @@ impl ModelFingerprint {
             let sha = match record {
                 Some(e) if now.is_some() && e.stamp == now => e.sha256.clone(),
                 _ => {
-                    let sha = sha256_file(&path).map_err(|e| match e {
-                        TurbonnxError::Io(e) => crate::path_error(&path, e),
+                    let sha = sha256_file(path).map_err(|e| match e {
+                        TurbonnxError::Io(e) => crate::path_error(path, e),
                         e => e,
                     })?;
                     // stamped only when the file did not change while it was hashed.
-                    let after = fs::metadata(&path).ok();
+                    let after = fs::metadata(path).ok();
                     if let (Some(e), Some(st)) = (record, now)
                         && e.sha256 == sha
                         && after.is_some_and(|m| m.len() == e.size && paths::stamp(&m) == now)
