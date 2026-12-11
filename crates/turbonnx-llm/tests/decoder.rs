@@ -1974,6 +1974,82 @@ fn lookup_generates_a_plain_runs_ids_on_a_small_model() {
     );
 }
 
+/// Task 9f end to end on the Qwen3-shaped model: stop strings and a thinking budget (its
+/// forced close cancelling the draft) see a plain run's stream, so a run with lookup stops,
+/// forces and caches exactly as the plain run does, wherever the stop or the budget lands.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn stop_strings_and_a_thinking_budget_see_a_plain_runs_stream() {
+    let (_dir, d) = qwen3_shaped();
+    let tok = d.tokenizer().unwrap();
+    let fp = ModelFingerprint([7; 32]);
+    const OPEN: u32 = 1299;
+    let mut prompt: Vec<u32> = some_ids(20, 1299, 9);
+    prompt.extend_from_within(..);
+    prompt.push(OPEN);
+    let free = d
+        .generate(&prompt, 120, &mut Sampler::new(greedy()).unwrap(), |_| {
+            Ok(())
+        })
+        .unwrap();
+    let close = (0..1299u32).find(|id| !free.ids.contains(id)).unwrap();
+    let run = |lookup: usize, budget: Option<usize>, stop: Option<String>| {
+        let stops = StopStrings::new(tok, stop.into_iter().collect()).unwrap();
+        let mut budget = budget.map(|n| {
+            ThinkBudget::new(vec![OPEN], vec![close], vec![5, 6, close], n, true).unwrap()
+        });
+        let (mut tokens, mut hooks) = (Vec::new(), Vec::new());
+        let mut cache = KvCache::new(&d);
+        let g = d
+            .generate_lookup(
+                &prompt,
+                120,
+                &mut Sampler::new(greedy()).unwrap(),
+                &mut cache,
+                lookup,
+                |ids| {
+                    hooks.push(ids.to_vec());
+                    Ok(match stops.check(ids)? {
+                        Control::Continue => {
+                            budget.as_mut().map_or(Control::Continue, |b| b.check(ids))
+                        }
+                        stop => stop,
+                    })
+                },
+                |id| {
+                    tokens.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (g, tokens, hooks, saved(&cache, &fp))
+    };
+    let mut accepted = 0;
+    let mut check = |budget: Option<usize>, stop: Option<String>| {
+        let what = format!("budget {budget:?}, stop {stop:?}");
+        let plain = run(0, budget, stop.clone());
+        let spec = run(15, budget, stop);
+        assert_eq!(
+            (&spec.0.ids, &spec.0.stop),
+            (&plain.0.ids, &plain.0.stop),
+            "{what}"
+        );
+        assert_eq!((&spec.1, &spec.2), (&plain.1, &plain.2), "{what}");
+        assert!(spec.3 == plain.3, "{what}: the caches differ");
+        accepted += spec.0.lookup.unwrap().accepted;
+        plain.0
+    };
+    for n in (5..80).step_by(4) {
+        let g = check(Some(n), None);
+        assert_eq!(g.ids[n..n + 3], [5, 6, close], "budget {n}");
+    }
+    for j in (3..110).step_by(5) {
+        let stop = tok.decode(&free.ids[j..j + 2], true).unwrap();
+        assert!(matches!(check(None, Some(stop)).stop, Stop::String(_)));
+    }
+    assert!(accepted > 0);
+}
+
 /// Lookup is greedy only: temperature, top-k, top-p, min-p or a repetition penalty is an error
 /// that says so (a seed alone is greedy), as is a draft past 15; nothing is generated.
 #[test]
