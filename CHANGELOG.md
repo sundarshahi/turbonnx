@@ -20,16 +20,18 @@ model files, and LLM decode work. Speed results for this milestone are not publi
   crate's own tests but are hidden and not covered by semver.
 - turbonnx-onnx: `Session::graph_inputs()` returns `Vec<ValueInfo>` (name, ONNX element type
   code, declared dims as `Dim::Fixed` / `Dim::Symbolic` / `Dim::Unknown`).
-- turbonnx-onnx: `check_tensor_bytes`, `MAX_TENSOR_BYTES_ENV` and `MAX_SESSION_BYTES_ENV` are
-  at the crate root (they were under `ops`).
+- turbonnx-onnx: `check_tensor_bytes` and `MAX_TENSOR_BYTES_ENV` moved to the crate root (they
+  were under `ops`); `MAX_SESSION_BYTES_ENV` is new there.
 - `TurbonnxError` (turbonnx-onnx and turbonnx-core) is `#[non_exhaustive]`: a `match` on it
   needs a `_` arm.
-- turbonnx-onnx: going over a memory limit is the new `TurbonnxError::Budget { what, needed,
-  used, limit, kind }` instead of `Shape`: `kind` is `BudgetKind::Session` for the session
-  budget (`SessionOptions::max_session_bytes` / `TURBONNX_MAX_SESSION_BYTES`) and
-  `BudgetKind::Tensor` for the per-tensor cap (`TURBONNX_MAX_TENSOR_BYTES`). The messages are
-  unchanged. `Budget` is `#[non_exhaustive]` too, so a pattern on it needs `..`. A malformed
-  `TURBONNX_MAX_TENSOR_BYTES` value is still `Shape`.
+- turbonnx-onnx: going over a memory limit is the new `TurbonnxError::Budget { what, needed, used,
+  limit, kind }` instead of `Shape`: `kind` is `BudgetKind::Session` for the session budget
+  (`SessionOptions::max_session_bytes` / `TURBONNX_MAX_SESSION_BYTES`) and `BudgetKind::Tensor` for
+  the per-tensor cap (`TURBONNX_MAX_TENSOR_BYTES`). The messages are unchanged, except that a tensor
+  whose byte count overflows `usize` is now reported in bytes, saturated at the `u64` maximum
+  (18446744073709551615 on 64-bit hosts), instead of as an element count and element size. `Budget`
+  is `#[non_exhaustive]` too, so a pattern on it needs `..`. A malformed `TURBONNX_MAX_TENSOR_BYTES`
+  value is still `Shape`.
 - turbonnx-onnx: on Unix, external data is opened one path component at a time without
   following symbolic links, so a symbolic link anywhere on an external-data path is refused,
   including one that points within the model directory. Copy the file into place instead of
@@ -116,6 +118,12 @@ model files, and LLM decode work. Speed results for this milestone are not publi
 - Output bits change against 0.3.0 where an arithmetic order changed: Winograd convolutions, the
   MLAS softmax, DynamicQuantizeLinear-feeding convolutions on the own SGEMM, and LLM products of
   2 to 16 rows on aarch64. The reference models still meet their correctness bars.
+- The int8 speech model's correctness bar is margin-based: every frame where ORT's margin over
+  our token is at least 0.5 must take ORT's token, at least 0.99 of all frames must, and each
+  row's greedy CTC sequence may differ from ORT's by at most one token edit per exempt frame. It
+  was exact per-frame agreement. In int8 a near-tie frame is a rounding coin flip that ORT's own
+  unfused and threaded runs disagree on, so an exact bar tracked last-bit noise, not
+  correctness.
 
 ### Security
 
@@ -125,9 +133,9 @@ model files, and LLM decode work. Speed results for this milestone are not publi
   and 2^30 per load; its temporaries count against the session budget.
 - A panic inside turbonnx during an ONNX load or run is returned as `Err(Model)` (not with
   `panic = "abort"`).
-- External data: checked on the opened file (a regular file, one hard link, inside the model
-  directory, same device and inode), never opened through a symbolic link on Unix, and a FIFO
-  never blocks the load. Attribute tensors stored as external data are loaded too.
+- External data: checked on the opened file (a regular file inside the model directory; on Unix also
+  one hard link and the same device and inode), never opened through a symbolic link on Unix, and a
+  FIFO never blocks the load. Attribute tensors stored as external data are loaded too.
 - A duplicate initializer name, and an `int32_data` value out of range for an 8-bit tensor, are
   errors; an empty output whose other dims overflow is an error, not a panic.
 - `dql::quantize` and `gemm_checked` check their buffers with `assert!` in release builds.

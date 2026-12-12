@@ -76,7 +76,7 @@ memory between turbonnx builds or settings without timing ORT.
 | ONNX node tests | `rtol 1e-3`, `atol 1e-5`; integer and bool outputs exact |
 | Eight f32 real models | every output element within `rtol 1e-3`, `atol 1e-4` of ORT's default-session output |
 | RF-DETR nano int8 | same detections as ORT (matched boxes, IoU) |
-| Int8 speech model | same greedy CTC transcript; per-frame argmax agreement against the aarch64 fixture |
+| Int8 speech model | per-frame argmax against ORT's logits (the aarch64 fixture): every frame where ORT's margin over our token is at least 0.5 takes ORT's token, at least 0.99 of all frames do, and each row's greedy CTC sequence differs from ORT's by at most one token edit per exempt (near-tie) frame |
 | Integer nodes in the two int8 models | every ConvInteger and MatMulInteger node, re-run alone on the inputs ORT's unfused graph fed it, reproduces ORT's output bit for bit |
 | Threads | every output of the ten models is bit-identical at 1 and 8 threads |
 | Optimiser | the real-model checks pass with the optimiser on and off |
@@ -86,9 +86,14 @@ differences into different quantization levels. ORT's own default and unfused gr
 with each other by more than the element-wise tolerance on these two models, so element-wise
 parity with ORT is not a meaningful bar for them.
 
-On x86_64, the speech model reaches argmax 0.9933 against the aarch64 fixture, the same figure
-ORT x86 itself reaches, so the aarch64-derived bar of 1.0000 fails there. An x86 fixture set is
-planned for milestone X1.
+The speech model's bar is margin-based because, in int8, a frame where ORT scores our token
+nearly as high as its own is a rounding coin flip: a last-bit difference before a
+DynamicQuantizeLinear moves a whole quantization level, and ORT's own unfused and threaded runs
+disagree on such frames. A frame ORT ranks clearly differently is never exempt.
+
+On x86_64, 0.3.0 reached argmax 0.9933 against the aarch64 fixture, the same figure ORT x86
+itself reaches, and missed the 1.0000 bar 0.3.0 used. Whether x86 meets the current
+margin-based bar has not been measured. An x86 fixture set is planned for milestone X1.
 
 ## Reproducing the numbers
 

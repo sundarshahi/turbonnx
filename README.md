@@ -47,12 +47,12 @@ hard part.
   release (see [Memory](#memory)). Each tensor the ONNX runtime allocates is checked against a
   per-tensor cap (4 GiB by default), and each session against a memory budget.
 - **Model files are treated as untrusted input.** The goal is that a malformed or hostile `.onnx`
-  file, safetensors file, tokenizer or chat template produces an error, never a crash. Today
-  sizes are checked arithmetic, each ONNX session has a memory budget, constant folding at load
-  is bounded, a panic during an ONNX load or run is returned as an error, external-data paths
-  cannot leave the model's directory or pass through a link, pickle checkpoints are refused, and
-  fuzz targets cover ONNX loading and the prompt cache.
-  [docs/security.md](docs/security.md) says what is defended today and what is not.
+  file, safetensors file, tokenizer or chat template produces an error, never a crash. Today sizes
+  are checked arithmetic, each ONNX session has a memory budget, constant folding at load is
+  bounded, a panic during an ONNX load or run is returned as an error, external-data paths cannot
+  leave the model's directory or, on Unix, pass through a link, pickle checkpoints are refused, and
+  fuzz targets cover ONNX loading and the prompt cache. [docs/security.md](docs/security.md) says
+  what is defended today and what is not.
 - **ARM first.** Apple Silicon and Graviton-class (Neoverse N1) CPUs are the primary targets. The
   NEON f32 SGEMM and the SDOT int8 GEMM are ports of ONNX Runtime's MLAS kernels, and an I8MM
   int8 kernel runs where the CPU has it. Kernels are picked at run time, so one binary runs on
@@ -180,11 +180,11 @@ More in [LLMs](#llms) and [docs/llm.md](docs/llm.md).
 ## Supported models and operators
 
 **Operators.** 63 ONNX operators in the default domain, on f32, f64, i64, i32, i8, u8 and bool
-tensors: elementwise math and logic, shape and indexing, reductions, Softmax,
-LayerNormalization, BatchNormalization and InstanceNormalization, Dropout (inference), MatMul and Gemm, Conv, ConvTranspose and pooling,
-Resize and GridSample, TopK, and dynamic int8 quantization (DynamicQuantizeLinear,
-MatMulInteger, ConvInteger). [docs/operators.md](docs/operators.md) has the full list, the
-limits of each and the opsets the node tests cover.
+tensors: elementwise math and logic, shape and indexing, reductions, Softmax, LayerNormalization,
+BatchNormalization and InstanceNormalization, Dropout (inference), MatMul and Gemm, Conv,
+ConvTranspose and pooling, Resize and GridSample, TopK, and dynamic int8 quantization
+(DynamicQuantizeLinear, MatMulInteger, ConvInteger). [docs/operators.md](docs/operators.md) has the
+full list, the limits of each and the opsets the node tests cover.
 
 **Reference models.** These ten public models are the correctness and speed gate. Their files
 are not in this repository.
@@ -201,9 +201,9 @@ are not in this repository.
 | Speech-to-text | an int8 streaming CTC model |
 
 Eight are checked element by element against ONNX Runtime (`rtol 1e-3`, `atol 1e-4`). The two
-int8 models are checked by meaning (same detections, same transcript), and every integer node
-in them is checked bit for bit. [docs/benchmarks.md](docs/benchmarks.md#correctness-bars)
-explains why.
+int8 models are checked by meaning (same detections; for speech, the transcript within a
+near-tie allowance), and every integer node in them is checked bit for bit.
+[docs/benchmarks.md](docs/benchmarks.md#correctness-bars) explains why.
 
 Other models work if they stay inside the operator set. Run `turbonnx info` first.
 
@@ -334,7 +334,7 @@ f32.
 ```sh
 turbonnx fetch Qwen/Qwen3-0.6B                          # full checkpoint (HF_TOKEN for gated repos)
 turbonnx fetch google/gemma-4-12B-it --layers 0..6      # only the first 6 decoder layers
-turbonnx generate $M --prompt "The three primary colours are" --max-tokens 32   # the model's sampling, or greedy
+turbonnx generate $M --prompt "The three primary colours are" --max-tokens 32   # its own sampling
 turbonnx generate $M --chat "Explain RoPE in one paragraph." --temperature 0.7 --top-p 0.9 --seed 1
 turbonnx generate $M --chat "Fix the typo: teh cat sat" --greedy --lookup 8
 turbonnx verify $M --oracle dump.safetensors            # per-layer parity with a transformers dump
@@ -370,7 +370,7 @@ More in [docs/architecture.md](docs/architecture.md).
 |---|---|
 | macOS, Apple Silicon | Primary development and benchmark platform. CI runs the test suite on `macos-latest`. |
 | Linux aarch64 (for example AWS Graviton2, Neoverse N1) | Same kernels as Apple Silicon, at the `dotprod` level. Correctness is checked on a Mac with the higher features turned off (`TURBONNX_ISA=dotprod`). Not in CI, and no measurements on real hardware yet. |
-| Linux x86_64 | The unit suite passes (checked on a 4-vCPU x86_64 VM); CI runs it on `ubuntu-latest`. Speed is not tuned. One real-model check (the int8 speech model) misses its aarch64-derived bar on x86, as ONNX Runtime x86 itself does. |
+| Linux x86_64 | The unit suite passes (checked on a 4-vCPU x86_64 VM); CI runs it on `ubuntu-latest`. Speed is not tuned. The int8 speech model has not been measured on x86 under its current, margin-based bar (0.3.0 missed the earlier, exact bar there, as ONNX Runtime x86 itself does). |
 | Windows | Not tested. |
 
 turbonnx detects CPU features at run time, so one binary serves every CPU of an architecture. On
