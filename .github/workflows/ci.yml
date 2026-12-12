@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -201,6 +202,52 @@ jobs:
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
+
+  # Manual only (`gh workflow run ci.yml`): line coverage of the workspace tests, unioned over
+  # the runner's own level and every level below it, so each dispatch arm shows whether some
+  # level reached it.
+  coverage:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-llvm-cov
+      # A failing test still leaves its coverage: the exit codes go in the artifact, and the job
+      # fails at the end.
+      - name: cargo llvm-cov per level, one report
+        run: |
+          mkdir -p coverage
+          cargo run --release -q -p turbonnx-cli -- isa | tee coverage/isa.txt
+          cargo llvm-cov clean --workspace
+          status=0
+          for level in default dotprod neon scalar; do
+            if [ "$level" = default ]; then unset TURBONNX_ISA; else export TURBONNX_ISA=$level; fi
+            rc=0
+            cargo llvm-cov --no-report --workspace --release --no-fail-fast || rc=$?
+            echo "$level exit=$rc" | tee -a coverage/exit-codes.txt
+            [ "$rc" = 0 ] || status=1
+          done
+          unset TURBONNX_ISA
+          cargo llvm-cov report --release --summary-only | tee coverage/summary.txt
+          cargo llvm-cov report --release --lcov --output-path coverage/lcov.info
+          exit $status
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage
+          path: coverage
 
   cargo-deny:
     runs-on: ubuntu-latest
