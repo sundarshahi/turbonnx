@@ -41,9 +41,9 @@ Outside the crates:
    from [`proto/onnx.proto3`](../crates/turbonnx-onnx/proto/onnx.proto3), so no system `protoc`
    is needed.
 2. **Resolve external data.** A tensor stored outside the model must name a relative path, with
-   no `..` and no root, that stays inside the model's directory. On Unix it is opened one path
-   component at a time without following symbolic links, and must be a regular file with no
-   other hard link (see [security.md](security.md#files-and-paths)).
+   no `..` and no root, that stays inside the model's directory, and must be a regular file. On
+   Unix it is opened one path component at a time without following symbolic links, and must
+   have no other hard link (see [security.md](security.md#files-and-paths)).
 3. **Validate.** Every node is checked before anything runs: each op is in the
    default domain and implemented, its attributes are supported, every input is produced by
    something, outputs are unique (the graph is SSA), and there is no cycle. The first failure is
@@ -70,10 +70,10 @@ Runtime's own rewrite rules and levels:
 
 - level 1, repeated until nothing changes (at most 10 rounds): constant folding, Identity
   removal, BatchNormalization folded into Conv, Conv + bias Add;
-- level 2: the dynamic-int8 MatMul (DynamicQuantizeLinear → MatMulInteger → scale), MatMul +
-  bias Add, Conv + activation (Relu, Clip, HardSigmoid, Sigmoid), Conv + PRelu, Conv + Swish
+- level 2: the dynamic-int8 MatMul (DynamicQuantizeLinear → MatMulInteger → scale), MatMul + bias
+  Add, Conv + activation (Relu, Clip, HardSigmoid, HardSwish, Sigmoid), Conv + PRelu, Conv + Swish
   (Sigmoid·Mul), GELU, decomposed LayerNorm, QuickGelu;
-- level 3: Conv + residual Add + activation.
+- level 3: Conv + residual Add + activation (HardSwish included).
 
 Constant folding keeps a folded result only up to 64 MiB, folds only ops it can estimate, and
 bounds its work: at most 2^28 multiply-adds per node and 2^30 per load. A fold that would go
@@ -90,7 +90,7 @@ which is how the test suite proves the optimiser does not change correctness.
 - **Ownership.** At a value's last use, the op receives it owned and may reuse its buffer.
   Reshape, Flatten, Squeeze and Unsqueeze copy nothing.
 - **Activation reuse.** The session keeps large activation buffers between runs instead of
-  returning them to the allocator. Since 0.3.0 this is a planned scheme
+  returning them to the allocator. In unreleased G1 work this is a planned scheme
   (ONNX Runtime's "memory pattern"): the first run of an input shape records each buffer's size
   and lifetime, a plan packs buffers whose lifetimes do not overlap into shared slots, and later
   runs of that shape replay the plan. A mismatch falls back to plain allocation, never to a
