@@ -1377,8 +1377,8 @@ fn rss_plateaus_by_ten_runs() {
         );
         let [a, b, z] = [c.max_rss10, c.max_rss20, c.max_rss];
         let line = format!(
-            "{}: load + 1 run {:.1} MiB, after runs 10, 20, 30: {:.1} {:.1} {:.1} (in use {} {} {} KiB), \
-             replans {}",
+            "{}: load + 1 run {:.1} MiB, after runs 10, 20, 30: {:.1} {:.1} {:.1} \
+             (in use {} {} {} KiB), replans {}",
             m.display(),
             mib(c.max_rss1),
             mib(a),
