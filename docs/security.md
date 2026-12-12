@@ -51,7 +51,8 @@ privately.
 - **Constant folding is bounded.** It folds only ops whose output it can estimate, keeps results
   up to 64 MiB per node, and spends at most 2^28 multiply-adds per node and 2^30 per load. Its
   temporaries and results are charged to the session budget; a fold that would go over is
-  skipped and the node runs with the graph.
+  skipped and the node runs with the graph. A load that folded and then went over the budget
+  with its packed weights is loaded once more without folding.
 - The CPU kernels return an error for a wrong buffer length or an overflowing geometry.
 - A session's reused activation buffers are capped (`TURBONNX_ARENA_BYTES`, 1 GiB by default).
 - Two initializers with one name, and `int32_data` values out of range for an 8-bit tensor, are

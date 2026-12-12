@@ -130,7 +130,9 @@ model files, and LLM decode work. Speed results for this milestone are not publi
 - A per-session memory budget (see Added); every initializer, dense or sparse, is charged from
   its declared shape before it is decoded.
 - Constant folding folds only ops it can estimate and spends at most 2^28 multiply-adds per node
-  and 2^30 per load; its temporaries count against the session budget.
+  and 2^30 per load; its temporaries count against the session budget. A load from a file or
+  from bytes that folded constants and then went over the budget with its packed weights is
+  loaded once more without folding.
 - A panic inside turbonnx during an ONNX load or run is returned as `Err(Model)` (not with
   `panic = "abort"`).
 - External data: checked on the opened file (a regular file inside the model directory; on Unix also

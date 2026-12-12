@@ -156,8 +156,10 @@ two ways.
   against it. Concurrent runs on one session share it. Weights, and each op's buffers allocated
   through the shared size check (its outputs among them), are checked before they are
   allocated; anything else an op makes is counted once the op has run. A constant that would go
-  over when folded at load is not folded. The activation slots a session keeps between runs
-  (bounded by `TURBONNX_ARENA_BYTES`, freed by `Session::trim`) are not counted.
+  over when folded at load is not folded. Folding is charged before the packed weights are, so
+  when a load from a file or from bytes folded constants and then went over, turbonnx drops that
+  load and loads the model once more without folding. The activation slots a session keeps
+  between runs (bounded by `TURBONNX_ARENA_BYTES`, freed by `Session::trim`) are not counted.
 
 Going over either limit is `TurbonnxError::Budget { what, needed, used, limit, kind, .. }`,
 naming the tensor or node, and the session stays usable. Set a tighter budget per session with

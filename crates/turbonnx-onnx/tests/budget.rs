@@ -550,6 +550,63 @@ fn a_fold_over_the_budget_stays_unfolded() {
     assert_over_budget(err, "ConstantOfShape");
 }
 
+/// A load whose fold fits but whose packed forms then go over the budget is loaded again
+/// without folding, by `from_bytes` and `from_path_with_options`: the folded constant (8 MiB)
+/// took the room `w`'s int8 packing needs, and unfolded the session fits. A budget the
+/// unfolded load does not fit either is still refused.
+#[test]
+fn a_load_over_the_budget_after_folding_is_retried_unfolded() {
+    let k = 256;
+    let mut m = model(
+        vec![
+            node("MatMulInteger", &["x", "w"], &["y"]),
+            node("ConstantOfShape", &["shape"], &["c"]),
+            node("Add", &["v", "c"], &["z"]),
+        ],
+        vec![vi_dims("x", 3, &[1, k]), vi_dims("v", 1, &[1])],
+        &["y", "z"],
+    );
+    m.graph.as_mut().expect("graph").initializer = vec![
+        t_i8(&[k, k], vec![1; k * k]).to_proto("w"),
+        t_i64(&[1], vec![1 << 21]).to_proto("shape"),
+    ];
+    let bytes = prost::Message::encode_to_vec(&m);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("model.onnx");
+    std::fs::write(&path, &bytes).expect("write model");
+
+    let s = Session::from_bytes(&bytes, budget(64 * MIB)).expect("all of it fits");
+    assert_eq!(s.opt_stats().0["const_fold"], 1);
+    assert_eq!(s.prepacked_weights().0, 1);
+    let folded = s.budget_used().expect("a budget") as u64;
+    assert!(folded > 8 * MIB, "the folded constant is held: {folded}");
+
+    let tight = budget(folded - 1);
+    let err = Session::with_options(m, tight.clone()).expect_err("folded, the packing is over");
+    assert_over_budget(err, "the weights and their packed forms");
+    let loads = [
+        Session::from_bytes(&bytes, tight.clone()).expect("from_bytes, unfolded"),
+        Session::from_path_with_options(&path, tight).expect("from_path, unfolded"),
+    ];
+    for s in loads {
+        assert_eq!(s.opt_stats().0["const_fold"], 0);
+        assert_eq!(s.prepacked_weights().0, 1, "w is still packed");
+        let held = s.budget_used().expect("a budget") as u64;
+        assert!(held < MIB, "only w, its packing and shape are held: {held}");
+        s.run(feeds(vec![
+            ("x", t_i8(&[1, k], vec![1; k])),
+            ("v", t_f32(&[1], vec![1.0])),
+        ]))
+        .expect_err("c's 8 MiB at run time is over the budget");
+    }
+
+    let err = Session::from_bytes(&bytes, budget(MIB / 16)).expect_err("fits neither way");
+    assert!(
+        matches!(err, TurbonnxError::Budget { .. }),
+        "a budget error: {err:?}"
+    );
+}
+
 /// A Winograd-held weight's U is charged at load, so a budget the weights fit but U does not
 /// is refused naming the weight (aarch64 only: elsewhere no conv takes Winograd).
 #[cfg(target_arch = "aarch64")]

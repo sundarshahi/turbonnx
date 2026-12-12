@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use ndarray::{ArrayD, IxDyn};
 
-use crate::error::{Result, TurbonnxError};
+use crate::error::{BudgetKind, Result, TurbonnxError};
 use crate::model_info::{self, ValueInfo};
 use crate::onnx::{self, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto};
 use crate::ops::arena::{self, Arena};
@@ -79,7 +79,11 @@ impl SessionOptions {
     /// 4294967296 bytes more would take this session past its memory budget of 1073741824 bytes
     /// (0 in use; raise it with SessionOptions::max_session_bytes or
     /// TURBONNX_MAX_SESSION_BYTES)`. A constant that would go over when folded at load is not
-    /// folded (it runs with the graph). A run that fails this way leaves the session as it was.
+    /// folded (it runs with the graph). Folding comes before the packed forms are charged, so
+    /// when `from_path_with_options` or `from_bytes` folded constants and then went over, that
+    /// load is dropped and the model loaded once more without folding, which is the session
+    /// returned when it fits (the error otherwise). A run that fails this way leaves the
+    /// session as it was.
     ///
     /// ```
     /// use turbonnx_onnx::{BudgetKind, TurbonnxError};
@@ -563,10 +567,35 @@ impl Session {
     /// as `Err(Model)` naming the panic, as `run` does; see there.
     #[doc(hidden)]
     pub fn with_options(model: ModelProto, opts: SessionOptions) -> Result<Session> {
-        catch_panic("loading the model", || Session::build(model, opts))
+        catch_panic("loading the model", || {
+            Session::build(model, opts, true, &mut false)
+        })
     }
 
-    fn build(mut model: ModelProto, opts: SessionOptions) -> Result<Session> {
+    /// Builds a session from `decode()`'s model. A load that folded constants and then went
+    /// over the session budget (folding is charged before the packed forms are, so a fold
+    /// can take room a packing needs) is dropped whole, and the model is decoded again and
+    /// built without folding: the retry starts from nothing held, so it never holds two
+    /// loads at once, and a load that succeeds or folds nothing decodes once, as before.
+    fn load(decode: impl Fn() -> Result<ModelProto>, opts: SessionOptions) -> Result<Session> {
+        let mut folded = false;
+        match Session::build(decode()?, opts.clone(), true, &mut folded) {
+            Err(TurbonnxError::Budget {
+                kind: BudgetKind::Session,
+                ..
+            }) if folded => Session::build(decode()?, opts, false, &mut folded),
+            r => r,
+        }
+    }
+
+    /// `fold` false leaves out constant folding; `folded` is set once folding has made a
+    /// constant.
+    fn build(
+        mut model: ModelProto,
+        opts: SessionOptions,
+        fold: bool,
+        folded: &mut bool,
+    ) -> Result<Session> {
         turbonnx_cpu::isa::check_env().map_err(|e| TurbonnxError::Model(e.to_string()))?;
         let mut graph = model
             .graph
@@ -688,10 +717,11 @@ impl Session {
         // Constant folding runs ops: what they allocate is charged as at run time.
         let metered = budget::meter(budget.as_ref());
         let opt_stats = match onnx_opsets.iter().collect::<Vec<_>>()[..] {
-            [&opset] => optimize(&mut graph, &mut initializers, opset)?,
+            [&opset] => optimize(&mut graph, &mut initializers, opset, fold)?,
             _ => OptStats::default(),
         };
         drop(metered);
+        *folded = opt_stats.0.get("const_fold").is_some_and(|&n| n > 0);
         if let Some(b) = &budget {
             let bytes = initializers.values().map(Tensor::nbytes).sum();
             b.resync("the initializers left after optimizing", bytes)?;
@@ -880,7 +910,7 @@ impl Session {
     /// as `Err(Model)` naming the panic, as `run` does; see there.
     pub fn from_path_with_options(path: &Path, opts: SessionOptions) -> Result<Session> {
         catch_panic("loading the model", || {
-            Session::with_options(onnx::load_model_mapped(path)?, opts)
+            Session::load(|| onnx::load_model_mapped(path), opts)
         })
     }
 
@@ -895,7 +925,7 @@ impl Session {
     /// turbonnx while it loads is returned as `Err(Model)`, as `run` does; see there.
     pub fn from_bytes(bytes: &[u8], opts: SessionOptions) -> Result<Session> {
         catch_panic("loading the model", || {
-            Session::build(onnx::decode_model(bytes)?, opts)
+            Session::load(|| onnx::decode_model(bytes), opts)
         })
     }
 

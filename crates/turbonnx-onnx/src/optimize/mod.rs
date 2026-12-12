@@ -64,12 +64,18 @@ pub struct OptStats(pub BTreeMap<&'static str, usize>);
 
 type Pass = fn(&mut Ctx) -> Result<usize>;
 
+/// Runs every pass `TURBONNX_DISABLE_OPT` leaves on; `fold` false also leaves out
+/// `const_fold`.
 pub(crate) fn optimize(
     graph: &mut GraphProto,
     init: &mut HashMap<String, Tensor>,
     opset: i64,
+    fold: bool,
 ) -> Result<OptStats> {
-    let off = disabled(std::env::var(DISABLE_OPT_ENV).ok().as_deref())?;
+    let mut off = disabled(std::env::var(DISABLE_OPT_ENV).ok().as_deref())?;
+    if !fold {
+        off.push("const_fold");
+    }
     let mut cx = Ctx::new(graph, init, opset);
     let mut stats = OptStats(PASSES.iter().map(|&p| (p, 0)).collect());
     let mut run = |cx: &mut Ctx, name: &'static str, pass: Pass| -> Result<usize> {
