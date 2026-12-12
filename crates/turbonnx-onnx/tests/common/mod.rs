@@ -563,3 +563,22 @@ pub fn peak_rss_bytes() -> u64 {
         raw * 1024
     }
 }
+
+/// Bytes the allocator has handed out and not had back, over every zone
+/// (`malloc_zone_statistics`). Unlike the peak RSS it grows by exactly what is leaked, even when
+/// the leak lands in pages the allocator already keeps resident. `None` off macOS: glibc's
+/// `mallinfo2` is unmeasured here (G-R10).
+pub fn malloc_in_use_bytes() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: a null zone sums every zone into the plain-integer struct it is handed.
+        let st = unsafe {
+            let mut st: libc::malloc_statistics_t = std::mem::zeroed();
+            libc::malloc_zone_statistics(std::ptr::null_mut(), &mut st);
+            st
+        };
+        Some(st.size_in_use as u64)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    None
+}

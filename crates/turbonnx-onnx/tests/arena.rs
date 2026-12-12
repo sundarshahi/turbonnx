@@ -257,6 +257,8 @@ fn arena_child() {
     let mut out = Vec::new();
     let mut bytes = Vec::new();
     let (mut rss1, mut rss10, mut rss20) = (0, 0, 0);
+    let in_use = || common::malloc_in_use_bytes().unwrap_or(0);
+    let (mut use10, mut use20) = (0, 0);
     for run in 0..runs {
         drop(out);
         out = s.run(feeds[run % feeds.len()].clone()).expect("run");
@@ -265,9 +267,11 @@ fn arena_child() {
         }
         if run == 9 {
             rss10 = common::peak_rss_bytes();
+            use10 = in_use();
         }
         if run == 19 {
             rss20 = common::peak_rss_bytes();
+            use20 = in_use();
         }
         if model == "range" {
             bytes.extend(out.iter().flat_map(|(n, t)| t.to_pb_bytes(n)));
@@ -275,6 +279,7 @@ fn arena_child() {
     }
     // Read before the outputs are serialised, which allocates on its own.
     let rss = common::peak_rss_bytes();
+    let use_end = in_use();
     if model != "range" {
         bytes = out.iter().flat_map(|(n, t)| t.to_pb_bytes(n)).collect();
     }
@@ -294,6 +299,9 @@ fn arena_child() {
     println!("MAXRSS1={rss1}");
     println!("MAXRSS10={rss10}");
     println!("MAXRSS20={rss20}");
+    println!("INUSE10={use10}");
+    println!("INUSE20={use20}");
+    println!("INUSE={use_end}");
 }
 
 /// What a child reported.
@@ -313,6 +321,11 @@ struct Child {
     max_rss10: u64,
     max_rss20: u64,
     max_rss: u64,
+    /// Bytes the allocator had handed out after runs 10 and 20 and after all the runs (0 where
+    /// `common::malloc_in_use_bytes` reads nothing, or for fewer runs).
+    in_use10: u64,
+    in_use20: u64,
+    in_use: u64,
     /// No slots were parked (`arena_stats()` is `None`).
     none: bool,
     replans: u64,
@@ -368,6 +381,9 @@ fn child_on(model: &str, cap: &str, threads: Option<usize>) -> Child {
         max_rss10: field("MAXRSS10="),
         max_rss20: field("MAXRSS20="),
         max_rss: field("MAXRSS="),
+        in_use10: field("INUSE10="),
+        in_use20: field("INUSE20="),
+        in_use: field("INUSE="),
         none: field("NONE=") == 1,
         replans: field("REPLANS="),
     }
@@ -1313,18 +1329,26 @@ fn yunet_load_plus_one_run_does_not_regress() {
     );
 }
 
-/// Every fixture model, in a fresh child on 1 rayon thread: RSS reaches its plateau by run
-/// 10. Peak RSS is read after runs 10, 20 and 30, and a model fails when both windows grow by
-/// more than 0.5 MiB, or when run 30 ends more than 3 MiB above run 10. Memory lost every run,
-/// or a plan that keeps changing, grows steadily and fails; a one-off step (the allocator or
-/// the page cache, seen up to +1.7 MiB in one window at load 3-5) shows in one window only and
-/// passes. One thread, so every run makes the same allocations in the same order: on more, the
-/// workers' own buffers (sgemm packing, depthwise planes) land on whichever thread runs them and
-/// lift the high-water mark between runs 10 and 20 with no slots at all (G1 Task 4 round 0,
-/// default threads: PP-OCRv5 det plain +3.0 MiB, BASE +5.1; 2 threads: up to +1.8 with slots;
-/// 1 thread: +0.5 at most). On macOS and on Linux with glibc (G1 Task 9c: every model flat
-/// from run 10 to 30 there, with or without `MALLOC_ARENA_MAX=2`); not on other allocators,
-/// which are unmeasured (G-R10).
+/// Every fixture model, in a fresh child on 1 rayon thread: memory reaches its plateau by run
+/// 10. A model fails on either of two reads after runs 10, 20 and 30:
+/// - On macOS, the bytes the allocator has handed out and not had back
+///   (`common::malloc_in_use_bytes`) grow by more than 128 KiB from run 10 to run 30. One thread
+///   makes the same allocations in the same order every run, so a clean tree measures exactly 0
+///   B on all ten models; a lost block shows in full even where the peak RSS hides it under the
+///   run's own high-water mark. A planted 64 KiB/run leak (and 32 KiB/run) failed all ten models
+///   in each of 4 runs (2 at 32) at load 5-19 (G1 Task 9d3), where the peak rule below alone
+///   failed one model in one run of the four.
+/// - Peak RSS: both windows grow by more than 0.5 MiB, or run 30 ends more than 3 MiB above run
+///   10. A one-off step (the allocator or the page cache, seen up to +1.7 MiB in one window at
+///   load 3-5) shows in one window only and passes. This is the only read on Linux with glibc
+///   (G1 Task 9c: every model flat from run 10 to 30 there, with or without
+///   `MALLOC_ARENA_MAX=2`), whose allocated-bytes counter is unmeasured here.
+///
+/// One thread, as on more the workers' own buffers (sgemm packing, depthwise planes) land on
+/// whichever thread runs them and lift the high-water mark between runs 10 and 20 with no slots
+/// at all (G1 Task 4 round 0, default threads: PP-OCRv5 det plain +3.0 MiB, BASE +5.1; 2
+/// threads: up to +1.8 with slots; 1 thread: +0.5 at most). Not on other allocators, which are
+/// unmeasured (G-R10).
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES"]
 fn rss_plateaus_by_ten_runs() {
@@ -1337,6 +1361,7 @@ fn rss_plateaus_by_ten_runs() {
     }
     let mib = |b: u64| b as f64 / MIB as f64;
     let (half, three) = (MIB as u64 / 2, 3 * MIB as u64);
+    let slack = MIB as u64 / 8;
     let mut bad = Vec::new();
     for m in fixture_models() {
         let c = child_on(
@@ -1346,16 +1371,21 @@ fn rss_plateaus_by_ten_runs() {
         );
         let [a, b, z] = [c.max_rss10, c.max_rss20, c.max_rss];
         let line = format!(
-            "{}: load + 1 run {:.1} MiB, after runs 10, 20, 30: {:.1} {:.1} {:.1}, replans {}",
+            "{}: load + 1 run {:.1} MiB, after runs 10, 20, 30: {:.1} {:.1} {:.1} (in use {} {} {} KiB), \
+             replans {}",
             m.display(),
             mib(c.max_rss1),
             mib(a),
             mib(b),
             mib(z),
+            c.in_use10 >> 10,
+            c.in_use20 >> 10,
+            c.in_use >> 10,
             c.replans
         );
         println!("{line}");
-        if (b > a + half && z > b + half) || z > a + three {
+        let leaks = c.in_use10 > 0 && c.in_use > c.in_use10 + slack;
+        if (b > a + half && z > b + half) || z > a + three || leaks {
             bad.push(line);
         }
     }
