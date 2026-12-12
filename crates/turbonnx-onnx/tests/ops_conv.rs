@@ -480,7 +480,16 @@ fn conv_huge_pad_is_err_not_panic() {
         1,
     )
     .expect_err("a too-large output buffer must be Err, not a capacity-overflow panic");
-    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+    assert!(
+        matches!(
+            err,
+            turbonnx_onnx::TurbonnxError::Budget {
+                kind: turbonnx_onnx::BudgetKind::Tensor,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 /// `x=[1,1,3]`, `w=[1,1,1]`, `strides=[2^61]`: `out_size = (in-1)*stride +
@@ -499,7 +508,16 @@ fn conv_transpose_huge_stride_is_err_not_panic() {
         1,
     )
     .expect_err("a too-large output buffer must be Err, not a capacity-overflow panic");
-    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+    assert!(
+        matches!(
+            err,
+            turbonnx_onnx::TurbonnxError::Budget {
+                kind: turbonnx_onnx::BudgetKind::Tensor,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
