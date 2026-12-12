@@ -603,9 +603,8 @@ pub fn assert_peak_under(peak: Option<u64>, limit: u64, what: &str) {
 /// (`malloc_zone_statistics`), and on Linux with glibc over every arena plus its mmapped blocks
 /// (`mallinfo2`, glibc 2.33 and later: `uordblks + hblkhd`). Unlike the peak RSS it grows by what
 /// is leaked, rounded to the allocator's size class, even when the leak lands in pages the
-/// allocator already keeps resident. `None` on other allocators (G-R10). The glibc read is
-/// unverified on this branch's development host (macOS); G1 Task 10c checks it in a glibc
-/// container.
+/// allocator already keeps resident. `None` on other allocators (G-R10). The glibc read has not
+/// run on a glibc host yet (`docs/bench/g1.md`, Linux/glibc).
 pub fn malloc_in_use_bytes() -> Option<u64> {
     #[cfg(target_vendor = "apple")]
     {

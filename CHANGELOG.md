@@ -191,9 +191,10 @@ G1's bars are not loosened. Each miss is measured, with its per-op gaps and next
   stay flat.
 - **UNVERIFIED:**
   - Real Graviton2 (t4g) speed and memory: nothing ran on one (milestone P1's real-host check).
-  - Linux/glibc: the planned container check did not run (the container engine's storage was
-    read-only). The glibc bytes-in-use plateau guard, the page-size check, glibc-vs-macOS output md5s,
-    the full-depth lookup row identity and VmHWM are a follow-up.
+  - Linux/glibc: the planned container check did not run (the local container engine was
+    unavailable). The glibc bytes-in-use plateau guard, the page-size check, glibc-vs-macOS output
+    md5s, the full-depth lookup row identity and VmHWM stay unverified; `docs/bench/g1.md` says how
+    to run them.
   - LLM decode changes against real checkpoints (synthetic weights only).
   - FreeBSD and NetBSD path walks (compile-checked in CI only).
 - **Coverage of the ISA arms** is a manual CI job that skips two qgemm tests too slow under

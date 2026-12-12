@@ -1340,7 +1340,7 @@ fn yunet_load_plus_one_run_does_not_regress() {
 ///   (`common::malloc_in_use_bytes`) grow by more than 64 KiB in both windows, 10 to 20 and 20 to
 ///   30; a one-off step shows in one window only and passes, as for the peak. One thread makes the
 ///   same allocations in the same order every run, so a clean tree measures exactly 0 B on all ten
-///   models (macOS, G1 Task 9d3; glibc unmeasured until G1 Task 10c); a lost block shows in full
+///   models (macOS, G1 Task 9d3; glibc unmeasured); a lost block shows in full
 ///   even where the peak RSS hides it under the run's own high-water mark. A planted 64 KiB/run
 ///   leak failed all ten models in each of 4 runs at load 2.8-5.9, and a 32 KiB/run leak all ten in
 ///   each of 2 runs at load 2.8-4.1 (G1 Task 9d3), where the peak rule below alone failed 1 to 3
@@ -1353,7 +1353,7 @@ fn yunet_load_plus_one_run_does_not_regress() {
 ///   with 0 B more in use (G1 Task 9d3), which is the allocator or the page cache, not a leak.
 ///   Elsewhere the clause stands alone. On glibc the peak read alone was flat on every model
 ///   from run 10 to 30 (G1 Task 9c, with or without `MALLOC_ARENA_MAX=2`); its in-use read
-///   (`mallinfo2`) is new and runs first in G1 Task 10c's glibc container.
+///   (`mallinfo2`) has not run on a glibc host yet (`docs/bench/g1.md`, Linux/glibc).
 ///
 /// One thread, as on more the workers' own buffers (sgemm packing, depthwise planes) land on
 /// whichever thread runs them and lift the high-water mark between runs 10 and 20 with no slots
