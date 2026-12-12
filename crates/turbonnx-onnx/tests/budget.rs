@@ -355,8 +355,8 @@ fn f32_packed_forms_count_at_load() {
     let w_bytes = (k * k * 4) as u64;
     let s = Session::with_options(m.clone(), budget(64 * MIB)).expect("load");
     let held = s.budget_used().expect("a budget") as u64;
-    if s.prepacked_f32_weights().0 == 0 {
-        // x86_64 and the other non-aarch64 targets: no f32 packing exists.
+    if !cfg!(target_arch = "aarch64") {
+        // Only aarch64 builds f32 packings; elsewhere w alone is held.
         assert_eq!(s.prepacked_f32_weights(), (0, 0));
         assert_eq!(held, w_bytes, "w alone is held");
         return;
