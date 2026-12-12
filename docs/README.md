@@ -23,9 +23,11 @@ Start with the [project README](../README.md) for what turbonnx is, its status a
 | Page | What it covers |
 |---|---|
 | [benchmarks.md](benchmarks.md) | How speed, memory and correctness are measured against ONNX Runtime, and how to reproduce |
+| [bench/g1.md](bench/g1.md) | The 0.4.0 results: three speed columns, per-op gaps, memory, fit table, bit changes, what is UNVERIFIED |
+| [bench/g1-generated.md](bench/g1-generated.md) | Every table behind g1.md, verbatim |
 | [bench/o2.md](bench/o2.md) | The 0.3.0 results: speed, per-op gaps, memory, bit-change audit, x86 |
 | [bench/o2-repeat.md](bench/o2-repeat.md) | The second 0.3.0 pass |
-| [bench/g1-baseline.md](bench/g1-baseline.md) | The G1 starting point: N1 features at 2 threads (work in progress) |
+| [bench/g1-baseline.md](bench/g1-baseline.md) | The G1 starting point: N1 features at 2 threads |
 | [bench/o2-baseline.md](bench/o2-baseline.md) | The O2 starting point |
 | [bench/m1.md](bench/m1.md) | The 0.1.0 results (superseded) |
 | [bench/l1.md](bench/l1.md) | LLM decode time at Qwen3-0.6B's shapes |

@@ -10,7 +10,7 @@ C++ anywhere in the build: no ONNX Runtime library, no BLAS, no system `protoc`,
 is checked against ONNX Runtime 1.32 for ONNX models and against Hugging Face transformers 5.26
 for LLMs.
 
-It is young (0.3.0) and not yet on crates.io. Read [Status](#status) before you depend on it.
+It is young (0.4.0) and not yet on crates.io. Read [Status](#status) before you depend on it.
 
 ## Contents
 
@@ -87,12 +87,12 @@ turbonnx **is not**, today:
 | Area | State |
 |---|---|
 | ONNX correctness | 63 ops. 485 vendored ONNX node tests are active: 468 pass, and 17 are known gaps that are refused, not answered wrongly. Ten real models match ONNX Runtime 1.32 (see [correctness bars](docs/benchmarks.md#correctness-bars)). |
-| ONNX speed, aarch64 | Tuned in 0.3.0 (milestone O2). Within 1.10× of ONNX Runtime on 4 of 10 models at 1 thread. Unreleased ARM work (milestone G1) adds more kernels; its numbers come with the next release. |
+| ONNX speed, aarch64 | Tuned in 0.4.0 (milestone G1). At or under ONNX Runtime's time on 6 of 10 models at 1 thread, 3 of 10 at default threads and 7 of 10 in the Graviton2 setting, in both measured passes. Not yet measured on real Graviton hardware. |
 | ONNX speed, x86_64 | Not tuned. Correct, but 0.6–19× ONNX Runtime's time (see [CHANGELOG](CHANGELOG.md)). |
 | LLMs | f32 only, seven families, verified layer by layer against transformers. Prompt cache, prompt lookup, stop strings and a thinking budget. No quantized weights, no server. |
 | API stability | None yet. Public APIs may change in any 0.x release. |
 | Packaging | Not on crates.io. Build from source. `turbonnx-llm` needs this workspace's patched MiniJinja (see [docs/llm.md](docs/llm.md#using-turbonnx-llm-as-a-library)). |
-| Releases | Tags `v0.1.0`, `v0.2.0`, `v0.3.0`. See [CHANGELOG.md](CHANGELOG.md). |
+| Releases | Tags `v0.1.0`, `v0.2.0`, `v0.3.0`; 0.4.0 is not tagged yet. See [CHANGELOG.md](CHANGELOG.md). |
 | CI | What [CI](.github/workflows/ci.yml) runs: `clippy` (also with `--all-features`) and release-mode `cargo test` on Linux x86_64, Linux aarch64 and macOS (Apple Silicon), plus the CLI's test-hook tests; `cargo fmt` on Linux x86_64; tests with overflow checks and debug assertions on Linux x86_64 and macOS; the tests again at `TURBONNX_ISA` `dotprod`, `neon` and `scalar` on both aarch64 runners. Also: tests on Windows, `cargo check` at Rust 1.89 and for FreeBSD and NetBSD, each fuzz target for 60 s, and `cargo deny`. |
 | Real-model gate | CI can't run `cargo test -p turbonnx-onnx --release -- --ignored`, because the models aren't in the repository; it runs locally before every release. |
 | Hardening | Per-session memory budget, bounded constant folding, a panic boundary around ONNX load and run, and fuzz targets (each run for 60 s in CI; not continuous fuzzing). No panic boundary on the LLM path. See [docs/security.md](docs/security.md#hardening-status). |
@@ -211,47 +211,45 @@ Other models work if they stay inside the operator set. Run `turbonnx info` firs
 ## Speed against ONNX Runtime
 
 Measured on an Apple M2 Pro (10 cores, macOS 27.0.1) against ONNX Runtime 1.32.0 with
-`CPUExecutionProvider`, at turbonnx 0.3.0, on 2026-12-08. Median latency, both runtimes
-unprofiled, interleaved over 7 rounds. "×ORT" is turbonnx time divided by ONNX Runtime time:
-**below 1.00 is faster, above 1.00 is slower.** Source: the gate-pass summary in
-[docs/bench/o2.md](docs/bench/o2.md).
+`CPUExecutionProvider`, at turbonnx 0.4.0, on 2026-12-12. Median latency, both runtimes
+unprofiled, interleaved over 7 rounds, two passes. "×ORT" is turbonnx time divided by ONNX Runtime
+time: **below 1.00 is faster, above 1.00 is slower.** Source: [docs/bench/g1.md](docs/bench/g1.md).
 
-| Model | 1 thread: turbonnx ms | ORT ms | ×ORT | default threads: turbonnx ms | ORT ms | ×ORT |
-|---|---|---|---|---|---|---|
-| YuNet | 21.6 | 18.8 | 1.15 | 10.1 | 10.8 | 0.94 |
-| AuraFace | 459.2 | 394.2 | 1.16 | 128.0 | 118.0 | 1.08 |
-| MiniFASNet v2 | 2.2 | 2.3 | 0.96 | 2.7 | 1.4 | 1.93 |
-| RTMPose-t | 21.1 | 17.0 | 1.24 | 13.3 | 5.6 | 2.37 |
-| RF-DETR nano fp32 | 621.1 | 531.9 | 1.17 | 171.6 | 126.4 | 1.36 |
-| RF-DETR nano int8 | 361.4 | 243.5 | 1.48 | 134.5 | 63.4 | 2.12 |
-| PP-OCRv6 det | 1329.6 | 1350.3 | 0.98 | 412.9 | 428.2 | 0.96 |
-| PP-OCRv5 det | 119.3 | 128.8 | 0.93 | 55.7 | 49.9 | 1.12 |
-| PP-OCRv5 rec deva | 27.0 | 32.5 | 0.83 | 15.8 | 11.2 | 1.42 |
-| STT int8 | 924.2 | 860.1 | 1.07 | 205.9 | 192.4 | 1.07 |
+| Model | 1 thread ×ORT (pass 1 / 2) | default threads ×ORT (pass 1 / 2) | Graviton2 setting ×ORT (pass 1 / 2) |
+|---|---|---|---|
+| YuNet | 1.03 / 1.01 | 0.70 / 0.69 | 0.94 / 0.96 |
+| AuraFace | 0.85 / 0.83 | 0.76 / 0.71 | 0.77 / 0.78 |
+| MiniFASNet v2 | 0.95 / 0.94 | 1.88 / 2.16 | 0.84 / 0.87 |
+| RTMPose-t | 1.13 / 1.13 | 1.90 / 1.73 | 1.09 / 1.19 |
+| RF-DETR nano fp32 | 0.97 / 0.98 | 1.02 / 0.94 | 0.97 / 0.99 |
+| RF-DETR nano int8 | 1.13 / 1.16 | 1.48 / 1.18 | 1.16 / 1.15 |
+| PP-OCRv6 det | 0.88 / 0.87 | 0.80 / 0.68 | 0.84 / 0.86 |
+| PP-OCRv5 det | 0.97 / 0.93 | 1.15 / 0.91 | 0.85 / 0.88 |
+| PP-OCRv5 rec deva | 0.79 / 0.76 | 1.31 / 1.10 | 0.76 / 0.78 |
+| STT int8 | 1.05 / 1.06 | 1.11 / 1.00 | 1.08 / 1.08 |
+
+The "Graviton2 setting" runs turbonnx with Neoverse N1 features only (`TURBONNX_ISA=dotprod`) at 2
+threads, against ONNX Runtime at 2 intra-op threads, on the same M2 Pro.
 
 What this shows:
 
-- **turbonnx is not at parity with ONNX Runtime.** The 0.3.0 bar was ≤ 1.10× on every model in
-  both modes. Counting only models that met it in both measured passes, it is met on 4 of 10 at
-  1 thread and 2 of 10 at default threads.
-- **Small models lose most at default threads** (MiniFASNet 1.93×, RTMPose 2.37×). Splitting each
-  small node across threads costs more than it saves.
-- **The int8 detector is the slowest model** (1.48× at 1 thread, 2.12× at default threads).
-- **Default-thread numbers are noisy.** The machine's 1-minute load average was 2.3–6.7 during the
-  runs. A second pass ([docs/bench/o2-repeat.md](docs/bench/o2-repeat.md)) moved some ratios
-  (STT int8 at default threads: 1.07× in one pass, 1.40× in the other). 1-thread ratios repeat
-  within ±0.05 on 8 of 10 models.
-- For each model that misses, [docs/bench/o2.md](docs/bench/o2.md) lists its largest per-op gaps
-  and the kernel that would close each one.
+- **turbonnx is not yet faster than ONNX Runtime on every model.** The 0.4.0 bar is ≤ 1.00× on every
+  model in every column. Counting only models within it in both passes: 6 of 10 at 1 thread, 3 of 10 at
+  default threads and 7 of 10 in the Graviton2 setting.
+- **Against 0.3.0 on the same machine,** 0.4.0 takes 0.56× to 1.00× of 0.3.0's time on every model at
+  1 thread, 2 threads and default threads.
+- **Small models still lose at default threads** (MiniFASNet 1.88× / 2.16×, RTMPose 1.90× / 1.73×).
+- **The int8 models trail most at 1 thread and in the Graviton2 setting**, where their Softmax and Erf
+  keep the arithmetic the int8 correctness bars need. In the Graviton2 setting ONNX Runtime keeps its I8MM
+  kernels, which a real Graviton2 doesn't have, so those two rows are pessimistic for turbonnx.
+- **Default-thread numbers are noisy.** Other work kept the machine's 1-minute load at 2.5–8.7; the first
+  pass's default-thread rows from RF-DETR int8 on ran above 3. 1-thread ratios repeat within ±0.04.
+- **Nothing has been measured on real Graviton hardware.** The Graviton2 setting runs the code an N1
+  runs, not at an N1's speed.
+- For each model that misses, [docs/bench/g1.md](docs/bench/g1.md) lists its largest per-op gaps and the
+  lever that would close each one.
 
-**Graviton-class setting (work in progress).** Milestone G1 measures a second mode:
-Neoverse N1 features only (`TURBONNX_ISA=dotprod`) at 2 threads, on the same M2 Pro, against ORT
-at 2 intra-op threads. At its starting point (2026-12-09, before the G1 kernel work) the ratios
-were 0.92× to 1.63× ([docs/bench/g1-baseline.md](docs/bench/g1-baseline.md)). Two caveats: ORT
-cannot be limited to N1 features, so it keeps using I8MM on the int8 rows; and nothing has been
-measured on real Graviton hardware yet.
-
-**x86_64.** Not tuned. On a 4-vCPU x86_64 VM, turbonnx took 0.6–19× ONNX Runtime's time (see the
+**x86_64.** Not tuned. On a 4-vCPU x86_64 VM, turbonnx 0.3.0 took 0.6–19× ONNX Runtime's time (see the
 0.3.0 known gaps in [CHANGELOG.md](CHANGELOG.md)). There, f32 MatMul, Gemm and Conv run on the
 `gemm` crate's AVX2/FMA kernels and other ops use portable code.
 
@@ -260,29 +258,35 @@ How the numbers are taken, and how to reproduce them: [docs/benchmarks.md](docs/
 ## Memory
 
 Peak resident memory (RSS) for loading the model and running it once, in MiB, against ONNX
-Runtime's net RSS (its process minus a Python process that only imports and reads the inputs).
-Same machine and run as the speed table. Source: the gate-pass peak RSS table in
-[docs/bench/o2.md](docs/bench/o2.md).
+Runtime's net RSS (its process minus a Python process that only imports and reads the inputs), at 2
+threads and at default threads. Same machine as the speed table; each figure is the median of 5 fresh
+processes. Source: [docs/bench/g1.md](docs/bench/g1.md#memory).
 
-| Model | Model file | turbonnx load + 1 run | ORT net | Ratio |
-|---|---|---|---|---|
-| YuNet | 0.2 | 47 | 24 | 1.94 |
-| AuraFace | 248.6 | 284 | 382 | 0.74 |
-| MiniFASNet v2 | 1.7 | 10 | 14 | 0.70 |
-| RTMPose-t | 12.7 | 35 | 33 | 1.07 |
-| RF-DETR nano fp32 | 103.1 | 151 | 182 | 0.83 |
-| RF-DETR nano int8 | 27.5 | 77 | 97 | 0.79 |
-| PP-OCRv6 det | 59.2 | 280 | 257 | 1.09 |
-| PP-OCRv5 det | 4.6 | 85 | 80 | 1.06 |
-| PP-OCRv5 rec deva | 7.6 | 22 | 31 | 0.70 |
-| STT int8 | 348.4 | 522 | 589 | 0.89 |
+| Model | Model file | turbonnx, 2 threads | ×ORT | turbonnx, default threads | ×ORT | ORT net |
+|---|---|---|---|---|---|---|
+| YuNet | 0.2 | 36.1 | 1.50 | 44.9 | 1.86 | 24.1 |
+| AuraFace | 248.6 | 351.3 | 0.93 | 355.2 | 0.94 | 378.4 |
+| MiniFASNet v2 | 1.7 | 10.3 | 0.77 | 11.0 | 0.82 | 13.4 |
+| RTMPose-t | 12.7 | 31.4 | 0.81 | 32.4 | 0.84 | 38.8 |
+| RF-DETR nano fp32 | 103.1 | 151.4 | 0.88 | 158.0 | 0.92 | 172.2 |
+| RF-DETR nano int8 | 27.5 | 66.9 | 0.80 | 72.1 | 0.86 | 84.1 |
+| PP-OCRv6 det | 59.2 | 243.7 | 0.95 | 263.4 | 1.03 | 256.9 |
+| PP-OCRv5 det | 4.6 | 71.3 | 0.89 | 83.4 | 1.04 | 79.9 |
+| PP-OCRv5 rec deva | 7.6 | 20.2 | 0.69 | 22.0 | 0.75 | 29.2 |
+| STT int8 | 348.4 | 469.3 | 0.75 | 479.0 | 0.77 | 622.6 |
 
-- turbonnx uses less memory than ONNX Runtime on 6 of 10 models, and at most 1.2× on 9 of 10.
-- **YuNet is the exception at 1.94×.** macOS's allocator keeps its freed 6.25 MiB activations
-  resident. [docs/bench/o2.md](docs/bench/o2.md) measures where the bytes go. Unreleased G1
-  work adds planned activation slots (ONNX Runtime's "memory pattern") to fix this; their
-  measured effect is not published yet.
+- turbonnx is at most 1.2× ONNX Runtime on 9 of 10 models, and uses less memory than it on 9 of 10 at 2
+  threads and 7 of 10 at default threads.
+- **YuNet is the exception at 1.50× / 1.86×.** Planned activation slots (ONNX Runtime's "memory
+  pattern") did not close it: plain allocation measures the same. The rest is the process baseline, the
+  run's inputs and outputs and the worker threads' own buffers, which ONNX Runtime's net figure has no
+  counterpart for.
+- AuraFace holds about 70 MiB more than in 0.3.0: Winograd keeps each sped-up convolution's weight in its
+  transformed form (it runs 1.35× faster at 1 thread for it).
+- Peak RSS after 10 runs grows past load + 1 run by up to 18 MiB on some models; 0.3.0 and plain
+  allocation grow too, and the plateau over runs 10 to 30 is flat ([g1.md](docs/bench/g1.md#memory)).
 - Every model's load peak is within 1.3× its file size + 30 MiB.
+- These are macOS figures. Linux (glibc) and real Graviton hosts are not measured for 0.4.0.
 
 How memory behaves:
 
@@ -299,8 +303,8 @@ How memory behaves:
   budget with `SessionOptions::max_session_bytes` or `TURBONNX_MAX_SESSION_BYTES` (`0` turns it
   off).
 - **Speed for memory.** `SessionOptions::prefer_speed(true)` holds every eligible 3x3
-  convolution in Winograd's form (aarch64): AuraFace ran 1.15–1.37× faster for a load peak of
-  408 MiB instead of 334 MiB. Details: [docs/configuration.md](docs/configuration.md#memory-limits).
+  convolution in Winograd's form (aarch64): AuraFace ran 1.16× faster at 1 thread and 1.20× at
+  default threads, for a load peak of 408 MiB instead of 333 MiB ([g1.md](docs/bench/g1.md)). Details: [docs/configuration.md](docs/configuration.md#memory-limits).
 
 ## LLMs
 
@@ -422,7 +426,7 @@ first and GPUs later. A high-level view of the
 | M1 (O1) | CPU ONNX runtime, 61 ops, parity with ONNX Runtime | Done in 0.1.0 |
 | L1 | f32 LLM decoder, seven families, parity with transformers | Done in 0.2.0 |
 | O2 | ONNX CPU speed and memory: own kernels, optimiser, arena | Done in 0.3.0 |
-| G1 | ARM speed and memory for Graviton2-class CPUs; run-time ISA levels; hardening; LLM decode | In progress (see [CHANGELOG.md](CHANGELOG.md#unreleased)) |
+| G1 | ARM speed and memory for Graviton2-class CPUs; run-time ISA levels; hardening; LLM decode | Done in 0.4.0 (not tagged yet); results in [docs/bench/g1.md](docs/bench/g1.md) |
 | X1 | x86_64 speed: AVX2 and AVX-512 kernels | Planned |
 | K1 | CPU kernel library: quantized GEMV/GEMM, attention, MoE | Planned |
 | L2–L4 | Quantized weight formats (GGUF, FP8, MXFP4, INT4), MoE and MLA, newer attention families | Planned |

@@ -257,3 +257,11 @@ test(onnx): guard A's int8 packing against the tensor cap on its own
   - [ ] docs and CHANGELOG are updated;
   - [ ] ported code has its header and a NOTICE entry.
 - CI must be green before review.
+
+## Releases
+
+- Each crate's `LICENSE-MIT` and `LICENSE-APACHE` is a git symlink to the file at the repository
+  root. A checkout on Windows without symlink support turns them into small text files holding
+  the target path, and `cargo publish` from there would ship those stubs as the licence. Package
+  and publish from a Linux or macOS checkout, and check that the licence files inside the
+  packaged `.crate` hold the full text.

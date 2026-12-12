@@ -74,7 +74,8 @@ as X-R*. The baseline is `docs/bench/o2.md` (gate pass). Task 1 adds the N1-2T b
     with the optimiser on **and** off. Both are in the gate.
   - **DQL rule.** Weight layers whose output a DQL reads stay on the `gemm` crate (`session.rs`
     `feeds_dynamic_quantize`, G-R12). New f32 kernels respect the same mask.
-  - **The arena's 2× bound.** A value never takes a held block more than twice its size.
+  - **The arena's 2× bound.** A value never takes a held block more than twice its size. *(Amended
+    2026-12-09, Task 4 I2: the bound is 4×, `LEARN_FIT = 4`.)*
     `arena_peak_never_exceeds_plain_allocation` stays in the gate.
   - **libmalloc keeps freed blocks under 8 MiB resident.** RSS is measured in fresh processes. Memory bars
     are macOS figures, and glibc stays UNVERIFIED (G-R10).
@@ -503,7 +504,9 @@ overflow.
   - `crates/turbonnx-onnx/src/session.rs`
   - `crates/turbonnx-onnx/src/ops/mod.rs` (`try_reserved_vec` and `try_filled_vec` route)
   - the large-output sites found by the Step 1 census
-  - `crates/turbonnx-cpu/src/lib.rs` (`scratch`)
+  - `crates/turbonnx-cpu/src/lib.rs` (`scratch`) *(not delivered: measured and rejected in Task 4, and the
+    Task 9d3 sgemm scratch was rejected too; conv column tiles stay per call. G1 ships no
+    `turbonnx_cpu::scratch`.)*
   - `crates/turbonnx-onnx/src/ops/conv/conv.rs` (column tiles)
   - `tools/o2_compare.py` (`--rss-variants`, `--runs-rss`)
 - Test: `crates/turbonnx-onnx/tests/arena.rs`
@@ -530,7 +533,7 @@ overflow.
   ```
 
 - Behaviour, as G-R6:
-  - Learn uses bounded best fit (2×) and never frees a slot mid-run. The plan is first-fit-decreasing on the
+  - Learn uses bounded best fit (2×; amended to 4× in Task 4 I2) and never frees a slot mid-run. The plan is first-fit-decreasing on the
     learned slots, so `planned_bytes ≤ learned_bytes`.
   - Replay checks each size, and a mismatch makes that value learn and the key re-plan.
   - A graph output leaves with its block.
@@ -561,7 +564,7 @@ overflow.
     `slot_bytes` no larger than a clean run's.
   - `concurrent_runs_get_plain_allocation_and_same_bits`: 4 threads × 20 runs.
   - `arena_off_is_plain`: `TURBONNX_ARENA_BYTES=0` means `arena_stats()` is `None`.
-  - `conv_scratch_is_one_tile_per_worker`: 10 convs at 8 threads leave `scratch::grows() ≤ 8 + 8`, which is
+  - *(dropped with `scratch`)* `conv_scratch_is_one_tile_per_worker`: 10 convs at 8 threads leave `scratch::grows() ≤ 8 + 8`, which is
     one tile per worker plus one growth each.
   - Kept: `arena_peak_never_exceeds_plain_allocation` (the 64 + 9 MiB pattern).
   - Fixture guards, `#[ignore]` and in the gate, macOS only, each in a fresh child:
@@ -574,7 +577,7 @@ overflow.
   - Expected: FAIL. The new stats fields don't exist, and YuNet reads about 47 MiB.
 - [ ] **Step 4: Implement.**
   - Route the census's large outputs and scratch.
-  - Move conv column tiles to `scratch::with_f32`.
+  - Move conv column tiles to `scratch::with_f32`. *(Not delivered: rejected on measurement, see Files.)*
   - The foreign-output eviction stays for anything still unrouted.
 - [ ] **Step 5: Run and watch them pass.** Run the Step 3 commands and the gate. Expected: PASS. Every
   output is byte-identical to BASE (the slots move no bits).

@@ -4,10 +4,10 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 0.4.0 — unreleased
 
 G1: ARM speed and memory for Graviton2-class CPUs, run-time ISA levels, hardening for untrusted
-model files, and LLM decode work. Speed results for this milestone are not published yet.
+model files, and LLM decode work. Speed and memory results: `docs/bench/g1.md`.
 
 ### Changed (breaking)
 
@@ -143,6 +143,43 @@ model files, and LLM decode work. Speed results for this milestone are not publi
 - `dql::quantize` and `gemm_checked` check their buffers with `assert!` in release builds.
 - serde_json 1.0.157 and serde 1.0.230 (RUSTSEC-2026-0649, -0650, -0659 and the yanked serde
   1.0.229). A test feeds every JSON loader 100,000 levels of nesting.
+
+### Known gaps
+
+G1's bars are not loosened. Each miss is measured, with its per-op gaps and next lever, in
+`docs/bench/g1.md` (Apple M2 Pro, two passes, ORT 1.32 unprofiled; pass 1 / pass 2).
+
+- **Speed, over 1.00× ORT in both passes:**
+  - Full M2 at 1 thread: YuNet 1.03× / 1.01×, RTMPose 1.13× / 1.13×, RF-DETR nano int8 1.13× / 1.16×,
+    STT int8 1.05× / 1.06×.
+  - Full M2 at default threads: MiniFASNet 1.88× / 2.16×, RTMPose 1.90× / 1.73×, RF-DETR nano int8
+    1.48× / 1.18×, PP-OCRv5 rec 1.31× / 1.10×. Within it in one pass only: RF-DETR nano 1.02× / 0.94×,
+    PP-OCRv5 det 1.15× / 0.91×, STT int8 1.11× / 1.00×. Pass 1 ran at a 1-minute load over 3 from RF-DETR
+    nano int8 on.
+  - N1-2T (`TURBONNX_ISA=dotprod`, 2 threads): RTMPose 1.09× / 1.19×, RF-DETR nano int8 1.16× / 1.15×,
+    STT int8 1.08× / 1.08× (ORT keeps I8MM on the int8 rows, so they are pessimistic).
+  - Default threads are slower than 6 threads on RTMPose (1.11×; bar 1.05×).
+  - Levers: the Softmax and Erf of the int8 models keep their arithmetic for the int8 bars (Softmax up to
+    +40 ms and Erf 1.76× ORT at 1 thread on RF-DETR int8); STT's 8 f32 convs on the own SGEMM (1.10× ORT);
+    NCHWc direct conv for RTMPose; small-node threading for MiniFASNet and RTMPose.
+  - AuraFace's Winograd reaches 1.35× / 1.46× over Winograd off (target 1.45× / 1.6×) within the load-peak
+    bar; `prefer_speed` reaches 1.57× / 1.76× at a 408 MiB load peak.
+  - RTMPose's multi-thread times move by up to 9% with code layout alone (a no-op change).
+- **Memory:** YuNet's load + 1 run is 1.50× ORT's net RSS at 2 threads and 1.86× at default threads (bar
+  1.2×); plain allocation measures the same. Peak RSS after 10 runs exceeds load + 1 run + 1 MiB on 10 of
+  20 cells natively (up to 18 MiB, PP-OCRv6 det); 0.3.0 and plain allocation grow too, and runs 10 to 30
+  stay flat.
+- **UNVERIFIED:**
+  - Real Graviton2 (t4g) speed and memory: nothing ran on one (milestone P1's real-host check).
+  - Linux/glibc: the planned container check did not run (the container engine's storage was
+    read-only). The glibc bytes-in-use plateau guard, the page-size check, glibc-vs-macOS output md5s,
+    the full-depth lookup row identity and VmHWM are a follow-up.
+  - LLM decode changes against real checkpoints (synthetic weights only).
+  - FreeBSD and NetBSD path walks (compile-checked in CI only).
+- **Coverage of the ISA arms** is a manual CI job that skips two qgemm tests too slow under
+  instrumentation (they still run in normal CI). Its run covers 100 % of the i8mm and scalar qgemm arms'
+  lines and 92.7 % of the dotprod arm's.
+- **x86_64** speed is untuned (milestone X1).
 
 ## 0.3.0 — 2026-12-08
 

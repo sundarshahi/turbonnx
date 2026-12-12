@@ -84,7 +84,7 @@ fn version_prints_semver() {
     let output = turbonnx(&["--version"]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     assert!(
-        stdout(&output).starts_with("turbonnx 0.3.0"),
+        stdout(&output).starts_with(concat!("turbonnx ", env!("CARGO_PKG_VERSION"))),
         "got stdout: {:?}",
         stdout(&output)
     );

@@ -24,9 +24,11 @@ from these reports and nothing else.
 | [bench/m1.md](bench/m1.md) | 0.1.0 (M1): the first comparison on the ten models. Superseded by o2.md. |
 | [bench/l1.md](bench/l1.md) | 0.2.0 (L1): LLM decode time at Qwen3-0.6B's shapes. |
 | [bench/o2-baseline.md](bench/o2-baseline.md) | The starting point of O2, before the 0.3.0 kernels. |
-| [bench/o2.md](bench/o2.md) | 0.3.0 (O2): speed, per-op tables, peak RSS, the misses and their next kernels, the bit-change audit and the x86 run. **The current release numbers.** |
+| [bench/o2.md](bench/o2.md) | 0.3.0 (O2): speed, per-op tables, peak RSS, the misses and their next kernels, the bit-change audit and the x86 run. |
 | [bench/o2-repeat.md](bench/o2-repeat.md) | The second O2 pass. |
-| [bench/g1-baseline.md](bench/g1-baseline.md) | The starting point of G1 (work in progress): N1 features at 2 threads (`TURBONNX_ISA=dotprod`, `RAYON_NUM_THREADS=2`) against ORT at 2 intra-op threads. |
+| [bench/g1-baseline.md](bench/g1-baseline.md) | The starting point of G1: N1 features at 2 threads (`TURBONNX_ISA=dotprod`, `RAYON_NUM_THREADS=2`) against ORT at 2 intra-op threads. |
+| [bench/g1.md](bench/g1.md) | 0.4.0 (G1): full M2 at 1 thread and default threads, and N1-2T, two passes each; per-op gaps and levers; memory in both modes, the 1 GB fit table; the bit changes; what is UNVERIFIED (real Graviton2, glibc). **The current release numbers.** |
+| [bench/g1-generated.md](bench/g1-generated.md) | Every `o2_compare.py` table behind g1.md, verbatim. |
 
 ## The reference machine
 

@@ -277,7 +277,8 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`.
   session **slots** that replace the O2 size-class arena. It has three phases.
   - **Learn**, on the first run of an input-shape key:
     - Every value and every routed kernel scratch buffer of ≥ 64 KiB takes a free slot of its dtype by bounded
-      best fit. The bound is O2's 2× rule: a slot of at least the request and at most twice it. If none fits,
+      best fit. The bound is O2's 2× rule: a slot of at least the request and at most twice it. *(Amended 2026-12-09,
+      Task 4 I2: 4×, `LEARN_FIT = 4`.)* If none fits,
       it takes a new slot.
     - A slot is never freed during a run, so no freed block goes back to libmalloc mid-run.
     - Size, birth node and death node (from `compute_drop_plan`) are recorded per value.
@@ -448,7 +449,7 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`.
   Pow-form patterns, which ORT turns into 3 LayerNormalization and 1 SkipLayerNormalization (O2 Task 9). The
   matcher mirrors `layer_norm_fusion.cc`'s conditions exactly. turbonnx emits a standard LayerNormalization
   each time, and the residual Add of ORT's SkipLayerNormalization stays a separate Add, which is the same
-  arithmetic, so no new internal op is needed. — Why: ORT fuses them and turbonnx fuses none, and the
+  arithmetic, so no new internal op is needed. — Why: ORT fuses them and turbonnx fused none before G1 (the widened matcher now fuses all 5), and the
   decomposed chain is 9 nodes per LN — Cost if wrong: rec bits change within the f32 bars, for a gain under
   1 ms.
 - **G-R16. Ruling:** Thread invariance, fast-path fallbacks and error-not-panic carry over from O2 unchanged.
@@ -515,7 +516,8 @@ Format: `Ruling: <what> — <why> — <cost if wrong>`.
    - `qgemm::quantize_pack_a` (into a `PackedA`) and `qgemm`'s f32 epilogue variant `qgemm_f32`;
    - `fused::dynamic_quantize_matmul` and `matmul_integer_to_float` call them.
 4. **Slots** (Task 4): `ops/arena.rs` becomes the slot pool and plan, with thread-local per-worker scratch in
-   `turbonnx-cpu`.
+   `turbonnx-cpu`. *(The per-worker scratch was measured and rejected in Task 4, as was Task 9d3's sgemm
+   scratch: G1 ships no `turbonnx_cpu::scratch`.)*
 5. **`turbonnx_cpu::par`** (Task 5): one floor function. `session.rs`'s hand-off is unchanged unless measured.
 6. **Kernels** (Tasks 6–8):
    - `mlas_math::erf_in_place` in NEON;
