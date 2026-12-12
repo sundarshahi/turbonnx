@@ -24,3 +24,19 @@ jobs:
       - name: no C build tool in the dependency graph
         shell: bash
         run: "! cargo tree -e normal,build,dev --target all --prefix none | grep -E '^(cc|cmake|bindgen|openssl-sys|ring|aws-lc-sys) '"
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        checks:
+          - advisories
+          - bans licenses sources
+    # A new advisory can appear on any day without a code change; report it, do not block.
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check ${{ matrix.checks }}

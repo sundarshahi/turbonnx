@@ -4,7 +4,145 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 0.3.0 — unreleased
+## Unreleased
+
+G1: ARM speed and memory for Graviton2-class CPUs, run-time ISA levels, hardening for untrusted
+model files, and LLM decode work. Speed results for this milestone are not published yet.
+
+### Changed (breaking)
+
+- turbonnx-onnx: the generated ONNX protobuf types (`onnx`) and the kernels (`ops`) are no
+  longer public API, so a prost upgrade is no longer a semver break. Load models with
+  `Session::from_path` / `Session::from_path_with_options`, or from memory with the new
+  `Session::from_bytes`; inspect one with the new `ModelInfo::from_path`; read and write `.pb`
+  tensors with `Tensor::from_pb_bytes` / `Tensor::to_pb_bytes`. `Session::new`,
+  `Session::with_options`, `Tensor::from_proto` and `Tensor::to_proto` still exist for the
+  crate's own tests but are hidden and not covered by semver.
+- turbonnx-onnx: `Session::graph_inputs()` returns `Vec<ValueInfo>` (name, ONNX element type
+  code, declared dims as `Dim::Fixed` / `Dim::Symbolic` / `Dim::Unknown`).
+- turbonnx-onnx: `check_tensor_bytes` and `MAX_TENSOR_BYTES_ENV` moved to the crate root (they
+  were under `ops`); `MAX_SESSION_BYTES_ENV` is new there.
+- `TurbonnxError` (turbonnx-onnx and turbonnx-core) is `#[non_exhaustive]`: a `match` on it
+  needs a `_` arm.
+- turbonnx-onnx: going over a memory limit is the new `TurbonnxError::Budget { what, needed, used,
+  limit, kind }` instead of `Shape`: `kind` is `BudgetKind::Session` for the session budget
+  (`SessionOptions::max_session_bytes` / `TURBONNX_MAX_SESSION_BYTES`) and `BudgetKind::Tensor` for
+  the per-tensor cap (`TURBONNX_MAX_TENSOR_BYTES`). The messages are unchanged, except that a tensor
+  whose byte count overflows `usize` is now reported in bytes, saturated at the `u64` maximum
+  (18446744073709551615 on 64-bit hosts), instead of as an element count and element size. `Budget`
+  is `#[non_exhaustive]` too, so a pattern on it needs `..`. A malformed `TURBONNX_MAX_TENSOR_BYTES`
+  value is still `Shape`.
+- turbonnx-onnx: on Unix, external data is opened one path component at a time without
+  following symbolic links, so a symbolic link anywhere on an external-data path is refused,
+  including one that points within the model directory. Copy the file into place instead of
+  linking it. (Directories on the path need only search permission, as before.) An
+  external-data file with another hard link is refused too.
+- turbonnx-onnx: a model that declares more memory than the session budget (by default the
+  host's memory limit) now fails to load or run where it used to allocate.
+- CLI: `generate` and `chat` sample as the model's `generation_config.json` asks when no
+  sampling flag is given (Qwen3-0.6B: temperature 0.6, top-k 20, top-p 0.95). They were greedy
+  by default. `--greedy` restores a plain argmax.
+
+### Added
+
+- Run-time ISA levels: kernels pick NEON, SDOT or I8MM by the CPU, `TURBONNX_ISA` caps the
+  level (`scalar`, `neon`, `dotprod`, `i8mm`), and `turbonnx isa` prints the detected and
+  effective levels. Whole models give the same bits at every level a CPU can run.
+- turbonnx-onnx: `SessionOptions`, passed to `Session::from_path_with_options` or
+  `Session::from_bytes`:
+  - `max_session_bytes`: a per-session memory budget over the weights the session keeps and
+    the values a run holds at once, checked before each weight and each op's buffers are
+    allocated. The default is `TURBONNX_MAX_SESSION_BYTES`, else the host's memory limit
+    (physical RAM, or the cgroup limit on Linux when lower).
+  - `prefer_speed`: hold every eligible 3x3 convolution's weight in Winograd's form, for more
+    resident memory (AuraFace on an M2 Pro: 1.15x faster at 1 thread, 1.37x on all cores, load
+    peak 334 to 408 MiB). `turbonnx bench --prefer-speed` builds the session this way.
+- turbonnx-onnx: `Session::from_bytes(bytes, options)` builds a session from a model held in
+  memory; a model that stores tensors as external data is an error there (load it with
+  `Session::from_path`).
+- turbonnx-onnx: `ModelInfo` (IR version, opsets, declared inputs and outputs, an op histogram,
+  and the ops this build can't run), `ValueInfo`, `Dim` and `BudgetKind`, all
+  `#[non_exhaustive]`. `ModelInfo::from_path` maps the file, so describing a model does not
+  read its weights into memory.
+- ONNX operators: Dropout (inference only; the mask follows ONNX Runtime 1.32 per opset),
+  InstanceNormalization (f32), and Slice at opsets 1-9. 63 operators in all.
+- Optimiser passes `matmul_bias_add`, `conv_prelu` and `conv_swish`; the `identity` pass also
+  removes a Dropout whose mask nothing reads; `TURBONNX_DISABLE_OPT=winograd` turns Winograd off.
+- Fuzz targets under `fuzz/` (cargo-fuzz): `parse`, `load_and_run` and `kv_cache_load`. Their
+  bodies also run as seeded mutation tests in `cargo test`.
+- CLI, LLMs:
+  - `--greedy`; `--temperature`, `--top-k` and `--top-p` override `generation_config.json` one
+    by one.
+  - `--template-arg NAME=VALUE` and `--tools FILE` pass chat-template variables and tool
+    schemas, as `apply_chat_template` does.
+  - `--think-budget N` forces the family's own end of thinking after N thinking tokens (Qwen3,
+    Granite, Seed-OSS, Gemma 4).
+  - `--stop TEXT` (repeatable) ends generation on a decoded string; `--json` gains
+    `stop_reason` and the `stop` value `stop_string`.
+  - `--prompt-cache FILE` keeps a prompt's keys and values on disk, checked against a
+    fingerprint of the model's weights, config and tokenizer and a sha256 over the file;
+    `--json` gains `reused` and `ttft_ms`.
+  - `--lookup K` (1-15): prompt-lookup decoding, greedy only. On aarch64 the output is exactly
+    the plain greedy run's. `--json` gains `lookup` and `decode_ms`.
+  - `chat --json` prints each turn as `generate --json`'s object.
+  - `turbonnx bench <model dir>` times one LLM forward per row count (`--rows`, `--context`,
+    `--all-logits`) and prints each count's ratio to the first.
+- turbonnx-llm: `Decoder::generate_controlled` (a control hook that can force tokens or stop),
+  `Decoder::generate_lookup`, `Decoder::forward_rows`, `ChatTemplate::render_with`,
+  `StopStrings`, `ThinkBudget`, `SamplerConfig::GREEDY`, `SamplerConfig::from_model_dir`,
+  `KvCache::save` / `load`, and `ModelFingerprint`.
+- `turbonnx bench --profile --json` gains `node_profile` (each node's median ms);
+  `tools/transpose_census.py` finds Transpose pairs that cancel.
+- Public docs (`docs/`), CONTRIBUTING, SECURITY and a code of conduct; a `cargo deny` CI job
+  (licences, bans, sources; advisories reported without blocking), issue and pull request
+  templates, and Dependabot.
+- Every crate's manifest has a description and the repository URL, and every crate's package
+  carries LICENSE-MIT, LICENSE-APACHE and the README (and NOTICE for turbonnx-cpu and
+  turbonnx-onnx). The turbonnx-onnx and turbonnx-cpu packages no longer ship their test data.
+
+### Changed
+
+- aarch64 kernels: an SDOT int8 GEMM on MLAS's N1 blocking; quantisation straight into packed
+  A and shared DynamicQuantizeLinear inputs; NEON erf with unchanged bits; MLAS's softmax;
+  Winograd F(2x2, 3x3) for 3x3 convolutions within a memory budget of about 3/10 of the f32
+  weights; PRelu, Swish and Add-HardSwish conv epilogues; MaxPool windows; MatMul + bias fused
+  into the SGEMM epilogue; Transpose, Tile, Where and Concat copy kernels; ConvTranspose
+  transposes its weight once; DynamicQuantizeLinear-feeding convolutions run on the own SGEMM.
+- Planned activation slots (ONNX Runtime's "memory pattern"): the first run of an input shape
+  learns each buffer's size and lifetime, and later runs of that shape replay a packed plan.
+- Every kernel split asks one calibrated work floor for its part count.
+- `Session::trim()` also returns glibc's free memory to the OS (`malloc_trim`).
+- LLM decode: the output head writes logits without a zero-fill, NEON q·k in attention, a
+  partial top-k sampler, single-row products split across every thread, and, on aarch64, a
+  kernel for 2 to 16 rows that reads each weight row once and keeps each row's single-row bits.
+- Output bits change against 0.3.0 where an arithmetic order changed: Winograd convolutions, the
+  MLAS softmax, DynamicQuantizeLinear-feeding convolutions on the own SGEMM, and LLM products of
+  2 to 16 rows on aarch64. The reference models still meet their correctness bars.
+- The int8 speech model's correctness bar is margin-based: every frame where ORT's margin over
+  our token is at least 0.5 must take ORT's token, at least 0.99 of all frames must, and each
+  row's greedy CTC sequence may differ from ORT's by at most one token edit per exempt frame. It
+  was exact per-frame agreement. In int8 a near-tie frame is a rounding coin flip that ORT's own
+  unfused and threaded runs disagree on, so an exact bar tracked last-bit noise, not
+  correctness.
+
+### Security
+
+- A per-session memory budget (see Added); every initializer, dense or sparse, is charged from
+  its declared shape before it is decoded.
+- Constant folding folds only ops it can estimate and spends at most 2^28 multiply-adds per node
+  and 2^30 per load; its temporaries count against the session budget.
+- A panic inside turbonnx during an ONNX load or run is returned as `Err(Model)` (not with
+  `panic = "abort"`).
+- External data: checked on the opened file (a regular file inside the model directory; on Unix also
+  one hard link and the same device and inode), never opened through a symbolic link on Unix, and a
+  FIFO never blocks the load. Attribute tensors stored as external data are loaded too.
+- A duplicate initializer name, and an `int32_data` value out of range for an 8-bit tensor, are
+  errors; an empty output whose other dims overflow is an error, not a panic.
+- `dql::quantize` and `gemm_checked` check their buffers with `assert!` in release builds.
+- serde_json 1.0.157 and serde 1.0.230 (RUSTSEC-2026-0649, -0650, -0659 and the yanked serde
+  1.0.229). A test feeds every JSON loader 100,000 levels of nesting.
+
+## 0.3.0 — 2026-12-08
 
 O2: CPU speed and memory for the ONNX runtime, measured against ONNX Runtime 1.32
 (`CPUExecutionProvider`) on the ten real models. The results, per model and per op, are in
@@ -97,7 +235,7 @@ O2's bars are not loosened. These misses are measured, and each one's next kerne
 - **x86 speed** is untuned (0.6–19× ORT on a Kaggle Broadwell Xeon, measured at 8ac4b74); milestone
   X1.
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-07
 
 L1: decoder-only LLMs from Hugging Face safetensors checkpoints, on the CPU in f32, matching
 transformers 5.26 layer by layer.
@@ -141,7 +279,7 @@ transformers 5.26 layer by layer.
   pressure from other processes; its reference is dumped this way.
 - `docs/bench/l1.md`: measured decode speed at Qwen3-0.6B's shapes on an M2 Pro.
 
-## 0.1.0 — 2026-12-05
+## 0.1.0 — 2026-12-06
 
 M1: a CPU-only pure-Rust ONNX runtime over a fixed 61-op set, plus the
 `turbonnx` CLI.
