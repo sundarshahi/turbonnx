@@ -25,6 +25,7 @@ use turbonnx_core::{Result, TurbonnxError};
 /// An ISA level. The derived order is the aarch64 chain, then the x86_64 one; `Scalar` heads
 /// both. Compare levels of one arch only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Level {
     Scalar,
     Neon,
@@ -95,6 +96,7 @@ fn chain() -> impl Iterator<Item = Level> {
 
 /// The features a kernel uses (X1 adds the x86_64 ones).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Caps {
     pub neon: bool,
     pub dotprod: bool,

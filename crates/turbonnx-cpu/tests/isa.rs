@@ -29,13 +29,16 @@ fn level_parse_round_trips_and_rejects_unknown() {
     }
 }
 
+/// `Caps` is `#[non_exhaustive]`, so a test outside the crate sets its fields one by one.
+fn caps(neon: bool, dotprod: bool, i8mm: bool) -> Caps {
+    let mut c = Caps::default();
+    (c.neon, c.dotprod, c.i8mm) = (neon, dotprod, i8mm);
+    c
+}
+
 #[test]
 fn cap_masks_features_above_level() {
-    let all = Caps {
-        neon: true,
-        dotprod: true,
-        i8mm: true,
-    };
+    let all = caps(true, true, true);
     assert_eq!(all.level(), Level::I8mm);
     assert_eq!(all.capped(Level::I8mm), all);
     let d = all.capped(Level::Dotprod);
@@ -60,11 +63,7 @@ fn cap_never_exceeds_detected() {
     isa::override_level(None);
     assert_eq!(got, detected);
     // On a host below the forced level (Graviton2: no i8mm), the cap is the detected level.
-    let n1 = Caps {
-        neon: true,
-        dotprod: true,
-        i8mm: false,
-    };
+    let n1 = caps(true, true, false);
     assert_eq!(isa::effective(n1, Some(Level::I8mm)), n1);
     assert_eq!(
         isa::effective(n1, Some(Level::I8mm)).level(),
@@ -72,10 +71,7 @@ fn cap_never_exceeds_detected() {
     );
     assert_eq!(isa::effective(n1, Some(Level::Neon)).level(), Level::Neon);
     assert_eq!(isa::effective(n1, None), n1);
-    let neon_only = Caps {
-        neon: true,
-        ..Caps::default()
-    };
+    let neon_only = caps(true, false, false);
     assert_eq!(
         isa::effective(neon_only, Some(Level::I8mm)).level(),
         Level::Neon

@@ -5,6 +5,7 @@
 
 /// What a kernel counts its work in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Work {
     /// Multiply-adds (or window reads): GEMMs, convolutions, pools, matrix-vector products.
     Macs,

@@ -13,6 +13,7 @@ use crate::par::Work;
 /// fusing it never changes a bit. Every entry point takes the output channel
 /// of each value, which only `PRelu` reads.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub enum Epilogue {
     #[default]
     None,

@@ -152,6 +152,7 @@ pub fn best_isa() -> Isa {
 
 /// How a packed 8-deep k block lays out its 8 columns (or rows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Layout {
     /// [k/8][8 columns][8 bytes]: SMMLA's operand layout.
     Mmla8,

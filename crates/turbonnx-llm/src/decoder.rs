@@ -513,6 +513,7 @@ impl<T: Read> Hashing<'_, T> {
 
 /// Why generation ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stop {
     /// An end-of-sequence id, kept as the last token.
     Eos,
@@ -537,6 +538,7 @@ impl Stop {
 
 /// What generation does after a sampled token, as a control hook decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Control {
     Continue,
     /// Append these ids as if generated, then go on after them. They run together with the
