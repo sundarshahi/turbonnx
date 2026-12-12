@@ -369,7 +369,8 @@ impl Record {
 /// Records the stamps of files whose sha256 was just computed to be the recorded one, under the
 /// fetch lock; `found` holds `(name, size, sha256, stamp)`. Best effort: a held lock, a changed
 /// entry or any error leaves the record as it was, and the files are hashed again next time.
-/// A `turbonnx fetch` into `dest` that starts while this holds the lock fails, saying so.
+/// A `turbonnx fetch` into `dest` that starts while this holds the lock waits up to
+/// [`LOCK_WAIT`] for it, and fails, saying so, only if this still holds it then.
 pub(super) fn add_stamps(dest: &Path, found: &[(String, u64, String, Stamp)]) {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
