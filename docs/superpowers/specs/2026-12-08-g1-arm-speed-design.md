@@ -147,7 +147,7 @@ Two facts from the code decide most of G1:
    - it cannot test `TURBONNX_ISA` refusals.
 3. **QEMU or a Linux arm64 container as the N1 stand-in.**
    - QEMU's `-cpu neoverse-n1` would give real feature masking, but no speed figure and a heavy setup.
-   - A Linux arm64 container (Kiri) would add glibc and cgroup behaviour, but it is not installed (see Needs the
+   - A Linux arm64 container would add glibc and cgroup behaviour, but none is set up (see Needs the
      user).
    - Neither is needed for correctness, because levels mask in-process. Not chosen.
 4. **NCHWc conv layout for AuraFace**, ORT 1.32's ARM64 `SconvNchwcKernelNeon`. Rejected, for the same reasons
@@ -563,7 +563,7 @@ The honest reading:
 
 ## Needs the user
 
-1. **Optional: a Linux arm64 container for glibc and cgroup behaviour.** Kiri is not installed on this Mac.
+1. **Optional: a Linux arm64 container for glibc and cgroup behaviour.** No container engine is set up on this Mac.
    - With it (and the user's go to download it), Task 10 adds one run in a `--cpus 2 --memory 4g` arm64
      container: available_parallelism under a quota, glibc RSS, and the gate suite on Linux aarch64.
    - Default: no. Those stay UNVERIFIED until X1 (glibc on x86) and P1 (the real t4g).

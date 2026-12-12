@@ -894,7 +894,7 @@ overflow.
   - Bars: load + 1 run ≤ 1.2× ORT net on all 10 models in both modes (stretch ≤ 1.0×); after 10 runs ≤ load +
     1 run + 1 MiB; load peak ≤ 1.3× weights + 30 MiB.
   - Build the 1 GB fit table (G-R10).
-  - Only if the user approved Kiri (spec, Needs the user, item 1): in a `--cpus 2 --memory 4g` Linux arm64
+  - Only if the user approved a container (spec, Needs the user, item 1): in a `--cpus 2 --memory 4g` Linux arm64
     container, run `turbonnx isa`, the gate suite and the RSS variants, and record VmHWM. Otherwise g1.md
     says that run was not made.
 - [ ] **Step 4: Write `docs/bench/g1.md`**, in o2.md's shape:
