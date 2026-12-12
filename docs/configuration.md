@@ -174,9 +174,9 @@ Winograd's form (which runs those convolutions faster) only while the extra memo
 about 3/10 of the model's f32 weights. `SessionOptions::default().prefer_speed(true)`, passed to
 `Session::from_path_with_options` or `Session::from_bytes`, lifts that limit: every eligible
 convolution runs Winograd. Each one it adds costs about 7/9 of its weight in resident memory (the
-Winograd form is about 16/9 of the weight). On an M2 Pro, AuraFace ran 1.15x faster at 1 thread
-and 1.37x faster on all 10 cores than with the default, and its load peak rose from 334 MiB to
-408 MiB. Models whose eligible convolutions already fit the default budget do not change.
+Winograd form is about 16/9 of the weight). On an M2 Pro, AuraFace ran 1.16x faster at 1 thread
+and 1.20x faster at default threads than with the default options, and its load peak rose from
+333 MiB to 408 MiB ([g1.md](bench/g1.md)). Models whose eligible convolutions already fit the default budget do not change.
 Outputs are the same bits at any thread count with the option on or off. Winograd runs on
 aarch64 only; on other targets the option changes nothing.
 

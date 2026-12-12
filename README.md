@@ -78,8 +78,9 @@ turbonnx **is not**, today:
   handle, is refused with `unsupported op ...` when the session is built. It is never run
   approximately. `turbonnx info model.onnx` lists what a model needs that turbonnx lacks.
 - a training framework or an ONNX exporter.
-- faster than ONNX Runtime across the board. On the ten reference models it is faster on some and
-  slower on most (see [Speed](#speed-against-onnx-runtime)).
+- faster than ONNX Runtime across the board. On the ten reference models it is at or under ORT's
+  time in both passes on 6 at 1 thread and 7 in the Graviton2 setting, but on only 3 at default threads (see
+  [Speed](#speed-against-onnx-runtime)).
 - an LLM server. There is no HTTP API, no batching and no quantized LLM weights yet.
 
 ## Status
@@ -267,7 +268,7 @@ processes. Source: [docs/bench/g1.md](docs/bench/g1.md#memory).
 | YuNet | 0.2 | 36.1 | 1.50 | 44.9 | 1.86 | 24.1 |
 | AuraFace | 248.6 | 351.3 | 0.93 | 355.2 | 0.94 | 378.4 |
 | MiniFASNet v2 | 1.7 | 10.3 | 0.77 | 11.0 | 0.82 | 13.4 |
-| RTMPose-t | 12.7 | 31.4 | 0.81 | 32.4 | 0.84 | 38.8 |
+| RTMPose-t | 12.7 | 31.4 | 0.81 | 32.4 | 0.83 | 38.8 |
 | RF-DETR nano fp32 | 103.1 | 151.4 | 0.88 | 158.0 | 0.92 | 172.2 |
 | RF-DETR nano int8 | 27.5 | 66.9 | 0.80 | 72.1 | 0.86 | 84.1 |
 | PP-OCRv6 det | 59.2 | 243.7 | 0.95 | 263.4 | 1.03 | 256.9 |

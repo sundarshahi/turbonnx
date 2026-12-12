@@ -55,8 +55,8 @@ model files, and LLM decode work. Speed and memory results: `docs/bench/g1.md`.
     allocated. The default is `TURBONNX_MAX_SESSION_BYTES`, else the host's memory limit
     (physical RAM, or the cgroup limit on Linux when lower).
   - `prefer_speed`: hold every eligible 3x3 convolution's weight in Winograd's form, for more
-    resident memory (AuraFace on an M2 Pro: 1.15x faster at 1 thread, 1.37x on all cores, load
-    peak 334 to 408 MiB). `turbonnx bench --prefer-speed` builds the session this way.
+    resident memory (AuraFace on an M2 Pro: 1.16x faster at 1 thread, 1.20x at default threads,
+    load peak 333 to 408 MiB). `turbonnx bench --prefer-speed` builds the session this way.
 - turbonnx-onnx: `Session::from_bytes(bytes, options)` builds a session from a model held in
   memory; a model that stores tensors as external data is an error there (load it with
   `Session::from_path`).
@@ -115,9 +115,17 @@ model files, and LLM decode work. Speed and memory results: `docs/bench/g1.md`.
 - LLM decode: the output head writes logits without a zero-fill, NEON q·k in attention, a
   partial top-k sampler, single-row products split across every thread, and, on aarch64, a
   kernel for 2 to 16 rows that reads each weight row once and keeps each row's single-row bits.
-- Output bits change against 0.3.0 where an arithmetic order changed: Winograd convolutions, the
-  MLAS softmax, DynamicQuantizeLinear-feeding convolutions on the own SGEMM, and LLM products of
-  2 to 16 rows on aarch64. The reference models still meet their correctness bars.
+- Output bits change against 0.3.0 where an arithmetic order changed (the full audit is in
+  `docs/bench/g1.md#bits`):
+  - with the optimiser on or off: the MLAS softmax on Softmax nodes that don't feed a
+    DynamicQuantizeLinear (RF-DETR fp32, PP-OCRv5 rec); HardSwish multiplying by 1/6, as ORT's
+    HardSigmoid does (PP-OCRv5 det and rec); the DynamicQuantizeLinear-feeding convolutions on the
+    own SGEMM (STT int8);
+  - with the optimiser on only: Winograd convolutions, the PRelu, Swish and Add-HardSwish conv
+    epilogues, and MatMul + bias in the SGEMM epilogue;
+  - LLM products of 2 to 16 rows on aarch64.
+
+  The reference models still meet their correctness bars.
 - The int8 speech model's correctness bar is margin-based: every frame where ORT's margin over
   our token is at least 0.5 must take ORT's token, at least 0.99 of all frames must, and each
   row's greedy CTC sequence may differ from ORT's by at most one token edit per exempt frame. It
