@@ -596,7 +596,17 @@ fn matmul_integer_huge_output_is_err() {
     let big = 1usize << 31;
     let a = Tensor::U8(ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&[big, 0]), vec![]).unwrap());
     let b = Tensor::I8(ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&[0, big]), vec![]).unwrap());
-    assert_shape_err("2^62 i32 outputs", mmi(&a, &b, None, None));
+    let r = mmi(&a, &b, None, None);
+    assert!(
+        matches!(
+            r,
+            Err(TurbonnxError::Budget {
+                kind: turbonnx_onnx::BudgetKind::Tensor,
+                ..
+            })
+        ),
+        "2^62 i32 outputs: expected the per-tensor cap, got {r:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
