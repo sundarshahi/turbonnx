@@ -321,13 +321,54 @@ fn packed_forms_count_at_load() {
     );
     m.graph.as_mut().expect("graph").initializer = vec![w.to_proto("w")];
     let w_bytes = (k * k) as u64;
-    let held = Session::with_options(m.clone(), budget(64 * MIB))
-        .expect("load")
-        .budget_used()
-        .expect("a budget") as u64;
+    let s = Session::with_options(m.clone(), budget(64 * MIB)).expect("load");
+    assert_eq!(
+        s.prepacked_weights(),
+        (1, 1),
+        "one packing, w held beside it"
+    );
+    let held = s.budget_used().expect("a budget") as u64;
     assert!(
         held > 2 * w_bytes,
         "w and its packed copy both count: {held} <= 2 x {w_bytes}"
+    );
+    let err = Session::with_options(m, budget(held - 1)).expect_err("packed form over budget");
+    assert_over_budget(err, "the weights and their packed forms");
+}
+
+/// `packed_forms_count_at_load` for MatMul's f32 packing, as `w`'s second reader takes a feed
+/// so nothing folds. Only aarch64 packs f32 weights (`Sgemm`); elsewhere the session holds no
+/// f32 packing, says so, and `w` alone is held, so there is no refusal to check.
+#[test]
+fn f32_packed_forms_count_at_load() {
+    let k = 256;
+    let w = t_f32(&[k, k], vec![0.5; k * k]);
+    let mut m = model(
+        vec![
+            node("MatMul", &["x", "w"], &["y"]),
+            node("MatMul", &["w", "v"], &["z"]),
+        ],
+        vec![vi_dims("x", 1, &[1, k]), vi_dims("v", 1, &[k, 1])],
+        &["y", "z"],
+    );
+    m.graph.as_mut().expect("graph").initializer = vec![w.to_proto("w")];
+    let w_bytes = (k * k * 4) as u64;
+    let s = Session::with_options(m.clone(), budget(64 * MIB)).expect("load");
+    let held = s.budget_used().expect("a budget") as u64;
+    if s.prepacked_f32_weights().0 == 0 {
+        // x86_64 and the other non-aarch64 targets: no f32 packing exists.
+        assert_eq!(s.prepacked_f32_weights(), (0, 0));
+        assert_eq!(held, w_bytes, "w alone is held");
+        return;
+    }
+    assert_eq!(
+        s.prepacked_f32_weights(),
+        (1, 1),
+        "one packing, w held beside it"
+    );
+    assert!(
+        held >= 2 * w_bytes,
+        "w and its packed copy both count: {held} < 2 x {w_bytes}"
     );
     let err = Session::with_options(m, budget(held - 1)).expect_err("packed form over budget");
     assert_over_budget(err, "the weights and their packed forms");
@@ -522,11 +563,9 @@ fn a_fold_over_the_budget_stays_unfolded() {
 
 /// A Winograd-held weight's U is charged at load, so a budget the weights fit but U does not
 /// is refused naming the weight (aarch64 only: elsewhere no conv takes Winograd).
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn winograd_form_is_charged_at_load() {
-    if !cfg!(target_arch = "aarch64") {
-        return;
-    }
     let (c, side) = (64usize, 16usize);
     let w = t_f32(&[c, c, 3, 3], vec![0.01; c * c * 9]);
     let ints = |name: &str, v: &[i64]| AttributeProto {
