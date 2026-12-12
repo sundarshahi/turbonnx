@@ -772,8 +772,10 @@ impl Decoder {
     /// Reads `config.json`, the safetensors weights, the tokenizer and (when the model has one)
     /// the chat template. Every tensor must be consumed by the spec, except the multimodal
     /// globals a text-only decoder skips on purpose. A tokenizer that fails to load fails only
-    /// [`Decoder::tokenizer`] and generation, so a model is still verified on ids.
+    /// [`Decoder::tokenizer`] and generation, so a model is still verified on ids. A bad
+    /// `TURBONNX_ISA` value is an error here, as it is when an ONNX session is built.
     pub fn load(dir: &Path) -> Result<Decoder> {
+        turbonnx_cpu::isa::check_env().map_err(|e| TurbonnxError::Model(e.to_string()))?;
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path).map_err(|e| crate::path_error(&path, e))?;
         let config: serde_json::Value = serde_json::from_str(&text)

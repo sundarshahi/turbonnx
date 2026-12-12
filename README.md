@@ -404,7 +404,7 @@ detection and ignores the cap.
 | Variable | Default | Effect |
 |---|---|---|
 | `RAYON_NUM_THREADS` | one per logical CPU | Thread pool size. `1` makes everything single-threaded. On Apple silicon, small models can run faster at the performance-core count ([details](docs/configuration.md#threads)). |
-| `TURBONNX_ISA` | detected level | Caps the ISA level (`scalar`, `neon`, `dotprod`, `i8mm` on aarch64). An unknown value is an error when an ONNX session is built. |
+| `TURBONNX_ISA` | detected level | Caps the ISA level (`scalar`, `neon`, `dotprod`, `i8mm` on aarch64). An unknown value is an error when an ONNX session is built or an LLM decoder is loaded. |
 | `TURBONNX_MAX_TENSOR_BYTES` | 4 GiB | Allocation limit for each tensor. |
 | `TURBONNX_MAX_SESSION_BYTES` | the host's memory limit (4 GiB where it can't be read) | Memory budget of each ONNX session. `0` turns it off. |
 | `TURBONNX_ARENA_BYTES` | 1 GiB | Cap on the bytes a session keeps to reuse activations. `0` turns reuse off. |
