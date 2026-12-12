@@ -21,8 +21,17 @@ pub enum TurbonnxError {
     Type(String),
     /// A configured memory limit (`kind`) has no room for `needed` more bytes: `used` are
     /// charged already, of `limit`. `what` names what asked, such as `initializer 'w'` or
-    /// `Expand node 'e'`.
+    /// `Expand node 'e'`. Fields may be added in a minor release, so a pattern on it needs
+    /// `..`:
+    ///
+    /// ```compile_fail,E0638
+    /// # use turbonnx_onnx::TurbonnxError;
+    /// # fn f(e: TurbonnxError) {
+    /// if let TurbonnxError::Budget { what, needed, used, limit, kind } = e {}
+    /// # }
+    /// ```
     #[error("{}", budget_message(what, *needed, *used, *limit, *kind))]
+    #[non_exhaustive]
     Budget {
         what: String,
         needed: u64,

@@ -73,12 +73,28 @@ impl SessionOptions {
     /// through the shared size check (its declared outputs among them), is checked before it
     /// is allocated; anything else an op makes is counted once the op has run.
     /// `Session::from_path_with_options`, `Session::from_bytes` and `Session::run` then return
-    /// `Err(TurbonnxError::Budget { what, needed, used, limit })`: `what` names the
-    /// initializer, node or op, `needed` the bytes it asked for, `used` the bytes the session
-    /// held and `limit` this budget. Its message reads `initializer 'w': 4294967296 bytes more
-    /// would take this session past its memory budget of 1073741824 bytes (0 in use; raise it
-    /// with SessionOptions::max_session_bytes or TURBONNX_MAX_SESSION_BYTES)`. A constant that would go over when folded at load is not
+    /// `Err(TurbonnxError::Budget { what, needed, used, limit, kind: BudgetKind::Session, .. })`:
+    /// `what` names the initializer, node or op, `needed` the bytes it asked for, `used` the
+    /// bytes the session held and `limit` this budget. Its message reads `initializer 'w':
+    /// 4294967296 bytes more would take this session past its memory budget of 1073741824 bytes
+    /// (0 in use; raise it with SessionOptions::max_session_bytes or
+    /// TURBONNX_MAX_SESSION_BYTES)`. A constant that would go over when folded at load is not
     /// folded (it runs with the graph). A run that fails this way leaves the session as it was.
+    ///
+    /// ```
+    /// use turbonnx_onnx::{BudgetKind, TurbonnxError};
+    ///
+    /// /// How far over the session budget `err` went, if that is what it is.
+    /// fn over_budget(err: &TurbonnxError) -> Option<u64> {
+    ///     match err {
+    ///         TurbonnxError::Budget { needed, used, limit, kind: BudgetKind::Session, .. } => {
+    ///             Some((used + needed).saturating_sub(*limit))
+    ///         }
+    ///         _ => None,
+    ///     }
+    /// }
+    /// # assert_eq!(over_budget(&TurbonnxError::Model(String::new())), None);
+    /// ```
     ///
     /// The default is `TURBONNX_MAX_SESSION_BYTES` when that is set to a byte count (`0`: no
     /// budget), else the host's memory limit: physical RAM, and on Linux the smaller of that
