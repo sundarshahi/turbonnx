@@ -6,7 +6,7 @@ mod common;
 
 use std::process::Command;
 
-use common::{t_f32, t_i64, vi_dims};
+use common::{t_f32, t_i8, t_i64, vi_dims};
 use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
     TensorProto, ValueInfoProto,
@@ -303,29 +303,31 @@ fn the_weights_count_against_the_runs() {
 }
 
 /// The packed forms a load builds count too: a load whose weights fit but whose weights and
-/// packed forms together do not is an error, not a session over its budget. (`w` has a second
-/// reader, so the session keeps it beside the MatMul's packed copy.)
+/// packed forms together do not is an error, not a session over its budget. The int8 packing
+/// is built on every arch (the f32 one on aarch64 only), and `w`'s second reader also takes a
+/// feed, so no fold can stand in for the packed copy: the session keeps `w` beside the first
+/// MatMulInteger's packing of it, and nothing optional is left for a tight budget to skip.
 #[test]
 fn packed_forms_count_at_load() {
     let k = 256;
-    let w = t_f32(&[k, k], vec![0.5; k * k]);
+    let w = t_i8(&[k, k], vec![1; k * k]);
     let mut m = model(
         vec![
-            node("MatMul", &["x", "w"], &["y"]),
-            node("Relu", &["w"], &["z"]),
+            node("MatMulInteger", &["x", "w"], &["y"]),
+            node("MatMulInteger", &["w", "v"], &["z"]),
         ],
-        vec![vi_dims("x", 1, &[1, k])],
+        vec![vi_dims("x", 3, &[1, k]), vi_dims("v", 3, &[k, 1])],
         &["y", "z"],
     );
     m.graph.as_mut().expect("graph").initializer = vec![w.to_proto("w")];
-    let w_bytes = (k * k * 4) as u64;
+    let w_bytes = (k * k) as u64;
     let held = Session::with_options(m.clone(), budget(64 * MIB))
         .expect("load")
         .budget_used()
         .expect("a budget") as u64;
     assert!(
-        held > w_bytes,
-        "the packed weight counts: {held} <= {w_bytes}"
+        held > 2 * w_bytes,
+        "w and its packed copy both count: {held} <= 2 x {w_bytes}"
     );
     let err = Session::with_options(m, budget(held - 1)).expect_err("packed form over budget");
     assert_over_budget(err, "the weights and their packed forms");
