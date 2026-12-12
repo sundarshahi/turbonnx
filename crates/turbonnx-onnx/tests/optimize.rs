@@ -695,7 +695,9 @@ fn const_fold_estimates_before_running() {
 }
 
 /// A constant MatMul of two 4096 x 4096 matrices (each 64 MiB, the fold limit) is about 7e10
-/// multiply-adds: it stays a node, and the load (on one thread) takes well under a second.
+/// multiply-adds: it stays a node. Folding it would take minutes on one thread, so a load
+/// under 10 s shows it was not folded, with room for an unoptimised build on a shared CI runner
+/// (1.3 s there, 2.5 s on a busy laptop).
 #[test]
 fn const_fold_bounds_its_work() {
     let shape = || t_i64(&[2], vec![4096, 4096]);
@@ -722,7 +724,7 @@ fn const_fold_bounds_its_work() {
         2,
         "the two fills fold, the MatMul does not"
     );
-    assert!(took.as_secs_f64() < 1.0, "load took {took:?}");
+    assert!(took.as_secs_f64() < 10.0, "load took {took:?}");
 }
 
 /// Sixteen constant 512 x 512 MatMuls, each 2^27 multiply-adds (under the per-node bound),
