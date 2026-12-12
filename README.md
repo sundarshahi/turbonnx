@@ -294,10 +294,10 @@ How memory behaves:
 - **Limits.** Each tensor allocation is checked against `TURBONNX_MAX_TENSOR_BYTES` (default
   4 GiB) before it happens. Each session also has a memory budget, by default the host's memory
   limit (physical RAM, or the cgroup limit on Linux when lower; 4 GiB on a platform where neither
-  can be read): its weights, folded constants
-  and the values a run holds at once count against it. Going over either is an error naming the
-  tensor, the bytes and the limit. Set a tighter budget with `SessionOptions::max_session_bytes`
-  or `TURBONNX_MAX_SESSION_BYTES` (`0` turns it off).
+  can be read): its weights, folded constants and the values a run holds at once count against
+  it. Going over either is an error naming the tensor, the bytes and the limit. Set a tighter
+  budget with `SessionOptions::max_session_bytes` or `TURBONNX_MAX_SESSION_BYTES` (`0` turns it
+  off).
 - **Speed for memory.** `SessionOptions::prefer_speed(true)` holds every eligible 3x3
   convolution in Winograd's form (aarch64): AuraFace ran 1.15–1.37× faster for a load peak of
   408 MiB instead of 334 MiB. Details: [docs/configuration.md](docs/configuration.md#memory-limits).
