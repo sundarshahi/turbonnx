@@ -748,8 +748,6 @@ fn greedy_refuses_sampling_flags() {
     }
 }
 
-/// A tiny random Llama (hidden 8, one layer, vocab 16, words `w0`..`w15`, no end-of-sequence
-/// id) with a chat template that prints `enable_thinking` and the tool names.
 /// A typo in `TURBONNX_ISA` is an error for the LLM commands too, as for ONNX sessions and
 /// `turbonnx isa`, instead of a silent run at `scalar`.
 #[test]
@@ -776,6 +774,8 @@ fn generate_refuses_a_bad_isa_value() {
     );
 }
 
+/// A tiny random Llama (hidden 8, one layer, vocab 16, words `w0`..`w15`, no end-of-sequence
+/// id) with a chat template that prints `enable_thinking` and the tool names.
 fn tiny_llm(dir: &Path) {
     use safetensors::{Dtype, tensor::TensorView};
     let (h, v, inter) = (8usize, 16usize, 12usize);
