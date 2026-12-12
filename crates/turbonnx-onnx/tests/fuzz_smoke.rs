@@ -449,8 +449,8 @@ fn seeded_mutations_never_panic() {
     let _ = std::panic::take_hook();
     let peak = common::peak_rss_bytes();
     println!(
-        "{ITERATIONS} inputs: {parsed} parsed, {loaded} loaded, {ran} ran; {took:?}, peak RSS {} MiB",
-        peak >> 20
+        "{ITERATIONS} inputs: {parsed} parsed, {loaded} loaded, {ran} ran; {took:?}, peak RSS {:?} MiB",
+        peak.map(|p| p >> 20)
     );
     let panics = PANICS.lock().unwrap_or_else(|e| e.into_inner());
     assert!(
@@ -460,6 +460,6 @@ fn seeded_mutations_never_panic() {
         first_panic,
         &panics[..panics.len().min(3)]
     );
-    assert!(peak < 256 << 20, "peak RSS {} MiB", peak >> 20);
+    common::assert_peak_under(peak, 256 << 20, "the fuzz smoke");
     assert!(took.as_secs() < 20, "took {took:?}");
 }

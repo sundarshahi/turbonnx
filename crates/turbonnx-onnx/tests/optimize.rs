@@ -686,12 +686,7 @@ fn const_fold_estimates_before_running() {
     );
     let s = session(&m, None).expect("session");
     assert_eq!(s.opt_stats().0["const_fold"], 0);
-    let peak = common::peak_rss_bytes();
-    assert!(
-        peak < 512 << 20,
-        "peak RSS {} MiB: the Tile ran at load",
-        peak >> 20
-    );
+    common::assert_peak_under(common::peak_rss_bytes(), 512 << 20, "the Tile ran at load");
 }
 
 /// A constant MatMul of two 4096 x 4096 matrices (each 64 MiB, the fold limit) is about 7e10

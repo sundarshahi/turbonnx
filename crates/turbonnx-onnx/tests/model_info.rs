@@ -80,7 +80,7 @@ fn model_info_child() {
     };
     let info = ModelInfo::from_path(path.as_ref()).expect("describe");
     println!("OPS={}", info.ops.values().sum::<u64>());
-    println!("PEAK_RSS={}", common::peak_rss_bytes());
+    common::print_peak_rss();
 }
 
 /// Describing a model with 320 MiB of weights (64 MiB inline, 256 MiB external) peaks under
@@ -100,11 +100,7 @@ fn describing_a_model_reads_no_weights() {
         "{stdout}{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let peak: u64 = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("PEAK_RSS="))
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_else(|| panic!("no PEAK_RSS in {stdout}"));
-    println!("describing peaked at {} KiB", peak / 1024);
-    assert!(peak < 48 * MIB, "peak RSS {} MiB", peak / MIB);
+    let peak = common::child_peak_rss(&stdout);
+    println!("describing peaked at {:?} KiB", peak.map(|p| p / 1024));
+    common::assert_peak_under(peak, 48 * MIB, "describing the model");
 }

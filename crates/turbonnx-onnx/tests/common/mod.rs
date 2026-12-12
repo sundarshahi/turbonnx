@@ -536,31 +536,66 @@ pub fn winograd_eligible_convs(model: &ModelProto) -> usize {
         .count()
 }
 
-/// The peak resident bytes of this process so far. On Linux this is the process's own `VmHWM`
-/// (`/proc/self/status`), not `ru_maxrss`: a child started from a test process takes over, at
-/// exec, the peak of the memory it replaced, so a small child of a large parent would report the
-/// parent's peak. Elsewhere `ru_maxrss` (bytes on macOS, KiB on the BSDs).
-pub fn peak_rss_bytes() -> u64 {
-    if cfg!(target_os = "linux") {
-        let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
-        let kib: u64 = status
-            .lines()
-            .find_map(|l| l.strip_prefix("VmHWM:"))
-            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-            .expect("VmHWM in /proc/self/status");
-        return kib * 1024;
+/// The peak resident bytes of this process so far; `None` off Unix, where it is not measured.
+/// On Linux this is the process's own `VmHWM` (`/proc/self/status`), not `ru_maxrss`: a child
+/// started from a test process takes over, at exec, the peak of the memory it replaced, so a
+/// small child of a large parent would report the parent's peak. Elsewhere `ru_maxrss` (bytes on
+/// macOS, KiB on the BSDs).
+pub fn peak_rss_bytes() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        if cfg!(target_os = "linux") {
+            let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+            let kib: u64 = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+                .expect("VmHWM in /proc/self/status");
+            return Some(kib * 1024);
+        }
+        // SAFETY: `getrusage` only writes the plain-integer struct it is handed.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+            usage
+        };
+        let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+        Some(if cfg!(target_vendor = "apple") {
+            raw
+        } else {
+            raw * 1024
+        })
     }
-    // SAFETY: `getrusage` only writes the plain-integer struct it is handed.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
-        usage
-    };
-    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_vendor = "apple") {
-        raw
-    } else {
-        raw * 1024
+    #[cfg(not(unix))]
+    None
+}
+
+/// What a child process prints for its peak: `PEAK_RSS=<bytes>`, or `PEAK_RSS=unmeasured` off
+/// Unix.
+pub fn print_peak_rss() {
+    match peak_rss_bytes() {
+        Some(b) => println!("PEAK_RSS={b}"),
+        None => println!("PEAK_RSS=unmeasured"),
+    }
+}
+
+/// The peak a child printed with [`print_peak_rss`]; `None` when it was unmeasured. A child
+/// that printed neither fails the test.
+pub fn child_peak_rss(stdout: &str) -> Option<u64> {
+    let v = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("PEAK_RSS="))
+        .unwrap_or_else(|| panic!("no PEAK_RSS in {stdout}"))
+        .trim();
+    (v != "unmeasured").then(|| v.parse().unwrap_or_else(|_| panic!("PEAK_RSS={v}")))
+}
+
+/// Asserts a measured `peak` is under `limit`; an unmeasured one (off Unix) is reported as
+/// such, not passed.
+pub fn assert_peak_under(peak: Option<u64>, limit: u64, what: &str) {
+    match peak {
+        Some(p) => assert!(p < limit, "{what}: peak RSS {} MiB", p >> 20),
+        None => eprintln!("{what}: peak RSS unmeasured on this platform; bar not checked"),
     }
 }
 

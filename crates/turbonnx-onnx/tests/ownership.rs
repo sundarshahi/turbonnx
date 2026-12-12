@@ -396,7 +396,10 @@ fn load_rss_child() {
     let fast = std::env::var_os(PREFER_SPEED_ENV).is_some();
     let opts = SessionOptions::default().prefer_speed(fast);
     let session = Session::from_path_with_options(&PathBuf::from(path), opts).expect("load");
-    println!("LOAD_MAX_RSS={}", common::peak_rss_bytes());
+    println!(
+        "LOAD_MAX_RSS={}",
+        common::peak_rss_bytes().expect("the load-peak bar is measured on Unix only")
+    );
     drop(session);
 }
 

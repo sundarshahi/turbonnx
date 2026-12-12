@@ -225,13 +225,18 @@ fn mixed_feeds() -> Vec<(String, Tensor)> {
 /// Runs of the `CHILD_MODEL` model (six, unless it says otherwise); writes the last one's
 /// outputs (`range`: both runs') to `CHILD_OUT` and prints the slots' counters, the slot calls
 /// and the peak RSS. A no-op unless a parent set `CHILD_OUT`.
+/// The peak RSS; measured on every Unix, which is all this file runs on.
+fn peak_rss() -> u64 {
+    common::peak_rss_bytes().expect("measured on Unix")
+}
+
 #[test]
 #[ignore = "spawned by the tests below"]
 fn arena_child() {
     let Some(path) = std::env::var_os(CHILD_OUT) else {
         return;
     };
-    let rss0 = common::peak_rss_bytes();
+    let rss0 = peak_rss();
     let model = std::env::var(CHILD_MODEL).unwrap_or_default();
     // Distinct feed sets, cloned per run in turn (holding a clone per run would dwarf the runs).
     let (s, feeds, runs): (Session, Vec<Vec<(String, Tensor)>>, usize) = match model.as_str() {
@@ -263,14 +268,14 @@ fn arena_child() {
         drop(out);
         out = s.run(feeds[run % feeds.len()].clone()).expect("run");
         if run == 0 {
-            rss1 = common::peak_rss_bytes();
+            rss1 = peak_rss();
         }
         if run == 9 {
-            rss10 = common::peak_rss_bytes();
+            rss10 = peak_rss();
             use10 = in_use();
         }
         if run == 19 {
-            rss20 = common::peak_rss_bytes();
+            rss20 = peak_rss();
             use20 = in_use();
         }
         if model == "range" {
@@ -278,7 +283,7 @@ fn arena_child() {
         }
     }
     // Read before the outputs are serialised, which allocates on its own.
-    let rss = common::peak_rss_bytes();
+    let rss = peak_rss();
     let use_end = in_use();
     if model != "range" {
         bytes = out.iter().flat_map(|(n, t)| t.to_pb_bytes(n)).collect();

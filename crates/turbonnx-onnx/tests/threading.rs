@@ -9,6 +9,7 @@
 //! `copied_elements`, the in-flight run count behind the hand-off) see only their own runs.
 #![cfg(unix)]
 
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -27,9 +28,11 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Set by the parent test in the child it spawns: the child's own `RAYON_NUM_THREADS`.
+#[cfg(unix)]
 const CHILD_ENV: &str = "TURBONNX_THREADING_CHILD";
 
 /// CPU microseconds the child's calling thread spends in its runs.
+#[cfg(unix)]
 const CPU_TARGET_US: i64 = 50_000;
 
 fn ints(name: &str, v: &[i64]) -> AttributeProto {
@@ -171,6 +174,8 @@ fn threads_do_not_change_bits() {
 }
 
 /// Microseconds of CPU: the whole process's (every thread) and the calling thread's.
+/// Unix only (`getrusage`, `CLOCK_THREAD_CPUTIME_ID`), as are the tests that read it.
+#[cfg(unix)]
 fn cpu_us() -> (i64, i64) {
     // SAFETY: both calls only write the plain-integer C structs handed to them, and an
     // all-zero value is valid for each.
@@ -196,6 +201,7 @@ fn cpu_us() -> (i64, i64) {
 /// and prints the CPU time this thread spent in the runs, the CPU time every other thread
 /// spent meanwhile, and the CPU time every thread spent in the 200 ms after the last run
 /// returned. A no-op unless the parent set `CHILD_ENV`.
+#[cfg(unix)]
 #[test]
 #[ignore = "spawned by one_thread_means_one_thread"]
 fn thread_cpu_child() {
@@ -225,6 +231,7 @@ fn thread_cpu_child() {
 
 /// What the child reported: CPU microseconds (own, other threads during the runs, every
 /// other thread after them), and its runs and how many of them went to a pool worker.
+#[cfg(unix)]
 struct Child {
     own: i64,
     other: i64,
@@ -233,6 +240,7 @@ struct Child {
     handed: i64,
 }
 
+#[cfg(unix)]
 fn child(threads: &str) -> Child {
     let exe = std::env::current_exe().expect("test binary path");
     let out = Command::new(exe)
@@ -268,6 +276,7 @@ fn child(threads: &str) -> Child {
 /// run returns, no thread keeps working: at 4 threads, the 200 ms after the last run cost
 /// under 20 ms of CPU (rayon's own idle workers spin briefly before they sleep; nothing in
 /// turbonnx spins).
+#[cfg(unix)]
 #[test]
 fn one_thread_means_one_thread() {
     let c = child("1");

@@ -110,8 +110,8 @@ fn seeded_prompt_cache_mutations_never_panic() {
     let _ = std::panic::take_hook();
     let peak = peak_rss_bytes();
     println!(
-        "{ITERATIONS} inputs: {loaded} loaded; {took:?}, peak RSS {} MiB",
-        peak >> 20
+        "{ITERATIONS} inputs: {loaded} loaded; {took:?}, peak RSS {:?} MiB",
+        peak.map(|p| p >> 20)
     );
     let panics = PANICS.lock().unwrap_or_else(|e| e.into_inner());
     assert!(
@@ -123,12 +123,16 @@ fn seeded_prompt_cache_mutations_never_panic() {
     );
     // some mutations still load (a changed value under a recomputed checksum), most do not.
     assert!(loaded > 0 && loaded < ITERATIONS / 2, "{loaded} loaded");
-    assert!(peak < 256 << 20, "peak RSS {} MiB", peak >> 20);
+    match peak {
+        Some(p) => assert!(p < 256 << 20, "peak RSS {} MiB", p >> 20),
+        None => eprintln!("peak RSS unmeasured on this platform; bar not checked"),
+    }
     assert!(took.as_secs() < 20, "took {took:?}");
 }
 
+/// The peak resident bytes so far; `None` off Unix, where it is not measured.
 #[cfg(unix)]
-fn peak_rss_bytes() -> u64 {
+fn peak_rss_bytes() -> Option<u64> {
     if cfg!(target_os = "linux") {
         let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
         let kib: u64 = status
@@ -136,7 +140,7 @@ fn peak_rss_bytes() -> u64 {
             .find_map(|l| l.strip_prefix("VmHWM:"))
             .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
             .expect("VmHWM in /proc/self/status");
-        return kib * 1024;
+        return Some(kib * 1024);
     }
     // SAFETY: `getrusage` only writes the plain-integer struct it is handed.
     let usage = unsafe {
@@ -145,14 +149,14 @@ fn peak_rss_bytes() -> u64 {
         usage
     };
     let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_vendor = "apple") {
+    Some(if cfg!(target_vendor = "apple") {
         raw
     } else {
         raw * 1024
-    }
+    })
 }
 
 #[cfg(not(unix))]
-fn peak_rss_bytes() -> u64 {
-    0
+fn peak_rss_bytes() -> Option<u64> {
+    None
 }

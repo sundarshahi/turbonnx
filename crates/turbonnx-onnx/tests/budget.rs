@@ -422,10 +422,10 @@ fn huge_sparse_child() {
     if let Err(e) = got {
         println!("LOAD_ERR={e:?}");
     }
-    println!("PEAK_RSS={}", common::peak_rss_bytes());
+    common::print_peak_rss();
 }
 
-fn sparse_child(copies: usize, budget: Option<u64>) -> (String, u64) {
+fn sparse_child(copies: usize, budget: Option<u64>) -> (String, Option<u64>) {
     let spec = format!(
         "{copies},{}",
         budget.map_or(String::new(), |b| b.to_string())
@@ -438,13 +438,7 @@ fn sparse_child(copies: usize, budget: Option<u64>) -> (String, u64) {
         .expect("spawn child");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "child failed: {stdout}");
-    let peak = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("PEAK_RSS="))
-        .unwrap_or_else(|| panic!("no PEAK_RSS in {stdout}"))
-        .trim()
-        .parse()
-        .expect("integer");
+    let peak = common::child_peak_rss(&stdout);
     (stdout, peak)
 }
 
@@ -457,10 +451,10 @@ fn assert_refused_small(copies: usize, budget: Option<u64>) {
             && stdout.contains("sparse initializer 's"),
         "{copies} x 4 GiB under {budget:?}: {stdout}"
     );
-    assert!(
-        peak < 64 * MIB,
-        "{copies} x 4 GiB under {budget:?}: peak RSS {} MiB",
-        peak / MIB
+    common::assert_peak_under(
+        peak,
+        64 * MIB,
+        &format!("{copies} x 4 GiB under {budget:?}"),
     );
 }
 
@@ -504,7 +498,7 @@ fn big_run_child() {
     if let Err(e) = got {
         println!("RUN_ERR={e:?}");
     }
-    println!("PEAK_RSS={}", common::peak_rss_bytes());
+    common::print_peak_rss();
 }
 
 /// An op's own allocation is refused before it is made, not found over the budget after: the
@@ -524,12 +518,7 @@ fn run_time_refusal_comes_before_the_allocation() {
             && stdout.contains("kind: Session"),
         "{stdout}"
     );
-    let peak: u64 = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("PEAK_RSS="))
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or_else(|| panic!("no PEAK_RSS in {stdout}"));
-    assert!(peak < 64 * MIB, "peak RSS {} MiB", peak / MIB);
+    common::assert_peak_under(common::child_peak_rss(&stdout), 64 * MIB, "the refused run");
 }
 
 /// A constant that does not fit the budget is not folded at load: the load succeeds, and the
