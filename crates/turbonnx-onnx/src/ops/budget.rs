@@ -165,25 +165,36 @@ pub(crate) fn keep(what: &str, bytes: usize) -> Result<()> {
     with_meter(|m| m.budget.charge(what, bytes)).unwrap_or(Ok(()))
 }
 
+/// The default budget where the host's memory can't be read: 4 GiB, the default per-tensor cap
+/// and a 32-bit address space. Too tight, a load fails with a `Budget` error naming
+/// `TURBONNX_MAX_SESSION_BYTES`; no default at all would let a hostile model take every byte.
+pub(crate) const UNKNOWN_HOST_SESSION_BYTES: u64 = 4 << 30;
+
 /// The default budget: `TURBONNX_MAX_SESSION_BYTES` when it is a plain byte count (`0`: none),
 /// else the host's memory limit (`host_memory_limit`); read once per process.
 pub(crate) fn default_session_bytes() -> Option<u64> {
     static DEFAULT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *DEFAULT.get_or_init(|| {
-        match std::env::var(MAX_SESSION_BYTES_ENV)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-        {
-            Some(0) => None,
-            Some(n) => Some(n),
-            None => host_memory_limit(),
-        }
+        default_from(
+            std::env::var(MAX_SESSION_BYTES_ENV).ok().as_deref(),
+            host_memory_limit,
+        )
     })
+}
+
+/// What `default_session_bytes` composes from the variable's value and the host's limit: only an
+/// explicit `0` turns the budget off, never a host whose memory is unknown.
+fn default_from(env: Option<&str>, host: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    match env.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(host().unwrap_or(UNKNOWN_HOST_SESSION_BYTES)),
+    }
 }
 
 /// Physical RAM, and on Linux the smaller of that and the process's cgroup memory limit
 /// (v2 `memory.max` or v1 `memory.limit_in_bytes`, the tightest along its path). `None` where
-/// neither can be read (then there is no default budget).
+/// neither can be read (then the default budget is `UNKNOWN_HOST_SESSION_BYTES`).
 pub(crate) fn host_memory_limit() -> Option<u64> {
     let ram = physical_ram();
     #[cfg(target_os = "linux")]
@@ -229,7 +240,20 @@ fn physical_ram() -> Option<u64> {
     pages.checked_mul(page).filter(|&b| b > 0)
 }
 
-#[cfg(not(unix))]
+// Compile-checked only by CI's windows cell (no Windows std on the development host).
+#[cfg(windows)]
+fn physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is a `MEMORYSTATUSEX` with `dwLength` set, which is all the call reads.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    (ok && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn physical_ram() -> Option<u64> {
     None
 }
@@ -332,6 +356,19 @@ mod tests {
             cgroup_limit(cgroups, Path::new("/sys/fs/cgroup"), read),
             Some(1 << 30)
         );
+    }
+
+    /// Only an explicit `0` turns the default off; an unknown host gets the fixed fallback.
+    #[test]
+    fn an_unknown_host_still_gets_a_default_budget() {
+        assert_eq!(
+            default_from(None, || None),
+            Some(UNKNOWN_HOST_SESSION_BYTES)
+        );
+        assert_eq!(default_from(Some("junk"), || None), Some(4 << 30));
+        assert_eq!(default_from(None, || Some(7)), Some(7));
+        assert_eq!(default_from(Some(" 0 "), || Some(7)), None);
+        assert_eq!(default_from(Some("5"), || None), Some(5));
     }
 
     #[test]

@@ -98,7 +98,7 @@ impl SessionOptions {
     ///
     /// The default is `TURBONNX_MAX_SESSION_BYTES` when that is set to a byte count (`0`: no
     /// budget), else the host's memory limit: physical RAM, and on Linux the smaller of that
-    /// and the process's cgroup limit (v2 `memory.max`, v1 `memory.limit_in_bytes`); none where
+    /// and the process's cgroup limit (v2 `memory.max`, v1 `memory.limit_in_bytes`); 4 GiB where
     /// neither can be read.
     #[must_use]
     pub fn max_session_bytes(mut self, bytes: Option<u64>) -> Self {

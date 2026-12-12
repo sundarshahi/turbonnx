@@ -22,6 +22,9 @@ turbonnx-cpu = { version = "0.3.0", path = "../turbonnx-cpu" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_SystemInformation"] }
+
 [build-dependencies]
 prost-build = "0.14.6"
 protox = "0.10.0"
