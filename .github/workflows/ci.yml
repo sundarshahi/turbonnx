@@ -203,13 +203,17 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
 
-  # Manual only (`gh workflow run ci.yml`): line coverage of the workspace tests, unioned over
-  # the runner's own level and every level below it, so each dispatch arm shows whether some
-  # level reached it.
+  # Manual only (`gh workflow run ci.yml`): line coverage of turbonnx-cpu's isa, qgemm and kernels
+  # suites, unioned over the runner's own level and every level below it, so each dispatch arm
+  # shows whether some level reached it. One thread and one test at a time: instrumented counters
+  # shared across threads made the qgemm suite run for over 90 min. Two qgemm tests are skipped
+  # here only: instrumented, each ran over 600 s at one thread (14 s for the whole suite without
+  # coverage). They check exact values and thread invariance; the other qgemm tests reach the same
+  # ISA arms.
   coverage:
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash
@@ -231,11 +235,15 @@ jobs:
           mkdir -p coverage
           cargo run --release -q -p turbonnx-cli -- isa | tee coverage/isa.txt
           cargo llvm-cov clean --workspace
+          export RAYON_NUM_THREADS=1
           status=0
           for level in default dotprod neon scalar; do
             if [ "$level" = default ]; then unset TURBONNX_ISA; else export TURBONNX_ISA=$level; fi
             rc=0
-            cargo llvm-cov --no-report --workspace --release --no-fail-fast || rc=$?
+            cargo llvm-cov --no-report --release --no-fail-fast -p turbonnx-cpu \
+              --test isa --test qgemm --test kernels -- --test-threads=1 \
+              --skip qgemm_matches_reference_on_every_isa_and_layout \
+              --skip small_m_split_threads_do_not_change_result || rc=$?
             echo "$level exit=$rc" | tee -a coverage/exit-codes.txt
             [ "$rc" = 0 ] || status=1
           done
