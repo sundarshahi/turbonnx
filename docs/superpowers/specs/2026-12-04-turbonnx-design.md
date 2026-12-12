@@ -4,10 +4,9 @@ Date: 2026-12-04 · Research page: `<notes>/RUST-INFERENCE-ENGINE-2026-12-04.htm
 
 ## Why
 
-ONNX Runtime (ORT) runs the user's vision, OCR and speech models. It is about 550k lines of C++ for the CPU
-core and 3.7M lines in total. Microsoft made its GitHub repo private on 2026-11-17, during a supply-chain
-investigation, and has given no date for restoring it. Binaries are still on PyPI and NuGet, but the
-official source can no longer be downloaded.
+ONNX Runtime (ORT) is the usual engine for vision, OCR and speech models. It is about 550k lines of C++ for the CPU
+core and 3.7M lines in total. Shipping it means shipping a large native library
+and its C++ toolchain.
 
 No Rust project both runs ONNX models and serves LLMs. The user wants a fully open-source,
 cross-platform Rust engine that:
