@@ -190,7 +190,9 @@ fn download(
     }
     let part = dest.join(format!("{}.part", file.path));
     let mut have = match fs::symlink_metadata(&part) {
-        Ok(meta) if is_own_file(&meta) && meta.len() <= file.size && file.sha256.is_some() => {
+        Ok(meta)
+            if is_own_file(&part, &meta) && meta.len() <= file.size && file.sha256.is_some() =>
+        {
             meta.len()
         }
         Ok(_) => {
@@ -219,7 +221,7 @@ fn download(
             create_new(&part)?
         } else {
             let out = no_follow(OpenOptions::new().append(true)).open(&part)?;
-            if !is_own_file(&out.metadata()?) || out.metadata()?.len() != have {
+            if !is_own_file(&part, &out.metadata()?) || out.metadata()?.len() != have {
                 return Err(TurbonnxError::Model(format!(
                     "{} changed during the fetch",
                     part.display()

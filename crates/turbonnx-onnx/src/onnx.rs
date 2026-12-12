@@ -233,8 +233,9 @@ fn inline_external_data_in_tensor(
 /// path still lies inside the directory and names this same file (device and
 /// inode). Returns that path and the open file, which is what is read or
 /// mapped, so nothing can be swapped in between the check and the read.
-/// Off Unix there is no hard-link or device-and-inode check: only the path
-/// checks before and after the open.
+/// On Windows the volume serial number and file index stand in for device
+/// and inode. Elsewhere there is no hard-link or device-and-inode check: only
+/// the path checks before and after the open.
 fn open_external_data(
     location: &str,
     ext: &mut ExternalData<'_>,
@@ -304,24 +305,55 @@ fn open_external_data(
     if !canonical_target.starts_with(&ext.canonical_dir) {
         return Err(outside());
     }
+    // The opened file's link count and (device, inode), and the (device, inode) the name
+    // holds now.
     #[cfg(unix)]
-    {
+    let (links, opened, named) = {
         use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
+        let named = std::fs::metadata(&canonical_target)?;
+        let ids = (meta.dev(), meta.ino());
+        (meta.nlink(), ids, (named.dev(), named.ino()))
+    };
+    #[cfg(windows)]
+    let (links, opened, named) = {
+        let (links, opened) = file_identity(&file)?;
+        let named = file_identity(&std::fs::File::open(&canonical_target)?)?.1;
+        (links, opened, named)
+    };
+    #[cfg(any(unix, windows))]
+    {
+        if links > 1 {
             return Err(TurbonnxError::Model(format!(
                 "external_data location '{location}' has another hard link, which may lie \
                  outside the model directory; copy the file into the model directory (`cp`, \
                  not `ln`) so it has a single link"
             )));
         }
-        let named = std::fs::metadata(&canonical_target)?;
-        if (named.dev(), named.ino()) != (meta.dev(), meta.ino()) {
+        if named != opened {
             return Err(TurbonnxError::Model(format!(
                 "external_data location '{location}' changed while it was opened"
             )));
         }
     }
     Ok((canonical_target, file))
+}
+
+/// An open file's link count and (volume serial number, file index), Windows' device and inode.
+// Compile-checked only by CI's windows cell (no Windows std on the development host).
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, (u64, u64))> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open for the call, which writes only the plain struct `info`.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let volume = u64::from(info.dwVolumeSerialNumber);
+    Ok((info.nNumberOfLinks.into(), (volume, index)))
 }
 
 /// The errno an `O_NOFOLLOW` open of a symbolic link fails with: `ELOOP`, or `EMLINK` on

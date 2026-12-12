@@ -307,7 +307,7 @@ fn from_path_reads_external_data_through_the_mapping() {
 
 /// A hard link inside the model's directory to a file outside it passes a path check, so the
 /// loader refuses an external data file with more than one link (checked on the opened file).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn rejects_a_hard_link_as_external_data() {
     let root = tempfile::tempdir().unwrap();

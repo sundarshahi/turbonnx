@@ -135,9 +135,9 @@ model files, and LLM decode work. Speed results for this milestone are not publi
   loaded once more without folding.
 - A panic inside turbonnx during an ONNX load or run is returned as `Err(Model)` (not with
   `panic = "abort"`).
-- External data: checked on the opened file (a regular file inside the model directory; on Unix also
-  one hard link and the same device and inode), never opened through a symbolic link on Unix, and a
-  FIFO never blocks the load. Attribute tensors stored as external data are loaded too.
+- External data: checked on the opened file (a regular file inside the model directory; on Unix and
+  Windows also one hard link and the same device and inode), never opened through a symbolic link on
+  Unix, and a FIFO never blocks the load. Attribute tensors stored as external data are loaded too.
 - A duplicate initializer name, and an `int32_data` value out of range for an 8-bit tensor, are
   errors; an empty output whose other dims overflow is an error, not a panic.
 - `dql::quantize` and `gemm_checked` check their buffers with `assert!` in release builds.

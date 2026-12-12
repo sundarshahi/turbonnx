@@ -42,8 +42,8 @@ Outside the crates:
    is needed.
 2. **Resolve external data.** A tensor stored outside the model must name a relative path, with
    no `..` and no root, that stays inside the model's directory, and must be a regular file. On
-   Unix it is opened one path component at a time without following symbolic links, and must
-   have no other hard link (see [security.md](security.md#files-and-paths)).
+   Unix it is opened one path component at a time without following symbolic links; on Unix and
+   Windows it must have no other hard link (see [security.md](security.md#files-and-paths)).
 3. **Validate.** Every node is checked before anything runs: each op is in the
    default domain and implemented, its attributes are supported, every input is produced by
    something, outputs are unique (the graph is SSA), and there is no cycle. The first failure is

@@ -196,15 +196,15 @@ case) that the record does not hold; the one exception is a weight or index file
 fetch's listing names, which that fetch leaves alone. Otherwise it refuses and names the files. It
 replaces or removes a recorded file only while the file still has its recorded size and sha256, and,
 checked again right before each replace or remove through the disk's own name lookup, the same inode
-(on unix), size and modification time. That later check also catches a name the disk folds onto a
-model-file name (a Kelvin sign for `K` on APFS) and a file another program writes there during the
-fetch; only a write in the moment between that check and the rename or unlink can still be lost. A
-record naming anything other than a model-file name is refused. A `.part` is created fresh
-(`O_EXCL`), or appended to for a resume only when it is a plain file with no other hard link (on
-unix), and then renamed into place, so a symlink or hard link at a `.part` name is never written
-through. Otherwise a re-fetch downloads the config, tokenizer and index files again, keeps a weight
-file only when its sha256 matches the listing, and removes the recorded files the new fetch does not
-write, so a directory never mixes two models. Full downloads resume and LFS files are
+(on Unix and Windows), size and modification time. That later check also catches a name the disk
+folds onto a model-file name (a Kelvin sign for `K` on APFS) and a file another program writes there
+during the fetch; only a write in the moment between that check and the rename or unlink can still
+be lost. A record naming anything other than a model-file name is refused. A `.part` is created
+fresh (`O_EXCL`), or appended to for a resume only when it is a plain file with no other hard link
+(on Unix and Windows), and then renamed into place, so a symlink or hard link at a `.part` name is
+never written through. Otherwise a re-fetch downloads the config, tokenizer and index files again,
+keeps a weight file only when its sha256 matches the listing, and removes the recorded files the new
+fetch does not write, so a directory never mixes two models. Full downloads resume and LFS files are
 sha256-checked; a layer slice is cut from range requests over TLS and has no hash to check. An OS
 lock on `.turbonnx-fetch.lock` refuses a second fetch into the same directory while one runs; the
 system releases it when a fetch ends or is killed, and the empty file stays.

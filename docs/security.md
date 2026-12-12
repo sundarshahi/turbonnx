@@ -80,8 +80,8 @@ suite (`crates/turbonnx-onnx/tests/fuzz_smoke.rs`, `crates/turbonnx-llm/tests/fu
   root and no empty name, inside the model's directory. On Unix it is opened one path component at a
   time without following symbolic links, so a symbolic link anywhere on the path is refused, even
   one that points within the model directory. The opened file must be a regular file whose canonical
-  path is inside the directory; on Unix it must also have no other hard link and the same device and
-  inode as that path. A FIFO is never opened in a way that blocks. A model loaded with
+  path is inside the directory; on Unix and Windows it must also have no other hard link and the same
+  device and inode (on Windows, volume serial number and file index) as that path. A FIFO is never opened in a way that blocks. A model loaded with
   `Session::from_bytes` may not use external data at all.
 - **safetensors shard index.** A shard name must be a single plain file name inside the model
   directory.
@@ -149,9 +149,9 @@ kills a stuck process).
   processes can write your model files, read the file into memory yourself and use
   `Session::from_bytes` (for a model with no external data).
 - **External data off Unix.** On other platforms the external-data file is opened by its
-  canonical path without the component-by-component walk, and there is no hard-link or
-  device-and-inode check, so a hard link to a file elsewhere, or a directory swapped for a link
-  after the check, is not caught there.
+  canonical path without the component-by-component walk, so a directory swapped for a link
+  after the check is not caught there. Windows still refuses a file with another hard link and a
+  file swapped after the open; other non-Unix platforms have no hard-link or identity check.
 - **LLM weights.** A shard named by the index is checked by canonicalizing its path; a directory
   swapped between that check and the open is not caught. That needs write access to the model
   directory, which can change the weights anyway. Do not load models from a directory an
@@ -206,7 +206,7 @@ against portable versions that must give the same bits at every ISA level.
 | Per-tensor allocation cap | Done (4 GiB default) |
 | Per-session memory budget (ONNX) | Done (`SessionOptions::max_session_bytes`, `TURBONNX_MAX_SESSION_BYTES`) |
 | Bound on constant-folding work at load | Done (per-node and per-load multiply-add limits, output estimates, session budget) |
-| Path confinement for external data, shards, CLI outputs and fetch | Done; external data refuses symbolic links and hard links on Unix |
+| Path confinement for external data, shards, CLI outputs and fetch | Done; external data refuses symbolic links on Unix, and hard links on Unix and Windows |
 | Chat-template depth, size, memory and work bounds | Done |
 | Hostile-input tests (oversized shapes, bad output names, colliding names, unsupported attributes) | Present in the test suite |
 | Panic boundary (`catch_unwind`) | Done for ONNX load and run; **not** on the LLM path |

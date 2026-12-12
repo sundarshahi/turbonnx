@@ -1714,6 +1714,30 @@ fn partial_files_are_never_written_through_links() {
     assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
 }
 
+/// `partial_files_are_never_written_through_links` for a hard link on Windows, where the link
+/// count comes from the file's handle (symbolic links need a privilege there).
+#[cfg(windows)]
+#[test]
+fn a_hard_linked_part_is_never_written_through_on_windows() {
+    let model = safetensors_bytes(&[("model.layers.0.w", 900.0, 4)]);
+    let server = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(1)),
+            ("model.safetensors", model.clone()),
+        ],
+        HubOpts::default(),
+    ));
+    let root = TempDir::new("part-hard-link");
+    let precious = root.path().join("precious.txt");
+    std::fs::write(&precious, "keep me").unwrap();
+    let out = root.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::hard_link(&precious, out.join("model.safetensors.part")).unwrap();
+    fetch(REPO, "main", &out, FetchSelect::All, &client(&server.url)).unwrap();
+    assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
+    assert_eq!(std::fs::read(out.join("model.safetensors")).unwrap(), model);
+}
+
 /// A slice big enough that hashing it takes a while; its layer 0 is 64 MiB.
 fn big_slice_repo() -> Vec<(&'static str, Vec<u8>)> {
     vec![

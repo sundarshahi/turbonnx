@@ -373,7 +373,7 @@ More in [docs/architecture.md](docs/architecture.md).
 | macOS, Apple Silicon | Primary development and benchmark platform. CI runs the test suite on `macos-latest`, also at `TURBONNX_ISA` `dotprod`, `neon` and `scalar`. |
 | Linux aarch64 (for example AWS Graviton2, Neoverse N1) | Same kernels as Apple Silicon, at the `dotprod` level. CI runs the test suite on `ubuntu-24.04-arm`, also at `TURBONNX_ISA` `dotprod`, `neon` and `scalar`. The real-model gate runs on a Mac with the higher features turned off (`TURBONNX_ISA=dotprod`). No speed measurements on real hardware yet. |
 | Linux x86_64 | The unit suite passes (checked on a 4-vCPU x86_64 VM); CI runs it on `ubuntu-latest`. Speed is not tuned. The int8 speech model has not been measured on x86 under its current, margin-based bar (0.3.0 missed the earlier, exact bar there, as ONNX Runtime x86 itself does). |
-| Windows | CI builds it and runs the test suite on `windows-latest`. Tests that need Unix (symlinks, FIFOs, hard links) do not run there. Speed not measured. |
+| Windows | CI builds it and runs the test suite on `windows-latest`. Tests that need Unix (symlinks, FIFOs) do not run there; the hard-link refusals do. Speed not measured. |
 
 turbonnx detects CPU features at run time, so one binary serves every CPU of an architecture. On
 aarch64 the levels are `scalar < neon < dotprod < i8mm`. `TURBONNX_ISA` caps the level the

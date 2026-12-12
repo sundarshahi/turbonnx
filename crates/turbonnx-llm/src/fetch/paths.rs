@@ -94,12 +94,17 @@ pub(super) fn no_follow(options: &mut OpenOptions) -> &mut OpenOptions {
     options
 }
 
-/// A regular file with no other hard link, so writing it changes no other name.
-pub(super) fn is_own_file(meta: &Metadata) -> bool {
+/// `meta` (of `path`, not followed) is a regular file with no other hard link, so writing it
+/// changes no other name.
+pub(super) fn is_own_file(path: &Path, meta: &Metadata) -> bool {
     #[cfg(unix)]
     let single = std::os::unix::fs::MetadataExt::nlink(meta) == 1;
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let single = meta.is_file() && windows_id(path).is_ok_and(|(links, _)| links == 1);
+    #[cfg(not(any(unix, windows)))]
     let single = true;
+    #[cfg(not(windows))]
+    let _ = path;
     meta.is_file() && single
 }
 
@@ -120,15 +125,46 @@ pub(super) fn create_new(path: &Path) -> Result<File> {
 /// What a name held when fetch checked it: device, inode, size and modification time.
 type Identity = (u64, u64, u64, Option<SystemTime>);
 
-fn identity(meta: &Metadata) -> Identity {
+fn identity(path: &Path, meta: &Metadata) -> Identity {
     #[cfg(unix)]
     let (dev, ino) = {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         (meta.dev(), meta.ino())
     };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0, 0);
+    // A file whose id can't be read keeps (0, 0); its size and modification time still count.
+    #[cfg(windows)]
+    let (dev, ino) = if meta.is_file() {
+        windows_id(path).map_or((0, 0), |(_, id)| id)
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (dev, ino) = {
+        let _ = path;
+        (0, 0)
+    };
     (dev, ino, meta.len(), meta.modified().ok())
+}
+
+/// The link count and (volume serial number, file index), Windows' device and inode, of the
+/// file at `path`.
+// Compile-checked only by CI's windows cell (no Windows std on the development host).
+#[cfg(windows)]
+fn windows_id(path: &Path) -> io::Result<(u32, (u64, u64))> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open for the call, which writes only the plain struct `info`.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let volume = u64::from(info.dwVolumeSerialNumber);
+    Ok((info.nNumberOfLinks, (volume, index)))
 }
 
 /// A file's device, inode and status-change time (seconds, nanoseconds). User tools cannot set
@@ -183,7 +219,7 @@ impl Record {
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(path_error(&path, e)),
-            Ok(meta) if self.seen.get(name) == Some(&identity(&meta)) => Ok(()),
+            Ok(meta) if self.seen.get(name) == Some(&identity(&path, &meta)) => Ok(()),
             Ok(_) => refuse_if_any(
                 &self.dest,
                 vec![name.to_string()],
@@ -402,11 +438,11 @@ pub(super) fn claim(dest: &Path, keep: &[&str], writes: &[(&str, Option<&str>)])
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !is_own_file(&meta) || meta.len() != *size || sha256_file(&path)? != *sha {
+        if !is_own_file(&path, &meta) || meta.len() != *size || sha256_file(&path)? != *sha {
             changed.push(name.clone());
             continue;
         }
-        seen.insert(name.clone(), identity(&meta));
+        seen.insert(name.clone(), identity(&path, &meta));
         if write.is_some_and(|(_, listed)| *listed == Some(sha.as_str())) {
             known_good.insert(name.clone());
         }
