@@ -799,7 +799,10 @@ fn winograd_left_pad_near_isize_max_reads_zeros() {
 }
 
 /// 1, 3 and 8 threads, and every ISA level (the NEON transforms against the portable ones),
-/// give the same bits, NaN and infinite inputs included.
+/// give the same bits, NaN and infinite inputs included. A NaN output is compared as NaN: Rust
+/// leaves the sign and payload of a NaN result unspecified, and the portable transforms' NaN
+/// bits change with how LLVM orders an add's operands (a release build with overflow checks
+/// gives `0x7fc00000` where NEON gives `0xffc00001`).
 #[test]
 fn winograd_threads_do_not_change_bits() {
     for (c, m, h, wd, pads) in [
@@ -820,7 +823,12 @@ fn winograd_threads_do_not_change_bits() {
                 .num_threads(threads)
                 .build()
                 .unwrap();
-            bits(&pool.install(|| run_winograd(&x, &packed, Some(&b), Some(&z), &g, &ep)))
+            let y = pool.install(|| run_winograd(&x, &packed, Some(&b), Some(&z), &g, &ep));
+            bits(
+                &y.iter()
+                    .map(|v| if v.is_nan() { f32::NAN } else { *v })
+                    .collect::<Vec<_>>(),
+            )
         };
         let mut want = None;
         at_levels(|level| {
