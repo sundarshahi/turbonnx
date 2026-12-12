@@ -2141,6 +2141,30 @@ fn sha_mismatch_is_error() {
     assert!(!out.path().join("model.safetensors.part").exists());
 }
 
+/// The free-space check reads a destination whose path is longer than Windows' MAX_PATH (260
+/// characters) instead of failing with an OS error.
+#[cfg(windows)]
+#[test]
+fn low_disk_is_checked_past_max_path_on_windows() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let parent = TempDir::new("long");
+    let deep = ["a", "b", "c"]
+        .iter()
+        .fold(parent.path().to_path_buf(), |p, c| p.join(c.repeat(100)));
+    std::fs::create_dir_all(&deep).unwrap();
+    let out = deep.join("new");
+    assert!(out.as_os_str().len() > 260);
+    let tight = HubClient::new(&server.url)
+        .unwrap()
+        .with_token(None)
+        .with_min_free_bytes(u64::MAX);
+    let err = fetch(REPO, "main", &out, FetchSelect::All, &tight).unwrap_err();
+    assert!(
+        matches!(&err, TurbonnxError::Io(e) if e.to_string().contains("bytes free")),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn low_disk_is_refused_before_downloading_weights() {
     let server = Server::start(hub(sharded_repo(), HubOpts::default()));
