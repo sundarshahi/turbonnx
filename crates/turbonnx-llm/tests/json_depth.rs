@@ -6,12 +6,10 @@ use std::path::Path;
 
 use turbonnx_llm::{ChatTemplate, Decoder, Tokenizer, Weights, verify};
 
+mod common;
+use common::SMALL_STACK;
+
 const DEPTH: usize = 100_000;
-// Measured on an unoptimised build: refusing the deep documents needs under 448 KiB and the
-// deepest accepted tokenizer under 1 MiB, so 4 MiB leaves at least 4x headroom. Unbounded
-// recursion over DEPTH levels needs more than 16 MiB even optimised, so it still overflows.
-// `tests/fetch.rs` uses the same size.
-const SMALL_STACK: usize = 4 * 1024 * 1024;
 
 /// Top-level objects (a safetensors header must start with `{`) holding 100 000 levels of
 /// arrays and of objects.
