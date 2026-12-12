@@ -1018,12 +1018,12 @@ fn chat_with(args: &[&str], input: &str) -> Output {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // A chat that refuses its flags or its cache exits before it reads stdin, so the write can
+    // fail with BrokenPipe; the caller's checks on the exit status and output then decide.
+    match child.stdin.take().unwrap().write_all(input.as_bytes()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        r => r.unwrap(),
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -1504,7 +1504,12 @@ fn chat_json(m: &str, input: &[u8], extra: &[&str]) -> Output {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input).unwrap();
+    // A chat that refuses its flags exits before it reads stdin, so the write can fail with
+    // BrokenPipe; the caller's checks on the exit status and output then decide.
+    match stdin.write_all(input) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        r => r.unwrap(),
+    }
     drop(stdin);
     child.wait_with_output().unwrap()
 }
