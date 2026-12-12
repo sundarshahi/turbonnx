@@ -80,9 +80,10 @@ suite (`crates/turbonnx-onnx/tests/fuzz_smoke.rs`, `crates/turbonnx-llm/tests/fu
   root and no empty name, inside the model's directory. On Unix it is opened one path component at a
   time without following symbolic links, so a symbolic link anywhere on the path is refused, even
   one that points within the model directory. The opened file must be a regular file whose canonical
-  path is inside the directory; on Unix and Windows it must also have no other hard link and the same
-  device and inode (on Windows, volume serial number and file index) as that path. A FIFO is never opened in a way that blocks. A model loaded with
-  `Session::from_bytes` may not use external data at all.
+  path is inside the directory; on Unix and Windows it must also have no other hard link and the
+  same device and inode (on Windows, volume serial number and 128-bit file id) as that path. A FIFO
+  is never opened in a way that blocks. A model loaded with `Session::from_bytes` may not use
+  external data at all.
 - **safetensors shard index.** A shard name must be a single plain file name inside the model
   directory.
 - **Prompt cache files** (`--prompt-cache`) are checked before use: a magic, a format and

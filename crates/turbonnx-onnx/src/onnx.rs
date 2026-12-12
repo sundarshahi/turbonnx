@@ -233,8 +233,8 @@ fn inline_external_data_in_tensor(
 /// path still lies inside the directory and names this same file (device and
 /// inode). Returns that path and the open file, which is what is read or
 /// mapped, so nothing can be swapped in between the check and the read.
-/// On Windows the volume serial number and file index stand in for device
-/// and inode. Elsewhere there is no hard-link or device-and-inode check: only
+/// On Windows the volume serial number and 128-bit file id stand in for
+/// device and inode. Elsewhere there is no hard-link or device-and-inode check: only
 /// the path checks before and after the open.
 fn open_external_data(
     location: &str,
@@ -338,22 +338,37 @@ fn open_external_data(
     Ok((canonical_target, file))
 }
 
-/// An open file's link count and (volume serial number, file index), Windows' device and inode.
+/// An open file's link count and (volume serial number, 128-bit file id): Windows' device and
+/// inode, which stay unique on ReFS too. turbonnx-onnx (onnx.rs) and turbonnx-llm
+/// (fetch/paths.rs) each hold this same copy: neither crate depends on the other, and no crate
+/// both depend on is a home for file checks.
 // Compile-checked only by CI's windows cell (no Windows std on the development host).
 #[cfg(windows)]
-fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, (u64, u64))> {
+fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, (u64, u128))> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     };
+    let handle = file.as_raw_handle();
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle stays open for the call, which writes only the plain struct `info`.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the handle stays open for both calls, which write only the plain structs they
+    // are handed, `id` within the size passed with it.
+    let ok = unsafe {
+        GetFileInformationByHandle(handle, &mut info) != 0
+            && GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&raw mut id).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            ) != 0
+    };
+    if !ok {
         return Err(std::io::Error::last_os_error());
     }
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    let volume = u64::from(info.dwVolumeSerialNumber);
-    Ok((info.nNumberOfLinks.into(), (volume, index)))
+    let file_id = u128::from_le_bytes(id.FileId.Identifier);
+    Ok((info.nNumberOfLinks.into(), (id.VolumeSerialNumber, file_id)))
 }
 
 /// The errno an `O_NOFOLLOW` open of a symbolic link fails with: `ELOOP`, or `EMLINK` on

@@ -97,15 +97,36 @@ pub(super) fn no_follow(options: &mut OpenOptions) -> &mut OpenOptions {
 /// `meta` (of `path`, not followed) is a regular file with no other hard link, so writing it
 /// changes no other name.
 pub(super) fn is_own_file(path: &Path, meta: &Metadata) -> bool {
+    meta.is_file() && single_link(meta, || File::open(path))
+}
+
+/// [`is_own_file`] for the file `file` has open, read from its handle rather than a name.
+pub(super) fn is_own_open_file(file: &File) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    Ok(meta.is_file() && single_link(&meta, || file.try_clone()))
+}
+
+/// A regular file's link count is 1: from `meta` on Unix, from the handle `open` gives on
+/// Windows (a file that can't be read is not taken as single), and taken as 1 elsewhere.
+fn single_link(meta: &Metadata, open: impl FnOnce() -> io::Result<File>) -> bool {
     #[cfg(unix)]
-    let single = std::os::unix::fs::MetadataExt::nlink(meta) == 1;
+    let single = {
+        let _ = open;
+        std::os::unix::fs::MetadataExt::nlink(meta) == 1
+    };
     #[cfg(windows)]
-    let single = meta.is_file() && windows_id(path).is_ok_and(|(links, _)| links == 1);
+    let single = {
+        let _ = meta;
+        open()
+            .and_then(|f| file_identity(&f))
+            .is_ok_and(|(links, _)| links == 1)
+    };
     #[cfg(not(any(unix, windows)))]
-    let single = true;
-    #[cfg(not(windows))]
-    let _ = path;
-    meta.is_file() && single
+    let single = {
+        let _ = (meta, open);
+        true
+    };
+    single
 }
 
 /// Creates `path` empty and new: whatever is at the name (a symlink, a hard link, an older
@@ -123,19 +144,21 @@ pub(super) fn create_new(path: &Path) -> Result<File> {
 }
 
 /// What a name held when fetch checked it: device, inode, size and modification time.
-type Identity = (u64, u64, u64, Option<SystemTime>);
+type Identity = (u64, u128, u64, Option<SystemTime>);
 
 fn identity(path: &Path, meta: &Metadata) -> Identity {
     #[cfg(unix)]
     let (dev, ino) = {
         use std::os::unix::fs::MetadataExt;
         let _ = path;
-        (meta.dev(), meta.ino())
+        (meta.dev(), u128::from(meta.ino()))
     };
     // A file whose id can't be read keeps (0, 0); its size and modification time still count.
     #[cfg(windows)]
     let (dev, ino) = if meta.is_file() {
-        windows_id(path).map_or((0, 0), |(_, id)| id)
+        File::open(path)
+            .and_then(|f| file_identity(&f))
+            .map_or((0, 0), |(_, id)| id)
     } else {
         (0, 0)
     };
@@ -147,24 +170,37 @@ fn identity(path: &Path, meta: &Metadata) -> Identity {
     (dev, ino, meta.len(), meta.modified().ok())
 }
 
-/// The link count and (volume serial number, file index), Windows' device and inode, of the
-/// file at `path`.
+/// An open file's link count and (volume serial number, 128-bit file id): Windows' device and
+/// inode, which stay unique on ReFS too. turbonnx-onnx (onnx.rs) and turbonnx-llm
+/// (fetch/paths.rs) each hold this same copy: neither crate depends on the other, and no crate
+/// both depend on is a home for file checks.
 // Compile-checked only by CI's windows cell (no Windows std on the development host).
 #[cfg(windows)]
-fn windows_id(path: &Path) -> io::Result<(u32, (u64, u64))> {
+fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, (u64, u128))> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     };
-    let file = File::open(path)?;
+    let handle = file.as_raw_handle();
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle stays open for the call, which writes only the plain struct `info`.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the handle stays open for both calls, which write only the plain structs they
+    // are handed, `id` within the size passed with it.
+    let ok = unsafe {
+        GetFileInformationByHandle(handle, &mut info) != 0
+            && GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&raw mut id).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            ) != 0
+    };
+    if !ok {
+        return Err(std::io::Error::last_os_error());
     }
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    let volume = u64::from(info.dwVolumeSerialNumber);
-    Ok((info.nNumberOfLinks, (volume, index)))
+    let file_id = u128::from_le_bytes(id.FileId.Identifier);
+    Ok((info.nNumberOfLinks.into(), (id.VolumeSerialNumber, file_id)))
 }
 
 /// A file's device, inode and status-change time (seconds, nanoseconds). User tools cannot set

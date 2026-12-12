@@ -36,8 +36,8 @@ pub use hub::HubClient;
 
 use config::check_layer_range;
 use paths::{
-    Record, check_free_space, check_repo_id, claim, create_new, is_own_file, no_follow,
-    prepare_dest,
+    Record, check_free_space, check_repo_id, claim, create_new, is_own_file, is_own_open_file,
+    no_follow, prepare_dest,
 };
 
 pub const DEFAULT_HUB: &str = "https://huggingface.co";
@@ -221,7 +221,7 @@ fn download(
             create_new(&part)?
         } else {
             let out = no_follow(OpenOptions::new().append(true)).open(&part)?;
-            if !is_own_file(&part, &out.metadata()?) || out.metadata()?.len() != have {
+            if !is_own_open_file(&out)? || out.metadata()?.len() != have {
                 return Err(TurbonnxError::Model(format!(
                     "{} changed during the fetch",
                     part.display()
