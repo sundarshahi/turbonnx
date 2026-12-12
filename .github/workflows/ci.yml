@@ -215,7 +215,7 @@ jobs:
   # instrumented counters shared across threads made the qgemm suite run for over 90 min. Two
   # qgemm tests are skipped here only: instrumented at one thread on an M2 they took 1111 s and
   # 1049 s (14 s for the whole suite without coverage), about 3 h over 4 levels with the other
-  # slow tests. They check exact values and thread invariance, run in every other CI job, and the
+  # slow tests. They check exact values and thread invariance, run in the test jobs, and the
   # other qgemm tests reach the same ISA arms.
   coverage:
     if: ${{ github.event_name == 'workflow_dispatch' }}
