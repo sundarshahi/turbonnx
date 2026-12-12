@@ -102,6 +102,8 @@ model files, and LLM decode work. Speed and memory results: `docs/bench/g1.md`.
 
 ### Changed
 
+- `fetch` waits up to 1 s for its destination's lock before reporting another fetch: a
+  process spawned by another thread can hold a copy of the lock until its exec.
 - aarch64 kernels: an SDOT int8 GEMM on MLAS's N1 blocking; quantisation straight into packed
   A and shared DynamicQuantizeLinear inputs; NEON erf with unchanged bits; MLAS's softmax;
   Winograd F(2x2, 3x3) for 3x3 convolutions within a memory budget of about 3/10 of the f32
