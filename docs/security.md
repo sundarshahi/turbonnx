@@ -38,18 +38,55 @@ privately.
 
 - Size calculations derived from a model (element counts, strides, conv and pool geometry,
   Resize outputs) use checked arithmetic and fail with a `Shape` error on overflow.
-- Tensor-sized allocations go through one gate, `ops::check_tensor_bytes`, which enforces a
+- Tensor-sized allocations go through one gate, `check_tensor_bytes`, which enforces a
   **per-tensor** limit before allocating (4 GiB by default, `TURBONNX_MAX_TENSOR_BYTES`).
+- **Each ONNX session has a memory budget**, by default the host's memory limit (physical RAM,
+  or on Linux the cgroup limit when that is lower). Every initializer, dense or sparse, is
+  charged from its declared shape before it is decoded, so a tiny file that declares a huge
+  zero-filled tensor fails at load. At run time each op's buffers and outputs are charged before
+  they are allocated, and the values alive at once count together. Going over is
+  `TurbonnxError::Budget`. Set it with `SessionOptions::max_session_bytes` or
+  `TURBONNX_MAX_SESSION_BYTES`; see [configuration.md](configuration.md#memory-limits).
+- **Constant folding is bounded.** It folds only ops whose output it can estimate, keeps results
+  up to 64 MiB per node, and spends at most 2^28 multiply-adds per node and 2^30 per load. Its
+  temporaries and results are charged to the session budget; a fold that would go over is
+  skipped and the node runs with the graph.
 - The CPU kernels return an error for a wrong buffer length or an overflowing geometry.
-- Constant folding at load only keeps results up to 64 MiB per output.
 - A session's reused activation buffers are capped (`TURBONNX_ARENA_BYTES`, 1 GiB by default).
+- Two initializers with one name, and `int32_data` values out of range for an 8-bit tensor, are
+  errors.
+
+### Panics
+
+`Session::from_path`, `from_path_with_options`, `from_bytes` and `run` catch a panic inside
+turbonnx and return it as `Err(Model)` naming it. A run's state is released on the way out, so
+the session stays usable and its budget count is unchanged. A program built with
+`panic = "abort"` gets no such boundary. The LLM path has none.
+
+### Fuzzing
+
+`fuzz/` holds three cargo-fuzz targets: `parse` (ONNX bytes to a model and its initializers),
+`load_and_run` (build a session under a 64 MiB budget and run it once on small zero inputs) and
+`kv_cache_load` (a prompt-cache file). libFuzzer needs a nightly toolchain, and the targets are
+not run in CI. Their bodies also run as seeded mutation tests in the normal suite
+(`crates/turbonnx-onnx/tests/fuzz_smoke.rs`, `crates/turbonnx-llm/tests/fuzz_smoke.rs`), which
+`cargo test` runs on stable.
 
 ### Files and paths
 
-- **ONNX external data.** A tensor's external `location` must be a relative path, with no `..`
-  and no root, and its canonicalized path must start with the model's directory.
+- **ONNX external data.** A tensor's external `location` must be a relative path, with no `..`,
+  no root and no empty name, inside the model's directory. On Unix it is opened one path
+  component at a time without following symbolic links, so a symbolic link anywhere on the path
+  is refused, even one that points within the model directory. The opened file must be a regular
+  file with no other hard link, and its canonical path must still be inside the directory with
+  the same device and inode. A FIFO is never opened in a way that blocks. A model loaded with
+  `Session::from_bytes` may not use external data at all.
 - **safetensors shard index.** A shard name must be a single plain file name inside the model
   directory.
+- **Prompt cache files** (`--prompt-cache`) are checked before use: a magic, a format and
+  turbonnx version, the model's fingerprint, every size before it is allocated, and a sha256 over
+  every byte, with no trailing bytes. Anything else is an error (exit 1), and the file is left
+  as it was.
 - **`turbonnx run` outputs.** Output names from the model are mapped to `[A-Za-z0-9._-]` before
   they become file names, so an output cannot write outside `--out`. Two outputs that map to the
   same name (case-insensitively) are an error, not an overwrite.
@@ -65,11 +102,15 @@ privately.
   - TLS uses rustls with the webpki root store. There is no OpenSSL.
 
   The full rules are in [llm.md](llm.md#fetch).
+- **JSON.** Every JSON file a model or the hub supplies (config, tokenizer, index, safetensors
+  headers, the hub listing) is parsed under serde_json's 128-level nesting limit. Tests feed each
+  loader 100,000 levels of nesting on a small stack, and fail if any loader recurses without
+  that bound.
 
 ### Code execution
 
 - Pickle checkpoints (`.bin`, `.pt`) are refused. Only safetensors is read.
-- ONNX models cannot name custom operators or load plugins. Any op outside the 61 supported is
+- ONNX models cannot name custom operators or load plugins. Any op outside the 63 supported is
   refused, and so is the `turbonnx.internal` domain the optimiser uses internally.
 - Chat templates run in a patched MiniJinja with no file system access; `include`, `import` and
   `extends` are refused.
@@ -91,44 +132,40 @@ These are open today. Until they are closed, **run untrusted models in a process
 memory limit and a timeout** (a container or cgroup memory limit, `ulimit -v`, a supervisor that
 kills a stuck process).
 
-- **No per-session memory budget.** The 4 GiB cap applies to each tensor separately. A small
-  hostile file can make turbonnx hold several tensors just under the cap at once: for example
-  several sparse initializers with a huge declared shape and no values, which are zero-filled
-  when the session is built and kept for its life, or `ConstantOfShape`, `Expand`, `Tile`,
-  `Range` and `Gather` outputs at run time. On Linux with memory overcommit, the result can be
-  the OOM killer, which may pick another process on the same host.
-- **Constant folding is bounded by output size, not by work.** Folding happens inside
-  `Session::new`. Its 64 MiB limit applies to the folded output, but a constant Conv or MatMul
-  under that limit can still take a very long time to compute at load, and some ops are folded
-  without an output estimate, so a large temporary can be built before the size check rejects
-  it.
-- **No panic boundary.** There is no `catch_unwind` around op execution. Every panic site found
-  in review is guarded by an earlier check, and no reachable panic is known. But "never panics"
-  rests on many separate checks; a missed one would unwind into the caller (or abort, in a build
-  with `panic = "abort"`). Rayon re-raises a worker's panic in the caller.
-- **No fuzzing.** No fuzz targets exist yet.
-- **External data and links.** The external-data check compares canonicalized paths. A hard link
-  inside the model directory that points to a file elsewhere passes it, and the file can change
-  between the check and the read. Do not load models from a directory an attacker can write to.
-- **A memory-mapped model file must not change while it loads.** `Session::from_path` maps the
-  file read-only. If another process truncates it during that call, the process gets `SIGBUS`.
-  The mapping is closed before `from_path` returns. If other processes can write your model
-  files, use `onnx::load_model` (which reads the file into memory) and `Session::new` instead.
-- **The LLM KV cache** is sized from the model's config and the requested token count. A large
-  `--max-tokens` on a large model can reserve a lot of memory.
+- **The budget is per session, and approximate when sessions share a pool.** Memory the
+  allocator keeps after a free, and the scratch a kernel takes on a pool worker (bounded by the
+  per-tensor cap), are not counted. A worker waiting inside one session's op can pick up a piece
+  of another session's op and count it against the first until the op ends. Several sessions
+  each within budget can still add up past the host's memory.
+- **Run time is not bounded.** A model within every memory limit can still take a long time to
+  run.
+- **Fuzzing is not continuous.** The targets exist but nothing runs them on a schedule, and the
+  safetensors, tokenizer and chat-template parsers have no target yet.
+- **A memory-mapped model file must not change while it is in use.** `Session::from_path` and
+  `ModelInfo::from_path` map the file read-only. If another process truncates it during the
+  call, the process gets `SIGBUS`. The mapping is closed before `from_path` returns. If other
+  processes can write your model files, read the file into memory yourself and use
+  `Session::from_bytes` (for a model with no external data).
+- **External data off Unix.** On other platforms the external-data file is opened by its
+  canonical path without the component-by-component walk, so a directory swapped for a link
+  after the check is not caught there.
+- **LLM weights.** A shard named by the index is checked by canonicalizing its path; a directory
+  swapped between that check and the open is not caught. That needs write access to the model
+  directory, which can change the weights anyway. Do not load models from a directory an
+  attacker can write to.
+- **The LLM KV cache** is sized from the model's config and the requested token count, outside
+  any session budget. A large `--max-tokens` on a large model can reserve a lot of memory, and so
+  can a prompt cache file of a long prompt (about 219 MiB per 1,000 tokens for Qwen3-0.6B).
+- **No panic boundary on the LLM path.** A panic in the decoder, tokenizer or template code
+  would unwind into the caller.
 
 ## Planned hardening
 
 In rough order of priority:
 
-1. A per-session memory budget, counted at load (dense initializers) and at run time (live
-   tensors), with a setting to change it.
-2. A work bound on constant folding (a multiply-add limit for Conv, ConvTranspose, MatMul and
-   Gemm; a size estimate for every op it folds; no folding for ops it cannot estimate).
-3. A `catch_unwind` boundary around op execution that turns a panic into an error.
-4. A fuzz target for model loading and a tiny run, run regularly in CI, and later one per parser
-   (ONNX protobuf, safetensors, tokenizers, chat templates).
-5. CI on Linux aarch64, release-mode tests, runs at each `TURBONNX_ISA` level, and a job for the
+1. Running the fuzz targets regularly, and a target per remaining parser (safetensors,
+   tokenizers, chat templates).
+2. CI on Linux aarch64, release-mode tests, runs at each `TURBONNX_ISA` level, and a job for the
    declared minimum Rust version.
 
 ## Out of scope
@@ -148,15 +185,16 @@ turbonnx is not `#![forbid(unsafe_code)]`. `unsafe` is used for:
 - **SIMD kernels** in `turbonnx-cpu` (NEON, SDOT and I8MM intrinsics, raw pointer tiles). This is
   most of it.
 - **Memory maps** (`memmap2`) for model and weight files.
+- **The external-data walk** on Unix (`openat` one component at a time, through `libc`).
 - **A few hot paths** in `turbonnx-onnx`: writing into an uninitialized output buffer before
   `set_len`, and raw pointers to split one output buffer across threads in Conv and MatMul.
 - **Small OS calls** through `libc`: `getrusage` in `bench`, page size and `mincore` for load
-  measurement.
+  measurement, and `malloc_trim` in `Session::trim` on glibc.
 
-Most `unsafe` blocks carry a `SAFETY:` comment, but not every one does yet, and a few safe
-crate-private functions rely on `debug_assert!` for the preconditions of their `unsafe` bodies
-(every caller checks today). Adding the missing comments, or turning those checks into `assert!`,
-is a welcome contribution. The SIMD kernels are tested against portable versions that must give
+Most `unsafe` blocks carry a `SAFETY:` comment, but not every one does yet. The two safe
+crate-private functions that relied on `debug_assert!` for the preconditions of their `unsafe`
+bodies (`dql::quantize` and `gemm_checked` in `turbonnx-cpu`) now check with `assert!` in
+release builds too. Adding the missing comments is a welcome contribution. The SIMD kernels are tested against portable versions that must give
 the same bits at every ISA level.
 
 ## Hardening status
@@ -165,13 +203,13 @@ the same bits at every ISA level.
 |---|---|
 | Checked shape arithmetic | Done |
 | Per-tensor allocation cap | Done (4 GiB default) |
-| Per-session memory budget | **Not yet** (planned) |
-| Bound on constant-folding work at load | **Not yet**; output size only (planned) |
-| Path confinement for external data, shards, CLI outputs and fetch | Done, with the hard-link gap above |
+| Per-session memory budget (ONNX) | Done (`SessionOptions::max_session_bytes`, `TURBONNX_MAX_SESSION_BYTES`) |
+| Bound on constant-folding work at load | Done (per-node and per-load multiply-add limits, output estimates, session budget) |
+| Path confinement for external data, shards, CLI outputs and fetch | Done; external data refuses symbolic links and hard links on Unix |
 | Chat-template depth, size, memory and work bounds | Done |
 | Hostile-input tests (oversized shapes, bad output names, colliding names, unsupported attributes) | Present in the test suite |
-| Panic boundary (`catch_unwind`) | **Not yet** (planned) |
-| Fuzzing | **Not yet** (planned) |
+| Panic boundary (`catch_unwind`) | Done for ONNX load and run; **not** on the LLM path |
+| Fuzzing | Targets for ONNX parse, ONNX load and run, and the prompt cache; smoke tests in `cargo test`; **not** run continuously |
 | CI on the deployment target (Linux aarch64), release mode, ISA levels, minimum Rust version | **Not yet** (planned) |
 | Dependency audit | `cargo deny` (advisories, licences, sources) and Dependabot |
 | Reproducible, signed release binaries | Not yet (release milestone) |
