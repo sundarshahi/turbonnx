@@ -206,7 +206,8 @@ never written through. Otherwise a re-fetch downloads the config, tokenizer and 
 keeps a weight file only when its sha256 matches the listing, and removes the recorded files the new
 fetch does not write, so a directory never mixes two models. Full downloads resume and LFS files are
 sha256-checked; a layer slice is cut from range requests over TLS and has no hash to check. An OS
-lock on `.turbonnx-fetch.lock` refuses a second fetch into the same directory while one runs; the
+lock on `.turbonnx-fetch.lock` refuses a second fetch into the same directory while one runs (after
+waiting up to 1 s, which covers a lock briefly shared with a process spawned during a fetch); the
 system releases it when a fetch ends or is killed, and the empty file stays.
 
 ## KV cache and memory

@@ -1863,6 +1863,50 @@ fn a_live_lock_blocks_and_a_dead_one_does_not() {
     assert_eq!(names_in(out.path()), vec!["config.json", "tokenizer.json"]);
 }
 
+/// A process spawned while a fetch holds its lock shares the lock until it execs, so the lock
+/// can outlive the fetch by that moment; the next fetch waits it out instead of failing.
+#[cfg(unix)]
+#[test]
+fn a_lock_held_into_a_spawned_child_until_exec_does_not_fail_the_next_fetch() {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let out = TempDir::new("fork-window");
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(out.path().join(".turbonnx-fetch.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let (mut forked, mut tell) = std::io::pipe().unwrap();
+    // Another thread spawns, as a library user's would; its child holds every open file of
+    // this process, the lock included, from the fork until its exec 300 ms later.
+    let spawner = std::thread::spawn(move || {
+        let mut command = std::process::Command::new("true");
+        // SAFETY: the closure only writes to a pipe and sleeps, both async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                tell.write_all(b"f")?;
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            })
+        };
+        command.status().unwrap()
+    });
+    forked.read_exact(&mut [0]).unwrap();
+    drop(lock);
+    let fetched = fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::NoWeights,
+        &client(&server.url),
+    );
+    assert!(spawner.join().unwrap().success());
+    fetched.unwrap();
+}
+
 #[test]
 fn trickling_listing_is_error() {
     let server = Server::start(hub(

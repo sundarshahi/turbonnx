@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 use turbonnx_core::{Result, TurbonnxError};
@@ -15,6 +16,8 @@ use crate::path_error;
 
 const LOCK_FILE: &str = ".turbonnx-fetch.lock";
 pub(super) const MANIFEST_FILE: &str = ".turbonnx-fetch.json";
+/// How long [`prepare_dest`] waits for a held lock before it fails.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// `owner/name`, each part `[A-Za-z0-9._-]+`, not starting with `.` or `-`,
 /// and no `..` anywhere.
@@ -52,8 +55,9 @@ pub(super) fn check_remote_path(path: &str) -> Result<()> {
     }
 }
 
-/// Creates `dest` and takes an OS lock on its lock file; a second fetch into it fails while
-/// the returned file is open, and so does one that starts while [`add_stamps`] holds the lock.
+/// Creates `dest` and takes an OS lock on its lock file, waiting up to [`LOCK_WAIT`] for it; a
+/// second fetch into it fails while the returned file is open, and so does one that starts
+/// while [`add_stamps`] holds the lock for longer than that.
 /// The kernel drops the lock when the process ends, however it ends, so the file stays
 /// (unlinking a locked file would let a waiter lock a dead inode). A symlink at the lock file's
 /// name is refused, not followed.
@@ -66,7 +70,15 @@ pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, File)> {
     let lock = no_follow(&mut options)
         .open(&path)
         .map_err(|e| path_error(&path, e))?;
-    match lock.try_lock() {
+    // A process spawned by any thread while a fetch holds the lock shares it until that
+    // process execs, so a lock can outlive its fetch by a moment: wait that out.
+    let deadline = Instant::now() + LOCK_WAIT;
+    let mut tried = lock.try_lock();
+    while matches!(tried, Err(TryLockError::WouldBlock)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+        tried = lock.try_lock();
+    }
+    match tried {
         Ok(()) => Ok((dest, lock)),
         Err(TryLockError::WouldBlock) => Err(TurbonnxError::Io(io::Error::other(format!(
             "another turbonnx fetch is writing to {}, or a prompt-cache fingerprint is \
