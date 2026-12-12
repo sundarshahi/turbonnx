@@ -41,7 +41,8 @@ privately.
 - Tensor-sized allocations go through one gate, `check_tensor_bytes`, which enforces a
   **per-tensor** limit before allocating (4 GiB by default, `TURBONNX_MAX_TENSOR_BYTES`).
 - **Each ONNX session has a memory budget**, by default the host's memory limit (physical RAM,
-  or on Linux the cgroup limit when that is lower). Every initializer, dense or sparse, is
+  or on Linux the cgroup limit when that is lower; a fixed 4 GiB where neither can be read, so an
+  unknown host never turns it off). Every initializer, dense or sparse, is
   charged from its declared shape before it is decoded, so a tiny file that declares a huge
   zero-filled tensor fails at load. At run time each op's buffers and outputs are charged before
   they are allocated, and the values alive at once count together. Going over is

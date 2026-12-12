@@ -293,7 +293,8 @@ How memory behaves:
   `Session::trim()` frees them to the allocator, and on glibc back to the OS).
 - **Limits.** Each tensor allocation is checked against `TURBONNX_MAX_TENSOR_BYTES` (default
   4 GiB) before it happens. Each session also has a memory budget, by default the host's memory
-  limit (physical RAM, or the cgroup limit on Linux when lower): its weights, folded constants
+  limit (physical RAM, or the cgroup limit on Linux when lower; 4 GiB on a platform where neither
+  can be read): its weights, folded constants
   and the values a run holds at once count against it. Going over either is an error naming the
   tensor, the bytes and the limit. Set a tighter budget with `SessionOptions::max_session_bytes`
   or `TURBONNX_MAX_SESSION_BYTES` (`0` turns it off).
@@ -400,11 +401,11 @@ detection and ignores the cap.
 | `RAYON_NUM_THREADS` | one per logical CPU | Thread pool size. `1` makes everything single-threaded. On Apple silicon, small models can run faster at the performance-core count ([details](docs/configuration.md#threads)). |
 | `TURBONNX_ISA` | detected level | Caps the ISA level (`scalar`, `neon`, `dotprod`, `i8mm` on aarch64). An unknown value is an error when an ONNX session is built. |
 | `TURBONNX_MAX_TENSOR_BYTES` | 4 GiB | Allocation limit for each tensor. |
-| `TURBONNX_MAX_SESSION_BYTES` | the host's memory limit | Memory budget of each ONNX session. `0` turns it off. |
+| `TURBONNX_MAX_SESSION_BYTES` | the host's memory limit (4 GiB where it can't be read) | Memory budget of each ONNX session. `0` turns it off. |
 | `TURBONNX_ARENA_BYTES` | 1 GiB | Cap on the bytes a session keeps to reuse activations. `0` turns reuse off. |
 | `TURBONNX_DISABLE_OPT` | unset | Turns optimiser passes off: `all`, or a comma list of pass names. |
 | `TURBONNX_HOME` | `~/.turbonnx/home` | Where `fetch` stores models. |
-| `TURBONNX_MIN_FREE_GIB` | 20 | `fetch` refuses a file that would leave less free disk. |
+| `TURBONNX_MIN_FREE_GIB` | 20 | `fetch` refuses a file that would leave less free disk (checked on Unix and Windows). |
 | `HF_TOKEN` | unset | Hugging Face token for gated repositories. |
 
 Details, the optimiser pass names and the test-only variables:

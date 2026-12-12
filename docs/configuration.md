@@ -118,7 +118,7 @@ and prompt lookup, are described in [llm.md](llm.md).
 | `RAYON_NUM_THREADS` | Rayon | one per logical CPU | Size of the global thread pool every kernel uses. `1` makes all of turbonnx single-threaded. Outputs are the same bits at any value. See [Threads](#threads). |
 | `TURBONNX_ISA` | `turbonnx_cpu::isa` | the detected level | Caps the CPU features turbonnx's own kernels use. aarch64: `scalar`, `neon`, `dotprod`, `i8mm`. x86_64 names (`avx2`, `avxvnni`, `avx512`, `avx512vnni`, `amx`) are accepted but no x86 kernel reads them yet. A value above the CPU's level is capped at the CPU's level. An empty, unknown or other-arch value is an error when an ONNX session is built and from `turbonnx isa` (exit 1); the LLM commands do not check it, and such a value caps turbonnx's kernels at `scalar`. Read once per process. |
 | `TURBONNX_MAX_TENSOR_BYTES` | `turbonnx_onnx` (`MAX_TENSOR_BYTES_ENV`) | `4294967296` (4 GiB) | Allocation limit for each tensor, checked before every tensor-sized allocation. Going over is `TurbonnxError::Budget` with `kind: BudgetKind::Tensor`. Must be a positive byte count; anything else is a `Shape` error. Read once per process. |
-| `TURBONNX_MAX_SESSION_BYTES` | `turbonnx_onnx` (`MAX_SESSION_BYTES_ENV`) | the host's memory limit | Default memory budget of each ONNX session (see [Memory limits](#memory-limits)). A byte count; `0` turns the budget off. A value that is not a number is ignored and the host's limit holds. `SessionOptions::max_session_bytes` overrides it per session. Read once per process. |
+| `TURBONNX_MAX_SESSION_BYTES` | `turbonnx_onnx` (`MAX_SESSION_BYTES_ENV`) | the host's memory limit (4 GiB where it can't be read) | Default memory budget of each ONNX session (see [Memory limits](#memory-limits)). A byte count; `0` turns the budget off. A value that is not a number is ignored and the host's limit holds. `SessionOptions::max_session_bytes` overrides it per session. Read once per process. |
 | `TURBONNX_ARENA_BYTES` | `turbonnx_onnx` activation arena | `1073741824` (1 GiB) | Cap on the bytes a session keeps between runs to reuse activation buffers. `0` turns reuse off (every allocation is plain). A value that is not a byte count is ignored and the default holds, since reuse never changes results. Read once per process. |
 | `TURBONNX_DISABLE_OPT` | `turbonnx_onnx` optimiser | unset (all passes on) | `all`, or a comma list of passes to skip: `const_fold`, `identity`, `bn_into_conv`, `conv_bias_add`, `dq_matmul`, `matmul_bias_add`, `conv_activation`, `conv_prelu`, `conv_swish`, `gelu`, `layer_norm`, `quick_gelu`, `conv_residual_add`, and `winograd` (no Winograd weights). An unknown pass name is an error. Read each time a session is built. |
 
@@ -149,7 +149,8 @@ two ways.
 - **Per tensor.** Every tensor it allocates is checked against `TURBONNX_MAX_TENSOR_BYTES`
   (4 GiB by default), so one huge output fails with an error instead of exhausting memory.
 - **Per session.** Each session has a memory budget, by default the host's memory limit
-  (physical RAM, or on Linux the container's cgroup limit when that is lower). The weights it
+  (physical RAM, or on Linux the container's cgroup limit when that is lower; on a platform
+  where neither can be read, a fixed 4 GiB, so the budget is never off by accident). The weights it
   keeps (as decoded, folded and packed), the constants folded at load, and, during a run, the
   run's inputs, every value still waiting for a reader and the buffers ops allocate count
   against it. Concurrent runs on one session share it. Weights, and each op's buffers allocated
@@ -192,7 +193,7 @@ CPUs). macOS keeps freed memory resident and reuses it later.
 | Variable | Default | Effect |
 |---|---|---|
 | `TURBONNX_HOME` | `$HOME/.turbonnx/home` | Root for downloaded models (`models/<owner>/<name>`) and oracle dumps (`oracle/`). |
-| `TURBONNX_MIN_FREE_GIB` | `20` | `fetch` refuses to download a file that would leave less than this much free disk. Must be a whole number. |
+| `TURBONNX_MIN_FREE_GIB` | `20` | `fetch` refuses to download a file that would leave less than this much free disk. Must be a whole number. Checked on Unix and Windows; on other platforms the free space can't be read and the check is skipped. |
 | `HF_TOKEN` | unset | Sent to the Hugging Face hub, for gated or private repositories. |
 
 ### Test suite only
