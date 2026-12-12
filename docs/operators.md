@@ -15,15 +15,15 @@ turbonnx info model.onnx --json | jq .unsupported
 
 ## How unsupported input is handled
 
-- **Refused, never approximated.** `Session::from_path` checks every node before anything runs. An op
-  outside the list, an op from another domain, or an attribute value turbonnx does not implement
+- **Refused, never approximated.** `Session::from_path` checks every node before anything runs. An
+  op outside the list, an op from another domain, or an attribute value turbonnx does not implement
   fails with `unsupported op <Op> (domain <d>, opset <n>)`. The CLI exits with code 3.
 - **Some limits depend on input shapes.** They can only show up during `run`, with the same
   `Unsupported` error: cubic Resize on a channels-last layout, GridSample on 5-D input, and a
   LayerNormalization scale or bias that varies over the dims before `axis`.
 - **The `turbonnx.internal` domain** holds the fused ops the optimiser creates (FusedConv, Gelu,
-  QuickGelu, MatMulBias, MatMulIntegerToFloat, DynamicQuantizeMatMul). A model file that uses this domain
-  itself is refused.
+  QuickGelu, MatMulBias, MatMulIntegerToFloat, DynamicQuantizeMatMul). A model file that uses this
+  domain itself is refused.
 
 ## Tensor types
 
@@ -148,8 +148,8 @@ in the test, so a case that silently stops running fails it:
 - The known gaps are listed in
   [`crates/turbonnx-onnx/tests/node_known_gaps.txt`](../crates/turbonnx-onnx/tests/node_known_gaps.txt).
   15 are features turbonnx refuses (bicubic and volumetric GridSample, antialiased Resize,
-  `keep_aspect_ratio_policy`). The other 2 are Resize `align_corners` cases where turbonnx
-  matches ONNX Runtime 1.32 and both differ from the ONNX reference.
+  `keep_aspect_ratio_policy`). The other 2 are Resize `align_corners` cases where turbonnx matches
+  ONNX Runtime 1.32 and both differ from the ONNX reference.
 - The test also checks that every refused known gap fails with `unsupported op`, not with wrong
   numbers.
 - Tolerances: `rtol 1e-3`, `atol 1e-5`; integer and bool outputs exact.

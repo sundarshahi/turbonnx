@@ -61,7 +61,6 @@ turbonnx verify $M --oracle dump.safetensors  # per-layer parity against a trans
 `--prompt` is encoded with the tokenizer's special tokens, as `tokenizer(prompt)` does in
 transformers; `--chat` renders one user message through the chat template.
 
-
 `generate` stops at an end-of-sequence token, after `--max-tokens`, at the model's
 `max_position_embeddings` (`"stop": "max_position"` in `--json`), or at a `--stop` string.
 `chat` keeps one KV cache across turns and runs only the tokens a turn adds.
@@ -101,10 +100,15 @@ error. `--tools tools.json` gives the template a JSON array of tool schemas, as 
 `--think-budget N` lets a thinking model think for at most N tokens, then forces the family's
 own end of thinking so that it answers. The count covers every token inside think segments.
 Generation starts inside one only when the rendered prompt ends with the open marker. Qwen3
-gets the text from Qwen's own budget recipe
-(`\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n`);
-Granite, Seed-OSS and Gemma 4 get the close their templates write. Other families are refused
-(exit 3), and `--think-budget 0` is a usage error.
+gets the text from Qwen's own budget recipe (`QWEN3_EARLY_STOP`):
+
+```text
+\n\nConsidering the limited time by the user, I have to give the solution based on the
+thinking directly now.\n</think>\n\n
+```
+
+(one line in the code; wrapped here). Granite, Seed-OSS and Gemma 4 get the close their
+templates write. Other families are refused (exit 3), and `--think-budget 0` is a usage error.
 
 `--stop TEXT` (repeatable) ends generation on the token that completes TEXT; the output ends
 with TEXT and nothing after it is printed.
@@ -135,8 +139,10 @@ names the file and leaves it as it was; delete it to start over. A cache written
 turbonnx version, or in another file format, is refused the same way. The fingerprint is taken
 once, before the model loads, so a model replaced during a run can never have another model's
 keys saved under its fingerprint; at worst the new keys get the old fingerprint, which the next
-run refuses. Changing `generation_config.json`, the chat template or sampling flags does not
-invalidate it.
+run refuses. Changing `generation_config.json` or the sampling flags does not invalidate it.
+Neither does editing `chat_template.jinja` or `additional_chat_templates/*.jinja`. A chat template
+stored in `tokenizer_config.json` is different: that file is fingerprinted whole, so any edit
+to it, the template included, invalidates the cache.
 
 **Fetched models are cheap to check.** For a model downloaded with `turbonnx fetch`, the
 fingerprint reuses the sha256s the fetch recorded, as long as each weight file keeps the size,
@@ -167,13 +173,13 @@ accepted, it pauses for 64 tokens and then tries again, so a reply that turns to
 still gains and one that never copies loses at most a few percent.
 
 Lookup needs greedy decoding: temperature 0 and no top-k, top-p, min-p or repetition penalty.
-Sampling, from flags or from a `generation_config.json` that samples, is an error (exit 1):
-add `--greedy`, or drop the sampling flags. The output is the same token-for-token as the plain greedy run, including stop
-strings, thinking budgets and saved prompt caches. That identity is guaranteed on aarch64
-(Apple silicon, Arm Linux) only. On other CPUs the result matches the reference within the
-usual tolerance, but a near-tie can resolve differently than in a plain run. `--json` reports
-`lookup` as `{k, drafted, accepted, acceptance, verifies, cool_downs}`, so you can see whether
-it pays for your prompts.
+Sampling, from flags or from a `generation_config.json` that samples, is an error (exit 1): add
+`--greedy`, or drop the sampling flags. The output is the same token-for-token as the plain greedy
+run, including stop strings, thinking budgets and saved prompt caches. That identity is guaranteed
+on aarch64 (Apple silicon, Arm Linux) only. On other CPUs the result matches the reference within
+the usual tolerance, but a near-tie can resolve differently than in a plain run. `--json` reports
+`lookup` as `{k, drafted, accepted, acceptance, verifies, cool_downs}`, so you can see whether it
+pays for your prompts.
 
 ## Fetch
 
@@ -182,28 +188,26 @@ and LFS files are checked against their sha256. A layer slice (`--layers 0..N`) 
 range requests and has no hash to check.
 
 Fetch records each file it writes, with its size and sha256 (and, for a weight file, the device,
-inode and ctime the [prompt cache](#prompt-cache) fingerprint checks), in `.turbonnx-fetch.json`
-in the directory, saving the record before it moves the file into place. The model-file names are the
+inode and ctime the [prompt cache](#prompt-cache) fingerprint checks), in `.turbonnx-fetch.json` in
+the directory, saving the record before it moves the file into place. The model-file names are the
 config, generation, tokenizer and chat-template files, the index and root `*.safetensors` files.
-Fetch writes into a directory only when no file there has a model-file name (in any ASCII
-letter case) that the record does not hold; the one exception is a weight or index file a
-`--no-weights` fetch's listing names, which that fetch leaves alone. Otherwise it refuses and
-names the files. It replaces or removes a recorded file only while the file still has its
-recorded size and sha256, and, checked again right before each replace or remove through the
-disk's own name lookup, the same inode (on unix), size and modification time. That later check also
-catches a name the disk folds onto a model-file name (a Kelvin sign for `K` on APFS) and a file
-another program writes there during the fetch; only a write in the moment between that check
-and the rename or unlink can still be lost. A record naming anything other than a model-file
-name is refused. A `.part` is created fresh (`O_EXCL`), or appended to for a resume only when it
-is a plain file with no other hard link (on unix), and then renamed into place, so a symlink or
-hard link at a `.part` name is never written through. Otherwise a re-fetch downloads the
-config, tokenizer and index files again, keeps a weight file only when its sha256 matches the
-listing, and removes the recorded files the new fetch does not write, so a directory never
-mixes two models. Full downloads resume and LFS files are sha256-checked; a layer slice is cut
-from range requests over TLS and has no hash to check. An OS lock on `.turbonnx-fetch.lock`
-refuses a second fetch into the same directory while one runs; the system releases it when a
-fetch ends or is killed, and the empty file stays.
-
+Fetch writes into a directory only when no file there has a model-file name (in any ASCII letter
+case) that the record does not hold; the one exception is a weight or index file a `--no-weights`
+fetch's listing names, which that fetch leaves alone. Otherwise it refuses and names the files. It
+replaces or removes a recorded file only while the file still has its recorded size and sha256, and,
+checked again right before each replace or remove through the disk's own name lookup, the same inode
+(on unix), size and modification time. That later check also catches a name the disk folds onto a
+model-file name (a Kelvin sign for `K` on APFS) and a file another program writes there during the
+fetch; only a write in the moment between that check and the rename or unlink can still be lost. A
+record naming anything other than a model-file name is refused. A `.part` is created fresh
+(`O_EXCL`), or appended to for a resume only when it is a plain file with no other hard link (on
+unix), and then renamed into place, so a symlink or hard link at a `.part` name is never written
+through. Otherwise a re-fetch downloads the config, tokenizer and index files again, keeps a weight
+file only when its sha256 matches the listing, and removes the recorded files the new fetch does not
+write, so a directory never mixes two models. Full downloads resume and LFS files are
+sha256-checked; a layer slice is cut from range requests over TLS and has no hash to check. An OS
+lock on `.turbonnx-fetch.lock` refuses a second fetch into the same directory while one runs; the
+system releases it when a fetch ends or is killed, and the empty file stays.
 
 ## KV cache and memory
 
@@ -294,8 +298,8 @@ cargo test --release -p turbonnx-cli --test tiny_parity -- --ignored --nocapture
 TURBONNX_LLM_MODELS=qwen3-0.6b cargo test --release -p turbonnx-llm --test llm_models -- --ignored --nocapture
 ```
 
-Verified on real checkpoints (see [llm-model-coverage.md](llm-model-coverage.md)): Qwen3-0.6B whole (and 64
-greedy tokens identical on three prompts), Granite-4.2-3B layers 0..4, Gemma-4-12B-it layers
+Verified on real checkpoints (see [llm-model-coverage.md](llm-model-coverage.md)): Qwen3-0.6B whole
+(and 64 greedy tokens identical on three prompts), Granite-4.2-3B layers 0..4, Gemma-4-12B-it layers
 0..6 (including a prompt longer than its 1,024-token sliding window) and Seed-OSS-36B-Instruct
 layers 0..2. Decode speed is in [bench/l1.md](bench/l1.md).
 
@@ -370,5 +374,5 @@ floats, namespaces, generators and cyclers, `sort`/`min`/`max`/`groupby` across 
 and generator identity, caller input nested thousands of levels deep) are listed at the top of
 `crates/turbonnx-llm/src/template.rs`.
 
-The template engine is a patched copy of MiniJinja 3.1.0 in `vendor/minijinja/`; every patch is listed in
-[`vendor/minijinja/PATCHES.md`](../vendor/minijinja/PATCHES.md).
+The template engine is a patched copy of MiniJinja 3.1.0 in `vendor/minijinja/`; every patch is
+listed in [`vendor/minijinja/PATCHES.md`](../vendor/minijinja/PATCHES.md).

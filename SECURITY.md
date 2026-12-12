@@ -65,9 +65,10 @@ Out of scope:
 
 ## Known gaps
 
-Some protections are partial: the ONNX memory budget is per session, run time is not bounded,
-the LLM path has no panic boundary, and the fuzz targets are not run continuously. Until these
-are closed, run untrusted models under an OS memory limit and a timeout. Reports that show a concrete way to exploit these gaps are still welcome.
+Some protections are partial: the ONNX memory budget is per session, run time is not bounded, the
+LLM path has no panic boundary, and the fuzz targets are not run continuously. Until these are
+closed, run untrusted models under an OS memory limit and a timeout. Reports that show a concrete
+way to exploit these gaps are still welcome.
 
 [docs/security.md](docs/security.md) describes the threat model, what is defended today, the
 known gaps and the planned hardening.

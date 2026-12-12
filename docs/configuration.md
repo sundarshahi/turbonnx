@@ -197,7 +197,7 @@ These are read by tests and tools, never by the engine or the CLI.
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `TURBONNX_FIXTURES` | `crates/turbonnx-onnx/tests/{real_models,ownership,arena}.rs`, `tools/o2_compare.py` | Directory that `tools/oracle.py` wrote (one subdirectory per real model). The tests that need it are `#[ignore]`d. `o2_compare.py` defaults to `~/.turbonnx/fixtures`. |
+| `TURBONNX_FIXTURES` | `crates/turbonnx-onnx/tests/{real_models,ownership,arena,optimize_transformer}.rs`, `tools/o2_compare.py` | Directory that `tools/oracle.py` wrote (one subdirectory per real model). The tests that need it are `#[ignore]`d. `o2_compare.py` defaults to `~/.turbonnx/fixtures`. |
 | `TURBONNX_MODELS` | `tools/oracle.py` | Directory of the real `.onnx` model files the oracle reads. |
 | `TURBONNX_LLM_MODELS` | `crates/turbonnx-llm/tests/llm_models.rs` | Comma list of model keys from `tools/llm_models.toml` to check; unset means all. |
 | `TURBONNX_TINY_DIR` | `crates/turbonnx-cli/tests/tiny_parity.rs` | Reuses tiny transformers models already built there (builds them when empty). |
