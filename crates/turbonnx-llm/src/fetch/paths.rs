@@ -555,8 +555,10 @@ fn free_bytes(dir: &Path) -> Result<Option<u64>> {
 fn free_bytes(dir: &Path) -> Result<Option<u64>> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    // The `\\?\` form `canonicalize` gives reaches past MAX_PATH (260 characters).
-    let dir = fs::canonicalize(dir)?;
+    // The `\\?\` form `canonicalize` gives reaches past MAX_PATH (260 characters). Some
+    // volumes (RAM disks, redirected or virtual filesystems) can't be canonicalized: their
+    // plain path is asked instead.
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free = 0u64;
     // SAFETY: `wide` is NUL-terminated and outlives the call, which writes only `free` (the
