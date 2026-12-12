@@ -1367,7 +1367,7 @@ fn rss_plateaus_by_ten_runs() {
     }
     let mib = |b: u64| b as f64 / MIB as f64;
     let (half, three) = (MIB as u64 / 2, 3 * MIB as u64);
-    let slack = MIB as u64 / 8;
+    let slack = MIB as u64 / 16;
     let mut bad = Vec::new();
     for m in fixture_models() {
         let c = child_on(
@@ -1391,9 +1391,9 @@ fn rss_plateaus_by_ten_runs() {
         );
         println!("{line}");
         let [u10, u20, u30] = [c.in_use10, c.in_use20, c.in_use];
-        let leaks = u10 > 0 && u20 > u10 + slack / 2 && u30 > u20 + slack / 2;
+        let leaks = u10 > 0 && u20 > u10 + slack && u30 > u20 + slack;
         // Where bytes in use are read, a 3 MiB peak step with them flat is not a leak.
-        let grew = u10 == 0 || u30 > u10 + slack / 2;
+        let grew = u10 == 0 || u30 > u10 + slack;
         if (b > a + half && z > b + half) || (z > a + three && grew) || leaks {
             bad.push(line);
         }
