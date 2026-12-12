@@ -1693,6 +1693,52 @@ mod tests {
         );
     }
 
+    /// `Session::load` decodes again only after a load that folded: a load that succeeds, or
+    /// goes over its budget with nothing folded, decodes the model once.
+    #[test]
+    fn a_load_decodes_again_only_after_folding() {
+        // Add(w, x): nothing folds, and w's 4 KiB go over a 1 KiB budget.
+        let w = TensorProto {
+            name: "w".to_string(),
+            dims: vec![1024],
+            data_type: 1, // FLOAT
+            float_data: vec![1.0; 1024],
+            ..Default::default()
+        };
+        let graph = GraphProto {
+            node: vec![NodeProto {
+                op_type: "Add".to_string(),
+                input: vec!["w".to_string(), "x".to_string()],
+                ..identity("w", "y")
+            }],
+            initializer: vec![w],
+            input: vec![value_info("x")],
+            output: vec![value_info("y")],
+            ..Default::default()
+        };
+        let model = ModelProto {
+            ir_version: 10,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 14,
+            }],
+            graph: Some(graph),
+            ..Default::default()
+        };
+        let decodes = std::cell::Cell::new(0);
+        let decode = || {
+            decodes.set(decodes.get() + 1);
+            Ok(model.clone())
+        };
+        let roomy = SessionOptions::default().max_session_bytes(Some(1 << 20));
+        Session::load(decode, roomy).expect("4 KiB fit 1 MiB");
+        assert_eq!(decodes.replace(0), 1, "a load that fits");
+        let tight = SessionOptions::default().max_session_bytes(Some(1 << 10));
+        let err = Session::load(decode, tight).expect_err("4 KiB over 1 KiB");
+        assert!(matches!(err, TurbonnxError::Budget { .. }), "{err:?}");
+        assert_eq!(decodes.get(), 1, "a load over budget with nothing folded");
+    }
+
     #[test]
     fn resolve_opset_prefers_exact_domain_spelling_over_equivalence() {
         // Both spellings of the ONNX domain are present, at different

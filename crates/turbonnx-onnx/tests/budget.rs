@@ -550,9 +550,11 @@ fn a_fold_over_the_budget_stays_unfolded() {
     assert_over_budget(err, "ConstantOfShape");
 }
 
-/// A load whose fold fits but whose packed forms then go over the budget is loaded again
-/// without folding, by `from_bytes` and `from_path_with_options`: the folded constant (8 MiB)
-/// took the room `w`'s int8 packing needs, and unfolded the session fits. A budget the
+/// A load whose folds fit but whose packed forms then go over the budget is loaded again
+/// without folding, by `from_bytes` and `from_path_with_options`. Folded, the session holds two
+/// 8 MiB constants, `c` and `d`, and has no room left for `w`'s int8 packing; unfolded it holds
+/// neither, and a run computes `c` and `d` one after the other (each freed by its Gather), so
+/// the retried session runs within the budget the folded load went over. A budget that the
 /// unfolded load does not fit either is still refused.
 #[test]
 fn a_load_over_the_budget_after_folding_is_retried_unfolded() {
@@ -561,10 +563,12 @@ fn a_load_over_the_budget_after_folding_is_retried_unfolded() {
         vec![
             node("MatMulInteger", &["x", "w"], &["y"]),
             node("ConstantOfShape", &["shape"], &["c"]),
-            node("Add", &["v", "c"], &["z"]),
+            node("Gather", &["c", "i"], &["yc"]),
+            node("ConstantOfShape", &["shape"], &["d"]),
+            node("Gather", &["d", "i"], &["yd"]),
         ],
-        vec![vi_dims("x", 3, &[1, k]), vi_dims("v", 1, &[1])],
-        &["y", "z"],
+        vec![vi_dims("x", 3, &[1, k]), vi_dims("i", 7, &[1])],
+        &["y", "yc", "yd"],
     );
     m.graph.as_mut().expect("graph").initializer = vec![
         t_i8(&[k, k], vec![1; k * k]).to_proto("w"),
@@ -574,12 +578,21 @@ fn a_load_over_the_budget_after_folding_is_retried_unfolded() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("model.onnx");
     std::fs::write(&path, &bytes).expect("write model");
+    let run = |s: &Session| {
+        s.run(feeds(vec![
+            ("x", t_i8(&[1, k], vec![1; k])),
+            ("i", t_i64(&[1], vec![3])),
+        ]))
+    };
 
     let s = Session::from_bytes(&bytes, budget(64 * MIB)).expect("all of it fits");
-    assert_eq!(s.opt_stats().0["const_fold"], 1);
+    assert_eq!(s.opt_stats().0["const_fold"], 2);
     assert_eq!(s.prepacked_weights().0, 1);
     let folded = s.budget_used().expect("a budget") as u64;
-    assert!(folded > 8 * MIB, "the folded constant is held: {folded}");
+    assert!(
+        folded > 16 * MIB,
+        "both folded constants are held: {folded}"
+    );
 
     let tight = budget(folded - 1);
     let err = Session::with_options(m, tight.clone()).expect_err("folded, the packing is over");
@@ -593,18 +606,17 @@ fn a_load_over_the_budget_after_folding_is_retried_unfolded() {
         assert_eq!(s.prepacked_weights().0, 1, "w is still packed");
         let held = s.budget_used().expect("a budget") as u64;
         assert!(held < MIB, "only w, its packing and shape are held: {held}");
-        s.run(feeds(vec![
-            ("x", t_i8(&[1, k], vec![1; k])),
-            ("v", t_f32(&[1], vec![1.0])),
-        ]))
-        .expect_err("c's 8 MiB at run time is over the budget");
+        let out = run(&s).expect("one 8 MiB constant at a time fits");
+        assert_eq!(out.len(), 3);
     }
 
+    // c alone at run time is over 4 MiB: the run is refused naming the op.
+    let s = Session::from_bytes(&bytes, budget(4 * MIB)).expect("folding skipped");
+    assert_eq!(s.opt_stats().0["const_fold"], 0);
+    assert_over_budget(run(&s).expect_err("8 MiB under 4 MiB"), "ConstantOfShape");
+
     let err = Session::from_bytes(&bytes, budget(MIB / 16)).expect_err("fits neither way");
-    assert!(
-        matches!(err, TurbonnxError::Budget { .. }),
-        "a budget error: {err:?}"
-    );
+    assert_over_budget(err, "initializer");
 }
 
 /// A Winograd-held weight's U is charged at load, so a budget the weights fit but U does not
