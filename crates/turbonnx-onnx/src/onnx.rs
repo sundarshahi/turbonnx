@@ -332,15 +332,21 @@ fn is_link_refusal(errno: i32) -> bool {
 }
 
 /// The flags that open a directory as a handle to look names up in. `O_PATH` (Linux) and
-/// `O_SEARCH` (Apple) need only search (x) permission on it, as a plain path open does;
-/// elsewhere `O_RDONLY` also needs read permission.
+/// `O_SEARCH` (Apple, FreeBSD, NetBSD) need only search (x) permission on it, as a plain path
+/// open does; elsewhere `O_RDONLY` also needs read permission.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const DIR_SEARCH: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
-#[cfg(target_vendor = "apple")]
-const DIR_SEARCH: libc::c_int = libc::O_SEARCH;
+#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+const DIR_SEARCH: libc::c_int = libc::O_SEARCH | libc::O_DIRECTORY;
 #[cfg(all(
     unix,
-    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))
 ))]
 const DIR_SEARCH: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 
@@ -623,8 +629,15 @@ mod tests {
 
     /// A directory the user may search but not list (mode 0311) opens on the walk, as it does
     /// on a plain path open: `open_dir` and every directory component take a search handle.
-    /// Skipped as root, whom the mode does not stop.
-    #[cfg(unix)]
+    /// Skipped as root, whom the mode does not stop. Only where `DIR_SEARCH` is a search
+    /// handle: elsewhere it needs read permission too.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
     #[test]
     fn open_beneath_needs_only_search_permission_on_directories() {
         use std::os::unix::fs::PermissionsExt;
