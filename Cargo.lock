@@ -1762,6 +1762,7 @@ dependencies = [
  "safetensors",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1818,6 +1819,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "turbonnx-core",
  "turbonnx-cpu",
  "turbonnx-onnx",
  "windows-sys 0.61.2",
