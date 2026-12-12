@@ -63,8 +63,8 @@ impl ModelInfo {
     /// does) and describes it. The file is mapped, not read: the weights are never copied,
     /// and the mapping is gone once this returns (while it decodes, a file truncated under it
     /// faults the process, as in `Session::from_path`). Unlike `Session::from_path` it does not
-    /// fail on an op turbonnx can't run: those are listed in `unsupported`. A file that can't be read or decoded, or a model
-    /// with no graph, is an error.
+    /// fail on an op turbonnx can't run: those are listed in `unsupported`. A file that can't
+    /// be read or decoded, or a model with no graph, is an error.
     pub fn from_path(path: &Path) -> Result<ModelInfo> {
         // The mapped model is dropped before this returns; while it decodes, the file is as
         // exposed to truncation as `Session::from_path`'s.
