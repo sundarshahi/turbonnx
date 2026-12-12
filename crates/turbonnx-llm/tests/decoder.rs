@@ -1555,6 +1555,7 @@ fn backdate(path: &Path) {
 }
 
 /// The weights with their last byte flipped: the same size, another sha256.
+#[cfg(unix)]
 fn flipped(bytes: &[u8]) -> Vec<u8> {
     let mut changed = bytes.to_vec();
     *changed.last_mut().unwrap() ^= 1;
