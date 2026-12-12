@@ -3,12 +3,9 @@
 > Inputs:
 > - `docs/bench/o2.md` (the misses, the top-3 per-op gaps per model, the levers, the x86 section),
 >   `docs/bench/o2-repeat.md` and CHANGELOG 0.3.0 "Known gaps";
-> - the O2 spec and plan, the O2 ledger (`.superpowers/sdd/2026-12-07-turbonnx-o2-cpu-speed/`
->   `progress.md`, `global-constraints.md`, `final-rereview.md`) and
->   `<notes>/RULINGS-O2-2026-12-08.md`;
-> - `<notes>/turbonnx-roadmap-v2-2026-12-08.md` (the G1 carry-in sections and E1–E10);
-> - the X1 spec and plan (`<notes>/2026-12-08-x1-x86-speed-design.md`,
->   `2026-12-08-turbonnx-x1-x86-speed.md`), cited as X-R1…X-R24;
+> - the O2 spec and plan;
+> - the maintainers' O2 ledger and rulings, roadmap notes (the G1 carry-in items E1–E10) and the X1
+>   spec and plan (cited as X-R1…X-R24), none of which are in the repo;
 > - the code at 727266c (v0.3.0), read-only;
 > - MLAS v1.32.0 `qgemm_kernel_udot.cpp`, `qgemm_kernel_sdot.cpp`, `aarch64/QgemmU8X8KernelUdot.S`,
 >   `aarch64/QgemmS8S8KernelSdot.S` and `platform.cpp:930-1090`.
@@ -20,7 +17,7 @@ the OCR and face/vision worker hosts.
 Graviton2 is a Neoverse N1: NEON and dotprod, with **no** i8mm, bf16, SVE or SME. The dev Mac (M2 Pro) has
 i8mm, bf16 and dotprod.
 
-The user asked to "make fastest". From X1 on the speed bar is to **beat** ORT (≤ 1.0×, stretch ≤ 0.8×), and
+From X1 on, the speed bar is to **beat** ORT (≤ 1.0×, stretch ≤ 0.8×), and
 G1 adopts that bar on aarch64. G1 also inherits O2's documented misses: 11 speed misses at 1.10×, and YuNet's
 memory at 1.94× ORT net.
 

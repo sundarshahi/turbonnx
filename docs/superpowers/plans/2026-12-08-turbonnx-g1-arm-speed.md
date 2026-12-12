@@ -203,8 +203,7 @@ overflow.
 - [ ] **Step 5: Run and watch them pass.**
   - Run the same commands in debug and in `--release`. Expected: PASS.
   - Revert-check: restore each fix from a copy of the old file, watch the guard fail, then restore.
-- [ ] **Step 6: X1 spec notes (outside the repo, not committed).** Append to
-  `<notes>/2026-12-08-x1-x86-speed-design.md`:
+- [ ] **Step 6: X1 spec notes (outside the repo, not committed).** Append to the X1 spec:
   - **N5:** LN rounding follows the ORT wheel actually used, which is unfused on x86 even for x86-64-v3
     builds.
   - **N6:** define the same-host STT gate as frame-for-frame agreement with ORT on the same host (0.9866

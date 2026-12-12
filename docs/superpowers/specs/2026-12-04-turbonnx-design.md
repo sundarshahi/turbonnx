@@ -1,6 +1,6 @@
 # turbonnx — a pure-Rust inference engine (design)
 
-Date: 2026-12-04 · Research page: `<notes>/RUST-INFERENCE-ENGINE-2026-12-04.html`
+Date: 2026-12-04 · Research: the maintainers' notes (not in the repo)
 
 ## Why
 
