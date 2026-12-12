@@ -219,7 +219,7 @@ impl KvCache {
         }
     }
 
-    /// Writes the cache as a prompt cache file of the model `fp` names: [`CACHE_MAGIC`], the
+    /// Writes the cache as a prompt cache file of the model `fp` names: the magic `TNXKVC\r\n`, the
     /// format version, the turbonnx version that computed the keys and values (a length byte
     /// and the text), `fp`, the layer count and each layer's `(kv_heads, head_dim)`, the id
     /// count, the ids, each layer's keys then values (f32, so a load gives back the same bits),

@@ -66,6 +66,12 @@ jobs:
       - name: cargo clippy --all-features
         if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # Broken intra-doc links and other rustdoc warnings; one Linux cell is enough.
+      - name: cargo doc
+        if: ${{ !cancelled() && matrix.fmt }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features
       # Release code with debug assertions and overflow checks (`[profile.ci-checked]`). A
       # debug-profile run catches the same panics but took 30-50 min here.
       - name: cargo test --profile ci-checked
