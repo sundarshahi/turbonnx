@@ -67,8 +67,8 @@ the session stays usable and its budget count is unchanged. A program built with
 
 `fuzz/` holds three cargo-fuzz targets: `parse` (ONNX bytes to a model and its initializers),
 `load_and_run` (build a session under a 64 MiB budget and run it once on small zero inputs) and
-`kv_cache_load` (a prompt-cache file). libFuzzer needs a nightly toolchain, and the targets are
-not run in CI. Their bodies also run as seeded mutation tests in the normal suite
+`kv_cache_load` (a prompt-cache file). libFuzzer needs a nightly toolchain. CI runs each target for
+60 s on Linux aarch64 on every push. Their bodies also run as seeded mutation tests in the normal suite
 (`crates/turbonnx-onnx/tests/fuzz_smoke.rs`, `crates/turbonnx-llm/tests/fuzz_smoke.rs`), which
 `cargo test` runs on stable.
 
@@ -139,8 +139,8 @@ kills a stuck process).
   each within budget can still add up past the host's memory.
 - **Run time is not bounded.** A model within every memory limit can still take a long time to
   run.
-- **Fuzzing is not continuous.** The targets exist but nothing runs them on a schedule, and the
-  safetensors, tokenizer and chat-template parsers have no target yet.
+- **Fuzzing is not continuous.** CI runs each target for only 60 s, and the safetensors,
+  tokenizer and chat-template parsers have no target yet.
 - **A memory-mapped model file must not change while it is in use.** `Session::from_path` and
   `ModelInfo::from_path` map the file read-only. If another process truncates it during the
   call, the process gets `SIGBUS`. The mapping is closed before `from_path` returns. If other
@@ -164,10 +164,8 @@ kills a stuck process).
 
 In rough order of priority:
 
-1. Running the fuzz targets regularly, and a target per remaining parser (safetensors,
-   tokenizers, chat templates).
-2. CI on Linux aarch64, release-mode tests, runs at each `TURBONNX_ISA` level, and a job for the
-   declared minimum Rust version.
+1. Continuous fuzzing, and a target per remaining parser (safetensors, tokenizers, chat
+   templates).
 
 ## Out of scope
 
@@ -210,7 +208,7 @@ against portable versions that must give the same bits at every ISA level.
 | Chat-template depth, size, memory and work bounds | Done |
 | Hostile-input tests (oversized shapes, bad output names, colliding names, unsupported attributes) | Present in the test suite |
 | Panic boundary (`catch_unwind`) | Done for ONNX load and run; **not** on the LLM path |
-| Fuzzing | Targets for ONNX parse, ONNX load and run, and the prompt cache; smoke tests in `cargo test`; **not** run continuously |
-| CI on the deployment target (Linux aarch64), release mode, ISA levels, minimum Rust version | **Not yet** (planned) |
+| Fuzzing | Targets for ONNX parse, ONNX load and run, and the prompt cache; smoke tests in `cargo test`; 60 s per target in CI; **not** run continuously |
+| CI on the deployment target (Linux aarch64), release mode, ISA levels, minimum Rust version | Done |
 | Dependency audit | `cargo deny` (advisories, licences, sources) and Dependabot |
 | Reproducible, signed release binaries | Not yet (release milestone) |

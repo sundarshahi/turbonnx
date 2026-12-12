@@ -93,15 +93,16 @@ turbonnx **is not**, today:
 | API stability | None yet. Public APIs may change in any 0.x release. |
 | Packaging | Not on crates.io. Build from source. `turbonnx-llm` needs this workspace's patched MiniJinja (see [docs/llm.md](docs/llm.md#using-turbonnx-llm-as-a-library)). |
 | Releases | Tags `v0.1.0`, `v0.2.0`, `v0.3.0`. See [CHANGELOG.md](CHANGELOG.md). |
-| CI | `cargo fmt`, `clippy` and debug-mode `cargo test` on `ubuntu-latest` (x86_64) and `macos-latest` (Apple Silicon), plus `cargo deny`. Not yet in CI: Linux aarch64, release-mode tests, runs at each `TURBONNX_ISA` level, the declared minimum Rust version, and fuzzing. The real-model gate needs model files that are not in the repository, so it runs only on a maintainer's machine. |
-| Hardening | Per-session memory budget, bounded constant folding, a panic boundary around ONNX load and run, and fuzz targets (not yet run continuously). No panic boundary on the LLM path. See [docs/security.md](docs/security.md#hardening-status). |
+| CI | `clippy` and release-mode `cargo test` on Linux x86_64, Linux aarch64 and macOS (Apple Silicon), plus debug-mode tests on Linux x86_64 and macOS. The aarch64 cells also run the tests at `TURBONNX_ISA` `dotprod`, `neon` and `scalar`. Also: tests on Windows, `cargo check` at Rust 1.89 and for FreeBSD and NetBSD, each fuzz target for 60 s, and `cargo deny`. |
+| Real-model gate | CI can't run `cargo test -p turbonnx-onnx --release -- --ignored`, because the models aren't in the repository; it runs locally before every release. |
+| Hardening | Per-session memory budget, bounded constant folding, a panic boundary around ONNX load and run, and fuzz targets (each run for 60 s in CI; not continuous fuzzing). No panic boundary on the LLM path. See [docs/security.md](docs/security.md#hardening-status). |
 
 ## Quick start
 
 ### Build
 
 You need a Rust toolchain and nothing else. The workspace uses edition 2024 and declares
-`rust-version = 1.89`, but CI tests only the latest stable, so 1.89 itself is not checked.
+`rust-version = 1.89`; CI checks that 1.89 builds it and tests on the latest stable.
 
 ```sh
 git clone https://github.com/sundarshahi/turbonnx
@@ -368,10 +369,10 @@ More in [docs/architecture.md](docs/architecture.md).
 
 | Platform | State |
 |---|---|
-| macOS, Apple Silicon | Primary development and benchmark platform. CI runs the test suite on `macos-latest`. |
-| Linux aarch64 (for example AWS Graviton2, Neoverse N1) | Same kernels as Apple Silicon, at the `dotprod` level. Correctness is checked on a Mac with the higher features turned off (`TURBONNX_ISA=dotprod`). Not in CI, and no measurements on real hardware yet. |
+| macOS, Apple Silicon | Primary development and benchmark platform. CI runs the test suite on `macos-latest`, also at `TURBONNX_ISA` `dotprod`, `neon` and `scalar`. |
+| Linux aarch64 (for example AWS Graviton2, Neoverse N1) | Same kernels as Apple Silicon, at the `dotprod` level. CI runs the test suite on `ubuntu-24.04-arm`, also at `TURBONNX_ISA` `dotprod`, `neon` and `scalar`. The real-model gate runs on a Mac with the higher features turned off (`TURBONNX_ISA=dotprod`). No speed measurements on real hardware yet. |
 | Linux x86_64 | The unit suite passes (checked on a 4-vCPU x86_64 VM); CI runs it on `ubuntu-latest`. Speed is not tuned. The int8 speech model has not been measured on x86 under its current, margin-based bar (0.3.0 missed the earlier, exact bar there, as ONNX Runtime x86 itself does). |
-| Windows | Not tested. |
+| Windows | CI builds it and runs the test suite on `windows-latest`. Tests that need Unix (symlinks, FIFOs, hard links) do not run there. Speed not measured. |
 
 turbonnx detects CPU features at run time, so one binary serves every CPU of an architecture. On
 aarch64 the levels are `scalar < neon < dotprod < i8mm`. `TURBONNX_ISA` caps the level the
