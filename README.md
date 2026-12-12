@@ -427,7 +427,7 @@ first and GPUs later. A high-level view of the
 | M1 (O1) | CPU ONNX runtime, 61 ops, parity with ONNX Runtime | Done in 0.1.0 |
 | L1 | f32 LLM decoder, seven families, parity with transformers | Done in 0.2.0 |
 | O2 | ONNX CPU speed and memory: own kernels, optimiser, arena | Done in 0.3.0 |
-| G1 | ARM speed and memory for Graviton2-class CPUs; run-time ISA levels; hardening; LLM decode | Done in 0.4.0 (not tagged yet); results in [docs/bench/g1.md](docs/bench/g1.md) |
+| G1 | ARM speed and memory for Graviton2-class CPUs; run-time ISA levels; hardening; LLM decode | Delivered in 0.4.0 (not tagged yet): faster than 0.3.0 on all 30 measured cells; some bars unmet (speed ≤ 1.0× ONNX Runtime on several models, YuNet's memory, RSS after 10 runs); see [docs/bench/g1.md](docs/bench/g1.md) |
 | X1 | x86_64 speed: AVX2 and AVX-512 kernels | Planned |
 | K1 | CPU kernel library: quantized GEMV/GEMM, attention, MoE | Planned |
 | L2–L4 | Quantized weight formats (GGUF, FP8, MXFP4, INT4), MoE and MLA, newer attention families | Planned |
