@@ -334,7 +334,7 @@ f32.
 ```sh
 turbonnx fetch Qwen/Qwen3-0.6B                          # full checkpoint (HF_TOKEN for gated repos)
 turbonnx fetch google/gemma-4-12B-it --layers 0..6      # only the first 6 decoder layers
-turbonnx generate $M --prompt "The three primary colours are" --max-tokens 32   # its own sampling
+turbonnx generate $M --prompt "The three primary colours are" --max-tokens 32   # model's sampling, else greedy
 turbonnx generate $M --chat "Explain RoPE in one paragraph." --temperature 0.7 --top-p 0.9 --seed 1
 turbonnx generate $M --chat "Fix the typo: teh cat sat" --greedy --lookup 8
 turbonnx verify $M --oracle dump.safetensors            # per-layer parity with a transformers dump
