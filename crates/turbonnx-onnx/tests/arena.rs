@@ -1337,14 +1337,14 @@ fn yunet_load_plus_one_run_does_not_regress() {
 /// Every fixture model, in a fresh child on 1 rayon thread: memory reaches its plateau by run
 /// 10. A model fails on either of two reads after runs 10, 20 and 30:
 /// - On macOS and on Linux with glibc, the bytes the allocator has handed out and not had back
-///   (`common::malloc_in_use_bytes`) grow by more than 64 KiB in both windows, 10 to 20 and 20
-///   to 30; a one-off step shows in one window only and passes, as for the peak. One thread
-///   makes the same allocations in the same order every run, so a clean tree measures exactly 0
-///   B on all ten models; a lost block shows in full even where the peak RSS hides it under the
-///   run's own high-water mark. A planted 64 KiB/run leak failed all ten models in each of 4
-///   runs at load 2.8-5.9, and a 32 KiB/run leak all ten in each of 2 runs at load 2.8-4.1 (G1
-///   Task 9d3), where the peak rule below alone failed 1 to 3 models per run at 64 KiB/run and
-///   at most 1 at 32 KiB/run.
+///   (`common::malloc_in_use_bytes`) grow by more than 64 KiB in both windows, 10 to 20 and 20 to
+///   30; a one-off step shows in one window only and passes, as for the peak. One thread makes the
+///   same allocations in the same order every run, so a clean tree measures exactly 0 B on all ten
+///   models (macOS, G1 Task 9d3; glibc unmeasured until G1 Task 10c); a lost block shows in full
+///   even where the peak RSS hides it under the run's own high-water mark. A planted 64 KiB/run
+///   leak failed all ten models in each of 4 runs at load 2.8-5.9, and a 32 KiB/run leak all ten in
+///   each of 2 runs at load 2.8-4.1 (G1 Task 9d3), where the peak rule below alone failed 1 to 3
+///   models per run at 64 KiB/run and at most 1 at 32 KiB/run.
 /// - Peak RSS: both windows grow by more than 0.5 MiB, or run 30 ends more than 3 MiB above run
 ///   10. A one-off step (the allocator or the page cache, seen up to +1.7 MiB in one window at
 ///   load 3-5) shows in one window only and passes the first. Where bytes in use are read, the
