@@ -44,9 +44,52 @@ fn pub_modules(lib_rs: &str) -> Vec<String> {
         .collect()
 }
 
+/// The paths a use tree names, braces expanded: `a::{b, c::{d as e}}` gives `a::b` and
+/// `a::c::d as e`.
+fn use_paths(prefix: &str, tree: &str, out: &mut Vec<String>) {
+    let tree = tree.trim();
+    let (Some(open), Some(close)) = (tree.find('{'), tree.rfind('}')) else {
+        if !tree.is_empty() {
+            out.push(format!("{prefix}{tree}"));
+        }
+        return;
+    };
+    let head = format!("{prefix}{}", &tree[..open]);
+    let (mut depth, mut start) = (0, open + 1);
+    for (k, c) in tree.char_indices().take(close).skip(open + 1) {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth == 0 => {
+                use_paths(&head, &tree[start..k], out);
+                start = k + 1;
+            }
+            _ => {}
+        }
+    }
+    use_paths(&head, &tree[start..close], out);
+}
+
+/// Whether `path` (from `use_paths`) reaches into `onnx` or `ops` for anything but an item in
+/// `REEXPORTED`: the module itself (maybe renamed), a glob, a submodule or another item.
+fn leaks(path: &str) -> bool {
+    let path = path.trim_start_matches("::");
+    let path = (path.strip_prefix("crate::"))
+        .or_else(|| path.strip_prefix("self::"))
+        .unwrap_or(path);
+    let mut segments = path.split("::");
+    let module = segments.next().unwrap_or_default();
+    let module = module.split_whitespace().next().unwrap_or_default();
+    if module != "onnx" && module != "ops" {
+        return false;
+    }
+    let rest: Vec<&str> = segments.collect();
+    !matches!(rest.as_slice(), [item] if REEXPORTED.contains(item))
+}
+
 /// The top-level `pub use` statements of `lib_rs` (one per entry, however many lines it
 /// spans) that re-export `onnx` or `ops` themselves, a glob of them, or any item of theirs
-/// not in `REEXPORTED`.
+/// not in `REEXPORTED`, at any depth of braces.
 fn leaking_reexports(lib_rs: &str) -> Vec<String> {
     let mut statements = Vec::new();
     let mut open: Option<String> = None;
@@ -66,26 +109,9 @@ fn leaking_reexports(lib_rs: &str) -> Vec<String> {
     statements
         .into_iter()
         .filter(|s| {
-            let path = s.split(';').next().unwrap_or_default().trim();
-            let path = path.trim_start_matches("::");
-            let path = path
-                .strip_prefix("crate::")
-                .or_else(|| path.strip_prefix("self::"))
-                .unwrap_or(path);
-            let Some(rest) = ["onnx", "ops"].iter().find_map(|m| path.strip_prefix(m)) else {
-                return false;
-            };
-            if rest.is_empty() || rest.starts_with(' ') {
-                return true; // the module itself, maybe renamed
-            }
-            let Some(items) = rest.strip_prefix("::") else {
-                return false; // another module, such as `opset`
-            };
-            let items = items.trim_start_matches('{').trim_end_matches('}');
-            items
-                .split(',')
-                .map(str::trim)
-                .any(|item| !item.is_empty() && !REEXPORTED.contains(&item))
+            let mut paths = Vec::new();
+            use_paths("", s.split(';').next().unwrap_or_default(), &mut paths);
+            paths.iter().any(|p| leaks(p))
         })
         .collect()
 }
@@ -131,12 +157,18 @@ fn the_scan_sees_each_way_of_reexporting_a_private_item() {
         "#[doc(hidden)] pub use ops::{check_tensor_bytes, run_op};",
         "pub use ops::budget::Budget;",
         "pub use ops::{\n    MAX_TENSOR_BYTES_ENV,\n    check_node,\n};",
+        "pub use crate::{ops::run_op, tensor::Tensor};",
+        "pub use crate::{\n    tensor::Tensor,\n    onnx::{ModelProto, TensorProto},\n};",
+        "pub use self::{ops, tensor};",
+        "pub use {tensor::DType, ops::{check_tensor_bytes, budget::Budget}};",
+        "pub use crate::{onnx as protos};",
     ];
     for src in leaks {
         assert_eq!(leaking_reexports(src).len(), 1, "{src}");
     }
     let fine = "pub use ops::{MAX_SESSION_BYTES_ENV, MAX_TENSOR_BYTES_ENV, check_tensor_bytes};\n\
                 pub use crate::ops::check_tensor_bytes;\npub use tensor::{DType, Tensor};\n\
-                pub use opset::Thing;\n    pub use crate::onnx::*;\n";
+                pub use opset::Thing;\n    pub use crate::onnx::*;\n\
+                pub use crate::{ops::{MAX_TENSOR_BYTES_ENV, check_tensor_bytes}, tensor::Tensor};\n";
     assert_eq!(leaking_reexports(fine), Vec::<String>::new());
 }
