@@ -109,7 +109,7 @@ which is how the test suite proves the optimiser does not change correctness.
 
 | Kernel | aarch64 | x86_64 |
 |---|---|---|
-| f32 MatMul, Gemm, Conv | Own SGEMM: MLAS blocking ported from ONNX Runtime, NEON micro-kernel, constant B packed at load, fused bias/activation/residual epilogue. Exceptions stay on the `gemm` crate: weight layers that feed a DynamicQuantizeLinear (for int8 parity), and tall, wide products (m ≥ 128 and n ≥ 4096). | `gemm` crate (its own AVX2/FMA dispatch) |
+| f32 MatMul, Gemm, Conv | Own SGEMM: MLAS blocking ported from ONNX Runtime, NEON micro-kernel, constant B packed at load, fused bias/activation/residual epilogue. Exceptions stay on the `gemm` crate: MatMul and Gemm weight layers that feed a DynamicQuantizeLinear (for int8 parity), and tall, wide products (m ≥ 128 and n ≥ 4096). | `gemm` crate (its own AVX2/FMA dispatch) |
 | int8 MatMulInteger, ConvInteger, fused dynamic-int8 MatMul | Packed int8 GEMM: I8MM (SMMLA) or SDOT kernel by ISA level, MLAS work partition; a scalar kernel gives the same integers | scalar kernel |
 | Depthwise conv, MaxPool, AveragePool | Direct NEON kernels | portable versions |
 | Elementwise, Softmax, Erf, Sigmoid, Tanh | Broadcast-pattern kernels, in place; MLAS polynomials for exp, erf, logistic, tanh | portable versions |
