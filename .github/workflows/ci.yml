@@ -26,11 +26,11 @@ jobs:
           - os: ubuntu-latest
             fmt: true
             checked: true
-            timeout: 20
+            timeout: 15
           # aarch64 Linux, the deployment target.
           - os: ubuntu-24.04-arm
             isa: true
-            timeout: 20
+            timeout: 15
           # aarch64 (Apple Silicon).
           - os: macos-latest
             checked: true
@@ -68,13 +68,13 @@ jobs:
       # debug-profile run catches the same panics but took 30-50 min here.
       - name: cargo test --profile ci-checked
         if: ${{ !cancelled() && matrix.checked }}
-        run: cargo test --workspace --profile ci-checked
+        run: cargo test --workspace --profile ci-checked --no-fail-fast
       - name: cargo test --release
         if: ${{ !cancelled() }}
-        run: cargo test --workspace --release
+        run: cargo test --workspace --release --no-fail-fast
       - name: cargo test --release, turbonnx-cli test hooks
         if: ${{ !cancelled() }}
-        run: cargo test --release -p turbonnx-cli --features test-hooks
+        run: cargo test --release -p turbonnx-cli --features test-hooks --no-fail-fast
       # One step per level, so every level reports. Each level must be one this runner has: a
       # level above the CPU is capped to a lower one, and the run would repeat that level.
       - name: TURBONNX_ISA=dotprod cargo test --release
@@ -85,7 +85,7 @@ jobs:
           out=$(cargo run --release -q -p turbonnx-cli -- isa)
           echo "$out"
           grep -qx "effective: $TURBONNX_ISA" <<<"$out"
-          cargo test --workspace --release
+          cargo test --workspace --release --no-fail-fast
       - name: TURBONNX_ISA=neon cargo test --release
         if: ${{ !cancelled() && matrix.isa }}
         env:
@@ -94,7 +94,7 @@ jobs:
           out=$(cargo run --release -q -p turbonnx-cli -- isa)
           echo "$out"
           grep -qx "effective: $TURBONNX_ISA" <<<"$out"
-          cargo test --workspace --release
+          cargo test --workspace --release --no-fail-fast
       - name: TURBONNX_ISA=scalar cargo test --release
         if: ${{ !cancelled() && matrix.isa }}
         env:
@@ -103,7 +103,7 @@ jobs:
           out=$(cargo run --release -q -p turbonnx-cli -- isa)
           echo "$out"
           grep -qx "effective: $TURBONNX_ISA" <<<"$out"
-          cargo test --workspace --release
+          cargo test --workspace --release --no-fail-fast
       - name: no C build tool in the dependency graph
         if: ${{ !cancelled() }}
         run: |
@@ -113,7 +113,8 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    timeout-minutes: 15
+    # Not yet measured with every test binary running.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,7 +126,8 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
       - run: cargo build --workspace
-      - run: cargo test --workspace --release
+      # Every test binary runs, so one failure doesn't hide the binaries after it.
+      - run: cargo test --workspace --release --no-fail-fast
 
   # The declared rust-version.
   msrv:
@@ -169,7 +171,7 @@ jobs:
   # every push (nightly is the toolchain libFuzzer needs), not continuous fuzzing.
   fuzz:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
