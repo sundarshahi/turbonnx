@@ -458,7 +458,10 @@ pub(super) fn check_free_space(dir: &Path, planned: u64, min_free: u64) -> Resul
         .ancestors()
         .find(|a| a.is_dir())
         .unwrap_or(Path::new("."));
-    let free = free_bytes(existing)?;
+    // ponytail: a platform with no free-space query (neither unix nor windows) proceeds unchecked.
+    let Some(free) = free_bytes(existing)? else {
+        return Ok(());
+    };
     if free.saturating_sub(planned) < min_free {
         return Err(TurbonnxError::Io(io::Error::other(format!(
             "not enough disk space in {}: {free} bytes free, {planned} bytes planned, {min_free} bytes must stay free",
@@ -468,14 +471,37 @@ pub(super) fn check_free_space(dir: &Path, planned: u64, min_free: u64) -> Resul
     Ok(())
 }
 
+/// Bytes free to this user on `dir`'s disk; `None` where the platform has no way to ask.
 #[cfg(unix)]
-fn free_bytes(dir: &Path) -> Result<u64> {
+fn free_bytes(dir: &Path) -> Result<Option<u64>> {
     let stat = rustix::fs::statvfs(dir).map_err(io::Error::from)?;
-    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    Ok(Some(stat.f_bavail.saturating_mul(stat.f_frsize)))
 }
 
-#[cfg(not(unix))]
-fn free_bytes(_dir: &Path) -> Result<u64> {
-    // ponytail: no free-space query off unix; the guard never trips there.
-    Ok(u64::MAX)
+// Compile-checked only by CI's windows cell (no Windows std on the development host).
+#[cfg(windows)]
+fn free_bytes(dir: &Path) -> Result<Option<u64>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated and outlives the call, which writes only `free` (the
+    // two other outputs are optional and null).
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    if !ok {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(Some(free))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn free_bytes(_dir: &Path) -> Result<Option<u64>> {
+    Ok(None)
 }
