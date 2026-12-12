@@ -93,7 +93,7 @@ turbonnx **is not**, today:
 | API stability | None yet. Public APIs may change in any 0.x release. |
 | Packaging | Not on crates.io. Build from source. `turbonnx-llm` needs this workspace's patched MiniJinja (see [docs/llm.md](docs/llm.md#using-turbonnx-llm-as-a-library)). |
 | Releases | Tags `v0.1.0`, `v0.2.0`, `v0.3.0`. See [CHANGELOG.md](CHANGELOG.md). |
-| CI | `clippy` and release-mode `cargo test` on Linux x86_64, Linux aarch64 and macOS (Apple Silicon), plus debug-mode tests on Linux x86_64 and macOS. The aarch64 cells also run the tests at `TURBONNX_ISA` `dotprod`, `neon` and `scalar`. Also: tests on Windows, `cargo check` at Rust 1.89 and for FreeBSD and NetBSD, each fuzz target for 60 s, and `cargo deny`. |
+| CI | What [CI](.github/workflows/ci.yml) runs: `clippy` (also with `--all-features`) and release-mode `cargo test` on Linux x86_64, Linux aarch64 and macOS (Apple Silicon), plus the CLI's test-hook tests; `cargo fmt` on Linux x86_64; tests with overflow checks and debug assertions on Linux x86_64 and macOS; the tests again at `TURBONNX_ISA` `dotprod`, `neon` and `scalar` on both aarch64 runners. Also: tests on Windows, `cargo check` at Rust 1.89 and for FreeBSD and NetBSD, each fuzz target for 60 s, and `cargo deny`. |
 | Real-model gate | CI can't run `cargo test -p turbonnx-onnx --release -- --ignored`, because the models aren't in the repository; it runs locally before every release. |
 | Hardening | Per-session memory budget, bounded constant folding, a panic boundary around ONNX load and run, and fuzz targets (each run for 60 s in CI; not continuous fuzzing). No panic boundary on the LLM path. See [docs/security.md](docs/security.md#hardening-status). |
 
@@ -102,7 +102,7 @@ turbonnx **is not**, today:
 ### Build
 
 You need a Rust toolchain and nothing else. The workspace uses edition 2024 and declares
-`rust-version = 1.89`; CI checks that 1.89 builds it and tests on the latest stable.
+`rust-version = 1.89`; CI runs `cargo check` at 1.89 and the tests on the latest stable.
 
 ```sh
 git clone https://github.com/sundarshahi/turbonnx

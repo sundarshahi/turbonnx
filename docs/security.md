@@ -68,8 +68,8 @@ the session stays usable and its budget count is unchanged. A program built with
 `fuzz/` holds three cargo-fuzz targets: `parse` (ONNX bytes to a model and its initializers),
 `load_and_run` (build a session under a 64 MiB budget and run it once on small zero inputs) and
 `kv_cache_load` (a prompt-cache file). libFuzzer needs a nightly toolchain. CI runs each target for
-60 s on Linux aarch64 on every push. Their bodies also run as seeded mutation tests in the normal suite
-(`crates/turbonnx-onnx/tests/fuzz_smoke.rs`, `crates/turbonnx-llm/tests/fuzz_smoke.rs`), which
+60 s on Linux aarch64 on every push. Their bodies also run as seeded mutation tests in the normal
+suite (`crates/turbonnx-onnx/tests/fuzz_smoke.rs`, `crates/turbonnx-llm/tests/fuzz_smoke.rs`), which
 `cargo test` runs on stable.
 
 ### Files and paths
@@ -209,6 +209,6 @@ against portable versions that must give the same bits at every ISA level.
 | Hostile-input tests (oversized shapes, bad output names, colliding names, unsupported attributes) | Present in the test suite |
 | Panic boundary (`catch_unwind`) | Done for ONNX load and run; **not** on the LLM path |
 | Fuzzing | Targets for ONNX parse, ONNX load and run, and the prompt cache; smoke tests in `cargo test`; 60 s per target in CI; **not** run continuously |
-| CI on the deployment target (Linux aarch64), release mode, ISA levels, minimum Rust version | Done |
+| CI on the deployment target (Linux aarch64), release mode, ISA levels, minimum Rust version | Run in CI ([`ci.yml`](../.github/workflows/ci.yml)) |
 | Dependency audit | `cargo deny` (advisories, licences, sources) and Dependabot |
 | Reproducible, signed release binaries | Not yet (release milestone) |

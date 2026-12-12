@@ -125,13 +125,13 @@ Run these for any change under `crates/turbonnx-llm` or the LLM kernels in `turb
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the tests on Linux x86_64
 (`ubuntu-latest`), Linux aarch64 (`ubuntu-24.04-arm`), macOS (`macos-latest`) and Windows
 (`windows-latest`); on the aarch64 runners it runs them again at `TURBONNX_ISA` `dotprod`, `neon`
-and `scalar`. It also checks that Rust 1.89 builds the workspace, that it compiles for FreeBSD
-and NetBSD, and runs each fuzz target for 60 s. Run the main commands locally before you push:
+and `scalar`. It also runs `cargo check` at Rust 1.89 and for FreeBSD and NetBSD, and each fuzz
+target for 60 s. Run the main commands locally before you push:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
+cargo test --workspace --profile ci-checked   # release code with overflow checks and debug_assert!
 cargo test --workspace --release
 cargo test --release -p turbonnx-cli --features test-hooks
 TURBONNX_ISA=scalar cargo test --workspace --release   # on aarch64; also dotprod and neon
