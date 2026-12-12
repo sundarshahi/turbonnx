@@ -10,85 +10,137 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# Third-party actions are pinned by commit, tag in the comment; Dependabot keeps them current.
+# Timeouts are the measured time plus about 50 %.
+
 jobs:
   test:
+    name: test (${{ matrix.os }})
     strategy:
       # One cell failing must not cancel the others and hide their failures.
       fail-fast: false
       matrix:
         include:
-          # x86_64. Debug tests here and on macOS catch integer overflow on both arches.
+          # x86_64. The checked runs here and on macOS catch integer overflow and failed
+          # debug_assert!s on both arches.
           - os: ubuntu-latest
             fmt: true
-            debug: true
+            checked: true
+            timeout: 20
           # aarch64 Linux, the deployment target.
           - os: ubuntu-24.04-arm
             isa: true
+            timeout: 20
           # aarch64 (Apple Silicon).
           - os: macos-latest
-            debug: true
+            checked: true
             isa: true
+            timeout: 35
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.timeout }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.os }}
+          # Pull requests reuse the branch's cache but don't add their own copy.
+          save-if: ${{ github.event_name == 'push' }}
+      # Every check after the toolchain runs even when an earlier one failed, so each reports.
       - name: cargo fmt --check
-        if: matrix.fmt
+        if: ${{ !cancelled() && matrix.fmt }}
         run: cargo fmt --all --check
       - name: cargo clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo clippy --all-features
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: cargo test (debug)
-        if: matrix.debug
-        run: cargo test --workspace
+      # Release code with debug assertions and overflow checks (`[profile.ci-checked]`). A
+      # debug-profile run catches the same panics but took 30-50 min here.
+      - name: cargo test --profile ci-checked
+        if: ${{ !cancelled() && matrix.checked }}
+        run: cargo test --workspace --profile ci-checked
       - name: cargo test --release
+        if: ${{ !cancelled() }}
         run: cargo test --workspace --release
       - name: cargo test --release, turbonnx-cli test hooks
+        if: ${{ !cancelled() }}
         run: cargo test --release -p turbonnx-cli --features test-hooks
-      # Each level must be one this runner has: a level above the CPU is capped to a lower one,
-      # and the run would repeat that level instead of testing its own.
-      - name: cargo test --release at each TURBONNX_ISA level
-        if: matrix.isa
-        shell: bash
+      # One step per level, so every level reports. Each level must be one this runner has: a
+      # level above the CPU is capped to a lower one, and the run would repeat that level.
+      - name: TURBONNX_ISA=dotprod cargo test --release
+        if: ${{ !cancelled() && matrix.isa }}
+        env:
+          TURBONNX_ISA: dotprod
         run: |
-          set -euo pipefail
-          for level in dotprod neon scalar; do
-            echo "::group::TURBONNX_ISA=$level"
-            out=$(TURBONNX_ISA=$level target/release/turbonnx isa)
-            echo "$out"
-            grep -qx "effective: $level" <<<"$out"
-            TURBONNX_ISA=$level cargo test --workspace --release
-            echo "::endgroup::"
-          done
+          out=$(cargo run --release -q -p turbonnx-cli -- isa)
+          echo "$out"
+          grep -qx "effective: $TURBONNX_ISA" <<<"$out"
+          cargo test --workspace --release
+      - name: TURBONNX_ISA=neon cargo test --release
+        if: ${{ !cancelled() && matrix.isa }}
+        env:
+          TURBONNX_ISA: neon
+        run: |
+          out=$(cargo run --release -q -p turbonnx-cli -- isa)
+          echo "$out"
+          grep -qx "effective: $TURBONNX_ISA" <<<"$out"
+          cargo test --workspace --release
+      - name: TURBONNX_ISA=scalar cargo test --release
+        if: ${{ !cancelled() && matrix.isa }}
+        env:
+          TURBONNX_ISA: scalar
+        run: |
+          out=$(cargo run --release -q -p turbonnx-cli -- isa)
+          echo "$out"
+          grep -qx "effective: $TURBONNX_ISA" <<<"$out"
+          cargo test --workspace --release
       - name: no C build tool in the dependency graph
-        shell: bash
-        run: "! cargo tree -e normal,build,dev --target all --prefix none | grep -E '^(cc|cmake|bindgen|openssl-sys|ring|aws-lc-sys) '"
+        if: ${{ !cancelled() }}
+        run: |
+          tree=$(cargo tree -e normal,build,dev --target all --prefix none)
+          [ -n "$tree" ]
+          ! grep -E '^(cc|cmake|bindgen|openssl-sys|ring|aws-lc-sys) ' <<<"$tree"
 
   windows:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - run: cargo build --workspace
       - run: cargo test --workspace --release
 
   # The declared rust-version.
   msrv:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - run: cargo check --workspace --all-targets
 
   # Compile only (no linker, no runner): the BSD arms of the external-data open.
@@ -98,41 +150,51 @@ jobs:
       matrix:
         target: [x86_64-unknown-freebsd, x86_64-unknown-netbsd]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' }}
       - run: cargo check --workspace --target ${{ matrix.target }}
 
-  # Each cargo-fuzz target for 60 s, on aarch64 Linux where the SIMD paths run. A smoke run on
-  # every push, not continuous fuzzing.
+  # Each cargo-fuzz target for 60 s, on aarch64 Linux where the SIMD paths run: a smoke run on
+  # every push (nightly is the toolchain libFuzzer needs), not continuous fuzzing.
   fuzz:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-      - uses: taiki-e/install-action@v2
+          save-if: ${{ github.event_name == 'push' }}
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@0.13.2
       - name: cargo fuzz run, 60 s per target
         shell: bash
         run: |
-          set -euo pipefail
-          for target in $(cargo fuzz list); do
+          targets=$(cargo fuzz list)
+          [ -n "$targets" ]
+          for target in $targets; do
             echo "::group::$target"
             cargo fuzz run "$target" -- -max_total_time=60
             echo "::endgroup::"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: fuzz-artifacts
@@ -140,6 +202,7 @@ jobs:
 
   cargo-deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -149,7 +212,9 @@ jobs:
     # A new advisory can appear on any day without a code change; report it, do not block.
     continue-on-error: ${{ matrix.checks == 'advisories' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check ${{ matrix.checks }}

@@ -24,3 +24,10 @@ minijinja = { path = "vendor/minijinja" }
 # release build script fails with a warning on every build.
 [profile.release.build-override]
 strip = false
+
+# Release code generation with debug assertions and overflow checks: what CI runs in place of a
+# debug-profile `cargo test`, which catches the same panics but took 30-50 min there.
+[profile.ci-checked]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
