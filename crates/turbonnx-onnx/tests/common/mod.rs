@@ -565,9 +565,9 @@ pub fn peak_rss_bytes() -> u64 {
 }
 
 /// Bytes the allocator has handed out and not had back, over every zone
-/// (`malloc_zone_statistics`). Unlike the peak RSS it grows by exactly what is leaked, even when
-/// the leak lands in pages the allocator already keeps resident. `None` off macOS: glibc's
-/// `mallinfo2` is unmeasured here (G-R10).
+/// (`malloc_zone_statistics`). Unlike the peak RSS it grows by what is leaked, rounded to the
+/// allocator's size class, even when the leak lands in pages the allocator already keeps
+/// resident. `None` off Apple targets: glibc's `mallinfo2` is unmeasured here (G-R10).
 pub fn malloc_in_use_bytes() -> Option<u64> {
     #[cfg(target_vendor = "apple")]
     {
