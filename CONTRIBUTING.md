@@ -217,7 +217,8 @@ A change that claims to be faster or leaner must show it.
   (for example with `turbonnx run` before and after). If it does alter them, say why and show the
   real-model gate still passes.
 - **Check memory** if the change touches allocation: `turbonnx bench --json` reports
-  `load_max_rss_bytes` and `max_rss_bytes`; `o2_compare.py --rss-variants` compares builds.
+  `load_max_rss_bytes` and `max_rss_bytes` (`null` where the OS gives none);
+  `o2_compare.py --rss-variants` compares builds.
 
 A new bench report goes in `docs/bench/`, with the tool's generated tables kept verbatim.
 

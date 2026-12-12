@@ -268,13 +268,14 @@ fn bench_profile_json_has_op_table_and_rss() {
     assert_eq!(nodes[0]["op_type"], "Add");
     assert!(nodes[0]["name"].is_string());
     assert!(nodes[0]["median_ms"].as_f64().expect("median_ms") >= 0.0);
-    assert!(json["max_rss_bytes"].as_u64().expect("max_rss_bytes") > 0);
-    assert!(
-        json["load_max_rss_bytes"]
-            .as_u64()
-            .expect("load_max_rss_bytes")
-            > 0
-    );
+    // a measured peak on Unix; null where the OS gives none, never a 0 that reads as one.
+    for key in ["max_rss_bytes", "load_max_rss_bytes"] {
+        if cfg!(unix) {
+            assert!(json[key].as_u64().expect(key) > 0, "{key}: {}", json[key]);
+        } else {
+            assert!(json[key].is_null(), "{key}: {}", json[key]);
+        }
+    }
     assert_eq!(json["inputs"], "noise");
 }
 
@@ -1301,6 +1302,11 @@ fn bench_on_a_model_dir_times_forward_per_row_count() {
     assert_eq!(rows[0]["ratio"], 1.0);
     assert!(rows.iter().all(|r| r["median_ms"].as_f64().unwrap() > 0.0));
     assert_eq!(json["context_after"], 5, "the cache was not rolled back");
+    // the load average is a number on Unix and null where the OS gives none, never a 0.
+    for key in ["load_before", "load_after"] {
+        assert_eq!(json[key].is_number(), cfg!(unix), "{key}: {}", json[key]);
+        assert_eq!(json[key].is_null(), !cfg!(unix), "{key}: {}", json[key]);
+    }
     assert_eq!(json["all_logits"], false);
     let json = bench_json(&[
         "bench",

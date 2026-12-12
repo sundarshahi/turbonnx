@@ -130,9 +130,9 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
             }
         }
         println!(
-            "max RSS: {:.1} MiB (after load: {:.1} MiB)",
-            max_rss_bytes() as f64 / MIB,
-            load_max_rss_bytes as f64 / MIB
+            "max RSS: {} (after load: {})",
+            mib_or_unmeasured(max_rss_bytes()),
+            mib_or_unmeasured(load_max_rss_bytes)
         );
     }
     Ok(())
@@ -242,26 +242,25 @@ pub(crate) fn rows_cmd(
             let p90 = percentile(s, 0.9);
             println!("{m:>6} {med:>12.3} {p90:>12.3} {:>8.3}", med / medians[0]);
         }
-        println!("load: {load_before:.2} before, {load_after:.2} after");
+        match (load_before, load_after) {
+            (Some(b), Some(a)) => println!("load: {b:.2} before, {a:.2} after"),
+            _ => println!("load: unmeasured"),
+        }
     }
     Ok(())
 }
 
-/// The one-minute load average, or 0 where it can't be read.
+/// The one-minute load average; `None` where it can't be read, so no 0 passes for a measurement.
 #[cfg(unix)]
-fn load_average() -> f64 {
+fn load_average() -> Option<f64> {
     let mut load = [0f64; 3];
     // SAFETY: `getloadavg` writes at most the one sample it is asked for into `load`.
-    if unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1 {
-        load[0]
-    } else {
-        0.0
-    }
+    (unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1).then_some(load[0])
 }
 
 #[cfg(not(unix))]
-fn load_average() -> f64 {
-    0.0
+fn load_average() -> Option<f64> {
+    None
 }
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -363,30 +362,37 @@ fn profile_rows(acc: Vec<OpSamples>, run_median_ms: f64) -> Vec<ProfileRow> {
 }
 
 /// Peak resident set size of this process so far, in bytes (`getrusage`'s
-/// `ru_maxrss`: bytes on macOS, KiB on Linux and the BSDs). 0 where it
-/// can't be read.
+/// `ru_maxrss`: bytes on macOS, KiB on Linux and the BSDs). `None` where it
+/// can't be read, so no 0 passes for a measurement.
 #[cfg(unix)]
-fn max_rss_bytes() -> u64 {
+fn max_rss_bytes() -> Option<u64> {
     // SAFETY: `getrusage` only writes the `rusage` we hand it; an all-zero
     // `rusage` is a valid value of that plain-integer C struct.
     let usage = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
         if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
-            return 0;
+            return None;
         }
         usage
     };
-    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_vendor = "apple") {
+    let raw = u64::try_from(usage.ru_maxrss).ok()?;
+    Some(if cfg!(target_vendor = "apple") {
         raw
     } else {
         raw.saturating_mul(1024)
-    }
+    })
 }
 
 #[cfg(not(unix))]
-fn max_rss_bytes() -> u64 {
-    0
+fn max_rss_bytes() -> Option<u64> {
+    None
+}
+
+/// `bytes` in MiB to one decimal, or `unmeasured`.
+fn mib_or_unmeasured(bytes: Option<u64>) -> String {
+    bytes.map_or("unmeasured".into(), |b| {
+        format!("{:.1} MiB", b as f64 / MIB)
+    })
 }
 
 /// `input_<i>.pb` from `dir` for each non-initializer graph input, in order.

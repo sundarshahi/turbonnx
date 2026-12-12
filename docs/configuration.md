@@ -87,13 +87,17 @@ peak RSS.
   (per op type) and a `node_profile` array (each node's median ms).
 - Peak RSS is the process's `ru_maxrss`. On Linux, a process started straight from a large parent
   starts from that parent's high-water mark; start `bench` from a small shell to measure its own.
+  Where the OS gives no peak RSS (Windows), `max_rss_bytes` and `load_max_rss_bytes` are `null`
+  and the text output says `unmeasured`.
 
 Given a safetensors model directory instead, `bench` times one LLM forward of m tokens after
 `--context` cached positions (default 512), for each m in `--rows` (default `1,2,4,8,16`),
-interleaved, and prints each m's median, p90 and ratio to the first m's. `--all-logits` times
-forwards that return every row's logits, as a `--lookup` verify step does. The ONNX-only flags
-(`--dims`, `--inputs`, `--profile`, `--prefer-speed`) are refused on a model directory, and the
-model-directory flags (`--rows`, `--context`, `--all-logits`) on an `.onnx` file (exit 2).
+interleaved, and prints each m's median, p90 and ratio to the first m's, and the one-minute load
+average before and after (`load_before` and `load_after` in `--json`; `null`, and `unmeasured` in
+the text output, where the OS has none). `--all-logits` times forwards that return every row's
+logits, as a `--lookup` verify step does. The ONNX-only flags (`--dims`, `--inputs`, `--profile`,
+`--prefer-speed`) are refused on a model directory, and the model-directory flags (`--rows`,
+`--context`, `--all-logits`) on an `.onnx` file (exit 2).
 
 ### `turbonnx isa`
 
