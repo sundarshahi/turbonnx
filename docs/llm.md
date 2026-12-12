@@ -17,16 +17,21 @@ CLI, fetching, the library API, tokenizers, chat templates and parity testing.
 - **Compute.** f32. RoPE (default, linear, Llama 3, YaRN, partial, proportional; NeoX and
   interleaved layouts), GQA attention with sliding windows, logit softcap and sinks.
   Single-row matrix products, the output head and attention run on all cores, with
-  bit-identical results at any thread count.
+  bit-identical results at any thread count. On aarch64, products of 2 to 16 rows with more than
+  256 outputs run on a kernel that reads each weight row once for all rows and gives each row
+  the bits a single-row product would.
 - **Sampling.** transformers' processors in their order: repetition penalty (library only; the
-  CLI leaves it at 1.0), temperature, top-k, top-p, min-p, then a seeded draw. Temperature 0
-  (the default) is a plain argmax.
+  CLI leaves it at 1.0), temperature, top-k, top-p, min-p, then a seeded draw. Temperature 0 is
+  a plain argmax. The CLI samples as the model's `generation_config.json` asks (see
+  [Sampling defaults](#sampling-defaults)).
 - **Not yet:** quantized weights (GGUF, FP8, INT4), MoE, MLA, a server, batching. These are later
   milestones (see the README's roadmap).
 
 Which models were checked, and how closely, is in
-[llm-model-coverage.md](llm-model-coverage.md). Decode speed is in [bench/l1.md](bench/l1.md);
-it is not tuned.
+[llm-model-coverage.md](llm-model-coverage.md). Decode speed is in [bench/l1.md](bench/l1.md),
+measured before the unreleased decode work (an output head without per-job zero-fill, NEON q·k
+in attention, a partial top-k sampler, single-row products split across every thread, and
+prompt lookup); that work is not yet measured on real weights.
 
 ## CLI
 
@@ -44,9 +49,11 @@ turbonnx fetch google/gemma-4-12B-it --layers 0..6
 turbonnx fetch ByteDance-Seed/Seed-OSS-36B-Instruct --no-weights
 
 M=$TURBONNX_HOME/models/Qwen/Qwen3-0.6B
-turbonnx generate $M --prompt "The three primary colours are" --max-tokens 32   # greedy by default
+# the model's generation_config.json sampling, or greedy when it does not sample:
+turbonnx generate $M --prompt "The three primary colours are" --max-tokens 32
+turbonnx generate $M --prompt "The three primary colours are" --greedy   # always a plain argmax
 turbonnx generate $M --chat "Write a haiku about rivers." --temperature 0.7 --top-p 0.9 --seed 1
-turbonnx generate $M --prompt "..." --json   # {prompt_ids, ids, text, stop}
+turbonnx generate $M --prompt "..." --json   # {prompt_ids, ids, text, stop, stop_reason, ...}
 turbonnx chat $M                              # one user turn per line; Ctrl-D quits
 turbonnx verify $M --oracle dump.safetensors  # per-layer parity against a transformers dump
 ```
@@ -55,9 +62,118 @@ turbonnx verify $M --oracle dump.safetensors  # per-layer parity against a trans
 transformers; `--chat` renders one user message through the chat template.
 
 
-`generate` stops at an end-of-sequence token, after `--max-tokens`, or at the model's
-`max_position_embeddings` (`"stop": "max_position"` in `--json`). `chat` keeps one KV cache
-across turns and runs only the tokens a turn adds.
+`generate` stops at an end-of-sequence token, after `--max-tokens`, at the model's
+`max_position_embeddings` (`"stop": "max_position"` in `--json`), or at a `--stop` string.
+`chat` keeps one KV cache across turns and runs only the tokens a turn adds.
+
+`generate --json` prints `{prompt_ids, ids, text, stop, stop_reason, reused, ttft_ms,
+decode_ms, lookup}`. `stop` is `eos`, `max_tokens`, `max_position` or `stop_string`;
+`stop_reason` is the stop string that ended generation, else null; `reused` counts the prompt
+tokens a prompt cache already held; `ttft_ms` runs from the loaded model to the first token and
+`decode_ms` from the first token to the last; `lookup` is null without `--lookup`. `chat --json`
+prints each turn as that object, one per line, with no `> ` prompt.
+
+### Sampling defaults
+
+`generate` and `chat` sample the way the model's own `generation_config.json` asks.
+
+- When the file says `"do_sample": true`, its `temperature`, `top_k` and `top_p` become the
+  defaults. For Qwen3-0.6B these are 0.6, 20 and 0.95.
+- A value the file leaves out (or sets to null) takes transformers' default: temperature 1,
+  top-k 50, top-p 1.
+- Without the file, or when it does not sample, the default is greedy (a plain argmax).
+- `--temperature`, `--top-k` and `--top-p` override the file one by one.
+- `--greedy` forces a plain argmax whatever the file says, and cannot be combined with those
+  three (exit 2).
+- `--temperature 0` is still greedy.
+- `--min-p` (default 0) and `--seed` (default 0) do not come from the file.
+
+### Reasoning and agent-loop controls
+
+`generate --chat` and `chat` pass chat-template variables with `--template-arg NAME=VALUE`
+(repeatable). The value is read as JSON (`false`, `512`, `["a"]`), Python's `True`, `False`
+and `None` mean `true`, `false` and `null`, and anything else is a string. The template
+receives what `apply_chat_template(..., NAME=VALUE)` would; a name that is one of
+`apply_chat_template`'s own parameters (`messages`, `tools`, `add_generation_prompt`, ...) is an
+error. `--tools tools.json` gives the template a JSON array of tool schemas, as transformers'
+`tools`. Both are an error with `--prompt`, which is not rendered through the template.
+
+`--think-budget N` lets a thinking model think for at most N tokens, then forces the family's
+own end of thinking so that it answers. The count covers every token inside think segments.
+Generation starts inside one only when the rendered prompt ends with the open marker. Qwen3
+gets the text from Qwen's own budget recipe
+(`\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n`);
+Granite, Seed-OSS and Gemma 4 get the close their templates write. Other families are refused
+(exit 3), and `--think-budget 0` is a usage error.
+
+`--stop TEXT` (repeatable) ends generation on the token that completes TEXT; the output ends
+with TEXT and nothing after it is printed.
+
+```sh
+# Qwen3 with thinking off (renders <think>\n\n</think>\n\n, as transformers does)
+turbonnx generate ~/.turbonnx/home/models/Qwen/Qwen3-0.6B --chat "What is 17 * 23?" \
+  --template-arg enable_thinking=false
+
+# think for at most 256 tokens, then answer; stop after a tool call
+turbonnx generate ~/.turbonnx/home/models/Qwen/Qwen3-0.6B --chat "Weather in Paris?" \
+  --tools tools.json --think-budget 256 --stop "</tool_call>" --json
+```
+
+### Prompt cache
+
+`generate` and `chat` take `--prompt-cache FILE`, which keeps a prompt's computed keys and
+values on disk between runs. A run reads FILE if it exists. Only the part of the new prompt that
+differs from the cached ids is computed again; the rest is reused. The cache is written back
+after the run, through a temp file in the same directory that is renamed into place, so FILE
+always holds a whole cache or none. `generate` writes it after printing its output; `chat`
+writes it once, at the end of input (Ctrl-D), so a chat that is killed keeps the previous file.
+
+**What invalidates it.** The file records a fingerprint of the model's weight files, index,
+`config.json` and tokenizer files. A fine-tune with the same shapes still invalidates it. If any
+of them changed, or the file is damaged (every byte is covered by a sha256), the run exits 1,
+names the file and leaves it as it was; delete it to start over. A cache written by another
+turbonnx version, or in another file format, is refused the same way. The fingerprint is taken
+once, before the model loads, so a model replaced during a run can never have another model's
+keys saved under its fingerprint; at worst the new keys get the old fingerprint, which the next
+run refuses. Changing `generation_config.json`, the chat template or sampling flags does not
+invalidate it.
+
+**Fetched models are cheap to check.** For a model downloaded with `turbonnx fetch`, the
+fingerprint reuses the sha256s the fetch recorded, as long as each weight file keeps the size,
+device, inode and ctime recorded with it. A file copied or moved over it, or edited in place, is
+hashed again, even if its timestamp was set back. Any other model has every weight file hashed
+once per run, at about 1 s per GB. A model fetched by an older turbonnx is hashed once, and then
+its record is updated.
+
+**Size and disk.** Keys and values are stored as f32, so a load is bit-exact: about 219 MiB per
+1,000 tokens for Qwen3-0.6B. Writing a cache needs free space for about twice the file, because
+the new file is written next to the old one before it replaces it. A run killed while writing
+can leave a `FILE.tmp…` file next to FILE; it is safe to delete.
+
+**Reuse depends on the template.** Templates that rewrite history break prefix reuse. Qwen3's,
+for example, drops earlier turns' reasoning, so the conversation's beginning no longer matches
+the cached ids. `reused` shows how much was kept.
+
+### Prompt lookup
+
+`turbonnx generate --greedy --lookup 8` (and `turbonnx chat --greedy --lookup 8`) guesses the
+next few tokens by finding the text's last few tokens (3, else 2, else 1) earlier in the prompt
+or reply and proposing what followed them there. The model checks up to K guesses (1 to 15) in
+one forward pass, and every accepted guess is a token you did not wait a full step for. It helps
+most when the answer copies from the prompt or the conversation: editing or refactoring code,
+rewriting a document, extracting fields, quoting. It does little for free-form reasoning or
+creative text. There, once at least 16 guesses have been checked and fewer than 40% were
+accepted, it pauses for 64 tokens and then tries again, so a reply that turns to copying late
+still gains and one that never copies loses at most a few percent.
+
+Lookup needs greedy decoding: temperature 0 and no top-k, top-p, min-p or repetition penalty.
+Sampling, from flags or from a `generation_config.json` that samples, is an error (exit 1):
+add `--greedy`, or drop the sampling flags. The output is the same token-for-token as the plain greedy run, including stop
+strings, thinking budgets and saved prompt caches. That identity is guaranteed on aarch64
+(Apple silicon, Arm Linux) only. On other CPUs the result matches the reference within the
+usual tolerance, but a near-tie can resolve differently than in a plain run. `--json` reports
+`lookup` as `{k, drafted, accepted, acceptance, verifies, cool_downs}`, so you can see whether
+it pays for your prompts.
 
 ## Fetch
 
@@ -65,8 +181,9 @@ across turns and runs only the tokens a turn adds.
 and LFS files are checked against their sha256. A layer slice (`--layers 0..N`) is cut from
 range requests and has no hash to check.
 
-Fetch records each file it writes, with its size and sha256, in `.turbonnx-fetch.json` in the
-directory, saving the record before it moves the file into place. The model-file names are the
+Fetch records each file it writes, with its size and sha256 (and, for a weight file, the device,
+inode and ctime the [prompt cache](#prompt-cache) fingerprint checks), in `.turbonnx-fetch.json`
+in the directory, saving the record before it moves the file into place. The model-file names are the
 config, generation, tokenizer and chat-template files, the index and root `*.safetensors` files.
 Fetch writes into a directory only when no file there has a model-file name (in any ASCII
 letter case) that the record does not hold; the one exception is a weight or index file a
@@ -122,14 +239,8 @@ fn main() -> turbonnx_llm::Result<()> {
     let text = template.render(&[Message::new("user", "Write a haiku about rivers.")], true, None)?;
     let prompt = tok.encode(&text, false)?; // the rendered template already holds special tokens
 
-    let mut sampler = Sampler::new(SamplerConfig {
-        temperature: 0.0, // greedy
-        top_k: 0,
-        top_p: 1.0,
-        min_p: 0.0,
-        repetition_penalty: 1.0,
-        seed: 0,
-    })?;
+    // SamplerConfig::from_model_dir(dir) gives generation_config.json's sampling instead.
+    let mut sampler = Sampler::new(SamplerConfig::GREEDY)?;
     let out = model.generate(&prompt, 64, &mut sampler, |_id| Ok(()))?;
     println!("{}", tok.decode(&out.ids, true)?);
     Ok(())
@@ -137,6 +248,11 @@ fn main() -> turbonnx_llm::Result<()> {
 ```
 
 `generate_with_cache` takes a `KvCache` you keep across calls, as `chat` does.
+`generate_controlled` adds a control hook, called with the generated ids after each sampled
+token, which returns `Control::Continue`, `Control::Force(ids)` or `Control::Stop(stop)`;
+`StopStrings` and `ThinkBudget` build the CLI's `--stop` and `--think-budget` on it.
+`generate_lookup` adds prompt lookup (greedy samplers only). `KvCache::save` and
+`KvCache::load` write and read a prompt cache under a `ModelFingerprint::of_dir`.
 
 ## Tokenizers
 
