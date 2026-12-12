@@ -16,6 +16,7 @@ env:
 
 jobs:
   test:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     name: test (${{ matrix.os }})
     strategy:
       # One cell failing must not cancel the others and hide their failures.
@@ -113,6 +114,7 @@ jobs:
           ! grep -E '^(cc|cmake|bindgen|openssl-sys|ring|aws-lc-sys) ' <<<"$tree"
 
   windows:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: windows-latest
     # Not yet measured with every test binary running.
     timeout-minutes: 20
@@ -132,6 +134,7 @@ jobs:
 
   # The declared rust-version.
   msrv:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -148,6 +151,7 @@ jobs:
 
   # Compile only (no linker, no runner): the BSD arms of the external-data open.
   bsd:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
@@ -171,6 +175,7 @@ jobs:
   # Each cargo-fuzz target for 60 s, on aarch64 Linux where the SIMD paths run: a smoke run on
   # every push (nightly is the toolchain libFuzzer needs), not continuous fuzzing.
   fuzz:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -203,13 +208,15 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
 
-  # Manual only (`gh workflow run ci.yml`): line coverage of turbonnx-cpu's isa, qgemm and kernels
-  # suites, unioned over the runner's own level and every level below it, so each dispatch arm
-  # shows whether some level reached it. One thread and one test at a time: instrumented counters
-  # shared across threads made the qgemm suite run for over 90 min. Two qgemm tests are skipped
-  # here only: instrumented, each ran over 600 s at one thread (14 s for the whole suite without
-  # coverage). They check exact values and thread invariance; the other qgemm tests reach the same
-  # ISA arms.
+  # The only job a manual dispatch (`gh workflow run ci.yml`) runs: every other job skips on
+  # workflow_dispatch, and this one runs on nothing else. Line coverage of turbonnx-cpu's isa,
+  # qgemm and kernels suites, unioned over the runner's own level and every level below it, so
+  # each dispatch arm shows whether some level reached it. One thread and one test at a time:
+  # instrumented counters shared across threads made the qgemm suite run for over 90 min. Two
+  # qgemm tests are skipped here only: instrumented at one thread on an M2 they took 1111 s and
+  # 1049 s (14 s for the whole suite without coverage), about 3 h over 4 levels with the other
+  # slow tests. They check exact values and thread invariance, run in every other CI job, and the
+  # other qgemm tests reach the same ISA arms.
   coverage:
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04-arm
@@ -258,6 +265,7 @@ jobs:
           path: coverage
 
   cargo-deny:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
