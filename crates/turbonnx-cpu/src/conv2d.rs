@@ -303,9 +303,10 @@ pub fn depthwise_conv2d_f32_uninit(
     let relu = *ep == Epilogue::Relu && z.is_none();
     let work = g.ow.saturating_mul(taps_per_channel);
     // Only the input rows a band of output rows reads are padded, into a buffer that stays in
-    // cache for the kernel, not the whole plane (audit K). A band is whole chunks, enough that
-    // the rows two bands both copy (the kernel's reach) are at most a quarter of one. Saturating:
-    // a huge row stride makes one chunk a band.
+    // cache for the kernel, not the whole plane: a large plane's padded copy falls out of cache
+    // before the kernel reads it back. A band is whole chunks, enough that the rows two bands
+    // both copy (the kernel's reach) are at most a quarter of one. Saturating: a huge row stride
+    // makes one chunk a band.
     let reach = (g.kh - 1) * g.dh;
     let per_band = reach
         .saturating_mul(4)
@@ -322,8 +323,8 @@ pub fn depthwise_conv2d_f32_uninit(
         let w_ch = &w[ch * taps_per_channel..(ch + 1) * taps_per_channel];
         let z_ch = z.map(|z| &z[p * out_plane + oy0 * g.ow..][..o.len()]);
         // The band padded into `buf`: its first output row, its geometry and row length. A
-        // plane of one band, or whose padded copy fits L1 anyway, is padded whole up front, as
-        // before audit K: bands there would only re-copy the rows they share.
+        // plane of one band, or whose padded copy fits L1 anyway, is padded whole up front:
+        // bands there would only re-copy the rows they share.
         let whole = small || gb.oh <= per_band;
         let per_band = if whole { usize::MAX } else { per_band };
         let mut band: Option<(usize, Conv2dGeom, usize)> = None;

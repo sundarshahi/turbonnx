@@ -421,7 +421,8 @@ where
     // end is at most that operand's length, and each `out` slice end is at
     // most `out_len`.
     let (a_mat_size, b_mat_size) = (m * k, k * n);
-    // Not filled first: every entry's kernel writes each of its values (Task 8, audit J).
+    // Not filled first: every entry's kernel writes each of its values, so zeroing would only
+    // add a pass over the output.
     let mut out = try_reserved_vec::<TO>(op, out_len)?;
     let (tasks, inner) = if out_mat_size > 0 && batch_total > 1 {
         batch_tasks(batch_total, m, n, k)
@@ -595,7 +596,8 @@ fn matmul_packed(
     let mut out_shape = batch.to_vec();
     out_shape.push(n);
     let len = checked_product("MatMul", &[rows, n])?;
-    // Not filled first: the product writes every value (beta 0; Task 8, audit J).
+    // Not filled first: the product writes every value (beta 0, so C is never read), so
+    // zeroing would only add a pass over the output.
     let mut out = try_reserved_vec::<f32>("MatMul", len)?;
     let a_std = standard(aa.view());
     let a_flat = a_std
