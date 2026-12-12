@@ -7,7 +7,7 @@ Start with the [project README](../README.md) for what turbonnx is, its status a
 | Page | What it covers |
 |---|---|
 | [configuration.md](configuration.md) | The `turbonnx` CLI, exit codes, and every environment variable |
-| [operators.md](operators.md) | The 61 supported ONNX operators, their limits and node-test coverage |
+| [operators.md](operators.md) | The 63 supported ONNX operators, their limits and node-test coverage |
 | [llm.md](llm.md) | LLM support: fetch, generate, chat, tokenizers, chat templates, parity |
 | [llm-model-coverage.md](llm-model-coverage.md) | LLM families, which models were verified, and how closely |
 

@@ -145,8 +145,9 @@ These hold across the code base. A pull request that breaks one needs a strong r
 - **No C or C++.** Not as a dependency, a build script or a bundled library.
 - **Errors, not panics.** Model files are untrusted. Return `Err` for bad input; never `unwrap`
   on model data. Size computations use checked arithmetic, and tensor-sized allocations go
-  through the helpers in `turbonnx_onnx::ops` (`checked_alloc`, `try_filled_vec`,
-  `try_reserved_vec`, `check_tensor_bytes`), which enforce the per-tensor limit.
+  through the helpers in `crates/turbonnx-onnx/src/ops/mod.rs` (`checked_alloc`,
+  `try_filled_vec`, `try_reserved_vec`, `check_tensor_bytes`), which enforce the per-tensor limit
+  and charge the session's memory budget.
 - **Refuse, never approximate.** An unsupported op, attribute or model feature is
   `Unsupported`. Never run something close to it.
 - **Same bits at any thread count.** Split work over independent outputs. Never split one
@@ -167,7 +168,7 @@ These hold across the code base. A pull request that breaks one needs a strong r
    - add the name to `SUPPORTED`;
    - dispatch it in `run_op` (if it can reuse an owned input) or `run_lent` (if it only reads);
    - if some attribute values or opsets are not implemented, refuse them in `check_node`, so
-     `Session::new` and `turbonnx info` report them before anything runs.
+     session loading and `turbonnx info` report them before anything runs.
 3. **Add the name to [`tools/m1_ops.txt`](tools/m1_ops.txt).** A test keeps it equal to
    `SUPPORTED`.
 4. **Vendor its ONNX node tests** with

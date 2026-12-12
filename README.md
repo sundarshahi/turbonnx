@@ -45,12 +45,13 @@ hard part.
 - **Measured memory.** `Session::from_path` reads the model through a memory map, so loading
   peaks near the weight size, not twice it. Peak RSS is measured against ONNX Runtime for each
   release (see [Memory](#memory)). Each tensor the ONNX runtime allocates is checked against a
-  per-tensor cap (4 GiB by default). There is no per-session memory budget yet.
+  per-tensor cap (4 GiB by default), and each session against a memory budget.
 - **Model files are treated as untrusted input.** The goal is that a malformed or hostile `.onnx`
   file, safetensors file, tokenizer or chat template produces an error, never a crash. Today
-  sizes are checked arithmetic, external-data paths cannot leave the model's directory, and
-  pickle checkpoints are refused. Not yet done: a per-session memory budget, a bound on the work
-  constant folding does at load, a panic boundary, and fuzzing.
+  sizes are checked arithmetic, each ONNX session has a memory budget, constant folding at load
+  is bounded, a panic during an ONNX load or run is returned as an error, external-data paths
+  cannot leave the model's directory or pass through a link, pickle checkpoints are refused, and
+  fuzz targets cover ONNX loading and the prompt cache.
   [docs/security.md](docs/security.md) says what is defended today and what is not.
 - **ARM first.** Apple Silicon and Graviton-class (Neoverse N1) CPUs are the primary targets. The
   NEON f32 SGEMM and the SDOT int8 GEMM are ports of ONNX Runtime's MLAS kernels, and an I8MM
@@ -63,7 +64,7 @@ hard part.
 
 turbonnx **is**:
 
-- an ONNX runtime for a fixed set of 61 operators. That covers common face detection and
+- an ONNX runtime for a fixed set of 63 operators. That covers common face detection and
   recognition, anti-spoofing, pose, object detection, OCR and speech-to-text models;
 - an f32 decoder for seven LLM families (Llama, Mistral, Qwen3, Granite, Seed-OSS, Phi-3,
   Gemma 4 text), with tokenizers and chat templates that match transformers byte for byte or
@@ -73,7 +74,7 @@ turbonnx **is**:
 turbonnx **is not**, today:
 
 - a GPU runtime. It runs on the CPU only.
-- a full ONNX implementation. An operator outside the 61, or an attribute an operator does not
+- a full ONNX implementation. An operator outside the 63, or an attribute an operator does not
   handle, is refused with `unsupported op ...` when the session is built. It is never run
   approximately. `turbonnx info model.onnx` lists what a model needs that turbonnx lacks.
 - a training framework or an ONNX exporter.
@@ -85,15 +86,15 @@ turbonnx **is not**, today:
 
 | Area | State |
 |---|---|
-| ONNX correctness | 61 ops. 485 vendored ONNX node tests are active: 468 pass, and 17 are known gaps that are refused, not answered wrongly. Ten real models match ONNX Runtime 1.32 (see [correctness bars](docs/benchmarks.md#correctness-bars)). |
-| ONNX speed, aarch64 | Tuned in 0.3.0 (milestone O2). Within 1.10× of ONNX Runtime on 4 of 10 models at 1 thread. ARM work continues on the `g1-arm-speed` branch. |
+| ONNX correctness | 63 ops. 485 vendored ONNX node tests are active: 468 pass, and 17 are known gaps that are refused, not answered wrongly. Ten real models match ONNX Runtime 1.32 (see [correctness bars](docs/benchmarks.md#correctness-bars)). |
+| ONNX speed, aarch64 | Tuned in 0.3.0 (milestone O2). Within 1.10× of ONNX Runtime on 4 of 10 models at 1 thread. Unreleased ARM work (milestone G1) adds more kernels; its numbers come with the next release. |
 | ONNX speed, x86_64 | Not tuned. Correct, but 0.6–19× ONNX Runtime's time (see [CHANGELOG](CHANGELOG.md)). |
-| LLMs | f32 only, seven families, verified layer by layer against transformers. No quantized weights, no server. |
+| LLMs | f32 only, seven families, verified layer by layer against transformers. Prompt cache, prompt lookup, stop strings and a thinking budget. No quantized weights, no server. |
 | API stability | None yet. Public APIs may change in any 0.x release. |
 | Packaging | Not on crates.io. Build from source. `turbonnx-llm` needs this workspace's patched MiniJinja (see [docs/llm.md](docs/llm.md#using-turbonnx-llm-as-a-library)). |
 | Releases | Tags `v0.1.0`, `v0.2.0`, `v0.3.0`. See [CHANGELOG.md](CHANGELOG.md). |
 | CI | `cargo fmt`, `clippy` and debug-mode `cargo test` on `ubuntu-latest` (x86_64) and `macos-latest` (Apple Silicon), plus `cargo deny`. Not yet in CI: Linux aarch64, release-mode tests, runs at each `TURBONNX_ISA` level, the declared minimum Rust version, and fuzzing. The real-model gate needs model files that are not in the repository, so it runs only on a maintainer's machine. |
-| Hardening | No per-session memory budget, no bound on constant-folding work at load, no panic boundary, no fuzzing yet. See [docs/security.md](docs/security.md#hardening-status). |
+| Hardening | Per-session memory budget, bounded constant folding, a panic boundary around ONNX load and run, and fuzz targets (not yet run continuously). No panic boundary on the LLM path. See [docs/security.md](docs/security.md#hardening-status). |
 
 ## Quick start
 
@@ -159,6 +160,9 @@ fn main() -> turbonnx_onnx::Result<()> {
 
 `Tensor` is an enum over `ndarray::ArrayD` for f32, f64, i64, i32, i8, u8 and bool.
 `Tensor::from_pb_bytes` and `to_pb_bytes` read and write serialized ONNX `TensorProto`s.
+`Session::from_path_with_options` and `Session::from_bytes` take `SessionOptions` (a memory
+budget, `prefer_speed`); `ModelInfo::from_path` describes a model without building a session.
+The protobuf types and kernels are internal; see [docs/architecture.md](docs/architecture.md).
 
 ### Run an LLM
 
@@ -175,9 +179,9 @@ More in [LLMs](#llms) and [docs/llm.md](docs/llm.md).
 
 ## Supported models and operators
 
-**Operators.** 61 ONNX operators in the default domain, on f32, f64, i64, i32, i8, u8 and bool
+**Operators.** 63 ONNX operators in the default domain, on f32, f64, i64, i32, i8, u8 and bool
 tensors: elementwise math and logic, shape and indexing, reductions, Softmax,
-LayerNormalization and BatchNormalization, MatMul and Gemm, Conv, ConvTranspose and pooling,
+LayerNormalization, BatchNormalization and InstanceNormalization, Dropout (inference), MatMul and Gemm, Conv, ConvTranspose and pooling,
 Resize and GridSample, TopK, and dynamic int8 quantization (DynamicQuantizeLinear,
 MatMulInteger, ConvInteger). [docs/operators.md](docs/operators.md) has the full list, the
 limits of each and the opsets the node tests cover.
@@ -239,7 +243,7 @@ What this shows:
 - For each model that misses, [docs/bench/o2.md](docs/bench/o2.md) lists its largest per-op gaps
   and the kernel that would close each one.
 
-**Graviton-class setting (work in progress).** The `g1-arm-speed` branch measures a second mode:
+**Graviton-class setting (work in progress).** Milestone G1 measures a second mode:
 Neoverse N1 features only (`TURBONNX_ISA=dotprod`) at 2 threads, on the same M2 Pro, against ORT
 at 2 intra-op threads. At its starting point (2026-12-09, before the G1 kernel work) the ratios
 were 0.92× to 1.63× ([docs/bench/g1-baseline.md](docs/bench/g1-baseline.md)). Two caveats: ORT
@@ -274,9 +278,9 @@ Same machine and run as the speed table. Source: the gate-pass peak RSS table in
 
 - turbonnx uses less memory than ONNX Runtime on 6 of 10 models, and at most 1.2× on 9 of 10.
 - **YuNet is the exception at 1.94×.** macOS's allocator keeps its freed 6.25 MiB activations
-  resident. [docs/bench/o2.md](docs/bench/o2.md) measures where the bytes go. The
-  `g1-arm-speed` branch adds planned activation slots (ONNX Runtime's "memory pattern") to fix
-  this; their measured effect is not published yet.
+  resident. [docs/bench/o2.md](docs/bench/o2.md) measures where the bytes go. Unreleased G1
+  work adds planned activation slots (ONNX Runtime's "memory pattern") to fix this; their
+  measured effect is not published yet.
 - Every model's load peak is within 1.3× its file size + 30 MiB.
 
 How memory behaves:
@@ -285,13 +289,16 @@ How memory behaves:
   the mapping before it returns. Constant weights are packed at load and held once.
 - **Run.** A value's buffer is freed or reused at its last use. The session keeps large
   activation buffers between runs and reuses them (`TURBONNX_ARENA_BYTES=0` turns this off;
-  `Session::trim()` frees them to the allocator).
+  `Session::trim()` frees them to the allocator, and on glibc back to the OS).
 - **Limits.** Each tensor allocation is checked against `TURBONNX_MAX_TENSOR_BYTES` (default
-  4 GiB) before it happens, so a tiny model that asks for one tensor over the cap fails with an
-  error. The cap is per tensor only. There is no budget for a whole session: a hostile model can
-  hold several tensors just under the cap at once (for example zero-filled sparse initializers,
-  or `ConstantOfShape`, `Expand` and `Tile` outputs) and exhaust memory. Run untrusted models
-  under an OS memory limit. A per-session budget is planned.
+  4 GiB) before it happens. Each session also has a memory budget, by default the host's memory
+  limit (physical RAM, or the cgroup limit on Linux when lower): its weights, folded constants
+  and the values a run holds at once count against it. Going over either is an error naming the
+  tensor, the bytes and the limit. Set a tighter budget with `SessionOptions::max_session_bytes`
+  or `TURBONNX_MAX_SESSION_BYTES` (`0` turns it off).
+- **Speed for memory.** `SessionOptions::prefer_speed(true)` holds every eligible 3x3
+  convolution in Winograd's form (aarch64): AuraFace ran 1.15–1.37× faster for a load peak of
+  408 MiB instead of 334 MiB. Details: [docs/configuration.md](docs/configuration.md#memory-limits).
 
 ## LLMs
 
@@ -310,20 +317,31 @@ f32.
   whole, with 64 greedy tokens identical; Granite-4.2-3B layers 0..4; Gemma-4-12B-it layers
   0..6; Seed-OSS-36B-Instruct layers 0..2. See
   [docs/llm-model-coverage.md](docs/llm-model-coverage.md).
-- **Speed** is not tuned. At Qwen3-0.6B's shapes on an M2 Pro, decode measured 107 ms per token
-  (median) on a shared, loaded machine ([docs/bench/l1.md](docs/bench/l1.md)).
+- **Speed.** At Qwen3-0.6B's shapes on an M2 Pro, 0.3.0's decode measured 107 ms per token
+  (median) on a shared, loaded machine ([docs/bench/l1.md](docs/bench/l1.md)). Unreleased decode
+  work is not yet measured on real weights.
+- **Sampling** follows the model's `generation_config.json` (greedy when it does not sample);
+  `--greedy` forces a plain argmax.
+- **Prompt lookup** (`--lookup K`, greedy only) checks tokens copied from the prompt in one
+  forward; it helps when the reply copies its input, and on aarch64 the output is exactly the
+  plain greedy run's.
+- **Prompt cache** (`--prompt-cache FILE`) keeps a prompt's keys and values on disk, checked
+  against the model's fingerprint.
+- **Controls:** `--stop`, `--think-budget`, `--template-arg` and `--tools`.
 - **KV cache** is f32 for every position: 224 KiB per token for Qwen3-0.6B, so long contexts need
   a lot of memory.
 
 ```sh
 turbonnx fetch Qwen/Qwen3-0.6B                          # full checkpoint (HF_TOKEN for gated repos)
 turbonnx fetch google/gemma-4-12B-it --layers 0..6      # only the first 6 decoder layers
-turbonnx generate $M --prompt "The three primary colours are" --max-tokens 32
+turbonnx generate $M --prompt "The three primary colours are" --max-tokens 32   # the model's sampling, or greedy
 turbonnx generate $M --chat "Explain RoPE in one paragraph." --temperature 0.7 --top-p 0.9 --seed 1
+turbonnx generate $M --chat "Fix the typo: teh cat sat" --greedy --lookup 8
 turbonnx verify $M --oracle dump.safetensors            # per-layer parity with a transformers dump
 ```
 
-Fetching, tokenizers, chat-template limits and parity testing: [docs/llm.md](docs/llm.md).
+Fetching, sampling, the prompt cache, lookup, tokenizers, chat-template limits and parity
+testing: [docs/llm.md](docs/llm.md).
 
 ## Architecture
 
@@ -337,7 +355,7 @@ turbonnx-cli ──► turbonnx-onnx ──► turbonnx-cpu ──► turbonnx-c
 |---|---|
 | `turbonnx-core` | dtypes, errors and mmap-backed tensors for the LLM path |
 | `turbonnx-cpu` | CPU kernels: NEON f32 SGEMM, SDOT/I8MM int8 GEMM, depthwise conv, pooling, elementwise, MLAS math, norms, RoPE, attention; run-time ISA levels |
-| `turbonnx-onnx` | ONNX protobuf types, the path-safe loader, the graph optimiser, the 61 ops, the activation arena and `Session` |
+| `turbonnx-onnx` | the path-safe loader, the graph optimiser, the 63 ops, the activation arena, the memory budget and `Session` |
 | `turbonnx-llm` | safetensors weights, Hugging Face hub fetch, tokenizers, chat templates, the decoder, sampling and parity checks |
 | `turbonnx-cli` | the `turbonnx` binary |
 
@@ -378,9 +396,10 @@ detection and ignores the cap.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RAYON_NUM_THREADS` | one per logical CPU | Thread pool size. `1` makes everything single-threaded. |
+| `RAYON_NUM_THREADS` | one per logical CPU | Thread pool size. `1` makes everything single-threaded. On Apple silicon, small models can run faster at the performance-core count ([details](docs/configuration.md#threads)). |
 | `TURBONNX_ISA` | detected level | Caps the ISA level (`scalar`, `neon`, `dotprod`, `i8mm` on aarch64). An unknown value is an error when an ONNX session is built. |
-| `TURBONNX_MAX_TENSOR_BYTES` | 4 GiB | Allocation limit for each tensor. Not a budget for the whole session. |
+| `TURBONNX_MAX_TENSOR_BYTES` | 4 GiB | Allocation limit for each tensor. |
+| `TURBONNX_MAX_SESSION_BYTES` | the host's memory limit | Memory budget of each ONNX session. `0` turns it off. |
 | `TURBONNX_ARENA_BYTES` | 1 GiB | Cap on the bytes a session keeps to reuse activations. `0` turns reuse off. |
 | `TURBONNX_DISABLE_OPT` | unset | Turns optimiser passes off: `all`, or a comma list of pass names. |
 | `TURBONNX_HOME` | `~/.turbonnx/home` | Where `fetch` stores models. |
@@ -401,7 +420,7 @@ first and GPUs later. A high-level view of the
 | M1 (O1) | CPU ONNX runtime, 61 ops, parity with ONNX Runtime | Done in 0.1.0 |
 | L1 | f32 LLM decoder, seven families, parity with transformers | Done in 0.2.0 |
 | O2 | ONNX CPU speed and memory: own kernels, optimiser, arena | Done in 0.3.0 |
-| G1 | ARM speed and memory for Graviton2-class CPUs; run-time ISA levels | In progress (`g1-arm-speed`) |
+| G1 | ARM speed and memory for Graviton2-class CPUs; run-time ISA levels; hardening; LLM decode | In progress (see [CHANGELOG.md](CHANGELOG.md#unreleased)) |
 | X1 | x86_64 speed: AVX2 and AVX-512 kernels | Planned |
 | K1 | CPU kernel library: quantized GEMV/GEMM, attention, MoE | Planned |
 | L2–L4 | Quantized weight formats (GGUF, FP8, MXFP4, INT4), MoE and MLA, newer attention families | Planned |
