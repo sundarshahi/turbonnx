@@ -39,6 +39,16 @@ model files, and LLM decode work. Speed and memory results: `docs/bench/g1.md`.
   external-data file with another hard link is refused too.
 - turbonnx-onnx: a model that declares more memory than the session budget (by default the
   host's memory limit) now fails to load or run where it used to allocate.
+- turbonnx-cpu: `Epilogue` has two new variants, `PRelu(Arc<[f32]>)` and `Swish`, so it is no
+  longer `Copy`, and neither are `GemmEpilogue` and `Sgemm`, which hold one. `Epilogue::apply`
+  takes the output channel of the values (`apply(&self, x, channel)`), and
+  `depthwise_conv2d_f32` takes the epilogue by reference (`&Epilogue`).
+- turbonnx-cpu: `packed_bytes(rows, k)` drops its `a` argument: every packing of A or B now
+  takes the same bytes.
+- turbonnx-llm: `Stop` has a new variant, `String(String)` (the decoded text reached a stop
+  string), so it is no longer `Copy`, and `Stop::as_str` takes `&self`.
+- turbonnx-llm: `Generation` has a new public field, `lookup: Option<LookupStats>`, so a struct
+  literal of it needs the field.
 - CLI: `generate` and `chat` sample as the model's `generation_config.json` asks when no
   sampling flag is given (Qwen3-0.6B: temperature 0.6, top-k 20, top-p 0.95). They were greedy
   by default. `--greedy` restores a plain argmax.
