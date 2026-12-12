@@ -599,10 +599,12 @@ pub fn assert_peak_under(peak: Option<u64>, limit: u64, what: &str) {
     }
 }
 
-/// Bytes the allocator has handed out and not had back, over every zone
-/// (`malloc_zone_statistics`). Unlike the peak RSS it grows by what is leaked, rounded to the
-/// allocator's size class, even when the leak lands in pages the allocator already keeps
-/// resident. `None` off Apple targets: glibc's `mallinfo2` is unmeasured here (G-R10).
+/// Bytes the allocator has handed out and not had back: over every zone on Apple targets
+/// (`malloc_zone_statistics`), and on Linux with glibc over every arena plus its mmapped
+/// blocks (`mallinfo2`: `uordblks + hblkhd`). Unlike the peak RSS it grows by what is leaked,
+/// rounded to the allocator's size class, even when the leak lands in pages the allocator
+/// already keeps resident. `None` on other allocators (G-R10). The glibc read is unverified on
+/// this branch's development host (macOS); G1 Task 10c checks it in a glibc container.
 pub fn malloc_in_use_bytes() -> Option<u64> {
     #[cfg(target_vendor = "apple")]
     {
@@ -614,6 +616,12 @@ pub fn malloc_in_use_bytes() -> Option<u64> {
         };
         Some(st.size_in_use as u64)
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `mallinfo2` takes no arguments and returns a plain-integer struct.
+        let mi = unsafe { libc::mallinfo2() };
+        Some((mi.uordblks + mi.hblkhd) as u64)
+    }
+    #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
     None
 }
