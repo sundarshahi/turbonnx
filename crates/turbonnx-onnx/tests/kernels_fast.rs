@@ -720,6 +720,7 @@ const GELU: UnaryOp = UnaryOp::Gelu {
     c: std::f32::consts::SQRT_2,
     divide: true,
     half_first: false,
+    fused_erf: false,
 };
 
 // ---------------------------------------------------------------------------

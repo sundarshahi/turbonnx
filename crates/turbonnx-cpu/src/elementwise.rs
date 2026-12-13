@@ -10,7 +10,7 @@
 use rayon::prelude::*;
 use turbonnx_core::{Result, TurbonnxError};
 
-use crate::mlas_math::{erf_in_place, exp_f32, sigmoid_f32, tanh_f32};
+use crate::mlas_math::{erf_fused_in_place, erf_in_place, exp_f32, sigmoid_f32, tanh_f32};
 use crate::par::Work;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,15 +65,20 @@ pub enum UnaryOp {
     Exp,
     Neg,
     Abs,
+    /// `erf_in_place`: MLAS's scalar-loop arithmetic, for an Erf a dynamic quantize reads.
     Erf,
+    /// `erf_fused_in_place`: MLAS's vector body, ORT 1.32's bits on aarch64.
+    ErfFused,
     Tanh,
     /// GELU as its decomposed graph computes it: `t = erf(x / c) + 1` (`x * c`
     /// when `divide` is false), then `(x * 0.5) * t` when `half_first`, else
-    /// `(x * t) * 0.5`.
+    /// `(x * t) * 0.5`. The erf is `erf_fused_in_place` when `fused_erf`, else
+    /// `erf_in_place`, as the unfused graph's Erf (`Erf` and `ErfFused`).
     Gelu {
         c: f32,
         divide: bool,
         half_first: bool,
+        fused_erf: bool,
     },
     /// `x * sigmoid(x)`.
     QuickGelu,
@@ -417,11 +422,13 @@ pub fn unary_f32_in_place(op: UnaryOp, x: &mut [f32]) {
         UnaryOp::Neg => map(x, |v| -v),
         UnaryOp::Abs => map(x, f32::abs),
         UnaryOp::Erf => for_chunks(x, Work::Elements, |_, c| erf_in_place(c)),
+        UnaryOp::ErfFused => for_chunks(x, Work::Elements, |_, c| erf_fused_in_place(c)),
         UnaryOp::Tanh => map_costly(x, tanh_f32),
         UnaryOp::Gelu {
             c,
             divide,
             half_first,
+            fused_erf,
         } => for_chunks(x, Work::Elements, |_, chunk| {
             // Erf's own loop between two plain passes, a cache-hot block at a time: measured
             // faster than one loop doing all three, which the compiler leaves scalar.
@@ -433,7 +440,11 @@ pub fn unary_f32_in_place(op: UnaryOp, x: &mut [f32]) {
                 } else {
                     t.iter_mut().zip(&*xs).for_each(|(t, &v)| *t = v * c);
                 }
-                erf_in_place(t);
+                if fused_erf {
+                    erf_fused_in_place(t);
+                } else {
+                    erf_in_place(t);
+                }
                 if half_first {
                     xs.iter_mut()
                         .zip(&*t)

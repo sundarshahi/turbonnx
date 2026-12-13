@@ -317,8 +317,8 @@ fn fold_macs(node: &NodeProto, ins: &[Option<Cow<'_, Tensor>>]) -> usize {
 /// bound cannot add up),
 /// when it fails to run or panics, or when what it allocates as it runs, or what it
 /// makes, does not fit the session's memory budget.
-/// A Softmax a dynamic quantize reads keeps its libm arithmetic here too, as
-/// the session's cache does (`NodeCache::reaches_quantize`).
+/// A Softmax or Erf a dynamic quantize reads keeps its guarded arithmetic
+/// here too, as the session's cache does (`NodeCache::reaches_quantize`).
 pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
     let mut folded = 0;
     let mut spent = cx.fold_muladds;
@@ -357,7 +357,7 @@ pub(super) fn const_fold(cx: &mut Ctx) -> Result<usize> {
         }
         spent += macs;
         let mut run = Node::new(&node.op_type, cx.opset, node);
-        if feeds_quantize[i] && node.op_type == "Softmax" {
+        if feeds_quantize[i] && matches!(node.op_type.as_str(), "Softmax" | "Erf") {
             run.cache = &guarded;
         }
         // A panic in the op's code leaves the node to run with the graph, like an error.

@@ -66,6 +66,13 @@ fn clamp(v: f32, lo: Option<f32>, hi: Option<f32>) -> f32 {
     }
 }
 
+/// `erf_fused_in_place` on one value: its bits do not depend on the value's place in a slice.
+fn erf_fused_one(v: f32) -> f32 {
+    let mut x = [v];
+    turbonnx_cpu::erf_fused_in_place(&mut x);
+    x[0]
+}
+
 /// The per-element formula of each op (Neg and Abs had no ONNX op: their plain Rust
 /// expression). Sigmoid, Exp, Erf and Tanh are the MLAS routines evaluated one lane at a
 /// time (`turbonnx_cpu::*_f32`); how they compare with the forms they replaced is checked in
@@ -85,15 +92,22 @@ fn reference(op: UnaryOp) -> Box<dyn Fn(f32) -> f32> {
         UnaryOp::Neg => Box::new(|v: f32| -v),
         UnaryOp::Abs => Box::new(f32::abs),
         UnaryOp::Erf => Box::new(turbonnx_cpu::erf_f32),
+        UnaryOp::ErfFused => Box::new(erf_fused_one),
         UnaryOp::Tanh => Box::new(turbonnx_cpu::tanh_f32),
         // The decomposed graphs, one op at a time.
         UnaryOp::Gelu {
             c,
             divide,
             half_first,
+            fused_erf,
         } => Box::new(move |x: f32| {
             let d = if divide { x / c } else { x * c };
-            let t = turbonnx_cpu::erf_f32(d) + 1.0;
+            let erf = if fused_erf {
+                erf_fused_one(d)
+            } else {
+                turbonnx_cpu::erf_f32(d)
+            };
+            let t = erf + 1.0;
             if half_first {
                 let h = x * 0.5;
                 h * t
@@ -144,26 +158,43 @@ fn fast_unary_is_bit_identical() {
         UnaryOp::Neg,
         UnaryOp::Abs,
         UnaryOp::Erf,
+        UnaryOp::ErfFused,
         UnaryOp::Tanh,
         UnaryOp::Gelu {
             c: std::f32::consts::SQRT_2,
             divide: true,
             half_first: false,
+            fused_erf: false,
+        },
+        UnaryOp::Gelu {
+            c: std::f32::consts::SQRT_2,
+            divide: true,
+            half_first: false,
+            fused_erf: true,
         },
         UnaryOp::Gelu {
             c: std::f32::consts::FRAC_1_SQRT_2,
             divide: false,
             half_first: true,
+            fused_erf: true,
+        },
+        UnaryOp::Gelu {
+            c: std::f32::consts::FRAC_1_SQRT_2,
+            divide: false,
+            half_first: true,
+            fused_erf: false,
         },
         UnaryOp::Gelu {
             c: std::f32::consts::SQRT_2,
             divide: true,
             half_first: true,
+            fused_erf: false,
         },
         UnaryOp::Gelu {
             c: std::f32::consts::FRAC_1_SQRT_2,
             divide: false,
             half_first: false,
+            fused_erf: false,
         },
         UnaryOp::QuickGelu,
     ];

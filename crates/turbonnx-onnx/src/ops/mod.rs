@@ -69,9 +69,12 @@ pub(crate) struct NodeCache {
     /// included) quantising the same input: from 2 they quantise and pack it
     /// once per run (`fused::shared_a`).
     pub(crate) a_readers: usize,
-    /// A Softmax whose output a dynamic quantize reads, directly or through
-    /// other nodes (`Session::new`, the `gemm_crate` mask): it keeps the libm
-    /// arithmetic it had before G1, never MLAS's. On stt_int8 and
+    /// A Softmax, Erf or fused Gelu whose output a dynamic quantize reads,
+    /// directly or through other nodes (`Session::new`, the `gemm_crate`
+    /// mask). Such a Softmax keeps the libm arithmetic it had before G1, never
+    /// MLAS's; such an Erf or Gelu keeps MLAS's scalar-loop erf
+    /// (`erf_in_place`), not the fused vector body every other one runs
+    /// (G2-R4). On stt_int8 and
     /// rfdetr_nano_int8 every Softmax reaches one through its attention MatMul;
     /// with MLAS's bits there, stt_int8's argmax fell to 0.9933 with the
     /// optimiser off and rfdetr_nano_int8's min IoU to 0.9641 (G1 Task 6).

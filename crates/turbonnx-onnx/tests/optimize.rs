@@ -1217,3 +1217,155 @@ fn dropout_goes_when_its_mask_is_unused() {
         assert_eq!(s.run(feed()).is_ok(), removed == 1, "ratio {r}");
     }
 }
+
+/// G2-R4's Erf split (`NodeCache::reaches_quantize`): an Erf a DynamicQuantizeLinear reads,
+/// alone or beside another reader, keeps `erf_f32`'s bits; an Erf none reads takes MLAS's
+/// fused body (`erf_fused_in_place`). The two differ on these values, so each assertion tells
+/// the bodies apart. Run with the optimiser on and off, and folded as a constant at load.
+#[test]
+fn erf_on_a_dql_path_keeps_the_guarded_body() {
+    let x: Vec<f32> = noise(4096, 41).iter().map(|v| v * 5.0).collect();
+    let guarded: Vec<u32> = x
+        .iter()
+        .map(|&v| turbonnx_cpu::erf_f32(v).to_bits())
+        .collect();
+    let mut fused = x.clone();
+    turbonnx_cpu::erf_fused_in_place(&mut fused);
+    let fused: Vec<u32> = fused.iter().map(|v| v.to_bits()).collect();
+    assert_ne!(
+        guarded, fused,
+        "the inputs do not tell the two bodies apart"
+    );
+
+    let erf = || node("Erf", &["x"], &["e"], vec![]);
+    let mul = || node("Mul", &["e", "two"], &["m"], vec![]);
+    let dql = || node("DynamicQuantizeLinear", &["m"], &["q", "s", "z"], vec![]);
+    let add = || node("Add", &["e", "two"], &["a"], vec![]);
+    // (label, nodes, graph outputs, the Erf output's bits)
+    type Case<'a> = (&'a str, Vec<NodeProto>, &'a [&'a str], &'a [u32]);
+    let cases: [Case; 3] = [
+        (
+            "Erf -> Mul -> DQL",
+            vec![erf(), mul(), dql()],
+            &["e", "q"],
+            &guarded,
+        ),
+        (
+            "Erf -> {Mul -> DQL, Add -> output}",
+            vec![erf(), mul(), dql(), add()],
+            &["e", "q", "a"],
+            &guarded,
+        ),
+        ("Erf -> output", vec![erf()], &["e"], &fused),
+    ];
+    let x_t = t_f32(&[x.len()], x.clone());
+    for (label, nodes, outputs, want) in cases {
+        for constant in [false, true] {
+            let mut init = vec![f32_init("two", &[1], vec![2.0])];
+            let (inputs, feed): (&[&str], _) = if constant {
+                init.push(x_t.to_proto("x"));
+                (&[], vec![])
+            } else {
+                (&["x"], vec![("x".to_string(), x_t.clone())])
+            };
+            let m = model(nodes.clone(), init, inputs, outputs);
+            for disabled in [None, Some("all")] {
+                let at = format!("{label}, constant {constant}, disabled {disabled:?}");
+                let s = session(&m, disabled).expect("session");
+                if constant && disabled.is_none() {
+                    assert!(
+                        s.opt_stats().0["const_fold"] >= 1,
+                        "{at}: the Erf did not fold"
+                    );
+                }
+                let out = run(&s, feed.clone());
+                let Some((_, Tensor::F32(e))) = out.into_iter().find(|(n, _)| n == "e") else {
+                    panic!("{at}: no F32 e")
+                };
+                let got: Vec<u32> = e.iter().map(|v| v.to_bits()).collect();
+                if let Some(k) = got.iter().zip(want.iter()).position(|(g, w)| g != w) {
+                    panic!(
+                        "{at}: differs at {k} (x {}): got {:#x}, want {:#x}",
+                        x[k], got[k], want[k]
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The optimiser's fused Gelu takes the split of the Erf it absorbs: guarded (`erf_f32`'s
+/// bits) where a DynamicQuantizeLinear reads it, MLAS's fused erf where none does, so the
+/// optimiser on and off give the same bits.
+#[test]
+fn gelu_on_a_dql_path_keeps_the_guarded_erf() {
+    let x: Vec<f32> = noise(4096, 43).iter().map(|v| v * 6.0).collect();
+    let fused_one = |v: f32| {
+        let mut a = [v];
+        turbonnx_cpu::erf_fused_in_place(&mut a);
+        a[0]
+    };
+    let gelu = |erf: &dyn Fn(f32) -> f32| -> Vec<u32> {
+        x.iter()
+            .map(|&v| (v * (erf(v / std::f32::consts::SQRT_2) + 1.0) * 0.5).to_bits())
+            .collect()
+    };
+    let guarded = gelu(&turbonnx_cpu::erf_f32);
+    let fused = gelu(&fused_one);
+    assert_ne!(
+        guarded, fused,
+        "the inputs do not tell the two bodies apart"
+    );
+
+    let mut nodes = vec![
+        node("Div", &["x", "c"], &["d"], vec![]),
+        node("Erf", &["d"], &["e"], vec![]),
+        node("Add", &["e", "one"], &["a"], vec![]),
+        node("Mul", &["x", "a"], &["p"], vec![]),
+        node("Mul", &["p", "half"], &["g"], vec![]),
+    ];
+    let init = || {
+        vec![
+            f32_init("c", &[], vec![std::f32::consts::SQRT_2]),
+            f32_init("one", &[], vec![1.0]),
+            f32_init("half", &[], vec![0.5]),
+            f32_init("two", &[1], vec![2.0]),
+        ]
+    };
+    let plain = model(nodes.clone(), init(), &["x"], &["g"]);
+    nodes.push(node("Mul", &["g", "two"], &["m"], vec![]));
+    nodes.push(node(
+        "DynamicQuantizeLinear",
+        &["m"],
+        &["q", "s", "z"],
+        vec![],
+    ));
+    let quantised = model(nodes, init(), &["x"], &["g", "q"]);
+    let feed = vec![("x".to_string(), t_f32(&[x.len()], x.clone()))];
+    for (label, m, want) in [
+        ("Gelu -> output", &plain, &fused),
+        ("Gelu -> Mul -> DQL", &quantised, &guarded),
+    ] {
+        for disabled in [None, Some("all")] {
+            let at = format!("{label}, disabled {disabled:?}");
+            let s = session(m, disabled).expect("session");
+            let fused_nodes = s.opt_stats().0.get("gelu").copied().unwrap_or(0);
+            assert_eq!(
+                fused_nodes,
+                usize::from(disabled.is_none()),
+                "{at}: gelu fusions"
+            );
+            let out = run(&s, feed.clone());
+            let Some((_, Tensor::F32(g))) = out.into_iter().find(|(n, _)| n == "g") else {
+                panic!("{at}: no F32 g")
+            };
+            let got: Vec<u32> = g.iter().map(|v| v.to_bits()).collect();
+            if let Some(k) = got.iter().zip(want.iter()).position(|(g, w)| g != w) {
+                panic!(
+                    "{at}: differs at {k} (x {}): got {:#x}, want {:#x}",
+                    x[k], got[k], want[k]
+                );
+            }
+        }
+    }
+}

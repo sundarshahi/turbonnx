@@ -1414,8 +1414,12 @@ fn prepare_nodes(
         let fixed = |name: &str| (!fed(name)).then(|| initializers.get(name)).flatten();
         let (mut cache, back) =
             ops::node_cache(node, fixed, feeds, stored.as_ref(), &mut packings, owned);
-        cache.reaches_quantize =
-            feeds && node.op_type == "Softmax" && ops::is_onnx_domain(&node.domain);
+        cache.reaches_quantize = feeds
+            && match node.op_type.as_str() {
+                "Softmax" | "Erf" => ops::is_onnx_domain(&node.domain),
+                "Gelu" => node.domain == ops::INTERNAL_DOMAIN,
+                _ => false,
+            };
         if is_dqmm(node) {
             cache.a_readers = node.input.first().map_or(0, |x| quantised[x.as_str()]);
         }
@@ -1449,8 +1453,9 @@ fn prepare_nodes(
 /// optimiser's `DynamicQuantizeMatMul` built from one) reads what it
 /// computes, directly or through other nodes: with a constant weight, such
 /// a MatMul, Gemm or ConvTranspose is `NodeCache::gemm_crate`, such a Conv
-/// takes no Winograd, and a Softmax keeps its libm arithmetic
-/// (`NodeCache::reaches_quantize`), at load and when constant folding runs it.
+/// takes no Winograd, a Softmax keeps its libm arithmetic and an Erf MLAS's
+/// scalar-loop arithmetic (`NodeCache::reaches_quantize`), at load and when
+/// constant folding runs it.
 ///
 /// ponytail: every ancestor, not only the nearest weight layer on each path.
 /// O2 Task 8e kept 7 of stt_int8's 8 convs on the gemm crate and its argmax

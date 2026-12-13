@@ -456,16 +456,25 @@ fn elementwise_cases(rng: &mut Rng, h: &mut Bits) {
         UnaryOp::Neg,
         UnaryOp::Abs,
         UnaryOp::Erf,
+        UnaryOp::ErfFused,
         UnaryOp::Tanh,
         UnaryOp::Gelu {
             c: std::f32::consts::SQRT_2,
             divide: true,
             half_first: true,
+            fused_erf: false,
+        },
+        UnaryOp::Gelu {
+            c: std::f32::consts::SQRT_2,
+            divide: true,
+            half_first: true,
+            fused_erf: true,
         },
         UnaryOp::Gelu {
             c: std::f32::consts::FRAC_1_SQRT_2,
             divide: false,
             half_first: false,
+            fused_erf: false,
         },
         UnaryOp::QuickGelu,
     ];

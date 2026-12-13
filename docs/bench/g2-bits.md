@@ -28,3 +28,4 @@ G1's rows are copied from `docs/bench/g1.md` "Bits". G1 recorded no margin per c
 
 | # | change | task, commit | fixture outputs moved (optimiser off / on) | correctness margin after |
 |---|---|---|---|---|
+| G2-1 | MLAS's fused Erf vector body (`erf_fused_in_place`, bit-equal to ORT 1.32 on aarch64) on every Erf, and the erf inside every optimiser-fused Gelu, that no DynamicQuantizeLinear reads; the DQL-reaching ones keep their bits (G2-R4) | Task 4 | both: RF-DETR fp32 (pred_boxes, logits), PP-OCRv6 det (sets 0 and 1); 16 of 148 files over the 4 configs. RF-DETR int8 and STT: none | worst \|Δ\| / (1e-4 + 1e-3 \|ORT\|), passing at ≤ 1: RF-DETR fp32 0.113 off (BASE 0.125), 0.101 on (BASE 0.067); PP-OCRv6 det 0.0024 off and on (BASE 0.0024). STT G2-R13 and RF-DETR int8 IoU: unmoved (0 differing files) |

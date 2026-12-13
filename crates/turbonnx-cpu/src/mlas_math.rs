@@ -6,9 +6,10 @@
 //! loop over a slice compiles to NEON, and an element's value never depends on where it sits
 //! in a slice or on how a slice is split across threads. Sigmoid, Tanh and Exp fuse every
 //! multiply-add as MLAS's `MlasMultiplyAddFloat32x4` (`vfmaq_f32`) does (`fmadd`), and on
-//! aarch64 match ORT 1.32 bit for bit on 2 M inputs; Erf keeps MLAS's scalar loop's
-//! arithmetic (see `erf_f32`), which `erf_in_place` runs four lanes at a time on NEON. A
-//! clamp is written `if x < lo`, which keeps a NaN, as `vmaxq_f32`/`vminq_f32` do.
+//! aarch64 match ORT 1.32 bit for bit on 2 M inputs. Erf has two bodies: `erf_fused_in_place`
+//! is `MlasErfKernel`'s vector body (fused, ORT 1.32's bits on aarch64), and `erf_in_place`
+//! keeps MLAS's scalar loop's arithmetic (see `erf_f32`) for an Erf a dynamic quantize reads.
+//! A clamp is written `if x < lo`, which keeps a NaN, as `vmaxq_f32`/`vminq_f32` do.
 
 // The constants are MLAS's own literals, digit for digit.
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
@@ -105,14 +106,64 @@ pub fn erf_in_place(x: &mut [f32]) {
     }
 }
 
+/// Erf over a slice in place, as ORT 1.32's `MlasErfKernel` vector body computes each value
+/// (`erf.cpp`): fused multiply-adds throughout, both halves on every lane (the other half's
+/// input masked to zero) and the sign put back last. On aarch64 every value is ORT's, bit for
+/// bit, at every ISA level. A value's bits never depend on its place in the slice: the last
+/// one to three values take the vector body too (MLAS's scalar tail is not ported). Where the
+/// target has no fused multiply-add, `fmadd`'s fallback applies (within an ulp or so of ORT).
+pub fn erf_fused_in_place(x: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if crate::isa::caps().neon {
+        // SAFETY: the CPU has NEON (`caps`).
+        unsafe { neon::erf_fused_in_place(x) };
+        return;
+    }
+    x.iter_mut().for_each(|v| *v = erf_fused_lane(*v));
+}
+
+const SIGN: u32 = 0x8000_0000;
+
+/// One lane of `MlasErfKernel`'s vector body: `neon::erf_fused`'s operations in its order.
+#[inline(always)]
+fn erf_fused_lane(value: f32) -> f32 {
+    let sign = value.to_bits() & SIGN;
+    let abs = at_most(f32::from_bits(value.to_bits() & !SIGN), ERF_UPPER_ABS_RANGE);
+    let square = abs * abs;
+    let mut small = ERF_SMALL_P[0];
+    for &p in &ERF_SMALL_P[1..] {
+        small = fmadd(small, square, p);
+    }
+    let small = fmadd(small, abs, abs);
+    let large = abs > ERF_SPLIT_BOUNDARY;
+    let small = if large { 0 } else { small.to_bits() };
+    let a = if large { abs } else { 0.0 };
+
+    let mut big = ERF_BIG_P[0];
+    for &p in &ERF_BIG_P[1..] {
+        big = fmadd(big, a, p);
+    }
+    let big = at_least(-fmadd(big, a, a), ERF_EXP_LOWER_RANGE);
+    let r = fmadd(ERF_EXP_LOG2_RECIPROCAL, big, ERF_EXP_C) - ERF_EXP_C;
+    let fx = fmadd(r, ERF_EXP_LOG2_HI, big);
+    let fx = fmadd(r, ERF_EXP_LOG2_LO, fx);
+    let mut y = ERF_EXP_P[0];
+    for &p in &ERF_EXP_P[1..] {
+        y = fmadd(y, fx, p);
+    }
+    let pow2 = f32::from_bits(((r as i32).wrapping_add(127) as u32) << 23);
+    let y = 1.0 - y * pow2;
+    f32::from_bits(small | y.to_bits() | sign)
+}
+
 /// `MlasErfKernel`'s scalar loop (`erf.cpp`, `MlasErfConstants`): each multiply and add
 /// rounded on its own, as turbonnx's Erf has always computed it. Branch-free (both halves,
 /// then a select); `erf_in_place`'s NEON body does the same operations lane by lane.
 ///
-/// MLAS's vector body (fused multiply-adds) is what ORT 1.32 runs on arm64; ported, it matched
-/// ORT bit for bit on 2 M inputs, but it moved stt_int8 below its argmax bar (0.987 against
-/// ORT unfused's 1.000: DynamicQuantizeLinear turns the last-bit changes into flipped levels),
-/// so the scalar arithmetic stays.
+/// MLAS's vector body (fused multiply-adds, `erf_fused_in_place`) is what ORT 1.32 runs on
+/// arm64, but on an Erf a dynamic quantize reads it moved stt_int8 below its argmax bar (0.987
+/// against ORT unfused's 1.000: DynamicQuantizeLinear turns the last-bit changes into flipped
+/// levels), so those Erf nodes keep this arithmetic.
 #[inline(always)]
 pub fn erf_f32(value: f32) -> f32 {
     let abs = value.abs();
@@ -254,7 +305,8 @@ pub fn exp_f32(value: f32) -> f32 {
 
 /// `erf_f32` on four lanes: the same operations in the same order, each rounded on its own
 /// (`vmulq` then `vaddq`, never a fused multiply-add), Rust's NaN-ignoring `min`/`max` as
-/// `vminnmq`/`vmaxnmq`, and `as i32` as `vcvtq_s32_f32` (both saturate, NaN to 0).
+/// `vminnmq`/`vmaxnmq`, and `as i32` as `vcvtq_s32_f32` (both saturate, NaN to 0). And
+/// `MlasErfKernel`'s vector body (`erf_fused`).
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::*;
@@ -320,5 +372,72 @@ mod neon {
         )));
         let b = vsubq_f32(vdupq_n_f32(1.0), vmulq_f32(y, pow2));
         vbslq_f32(vcleq_f32(v, vdupq_n_f32(-0.0)), vnegq_f32(b), b)
+    }
+
+    /// `erf_fused` over `x` in place: each whole four-value group, then the last one to three
+    /// values padded into one group, so every value takes the same operations.
+    #[target_feature(enable = "neon")]
+    pub(super) fn erf_fused_in_place(x: &mut [f32]) {
+        let (body, tail) = x.as_chunks_mut::<4>();
+        for c in body.iter_mut() {
+            // SAFETY: `c` is four f32s.
+            unsafe { vst1q_f32(c.as_mut_ptr(), erf_fused(vld1q_f32(c.as_ptr()))) };
+        }
+        if !tail.is_empty() {
+            let mut buf = [0.0f32; 4];
+            buf[..tail.len()].copy_from_slice(tail);
+            // SAFETY: `buf` is four f32s.
+            unsafe { vst1q_f32(buf.as_mut_ptr(), erf_fused(vld1q_f32(buf.as_ptr()))) };
+            let n = tail.len();
+            tail.copy_from_slice(&buf[..n]);
+        }
+    }
+
+    /// `MlasErfKernel`'s vector body (`erf.cpp`), lane for lane: `MlasMultiplyAddFloat32x4` is
+    /// `vfmaq_f32`, `MlasMinimumFloat32x4`/`MlasMaximumFloat32x4` are `vminq_f32`/`vmaxq_f32`,
+    /// `MlasPowerOf2Float32x4` is `(vcvtq_s32_f32(r) + 127) << 23`, and the masks are bitwise.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn erf_fused(v: float32x4_t) -> float32x4_t {
+        let fma = |acc: float32x4_t, a: float32x4_t, c: f32| vfmaq_f32(vdupq_n_f32(c), acc, a);
+        let bits = vreinterpretq_u32_f32(v);
+        let sign_bit = vdupq_n_u32(SIGN);
+        let sign = vandq_u32(bits, sign_bit);
+        let abs = vreinterpretq_f32_u32(vbicq_u32(bits, sign_bit));
+        let abs = vminq_f32(vdupq_n_f32(ERF_UPPER_ABS_RANGE), abs);
+        let square = vmulq_f32(abs, abs);
+
+        let mut small = vdupq_n_f32(ERF_SMALL_P[0]);
+        for &p in &ERF_SMALL_P[1..] {
+            small = fma(small, square, p);
+        }
+        let small = vfmaq_f32(abs, small, abs);
+        let large = vcgtq_f32(abs, vdupq_n_f32(ERF_SPLIT_BOUNDARY));
+        let small = vbicq_u32(vreinterpretq_u32_f32(small), large);
+        let a = vreinterpretq_f32_u32(vandq_u32(large, vreinterpretq_u32_f32(abs)));
+
+        let mut big = vdupq_n_f32(ERF_BIG_P[0]);
+        for &p in &ERF_BIG_P[1..] {
+            big = fma(big, a, p);
+        }
+        let big = vfmaq_f32(a, big, a);
+        let big = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(big), sign_bit));
+        let big = vmaxq_f32(vdupq_n_f32(ERF_EXP_LOWER_RANGE), big);
+        let c = vdupq_n_f32(ERF_EXP_C);
+        let r = vfmaq_f32(c, vdupq_n_f32(ERF_EXP_LOG2_RECIPROCAL), big);
+        let r = vsubq_f32(r, c);
+        let fx = vfmaq_f32(big, r, vdupq_n_f32(ERF_EXP_LOG2_HI));
+        let fx = vfmaq_f32(fx, r, vdupq_n_f32(ERF_EXP_LOG2_LO));
+        let mut y = vdupq_n_f32(ERF_EXP_P[0]);
+        for &p in &ERF_EXP_P[1..] {
+            y = fma(y, fx, p);
+        }
+        let pow2 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(
+            vcvtq_s32_f32(r),
+            vdupq_n_s32(127),
+        )));
+        let y = vsubq_f32(vdupq_n_f32(1.0), vmulq_f32(y, pow2));
+        let y = vorrq_u32(vorrq_u32(small, vreinterpretq_u32_f32(y)), sign);
+        vreinterpretq_f32_u32(y)
     }
 }

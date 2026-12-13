@@ -123,7 +123,9 @@ fn unary_kind(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Option<UnaryOp>
         "HardSwish" => UnaryOp::HardSwish,
         "Sqrt" => UnaryOp::Sqrt,
         "Exp" => UnaryOp::Exp,
-        "Erf" => UnaryOp::Erf,
+        // G2-R4: an Erf a dynamic quantize reads keeps MLAS's scalar-loop bits.
+        "Erf" if node.cache.reaches_quantize => UnaryOp::Erf,
+        "Erf" => UnaryOp::ErfFused,
         "Clip" if node.opset < 11 => UnaryOp::Clip {
             min: node.attr_f("min").unwrap_or(f32::MIN),
             max: node.attr_f("max").unwrap_or(f32::MAX),
@@ -565,10 +567,29 @@ unary_op!(sqrt, "Sqrt", f32::sqrt, f64::sqrt);
 unary_op!(exp, "Exp", turbonnx_cpu::exp_f32, f64::exp);
 unary_op!(sin, "Sin", f32::sin, f64::sin);
 unary_op!(cos, "Cos", f32::cos, f64::cos);
-// Erf is MLAS's f32 polynomial, also for F64 input.
-unary_op!(erf, "Erf", turbonnx_cpu::erf_f32, |v: f64| f64::from(
-    turbonnx_cpu::erf_f32(v as f32)
-));
+/// Erf off the contiguous-F32 path (`unary_kind`): an F32 input in another layout takes the
+/// same body as there (`NodeCache::reaches_quantize`); F64 is MLAS's f32 polynomial.
+pub(crate) fn erf(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let x = Node::input(inputs, 0)?;
+    if let Tensor::F32(a) = x {
+        let mut out = arena::map_array(a, |v| v);
+        let s = out
+            .as_slice_memory_order_mut()
+            .expect("map_array is contiguous");
+        if node.cache.reaches_quantize {
+            turbonnx_cpu::erf_in_place(s);
+        } else {
+            turbonnx_cpu::erf_fused_in_place(s);
+        }
+        return Ok(vec![Tensor::F32(out)]);
+    }
+    Ok(vec![unary_float(
+        "Erf",
+        x,
+        turbonnx_cpu::erf_f32,
+        |v: f64| f64::from(turbonnx_cpu::erf_f32(v as f32)),
+    )?])
+}
 
 /// Relu: F32/F64 throughout, a NaN staying NaN as in ORT (as
 /// `turbonnx_cpu`'s kernel); ORT also registers int8 and int32 from opset

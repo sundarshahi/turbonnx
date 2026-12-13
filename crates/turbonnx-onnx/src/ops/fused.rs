@@ -62,6 +62,8 @@ pub(crate) fn gelu(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Res
         c,
         divide: node.attr_i("divide") == Some(1),
         half_first: node.attr_i("half_first") == Some(1),
+        // G2-R4, as the unfused graph's Erf: the guarded erf where a dynamic quantize reads it.
+        fused_erf: !node.cache.reaches_quantize,
     };
     unary("Gelu", kernel, take_input(&mut inputs, 0)?)
 }

@@ -347,7 +347,12 @@ fn unary_ops_match_general_through_run_op() {
         }),
         ("Sqrt", 13, vec![], vec![], f32::sqrt),
         ("Exp", 13, vec![], vec![], turbonnx_cpu::exp_f32),
-        ("Erf", 13, vec![], vec![], turbonnx_cpu::erf_f32),
+        // A node outside a session reaches no DynamicQuantizeLinear: MLAS's fused erf.
+        ("Erf", 13, vec![], vec![], |v| {
+            let mut a = [v];
+            turbonnx_cpu::erf_fused_in_place(&mut a);
+            a[0]
+        }),
         (
             "Clip",
             6,

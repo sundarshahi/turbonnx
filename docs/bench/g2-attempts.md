@@ -318,3 +318,67 @@ collapses the same way, so this is the change, not code layout.
 - be checked against the same contended row before anything else;
 - land the calm-load default-thread gains above (−2% to −23% on all 10 models) without the contended
   collapse.
+
+## Task 4, half A: the DQL-guarded Erf as four interleaved groups (G2-R4), reverted
+
+**What was tried.** `erf_in_place`'s NEON body handled 16 values per iteration as four independent
+`float32x4_t` groups, each computing exactly today's per-lane operations, so the bits stayed the same.
+The large half ran for all 16 values when any lane passed the split; the per-lane select kept each
+value's own half. Groups of 4 and the portable tail were unchanged. Bits: unchanged (`to_bits` against
+`erf_f32` on 100,003 seeded values, every offset 0..4 and length 0..=40; 0 differing files for RF-DETR
+int8 and STT in the 37-output byte compare). The other half of the task (MLAS's fused Erf on the Erf and
+Gelu nodes no DynamicQuantizeLinear reads) was kept and is measured in the task's commit.
+
+**Where it runs.** With the optimiser on, every DQL-reaching Erf of both int8 models sits inside a fused
+`Gelu` node (`.../activation/Div`), whose erf is `erf_in_place`: 12 on RF-DETR int8 and 32 on STT.
+
+**Bar (written before any figure).**
+- A1: RF-DETR int8 Erf per-op at M2 1T, `g − s ≥ 0.10` (o2 HEAD against o2 BASE).
+- A2: the same on STT.
+- A3: each named Gelu node ≤ 0.90× BASE: RF-DETR int8 `layer.0` and `layer.11`; STT
+  `feature_extractor/layers.0`, `encoder/layers.0` and `encoder/layers.23`.
+
+**Figures, 1 thread.**
+- **o2.** BASE is 0927577; HEAD has both halves. Both runs were flagged over load 3 at their end, so the
+  paired run below decides.
+
+  | model | o2 BASE | o2 HEAD | HEAD/BASE |
+  |---|---|---|---|
+  | RF-DETR int8, Erf per-op | 30.5 ms | 31.3 ms | 1.026 |
+  | STT, Erf per-op | 50.6 ms | 54.6 ms | 1.079 |
+
+- **Paired per-node A/B.** o2's per-node source (`bench --profile --json`, 2 warm-ups + 7 runs, 1 + 7 for
+  STT), BASE and HEAD interleaved with the order rotated, 8 kept rounds at load ≤ 3 (RF-DETR int8 2.67–2.96, 0 dropped; STT 2.01–2.92, 1 dropped):
+
+  | model | node | BASE ms | HEAD ms | HEAD/BASE |
+  |---|---|---|---|---|
+  | RF-DETR int8 | `layer.0/mlp/activation/Div` (Gelu) | 2.522 | 2.648 | 1.050 |
+  | RF-DETR int8 | `layer.11/mlp/activation/Div` | 2.555 | 2.643 | 1.034 |
+  | RF-DETR int8 | all 12 Gelu | 29.981 | 31.384 | 1.047 |
+  | STT | `feature_extractor/layers.0/activation/Div` | 4.942 | 5.058 | 1.023 |
+  | STT | `encoder/layers.0/ffn/inner_activation/Div` | 1.284 | 1.657 | 1.290 |
+  | STT | `encoder/layers.23/ffn/inner_activation/Div` | 1.755 | 1.812 | 1.032 |
+  | STT | all 32 Gelu | 50.009 | 54.059 | 1.081 |
+
+- **R-O6 rows of the two-half HEAD** (8 kept rounds, load ≤ 3; medians, HEAD/BASE, with no-op/HEAD in
+  brackets): STT 1T 1.028 (0.991); RF-DETR int8 1T 1.008 (1.005); RF-DETR int8 default 1.033 (0.977);
+  STT default 0.973 (1.048).
+
+**Verdict.** A1, A2 and A3 all missed, in the wrong direction: the guarded Erf got 3–8% slower, not 10%
+faster.
+
+**Revert.** `mlas_math.rs` was restored from an md5-checked copy (BASE's `erf_in_place` and NEON loop
+with the fused half kept), not `git checkout`.
+
+**Why it lost (reading, not measured separately).**
+- One branch per 16 values runs the large half (three times the small one's cost) for all four groups
+  whenever any of the 16 lanes passes 0.921875. The four-value loop skipped it per group.
+- On these activations, many four-value groups sit wholly inside the split while their 16-value block
+  does not. STT's `encoder/layers.0` (1.29×) is the clearest case.
+- The old loop's iterations were already independent, so the M2's out-of-order core overlapped them
+  without the unrolling.
+
+**For a follow-up.** G2-R4 as written in the spec: the large half only for the four-value groups that
+need it. That means per-group branches inside the unrolled body, or a compacting pass that gathers the
+large lanes. Measure it against the guarded Erf's real cost, the unfused arithmetic itself: the fused,
+branch-free body runs the same RF-DETR nodes in 1.53 ms against the guarded body's 2.55 ms.

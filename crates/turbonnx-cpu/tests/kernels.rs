@@ -9,9 +9,9 @@ use std::mem::MaybeUninit;
 use safetensors::{Dtype, SafeTensors};
 use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
-    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_in_place,
-    gather_stride2_f32, gelu_erf, gelu_tanh, isa, layer_norm, layer_norm_welford, matmul_f32,
-    rms_norm, rope_apply, silu, softmax_row_guarded_ref, softmax_rows_f32,
+    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_fused_in_place,
+    erf_in_place, gather_stride2_f32, gelu_erf, gelu_tanh, isa, layer_norm, layer_norm_welford,
+    matmul_f32, rms_norm, rope_apply, silu, softmax_row_guarded_ref, softmax_rows_f32,
     softmax_rows_guarded_f32,
 };
 
@@ -978,6 +978,156 @@ fn erf_neon_bits_equal_scalar() {
                     want[from..end],
                     "{level:?} offset {start} len {len}"
                 );
+            }
+        }
+    });
+}
+
+/// `erf_in_place` keeps `erf_f32`'s bits: 100,003 seeded values, half of them in runs of 32
+/// inside the split with at most one value past it (so groups with one large lane, or none,
+/// are common), plus the specials and the neighbours of the split and of the range's end, at
+/// every offset 0..4 and slice length 0..=40, at `neon` and at `scalar`.
+#[test]
+fn erf_interleaved_keeps_bits() {
+    let mut rand = unit_rng(0x9e37_79b9_7f4a_7c15);
+    let mut x: Vec<f32> = (0..100_003)
+        .map(|i| {
+            let s = rand() * 2.0 - 1.0;
+            let block = i / 64;
+            match i % 64 {
+                k if k < 32 => s * 5.0,
+                k if block % 3 == 0 && k == 32 + block % 32 => 2.5 * s.signum(),
+                _ => s * 0.9,
+            }
+        })
+        .collect();
+    x.extend([
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::NAN,
+    ]);
+    for v in [3.925f32, -3.925, 0.921875, -0.921875] {
+        x.extend([
+            f32::from_bits(v.to_bits() - 1),
+            v,
+            f32::from_bits(v.to_bits() + 1),
+        ]);
+    }
+    let want: Vec<u32> = x.iter().map(|&v| erf_f32(v).to_bits()).collect();
+    let n = x.len();
+    at_levels(&both_bodies(), |level| {
+        assert_eq!(isa::caps().neon, level == isa::Level::Neon, "{level:?}");
+        for off in 0..4 {
+            let mut got = x[off..].to_vec();
+            erf_in_place(&mut got);
+            assert_eq!(bits(&got), want[off..], "{level:?} whole slice from {off}");
+            for base in [0, 64 * 7 + 20, n / 2, n - 44] {
+                for len in 0..=40 {
+                    let from = base + off;
+                    let mut got = x[from..from + len].to_vec();
+                    erf_in_place(&mut got);
+                    assert_eq!(
+                        bits(&got),
+                        want[from..from + len],
+                        "{level:?} at {from} len {len}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// The oracle of `tools/erf_oracle.py`: the inputs (the seeded ones regenerated with the
+/// script's generator, then the specials the file holds) and ORT 1.32's Erf of each.
+fn erf_oracle() -> (Vec<f32>, Vec<f32>) {
+    let data: &[u8] = include_bytes!("data/erf_ort132_aarch64.bin");
+    assert_eq!(&data[..8], b"TNXERF01");
+    let seed = u64::from_le_bytes(data[8..16].try_into().unwrap());
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let (seeded, special) = (word(16), word(20));
+    assert_eq!(data.len(), 24 + 4 * (seeded + 2 * special), "file length");
+    let f32s = |from: usize, n: usize| -> Vec<f32> {
+        data[from..from + 4 * n]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    };
+    let mut rand = unit_rng(seed);
+    let mut x: Vec<f32> = (0..seeded)
+        .map(|i| {
+            let u = rand();
+            let s = u * 2.0 - 1.0;
+            match i % 4 {
+                0 => s * 5.0,
+                1 => s,
+                2 => {
+                    let near = 0.921875 + (u - 0.5) * 1e-3;
+                    if i % 8 == 2 { near } else { -near }
+                }
+                _ => s * 1e4,
+            }
+        })
+        .collect();
+    x.extend(f32s(24, special));
+    (x, f32s(24 + 4 * special, seeded + special))
+}
+
+/// `got` is ORT's `want`: by `to_bits` on aarch64, where the port fuses as MLAS does; elsewhere
+/// (no fused multiply-add) within 1 ulp, a NaN as a NaN.
+fn erf_ort_matches(got: f32, want: f32) -> bool {
+    if cfg!(target_arch = "aarch64") || got.to_bits() == want.to_bits() {
+        return got.to_bits() == want.to_bits();
+    }
+    if want.is_nan() {
+        return got.is_nan();
+    }
+    got.is_sign_negative() == want.is_sign_negative() && got.to_bits().abs_diff(want.to_bits()) <= 1
+}
+
+/// MLAS's fused Erf, ported, gives ORT 1.32's bits on aarch64 for every value of the oracle
+/// file (200,000 seeded and the specials), at every ISA level this CPU has, so the NEON and
+/// portable bodies agree; a value's bits do not depend on its place in the slice (offsets
+/// 0..4, lengths 0..=40, tails included).
+#[test]
+fn erf_fused_matches_ort_1_32_bits() {
+    let (x, ort) = erf_oracle();
+    assert_eq!(x.len(), 200_028);
+    let n = x.len();
+    let check = |label: &str, from: usize, got: &[f32]| {
+        let want = &ort[from..from + got.len()];
+        if let Some(k) = got
+            .iter()
+            .zip(want)
+            .position(|(&g, &w)| !erf_ort_matches(g, w))
+        {
+            panic!(
+                "{label}: first difference at {} (x {:e}): got {:e} ({:#x}), ORT {:e} ({:#x})",
+                from + k,
+                x[from + k],
+                got[k],
+                got[k].to_bits(),
+                want[k],
+                want[k].to_bits()
+            );
+        }
+    };
+    at_levels(&isa::levels_available(), |level| {
+        let mut got = x.clone();
+        erf_fused_in_place(&mut got);
+        check(&format!("{level:?} whole"), 0, &got);
+        for off in 0..4 {
+            for base in [0, n / 2, n - 44] {
+                for len in 0..=40 {
+                    let from = base + off;
+                    let mut got = x[from..from + len].to_vec();
+                    erf_fused_in_place(&mut got);
+                    check(&format!("{level:?} at {from} len {len}"), from, &got);
+                }
             }
         }
     });
