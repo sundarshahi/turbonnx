@@ -12,8 +12,8 @@ use super::{Node, arena, norm_axis, take_input};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
-/// `turbonnx_cpu::softmax_rows_guarded_f32` (`softmax_lane_f32` on each
-/// contiguous row of `row_len`, value for value), in place, rows split over
+/// `turbonnx_cpu::softmax_rows_guarded_f32` (`turbonnx_cpu::softmax_row_guarded_ref`
+/// on each contiguous row of `row_len`, bit for bit), in place, rows split over
 /// rayon threads only whole, so the split never changes a value.
 ///
 /// Only a Softmax a dynamic quantize reads runs this (`NodeCache::reaches_quantize`):

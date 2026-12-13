@@ -1125,10 +1125,11 @@ fn softmax_threads_do_not_change_bits() {
 /// The guarded Softmax runs four rows in four lanes, each row's maximum, exponentials,
 /// left-to-right sum and divides its own, so every row has the bits `softmax_row_guarded_ref`
 /// gives it alone: every row count 1..=9 (whole fours and leftovers), every tail length, the
-/// special rows in every lane, at 1 and 4 threads and every level this CPU has.
+/// special rows in every lane (among them rows whose maximum is a signed zero, -0 before +0
+/// and +0 before -0, and a lone -0 or +0), at 1, 4 and 8 threads and every level this CPU has.
 #[test]
 fn guarded_softmax_rows_in_lanes_keep_bits() {
-    let pools = [1, 4].map(|n| {
+    let pools = [1, 4, 8].map(|n| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
             .build()
@@ -1147,9 +1148,18 @@ fn guarded_softmax_rows_in_lanes_keep_bits() {
                     1 => row[p] = f32::NAN,
                     2 => row[p] = f32::INFINITY,
                     3 => row.iter_mut().for_each(|v| *v = -1e30 * (1.0 + v.abs())),
-                    4 => {
-                        row[p] = -0.0;
-                        row[(p + 1) % len] = 0.0;
+                    // All values <= 0 with both zeros, so the maximum is a signed zero:
+                    // -0 first (4) or +0 first (5); a row of one holds the one zero.
+                    k @ (4 | 5) => {
+                        row.iter_mut().for_each(|v| *v = -v.abs());
+                        let (lo, hi) = if k == 4 { (-0.0, 0.0) } else { (0.0, -0.0) };
+                        if len == 1 {
+                            row[0] = lo;
+                        } else {
+                            let a = p.min(len - 2);
+                            row[a] = lo;
+                            row[a + 1] = hi;
+                        }
                     }
                     _ => {}
                 }
