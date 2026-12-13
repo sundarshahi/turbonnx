@@ -1218,10 +1218,27 @@ fn dropout_goes_when_its_mask_is_unused() {
     }
 }
 
+/// Where `fmadd` fuses (aarch64, x86_64 with `+fma`), the guarded and fused Erf bodies differ
+/// on the test's values, so each bit check tells them apart. Elsewhere `fmadd` is a multiply
+/// then an add and the two bodies give the same bits.
+fn bodies_tell_apart(guarded: &[u32], fused: &[u32]) {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        assert_ne!(
+            guarded, fused,
+            "the inputs do not tell the two bodies apart"
+        );
+    } else {
+        assert_eq!(
+            guarded, fused,
+            "without a fused multiply-add the bodies are one"
+        );
+    }
+}
+
 /// G2-R4's Erf split (`NodeCache::reaches_quantize`): an Erf a DynamicQuantizeLinear reads,
 /// alone or beside another reader, keeps `erf_f32`'s bits; an Erf none reads takes MLAS's
-/// fused body (`erf_fused_in_place`). The two differ on these values, so each assertion tells
-/// the bodies apart. Run with the optimiser on and off, and folded as a constant at load.
+/// fused body (`erf_fused_in_place`). Where `fmadd` fuses, the two differ on these values, so
+/// each assertion tells the bodies apart (`bodies_tell_apart`). Run with the optimiser on and off, and folded as a constant at load.
 #[test]
 fn erf_on_a_dql_path_keeps_the_guarded_body() {
     let x: Vec<f32> = noise(4096, 41).iter().map(|v| v * 5.0).collect();
@@ -1232,10 +1249,7 @@ fn erf_on_a_dql_path_keeps_the_guarded_body() {
     let mut fused = x.clone();
     turbonnx_cpu::erf_fused_in_place(&mut fused);
     let fused: Vec<u32> = fused.iter().map(|v| v.to_bits()).collect();
-    assert_ne!(
-        guarded, fused,
-        "the inputs do not tell the two bodies apart"
-    );
+    bodies_tell_apart(&guarded, &fused);
 
     let erf = || node("Erf", &["x"], &["e"], vec![]);
     let mul = || node("Mul", &["e", "two"], &["m"], vec![]);
@@ -1312,10 +1326,7 @@ fn gelu_on_a_dql_path_keeps_the_guarded_erf() {
     };
     let guarded = gelu(&turbonnx_cpu::erf_f32);
     let fused = gelu(&fused_one);
-    assert_ne!(
-        guarded, fused,
-        "the inputs do not tell the two bodies apart"
-    );
+    bodies_tell_apart(&guarded, &fused);
 
     let mut nodes = vec![
         node("Div", &["x", "c"], &["d"], vec![]),
