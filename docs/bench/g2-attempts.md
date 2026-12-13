@@ -27,10 +27,12 @@ warm job and hold the join's continuation under it forever. A watchdog test on t
 1. MiniFASNet M2 default ≤ 1.00× ORT.
 2. RTMPose M2 default ≥ 15% faster than BASE beyond the no-op swing.
 3. E8 (default ≤ 1.05× the 6-thread time) on MiniFASNet, RTMPose, PP-OCRv5 det and PP-OCRv5 rec.
-4. No model > 2% slower at 1T, N1-2T or default.
+4. No model > 2% slower (or the no-op swing on that row, if larger) at 1T, N1-2T or default.
+5. Bits unchanged (37-output byte compare: 0 differing files), and the task gate green.
 
-The swing term was first written as `|1 − NOOP/BASE|`. Because the no-op is HEAD's source plus a cold
-function, the swing is in fact the layout swing `|1 − NOOP/HEAD|`. The verdict is the same either way.
+Erratum (corrected after the A/B; verdict unaffected): line 2's swing term was first written as
+`|1 − NOOP/BASE|`. Because the no-op is HEAD's source plus a cold function, the swing is in fact the
+layout swing `|1 − NOOP/HEAD|`. The verdict is the same either way.
 
 **Result: missed lines 1, 2 and 3. Reverted.**
 
@@ -97,7 +99,7 @@ The 1T column is unchanged, as expected: there is no warm path at 1 thread. PP-O
 | 400 µs | 0.697 | 1.205 | | | 0.919 | 1.000 |
 
 The figures are ×BASE, and the two values in a cell come from two separate runs. Longer budgets help
-MiniFASNet and hurt RTMPose. 50 µs, the top of the ruling's range, was taken. No budget reaches
+MiniFASNet and hurt RTMPose. 50 µs, the top of the 20–50 µs range set for the attempt, was taken. No budget reaches
 MiniFASNet ≤ 1.0× ORT (its best, 0.70× BASE, is about 1.5× ORT) or a 15% RTMPose gain.
 
 ### Correctness of the attempt (before the revert)
@@ -210,13 +212,18 @@ MiniFASNet ≤ 1.0× ORT (its best, 0.70× BASE, is about 1.5× ORT) or a 15% RT
 - Unmatched turbonnx nodes: 58, 1.221 ms; largest: HardSwish.16 0.060, MatMul.7 0.059, MatMul.1 0.047, MatMul.12 0.046, HardSwish.3 0.040, HardSwish.22 0.039, HardSwish.12 0.038, HardSwish.18 0.036, HardSwish.10 0.036, HardSwish.21 0.035, HardSwish.23 0.034, HardSwish.13 0.034, HardSwish.11 0.033, HardSwish.15 0.033, HardSwish.9 0.032
 
 **What the numbers say for the fallback.** Warm rayon workers recover part of the default-thread loss on
-small nodes: MiniFASNet goes from 2.18 to 1.69 ms, and five of six models at default threads improve
-8–23%. That is not enough, and on rayon it is erratic.
+small nodes: MiniFASNet goes from 2.18 to 1.69 ms, and four of six models at default threads improve
+beyond their no-op swing (MiniFASNet, PP-OCRv5 det and rec, RF-DETR int8). RTMPose's 9.2% sits inside
+its 19% swing. That is not enough, and on rayon it is erratic.
 
-- **MiniFASNet.** Its small 1×1 and stride-2 convs are still 2–5× ORT's per-node time. A warm thief still
-  pays rayon's steal and join per region.
+- **MiniFASNet.** At BASE (the per-node table above, measured without warm workers), its small 1×1 and
+  stride-2 convs are 2–5× ORT's per-node time. Hypothesis, not measured: a warm thief still pays
+  rayon's steal and join per region.
 - **RTMPose.** Its 3×3 convs and the 7×7 head (Conv_126, 1.45 ms against 0.58) lose on scaling, not on
-  wake-ups.
+  wake-ups. That reading rests on whole-model ratios, and the per-node data since then supports it: the
+  rank-1/2 im2col rebuild (G2 Task 3) cut RTMPose's Conv total from 17.8 to 14.8 ms at 1T and from 7.3 to
+  5.7 ms at default threads. RTMPose is still 1.15–1.28× ORT at default
+  threads after it.
 - **The bimodal runs.** The warm builds' bimodal times suggest busy-waiting on rayon competes badly with
   other load on a shared machine.
 
@@ -228,8 +235,8 @@ An own pool (approach 2) would need to:
 
 ## Task 2, P5: re-land attempt under a no-harm bar, missed on contention, stays reverted
 
-**Why a second bar.** The first bar (above) was a goal bar. A later ruling set a no-harm bar for a partial
-win. It was written before any new figure.
+**Why a second bar.** The first bar (above) was a goal bar. The second is a no-harm bar for a partial win,
+written before any new figure.
 
 **The bar.** Fresh BASE = the commit that added this file; HEAD = BASE + the same warm-worker change
 (identical binaries to the first attempt: BASE `a1ffcf77…`, HEAD `0b6033f9…`, no-op `41d9e7e0…`). R-O6,
@@ -243,7 +250,8 @@ win. It was written before any new figure.
   (4 × `yes >/dev/null`), HEAD/BASE ≤ 1.05.
 - (e) 0 differing bits, and the gate green.
 
-**Result: (a), (b), (c) and (e) held; (d) missed. The change stays reverted.**
+**Result: (a), (b) and (c) held; (d) missed. (e): bits held; the full gate was not run on HEAD (moot
+after (d)). The change stays reverted.**
 
 | line | result |
 |---|---|
@@ -251,7 +259,7 @@ win. It was written before any new figure.
 | (b) | ≥ 5% median gain on 5 of 6 (MiniFASNet, PP-OCRv5 det, PP-OCRv5 rec, RF-DETR int8, STT int8) |
 | (c) | max 1.015 at N1-2T (PP-OCRv6 det), max 1.002 at 1T |
 | (d) | **MiniFASNet 1.80, RTMPose 1.22**: slower in every one of the 20 contended rounds |
-| (e) | identical binaries to the first attempt, whose 37-output compare showed 0 differing files |
+| (e) | bits held: identical binaries to the first attempt, whose 37-output compare showed 0 differing files; the full gate was not run on HEAD (moot after (d)) |
 
 ### Calm rows (ms; ratios of the medians; load is the kept rounds' range)
 
@@ -296,9 +304,11 @@ win. It was written before any new figure.
 | rtmpose | default | 10 | 11.378 | 13.875 | 14.095 | 1.219 | 1.239 | 1.016 | 5.64-8.53 |
 
 **What the contended row shows.** The machine has 6 performance and 4 efficiency cores. With 4 cores
-taken by busy processes, BASE barely moves (MiniFASNet 2.16 → 2.20 ms), while the warm build doubles
-(1.66 → 3.97 ms). A spinning worker that the OS has descheduled holds rayon work it cannot run. Each
-`yield_now` loop also competes with the busy processes for the cores the run needs. The no-op build
+taken by busy processes, MiniFASNet's BASE barely moves (2.16 → 2.20 ms) while the warm build more than
+doubles (1.66 → 3.97 ms). RTMPose's BASE does slow (9.06 → 11.38 ms, at load up to 8.5), but the paired
+ratio still holds: HEAD is slower than BASE in every contended round. The likely mechanism, not
+measured: a spinning worker that the OS has descheduled holds rayon work it cannot run, and each
+`yield_now` loop competes with the busy processes for the cores the run needs. The no-op build
 collapses the same way, so this is the change, not code layout.
 
 **For the fallback (an own spinning pool).** It must:
@@ -306,5 +316,5 @@ collapses the same way, so this is the change, not code layout.
 - detect contention and stop spinning: spin only while a core is idle, or park after a much shorter
   budget once a spin round finds no work;
 - be checked against the same contended row before anything else;
-- land the calm-load default-thread gains above (−3% to −23% on all 10 models) without the contended
+- land the calm-load default-thread gains above (−2% to −23% on all 10 models) without the contended
   collapse.
