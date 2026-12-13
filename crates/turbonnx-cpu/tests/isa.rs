@@ -220,6 +220,17 @@ fn aarch64_scan_accepts_a_macro_in_a_gate() {
     assert_eq!(got, vec![(1, vec![]); 2]);
 }
 
+/// `true` and `false` count only as whole words: a name that contains one is no negation.
+#[test]
+fn aarch64_scan_accepts_names_containing_true_or_false() {
+    let got = scan_gates(&[
+        "n == false_positive_count && caps().neon",
+        "is_true != x && caps().neon",
+        "x != true_count && caps().neon",
+    ]);
+    assert_eq!(got, vec![(1, vec![]); 3]);
+}
+
 /// `aarch64_only_ungated` of an aarch64-only `if <gate> { unsafe { .. } }`, per gate.
 fn scan_gates(gates: &[&str]) -> Vec<(usize, Vec<usize>)> {
     gates
@@ -318,17 +329,24 @@ fn aarch64_only_ungated(src: &str) -> (usize, Vec<usize>) {
             None => head,
         }
         .trim_start();
+        // `true`/`false` only as a whole word: no name character on its open side.
         let squashed = squash(cond);
-        let negated = ["==false", "false==", "!=true", "true!="]
-            .iter()
-            .any(|t| squashed.contains(t))
-            || cond.char_indices().any(|(i, c)| {
-                let after_name = cond[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|p| p.is_alphanumeric() || p == '_');
-                c == '!' && !cond[i + 1..].starts_with('=') && !after_name
-            });
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let negated = ["==false", "!=true"].iter().any(|t| {
+            squashed
+                .match_indices(t)
+                .any(|(i, _)| !word(squashed[i + t.len()..].chars().next()))
+        }) || ["false==", "true!="].iter().any(|t| {
+            squashed
+                .match_indices(t)
+                .any(|(i, _)| !word(squashed[..i].chars().next_back()))
+        }) || cond.char_indices().any(|(i, c)| {
+            let after_name = cond[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|p| p.is_alphanumeric() || p == '_');
+            c == '!' && !cond[i + 1..].starts_with('=') && !after_name
+        });
         let gated = (cond.starts_with("if ")
             && !negated
             && (cond.contains("neon") || cond.contains("caps")))
