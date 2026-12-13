@@ -382,3 +382,55 @@ with the fused half kept), not `git checkout`.
 need it. That means per-group branches inside the unrolled body, or a compacting pass that gathers the
 large lanes. Measure it against the guarded Erf's real cost, the unfused arithmetic itself: the fused,
 branch-free body runs the same RF-DETR nodes in 1.53 ms against the guarded body's 2.55 ms.
+
+## Task 6: the i8mm tile's write-back de-interleaved in registers (G2-R7), reverted
+
+**What was tried.** `i8mm::tile` wrote its 16 SMMLA blocks to the `[i32; 64]` accumulator through a
+4-value scratch array and 64 scalar stores. The attempt de-interleaved each row pair's four blocks
+(`[r0c0, r0c1 | r1c0, r1c1]`) on their `s64` views with `vzip1q_s64` / `vzip2q_s64` and stored whole rows,
+16 four-value stores per tile. Signature and `acc` layout unchanged. Bits: unchanged (148-file byte compare,
+37 outputs × optimiser off/on × 1T/default: 0 differing files; the guard below exact at 1 and 8 threads).
+
+**Bar (written before any figure).**
+1. Every `MatMulInteger`, `MatMulIntegerToFloat` and `DynamicQuantizeMatMul` node, summed, at M2 1T in a
+   paired per-node A/B: HEAD ≤ 0.95× BASE on RF-DETR int8 and on STT. With the optimiser on, both models'
+   int8 matmuls are all `DynamicQuantizeMatMul` (103 on RF-DETR int8, 146 on STT).
+2. No model slower: R-O6 rows of both at 1T and default ≤ 1.02× (or the no-op swing), then a full M2 column.
+3. Bits the same, gate green.
+
+**Paired per-node A/B, 1 thread.** `bench --profile --json`, 2 warm-ups + 7 runs (1 + 7 for STT), BASE
+(5fbcb47), HEAD and no-op interleaved, order rotated, 8 kept rounds at load ≤ 3 (RF-DETR int8 2.17–2.78,
+1 dropped; STT 1.64–2.45, 0 dropped). Median over rounds of each run's sum:
+
+| model | nodes | BASE ms | HEAD ms | no-op ms | HEAD/BASE | no-op/BASE |
+|---|---|---|---|---|---|---|
+| RF-DETR int8 | 103 `DynamicQuantizeMatMul` | 112.064 | 112.017 | 112.001 | 1.000 | 0.999 |
+| RF-DETR int8 | 9 `ConvInteger` (same tile; not in the bar) | 14.149 | 14.166 | 14.139 | 1.001 | 0.999 |
+| RF-DETR int8 | all nodes | 244.360 | 244.369 | 244.230 | 1.000 | 0.999 |
+| STT | 146 `DynamicQuantizeMatMul` | 359.255 | 359.189 | 359.169 | 1.000 | 1.000 |
+
+**R-O6 A/B** (unprofiled `bench`, 8 kept rounds, order rotated; loads are the kept rounds' range):
+
+| model | threads | BASE ms | HEAD ms | no-op ms | HEAD/BASE | no-op/BASE | load |
+|---|---|---|---|---|---|---|---|
+| RF-DETR int8 | 1 | 245.804 | 245.870 | 245.741 | 1.000 | 1.000 | 1.61–1.72 |
+| STT | 1 | 783.173 | 782.897 | 782.669 | 1.000 | 0.999 | 1.35–1.74 |
+| RF-DETR int8 | default | 66.223 | 66.476 | 66.142 | 1.004 | 0.999 | 1.42–2.54 |
+| STT | default | 159.665 | 160.908 | 161.968 | 1.008 | 1.014 | 2.31–2.95 (8 dropped) |
+
+**Verdict.** Line 1 missed: 1.000× on both models, not ≤ 0.95×. Lines 2 and 3 held on the rows run; the
+full M2 column was not run, because line 1 had already decided. `crates/turbonnx-cpu/src/qgemm/i8mm.rs`
+was restored from an md5-checked copy, not `git checkout`. The guard `i8mm_tile_edges_match_scalar`
+(m 1–17; n 7, 8, 9, 15, 16, 17; k 8, 9, 255, 256, 257; all sign pairs; 1 and 8 threads) is kept; it
+fails with the `vzip` halves swapped.
+
+**Why it lost (read from the two binaries' disassembly).** LLVM had already compiled BASE's scatter into
+this de-interleave: after the last SMMLA, BASE runs 8 `mov.d` lane inserts (what `zip1.2d` does), 8
+`zip2.2d` and 8 `stp q, q`. HEAD runs 8 `zip1.2d`, 8 `zip2.2d` and the same paired stores. The write-back
+was never scalar, so there was nothing to remove.
+
+**For a follow-up: the hand-scheduled `asm!` inner loop.** BASE's loop body per 8-deep block is already 4
+`ldp q` (2 for A, 2 for B, post-indexed) and 16 `smmla`, then `subs` / `b.ne`. All 16 accumulators and the
+8 operands stay in registers. An `asm!` version would unroll k by 2 and load block k + 1 while block k's
+SMMLAs issue. Its bar should be set on the same per-node sums (≥ 5% at M2 1T on both models), and its
+headroom is only what the M2's out-of-order core does not already hide. These numbers are its BASE.
