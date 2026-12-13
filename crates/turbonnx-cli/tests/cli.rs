@@ -84,7 +84,7 @@ fn version_prints_semver() {
     let output = turbonnx(&["--version"]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     assert!(
-        stdout(&output).starts_with("turbonnx 0.3.0"),
+        stdout(&output).starts_with(concat!("turbonnx ", env!("CARGO_PKG_VERSION"))),
         "got stdout: {:?}",
         stdout(&output)
     );
@@ -224,6 +224,24 @@ fn bench_json(args: &[&str]) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("invalid JSON ({e}): {:?}", stdout(&output)))
 }
 
+/// `--prefer-speed` builds the session with `SessionOptions::prefer_speed(true)` and times it;
+/// `--json` reports the option the session was built with.
+#[test]
+fn bench_prefer_speed_runs() {
+    let json = bench_json(&[
+        "bench",
+        TEST_ADD_MODEL,
+        "--iters",
+        "2",
+        "--prefer-speed",
+        "--json",
+    ]);
+    assert!(json["median_ms"].as_f64().expect("median_ms") >= 0.0);
+    assert_eq!(json["prefer_speed"], true);
+    let json = bench_json(&["bench", TEST_ADD_MODEL, "--iters", "2", "--json"]);
+    assert_eq!(json["prefer_speed"], false);
+}
+
 #[test]
 fn bench_profile_json_has_op_table_and_rss() {
     let json = bench_json(&[
@@ -242,13 +260,22 @@ fn bench_profile_json_has_op_table_and_rss() {
     assert_eq!(add["nodes"], 1);
     assert!(add["median_ms"].as_f64().expect("median_ms") >= 0.0);
     assert!(add["percent"].is_number());
-    assert!(json["max_rss_bytes"].as_u64().expect("max_rss_bytes") > 0);
-    assert!(
-        json["load_max_rss_bytes"]
-            .as_u64()
-            .expect("load_max_rss_bytes")
-            > 0
-    );
+    // One row per executed node, in run order.
+    let nodes = json["node_profile"]
+        .as_array()
+        .expect("node_profile is an array");
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+    assert_eq!(nodes[0]["op_type"], "Add");
+    assert!(nodes[0]["name"].is_string());
+    assert!(nodes[0]["median_ms"].as_f64().expect("median_ms") >= 0.0);
+    // a measured peak on Unix; null where the OS gives none, never a 0 that reads as one.
+    for key in ["max_rss_bytes", "load_max_rss_bytes"] {
+        if cfg!(unix) {
+            assert!(json[key].as_u64().expect(key) > 0, "{key}: {}", json[key]);
+        } else {
+            assert!(json[key].is_null(), "{key}: {}", json[key]);
+        }
+    }
     assert_eq!(json["inputs"], "noise");
 }
 
@@ -638,9 +665,11 @@ fn max_tensor_bytes_env_overrides_the_cap() {
     );
 }
 
-/// An int8 packing counts against the cap too: test_matmulinteger's A is
-/// 12 bytes, but packed (4 rows padded to 8, k = 3 to 8, written twice) it
-/// is 128, more than its 32-byte output.
+/// An int8 packing counts against the cap too, through the CLI:
+/// test_matmulinteger's A ([4, 3], 12 bytes) and B ([3, 2]) each pack to 8 x
+/// 8, 64 bytes, more than the 32-byte output, so cap 63 refuses a packing
+/// (B's is checked first). Which packing is refused, A's alone included, is
+/// pinned by ops_quant's `int8_packings_obey_the_tensor_cap`.
 #[test]
 fn max_tensor_bytes_caps_int8_packings() {
     let tmp = TempDir::new("max_tensor_bytes_packing");
@@ -663,14 +692,14 @@ fn max_tensor_bytes_caps_int8_packings() {
     for f in &feeds {
         args.extend(["--input", f.as_str()]);
     }
-    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "100")], None);
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "63")], None);
     assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
     assert!(
-        stderr(&output).contains("128 bytes exceeds the per-tensor limit of 100 bytes"),
+        stderr(&output).contains("64 bytes exceeds the per-tensor limit of 63 bytes"),
         "{}",
         stderr(&output)
     );
-    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "128")], None);
+    let output = turbonnx_in(&args, &[("TURBONNX_MAX_TENSOR_BYTES", "64")], None);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
 }
 
@@ -707,4 +736,1046 @@ fn fetch_refuses_a_bad_repo_id_before_touching_disk() {
         );
     }
     assert!(!tmp.path().join("models").exists());
+}
+
+/// `--greedy` overrides generation_config.json as a whole, so it cannot be mixed with the
+/// sampling flags it would ignore.
+#[test]
+fn greedy_refuses_sampling_flags() {
+    for flag in ["--temperature", "--top-k", "--top-p"] {
+        let out = turbonnx(&["generate", "m", "--prompt", "x", "--greedy", flag, "1"]);
+        assert_eq!(out.status.code(), Some(2), "{flag}");
+    }
+}
+
+/// A typo in `TURBONNX_ISA` is an error for the LLM commands too, as for ONNX sessions and
+/// `turbonnx isa`, instead of a silent run at `scalar`.
+#[test]
+fn generate_refuses_a_bad_isa_value() {
+    let tmp = TempDir::new("generate_refuses_a_bad_isa_value");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let args = [
+        "generate",
+        m,
+        "--prompt",
+        "w7",
+        "--max-tokens",
+        "2",
+        "--greedy",
+    ];
+    assert!(turbonnx(&args).status.success(), "the model itself runs");
+    let out = turbonnx_in(&args, &[("TURBONNX_ISA", "dotprd")], None);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("TURBONNX_ISA=dotprd"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// A tiny random Llama (hidden 8, one layer, vocab 16, words `w0`..`w15`, no end-of-sequence
+/// id) with a chat template that prints `enable_thinking` and the tool names.
+fn tiny_llm(dir: &Path) {
+    use safetensors::{Dtype, tensor::TensorView};
+    let (h, v, inter) = (8usize, 16usize, 12usize);
+    let mut seed = 11u64;
+    let mut values = |n: usize| -> Vec<u8> {
+        (0..n)
+            .flat_map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.8).to_le_bytes()
+            })
+            .collect()
+    };
+    let shapes = [
+        ("model.embed_tokens.weight", vec![v, h]),
+        ("model.norm.weight", vec![h]),
+        ("lm_head.weight", vec![v, h]),
+        ("model.layers.0.input_layernorm.weight", vec![h]),
+        ("model.layers.0.post_attention_layernorm.weight", vec![h]),
+        ("model.layers.0.self_attn.q_proj.weight", vec![8, h]),
+        ("model.layers.0.self_attn.k_proj.weight", vec![4, h]),
+        ("model.layers.0.self_attn.v_proj.weight", vec![4, h]),
+        ("model.layers.0.self_attn.o_proj.weight", vec![h, 8]),
+        ("model.layers.0.mlp.gate_proj.weight", vec![inter, h]),
+        ("model.layers.0.mlp.up_proj.weight", vec![inter, h]),
+        ("model.layers.0.mlp.down_proj.weight", vec![h, inter]),
+    ];
+    let data: Vec<(&str, Vec<usize>, Vec<u8>)> = shapes
+        .into_iter()
+        .map(|(n, s)| {
+            let bytes = values(s.iter().product());
+            (n, s, bytes)
+        })
+        .collect();
+    let views: Vec<(&str, TensorView)> = data
+        .iter()
+        .map(|(n, s, b)| (*n, TensorView::new(Dtype::F32, s.clone(), b).unwrap()))
+        .collect();
+    safetensors::serialize_to_file(views, None, &dir.join("model.safetensors")).unwrap();
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"], "hidden_size": h, "intermediate_size": inter,
+        "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
+        "vocab_size": v, "rms_norm_eps": 1e-6, "hidden_act": "silu",
+        "max_position_embeddings": 256, "rope_theta": 10000.0, "tie_word_embeddings": false
+    });
+    let vocab: serde_json::Map<String, serde_json::Value> =
+        (0..v).map(|i| (format!("w{i}"), i.into())).collect();
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "w0"}
+    });
+    let files = [
+        ("config.json", config.to_string()),
+        ("tokenizer.json", tokenizer.to_string()),
+        (
+            "tokenizer_config.json",
+            r#"{"tokenizer_class": "TokenizersBackend"}"#.into(),
+        ),
+        ("generation_config.json", r#"{"eos_token_id": []}"#.into()),
+        (
+            "chat_template.jinja",
+            "{% if enable_thinking is defined and enable_thinking is false %}w9 {% endif %}\
+             {% for t in tools or [] %}{{ t.name }} {% endfor %}\
+             {% for m in messages %}w2 {{ m.content }} {% endfor %}w3"
+                .into(),
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+fn generate_json(args: &[&str]) -> serde_json::Value {
+    let out = turbonnx(args);
+    assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    serde_json::from_str(&stdout(&out)).unwrap()
+}
+
+/// `--template-arg` and `--tools` reach the chat template; `--stop` ends generation on the
+/// token that completes the text and cuts the text after it, with `stop_reason` naming it,
+/// streamed or in `--json`.
+#[test]
+fn generate_controls_reach_the_template_and_the_loop() {
+    let tmp = TempDir::new("generate_controls");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let tools = tmp.path().join("tools.json");
+    std::fs::write(&tools, r#"[{"name": "w5"}, {"name": "w6"}]"#).unwrap();
+    let base = [
+        "generate",
+        m,
+        "--chat",
+        "w7 w8",
+        "--max-tokens",
+        "24",
+        "--greedy",
+        "--json",
+    ];
+    let plain = generate_json(&base);
+    assert_eq!(plain["prompt_ids"], serde_json::json!([2, 7, 8, 3]));
+    assert_eq!(
+        (&plain["stop"], &plain["stop_reason"]),
+        (&"max_tokens".into(), &serde_json::Value::Null)
+    );
+    let with = generate_json(
+        &[
+            &base[..],
+            &[
+                "--template-arg",
+                "enable_thinking=false",
+                "--tools",
+                tools.to_str().unwrap(),
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(with["prompt_ids"], serde_json::json!([9, 5, 6, 2, 7, 8, 3]));
+
+    // a stop string from the end of the 3rd generated token (`<id> w`) through the first digit
+    // of the 4th: it ends inside the 4th when that id has two digits, at its end when one.
+    let ids: Vec<u64> = (plain["ids"].as_array().unwrap().iter())
+        .map(|x| x.as_u64().unwrap())
+        .collect();
+    let (a, b) = (ids[2], ids[3]);
+    let stop = format!("{a} w{}", &b.to_string()[..1]);
+    let text = plain["text"].as_str().unwrap();
+    let end = text.find(&stop).unwrap() + stop.len();
+    let stopped = generate_json(&[&base[..], &["--stop", &stop, "--stop", "never"]].concat());
+    assert_eq!(stopped["text"].as_str().unwrap(), &text[..end]);
+    assert_eq!(stopped["stop"], "stop_string");
+    assert_eq!(stopped["stop_reason"], stop.as_str());
+    let n = stopped["ids"].as_array().unwrap().len();
+    assert!(n <= 4, "{stopped}");
+    // streamed text stops at the same place.
+    let streamed = turbonnx(&[
+        "generate",
+        m,
+        "--chat",
+        "w7 w8",
+        "--max-tokens",
+        "24",
+        "--greedy",
+        "--stop",
+        &stop,
+    ]);
+    assert!(streamed.status.success(), "{}", stderr(&streamed));
+    assert_eq!(stdout(&streamed), format!("{}\n", &text[..end]));
+}
+
+/// `--template-arg` reads Python's `True`, `False` and `None` as JSON's `true`, `false` and
+/// `null`, so `enable_thinking=False` turns thinking off as it does in Python, where the string
+/// `"False"` would be truthy and leave it on.
+#[test]
+fn template_args_read_python_spellings() {
+    let tmp = TempDir::new("python_spellings");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let prompt = |arg: &str| {
+        generate_json(&[
+            "generate",
+            m,
+            "--chat",
+            "w7",
+            "--max-tokens",
+            "1",
+            "--greedy",
+            "--json",
+            "--template-arg",
+            arg,
+        ])["prompt_ids"]
+            .clone()
+    };
+    let off = serde_json::json!([9, 2, 7, 3]);
+    let on = serde_json::json!([2, 7, 3]);
+    assert_eq!(prompt("enable_thinking=false"), off);
+    assert_eq!(prompt("enable_thinking=False"), off);
+    assert_eq!(prompt("enable_thinking=True"), on);
+    assert_eq!(prompt("enable_thinking=None"), on);
+    // only the exact spellings: `FALSE` stays a (truthy) string.
+    assert_eq!(prompt("enable_thinking=FALSE"), on);
+}
+
+/// Malformed controls fail with a clear message and never a panic: a `--template-arg` without
+/// `=` or with an empty name (a usage error, exit 2); a `--tools` file that is missing, not
+/// JSON, nested past serde_json's limit or not an array of objects; a template variable named
+/// like one of `apply_chat_template`'s own parameters; template controls on a raw `--prompt`;
+/// an empty `--stop`; a zero `--think-budget`; and a thinking budget for a family without a
+/// known format (exit 3).
+#[test]
+fn malformed_controls_fail_cleanly() {
+    let tmp = TempDir::new("malformed_controls");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let chat = |extra: &[&str]| {
+        turbonnx(
+            &[
+                &["generate", m, "--chat", "w7", "--max-tokens", "2"][..],
+                extra,
+            ]
+            .concat(),
+        )
+    };
+    let check = |out: Output, code: i32, says: &str| {
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        assert!(err.contains(says), "{says:?} not in {err}");
+        assert!(!err.contains("panicked"), "{err}");
+    };
+    check(
+        chat(&["--template-arg", "enable_thinking"]),
+        2,
+        "NAME=VALUE",
+    );
+    check(chat(&["--template-arg", "=1"]), 2, "NAME=VALUE");
+    check(chat(&["--think-budget", "0"]), 2, "think-budget");
+    let file = |name: &str, text: &str| {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let missing = tmp.path().join("nope.json");
+    check(chat(&["--tools", missing.to_str().unwrap()]), 1, "--tools");
+    check(
+        chat(&["--tools", &file("a.json", "[{\"name\": ")]),
+        1,
+        "not JSON",
+    );
+    check(
+        chat(&["--tools", &file("b.json", &"[".repeat(100_000))]),
+        1,
+        "not JSON",
+    );
+    check(
+        chat(&["--tools", &file("c.json", r#"{"name": "w5"}"#)]),
+        1,
+        "array of tool objects",
+    );
+    check(
+        chat(&["--tools", &file("d.json", r#"["w5"]"#)]),
+        1,
+        "array of tool objects",
+    );
+    check(chat(&["--template-arg", "messages=[]"]), 1, "messages");
+    check(
+        turbonnx(&["generate", m, "--prompt", "w7", "--template-arg", "x=1"]),
+        1,
+        "--chat only",
+    );
+    check(chat(&["--stop", ""]), 1, "stop string is empty");
+    check(chat(&["--think-budget", "64"]), 3, "LlamaForCausalLM");
+    // a value that is not JSON is a string; one nested past serde_json's limit is one too.
+    let deep = format!("x={}", "[".repeat(200));
+    let out = chat(&["--template-arg", &deep, "--template-arg", "y=not json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// `chat` with `input` on stdin.
+fn chat_with(args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
+        .arg("chat")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A chat that refuses its flags or its cache exits before it reads stdin, so the write can
+    // fail with BrokenPipe; the caller's checks on the exit status and output then decide.
+    match child.stdin.take().unwrap().write_all(input.as_bytes()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        r => r.unwrap(),
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// `--prompt-cache`: the first run writes the file, through a temp file that does not stay; the
+/// next run reuses all of the prompt but its last token and generates the same ids, greedy and
+/// seeded, as a run without the flag; `--json` reports `reused` and `ttft_ms`. A file for another
+/// model, a damaged file and a file that is not a cache each exit 1 naming the file, and are left
+/// as they were; a file that cannot be written exits 1 after the output. `chat` reads and writes
+/// the file too.
+#[test]
+fn prompt_cache_reuses_a_prompt_across_runs() {
+    let tmp = TempDir::new("prompt_cache");
+    let model = tmp.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    tiny_llm(&model);
+    let m = model.to_str().unwrap();
+    let cache = tmp.path().join("p.cache");
+    let c = cache.to_str().unwrap();
+    for sampling in [&["--greedy"][..], &["--temperature", "1", "--seed", "3"]] {
+        let _ = std::fs::remove_file(&cache);
+        let args = [
+            &[
+                "generate",
+                m,
+                "--chat",
+                "w7 w8 w9 w10",
+                "--max-tokens",
+                "24",
+                "--json",
+            ][..],
+            sampling,
+        ]
+        .concat();
+        let plain = generate_json(&args);
+        assert_eq!(plain["reused"], 0);
+        assert!(plain["ttft_ms"].as_f64().unwrap() > 0.0, "{plain}");
+        let with = [&args[..], &["--prompt-cache", c]].concat();
+        let cold = generate_json(&with);
+        assert_eq!((&cold["ids"], &cold["reused"]), (&plain["ids"], &0.into()));
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let warm = generate_json(&with);
+        let prompt_len = plain["prompt_ids"].as_array().unwrap().len();
+        assert_eq!(
+            (&warm["ids"], &warm["reused"]),
+            (&plain["ids"], &(prompt_len - 1).into())
+        );
+        assert!(warm["ttft_ms"].as_f64().unwrap() > 0.0, "{warm}");
+    }
+
+    let check = |out: Output, says: &str| {
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains(says) && err.contains(c),
+            "{says:?} not in {err}"
+        );
+        assert!(!err.contains("panicked"), "{err}");
+    };
+    let run = |m: &str| turbonnx(&["generate", m, "--prompt", "w7", "--prompt-cache", c]);
+    let good = std::fs::read(&cache).unwrap();
+    // another model: one weight value changed.
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    tiny_llm(&other);
+    let weights = other.join("model.safetensors");
+    let mut bytes = std::fs::read(&weights).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&weights, bytes).unwrap();
+    check(run(other.to_str().unwrap()), "another model");
+    assert_eq!(std::fs::read(&cache).unwrap(), good);
+    check(
+        chat_with(&[other.to_str().unwrap(), "--prompt-cache", c], "w7\n"),
+        "another model",
+    );
+    let mut damaged = good.clone();
+    damaged[good.len() / 2] ^= 4;
+    std::fs::write(&cache, &damaged).unwrap();
+    check(run(m), "damaged");
+    assert_eq!(std::fs::read(&cache).unwrap(), damaged);
+    std::fs::write(&cache, "not a cache").unwrap();
+    check(run(m), "not a turbonnx prompt cache");
+    // a cache that cannot be written exits 1, after the output is printed.
+    let nowhere = tmp.path().join("missing").join("p.cache");
+    let out = turbonnx(&[
+        "generate",
+        m,
+        "--prompt",
+        "w7",
+        "--max-tokens",
+        "3",
+        "--json",
+        "--prompt-cache",
+        nowhere.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let printed: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(printed["ids"].as_array().unwrap().len(), 3);
+    assert!(stderr(&out).contains("missing"), "{}", stderr(&out));
+
+    std::fs::remove_file(&cache).unwrap();
+    let chat = |input: &str| {
+        let out = chat_with(
+            &[m, "--greedy", "--max-tokens", "6", "--prompt-cache", c],
+            input,
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let first = chat("w7 w8\n");
+    assert!(cache.is_file());
+    assert_eq!(chat("w7 w8\n"), first);
+    // the cache is used, not just read: the same file with every key and value changed (its
+    // checksum made right) changes the reply, and the file as written gives the first reply again.
+    let good = std::fs::read(&cache).unwrap();
+    std::fs::write(&cache, with_rows_set(&good, 5.0)).unwrap();
+    assert_ne!(chat("w7 w8\n"), first);
+    std::fs::write(&cache, &good).unwrap();
+    assert_eq!(chat("w7 w8\n"), first);
+}
+
+/// A prompt cache file with every key and value set to `x` and its sha256 made right.
+fn with_rows_set(file: &[u8], x: f32) -> Vec<u8> {
+    use sha2::Digest;
+    // magic, format, turbonnx version (length byte + text), fingerprint, layer count, shapes.
+    let version = usize::from(file[12]);
+    let layers_at = 13 + version + 32;
+    let layers = u32::from_le_bytes(file[layers_at..layers_at + 4].try_into().unwrap()) as usize;
+    let n_at = layers_at + 4 + layers * 8;
+    let n = u64::from_le_bytes(file[n_at..n_at + 8].try_into().unwrap()) as usize;
+    let rows = n_at + 8 + 4 * n;
+    let body = file.len() - 32;
+    let mut out = file.to_vec();
+    for v in out[rows..body].as_chunks_mut::<4>().0 {
+        v.copy_from_slice(&x.to_le_bytes());
+    }
+    let sum = sha2::Sha256::digest(&out[..body]);
+    out[body..].copy_from_slice(&sum);
+    out
+}
+
+/// The fingerprint a cache is saved under is the one taken when the model loaded: weights
+/// replaced while `chat` runs do not get the old weights' keys and values saved as theirs, so
+/// the new weights refuse the file.
+#[test]
+fn prompt_cache_is_saved_under_the_fingerprint_taken_at_load() {
+    use std::io::{Read, Write};
+    let tmp = TempDir::new("prompt_cache_mid_run");
+    let model = tmp.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    tiny_llm(&model);
+    let m = model.to_str().unwrap();
+    let cache = tmp.path().join("p.cache");
+    let c = cache.to_str().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
+        .args([
+            "chat",
+            m,
+            "--greedy",
+            "--max-tokens",
+            "4",
+            "--prompt-cache",
+            c,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"w7 w8\n").unwrap();
+    stdin.flush().unwrap();
+    // the turn is done once the second prompt is printed.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while seen.windows(2).filter(|w| w == b"> ").count() < 2 {
+        assert_eq!(stdout.read(&mut byte).unwrap(), 1, "{seen:?}");
+        seen.push(byte[0]);
+    }
+    let weights = model.join("model.safetensors");
+    let mut bytes = std::fs::read(&weights).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let staged = model.join("staged.bin");
+    std::fs::write(&staged, bytes).unwrap();
+    std::fs::rename(&staged, &weights).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(cache.is_file());
+    let run = turbonnx(&["generate", m, "--prompt", "w7", "--prompt-cache", c]);
+    let err = stderr(&run);
+    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert!(err.contains("another model"), "{err}");
+}
+
+/// The fingerprint is taken before the model loads: weights replaced between the two (held
+/// open by the test pause) get their keys and values saved under the old fingerprint, which
+/// the weights now on disk refuse. Needs `--features test-hooks` for the pause.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn prompt_cache_fingerprint_is_taken_before_the_model_loads() {
+    use std::io::{Read, Write};
+    let tmp = TempDir::new("prompt_cache_before_load");
+    let model = tmp.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    tiny_llm(&model);
+    let m = model.to_str().unwrap();
+    let cache = tmp.path().join("p.cache");
+    let c = cache.to_str().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
+        .args(["generate", m, "--prompt", "w7 w8", "--max-tokens", "4"])
+        .args(["--prompt-cache", c])
+        .env("TURBONNX_TEST_PAUSE_BEFORE_LOAD", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while !seen.ends_with(b"fingerprinted\n") {
+        assert_eq!(err.read(&mut byte).unwrap(), 1, "{seen:?}");
+        seen.push(byte[0]);
+    }
+    let weights = model.join("model.safetensors");
+    let mut bytes = std::fs::read(&weights).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let staged = model.join("staged.bin");
+    std::fs::write(&staged, bytes).unwrap();
+    std::fs::rename(&staged, &weights).unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    err.read_to_end(&mut seen).unwrap();
+    let said = String::from_utf8_lossy(&seen);
+    assert!(out.status.success(), "{said}");
+    assert!(cache.is_file());
+    let run = turbonnx(&["generate", m, "--prompt", "w7", "--prompt-cache", c]);
+    let err = stderr(&run);
+    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert!(err.contains("another model"), "{err}");
+}
+
+/// `bench` on a model directory times one forward per row count after `--context` positions
+/// and reports each count's median and its ratio to the first. The cache is rolled back to
+/// `--context` after every call, so each count is timed after the same positions.
+#[test]
+fn bench_on_a_model_dir_times_forward_per_row_count() {
+    let tmp = TempDir::new("bench_rows");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let json = bench_json(&[
+        "bench",
+        m,
+        "--rows",
+        "1,3",
+        "--context",
+        "5",
+        "--iters",
+        "2",
+        "--warmup",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(json["context"], 5);
+    let rows = json["forward"].as_array().unwrap();
+    let counts: Vec<_> = rows.iter().map(|r| r["rows"].as_u64().unwrap()).collect();
+    assert_eq!(counts, [1, 3]);
+    assert_eq!(rows[0]["ratio"], 1.0);
+    assert!(rows.iter().all(|r| r["median_ms"].as_f64().unwrap() > 0.0));
+    assert_eq!(json["context_after"], 5, "the cache was not rolled back");
+    // the load average is a number on Unix and null where the OS gives none, never a 0.
+    for key in ["load_before", "load_after"] {
+        assert_eq!(json[key].is_number(), cfg!(unix), "{key}: {}", json[key]);
+        assert_eq!(json[key].is_null(), !cfg!(unix), "{key}: {}", json[key]);
+    }
+    assert_eq!(json["all_logits"], false);
+    let json = bench_json(&[
+        "bench",
+        m,
+        "--rows",
+        "4",
+        "--context",
+        "5",
+        "--iters",
+        "1",
+        "--all-logits",
+        "--json",
+    ]);
+    assert_eq!(
+        (&json["all_logits"], &json["context_after"]),
+        (&true.into(), &5.into())
+    );
+}
+
+/// A row count of 0, alone or in a list, is a usage error, as `--iters 0` is.
+#[test]
+fn bench_rows_zero_is_a_usage_error() {
+    let tmp = TempDir::new("bench_rows_zero");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    for rows in ["0", "1,0,2"] {
+        let out = turbonnx(&["bench", m, "--rows", rows]);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{rows}: {err}");
+        assert!(err.contains("--rows"), "{rows}: {err}");
+    }
+}
+
+/// Each ONNX-only flag on a model directory is a usage error naming the flag and what it
+/// applies to, never silently ignored.
+#[test]
+fn bench_on_a_model_dir_refuses_onnx_only_flags() {
+    let tmp = TempDir::new("bench_rows_onnx_flags");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    for flag in [
+        &["--dims", "n=1"][..],
+        &["--inputs", m],
+        &["--profile"],
+        &["--prefer-speed"],
+    ] {
+        let out = turbonnx(&[&["bench", m, "--iters", "1"][..], flag].concat());
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{flag:?}: {err}");
+        assert!(
+            err.contains(flag[0]) && err.contains("applies only to an .onnx file"),
+            "{flag:?}: {err}"
+        );
+    }
+}
+
+/// `--rows`, `--context` or `--all-logits` on an .onnx file is a usage error naming the flag,
+/// never silently ignored.
+#[test]
+fn bench_on_an_onnx_file_refuses_model_dir_flags() {
+    for flag in [
+        &["--rows", "1,2"][..],
+        &["--context", "8"],
+        &["--all-logits"],
+    ] {
+        let out = turbonnx(&[&["bench", TEST_ADD_MODEL, "--iters", "1"][..], flag].concat());
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{flag:?}: {err}");
+        assert!(
+            err.contains(flag[0]) && err.contains("applies only to a model directory"),
+            "{flag:?}: {err}"
+        );
+        assert!(err.contains("Usage: turbonnx bench "), "{flag:?}: {err}");
+    }
+}
+
+/// `--lookup K`: off by default (`lookup` null in `--json`). With it, a greedy run counts its
+/// drafts in `lookup`, and on aarch64 (where each verify row keeps a plain step's bits) gives the
+/// plain run's ids, text and stop, with a stop string too, streams the same text, and leaves a
+/// prompt cache file byte for byte the plain run's. 0 or 16 is a usage error; with sampling
+/// (flags, or a generation_config.json that samples) it exits 1 saying greedy is needed.
+#[test]
+fn generate_lookup_gives_the_plain_greedy_run() {
+    let tmp = TempDir::new("generate_lookup");
+    let model = tmp.path().join("model");
+    std::fs::create_dir(&model).unwrap();
+    tiny_llm(&model);
+    let m = model.to_str().unwrap();
+    let base = [
+        "generate",
+        m,
+        "--prompt",
+        "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w1 w2 w3",
+        "--max-tokens",
+        "40",
+        "--greedy",
+    ];
+    let json = |extra: &[&str]| generate_json(&[&base[..], &["--json"], extra].concat());
+    let plain = json(&[]);
+    assert!(plain["lookup"].is_null(), "{plain}");
+    let with = json(&["--lookup", "8"]);
+    let l = &with["lookup"];
+    assert_eq!(l["k"], 8);
+    let (drafted, accepted) = (
+        l["drafted"].as_u64().unwrap(),
+        l["accepted"].as_u64().unwrap(),
+    );
+    assert!(
+        accepted > 0 && accepted < drafted,
+        "needs accepts and misses: {with}"
+    );
+    assert_eq!(
+        l["acceptance"].as_f64().unwrap(),
+        accepted as f64 / drafted as f64
+    );
+    assert!(
+        l["verifies"].as_u64().unwrap() > 0 && l["cool_downs"].is_u64(),
+        "{with}"
+    );
+    assert!(with["decode_ms"].as_f64().unwrap() >= 0.0, "{with}");
+    #[cfg(target_arch = "aarch64")]
+    {
+        for key in ["ids", "text", "stop"] {
+            assert_eq!(with[key], plain[key], "{key}");
+        }
+        // a stop string from the 12th generated token.
+        let ids = plain["ids"].as_array().unwrap();
+        let stop = format!("w{} w", ids[11]);
+        let stopped = json(&["--stop", &stop]);
+        assert_eq!(stopped["stop"], "stop_string");
+        let stopped_with = json(&["--stop", &stop, "--lookup", "8"]);
+        for key in ["ids", "text", "stop", "stop_reason"] {
+            assert_eq!(stopped_with[key], stopped[key], "{key}");
+        }
+        let streamed = |extra: &[&str]| {
+            let out = turbonnx(&[&base[..], extra].concat());
+            assert!(out.status.success(), "{}", stderr(&out));
+            stdout(&out)
+        };
+        assert_eq!(streamed(&["--lookup", "8"]), streamed(&[]));
+        // Task 9g: the prompt cache holds only the positions taken, as after a plain run.
+        for extra in [&[][..], &["--stop", &stop]] {
+            let (a, b) = (tmp.path().join("a.cache"), tmp.path().join("b.cache"));
+            json(&[extra, &["--prompt-cache", a.to_str().unwrap()]].concat());
+            json(
+                &[
+                    extra,
+                    &["--prompt-cache", b.to_str().unwrap(), "--lookup", "8"],
+                ]
+                .concat(),
+            );
+            assert!(
+                std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(),
+                "{extra:?}"
+            );
+            std::fs::remove_file(a).unwrap();
+            std::fs::remove_file(b).unwrap();
+        }
+    }
+
+    for k in ["0", "16"] {
+        let out = turbonnx(&[&base[..], &["--lookup", k]].concat());
+        assert_eq!(out.status.code(), Some(2), "{k}: {}", stderr(&out));
+    }
+    let refused = |args: &[&str], what: &str| {
+        let out = turbonnx(args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{what}: {err}");
+        assert!(err.contains("--lookup needs greedy"), "{what}: {err}");
+    };
+    let sampled = ["generate", m, "--prompt", "w7", "--lookup", "4"];
+    refused(
+        &[&sampled[..], &["--temperature", "1"]].concat(),
+        "temperature",
+    );
+    refused(
+        &[&sampled[..], &["--temperature", "0", "--top-k", "5"]].concat(),
+        "top-k",
+    );
+    refused(
+        &[&sampled[..], &["--temperature", "1", "--seed", "3"]].concat(),
+        "seed",
+    );
+    std::fs::write(
+        model.join("generation_config.json"),
+        r#"{"eos_token_id": [], "do_sample": true}"#,
+    )
+    .unwrap();
+    refused(&sampled, "generation_config.json");
+}
+
+/// A `chat --json` session over stdin `input`, greedy, at most 40 tokens per turn.
+fn chat_json(m: &str, input: &[u8], extra: &[&str]) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_turbonnx"))
+        .args(["chat", m, "--max-tokens", "40", "--json"])
+        .args(extra)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // A chat that refuses its flags exits before it reads stdin, so the write can fail with
+    // BrokenPipe; the caller's checks on the exit status and output then decide.
+    match stdin.write_all(input) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        r => r.unwrap(),
+    }
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// Every stdout line of a `chat --json` session parsed, after asserting it succeeded.
+fn chat_turns(m: &str, input: &[u8], extra: &[&str]) -> Vec<serde_json::Value> {
+    let out = chat_json(m, input, &[&["--greedy"][..], extra].concat());
+    assert!(out.status.success(), "{}", stderr(&out));
+    (stdout(&out).lines())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l:?}")))
+        .collect()
+}
+
+/// `chat --lookup K --json`: one object per turn, `lookup` counting drafts; on aarch64 each
+/// turn's ids, text, stop and reused prompt equal the plain greedy chat's, and the prompt cache
+/// saved at the end is byte for byte the plain chat's, also when a stop string ends a turn
+/// inside an accepted run (rejected draft rows left past the last token). With sampling it
+/// exits 1 saying greedy is needed, before the first turn.
+#[test]
+fn chat_lookup_gives_the_plain_greedy_turns() {
+    let tmp = TempDir::new("chat_lookup");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let input = b"w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w1 w2 w3\nw4 w5 w6 w4 w5\n";
+    let turns = |extra: &[&str]| {
+        let t = chat_turns(m, input, extra);
+        assert_eq!(t.len(), 2, "{t:?}");
+        t
+    };
+    let plain = turns(&[]);
+    let with = turns(&["--lookup", "8"]);
+    assert!(plain.iter().all(|t| t["lookup"].is_null()), "{plain:?}");
+    assert!(with.iter().all(|t| t["lookup"]["k"] == 8), "{with:?}");
+    let drafted: u64 = (with.iter())
+        .map(|t| t["lookup"]["drafted"].as_u64().unwrap())
+        .sum();
+    assert!(drafted > 0, "{with:?}");
+    #[cfg(target_arch = "aarch64")]
+    {
+        let same = |plain: &[serde_json::Value], with: &[serde_json::Value]| {
+            for (p, w) in plain.iter().zip(with) {
+                for key in ["prompt_ids", "ids", "text", "stop", "reused"] {
+                    assert_eq!(w[key], p[key], "{key}");
+                }
+            }
+        };
+        same(&plain, &with);
+        // a stop string from the first turn's 12th token, inside an accepted run.
+        let ids = plain[0]["ids"].as_array().unwrap();
+        let stop = format!("w{} w", ids[11]);
+        // the cache saved at the end holds only the positions taken, as after a plain chat.
+        let (a, b) = (tmp.path().join("a.cache"), tmp.path().join("b.cache"));
+        for extra in [&[][..], &["--stop", &stop]] {
+            let p = turns(&[extra, &["--prompt-cache", a.to_str().unwrap()]].concat());
+            let w = turns(
+                &[
+                    extra,
+                    &["--prompt-cache", b.to_str().unwrap(), "--lookup", "8"],
+                ]
+                .concat(),
+            );
+            same(&p, &w);
+            assert!(
+                std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(),
+                "{extra:?}"
+            );
+            std::fs::remove_file(&a).unwrap();
+            std::fs::remove_file(&b).unwrap();
+            if !extra.is_empty() {
+                assert_eq!(p[0]["stop"], "stop_string", "{p:?}");
+            }
+        }
+    }
+
+    let out = chat_json(m, input, &["--lookup", "4", "--temperature", "1"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("--lookup needs greedy"), "{err}");
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+}
+
+/// A `chat --json` turn that fails (a prompt past the model's 256 positions) prints nothing
+/// on stdout, as `generate --json` does, and its error on stderr: every stdout line is still
+/// one JSON object, one per turn that ran, and the chat goes on after it.
+#[test]
+fn a_failed_chat_json_turn_prints_no_stdout_line() {
+    let tmp = TempDir::new("chat_json_error");
+    tiny_llm(tmp.path());
+    let m = tmp.path().to_str().unwrap();
+    let long = vec!["w5"; 300].join(" ");
+    let input = format!("w1 w2\n{long}\nw3 w4\n");
+    let out = chat_json(m, input.as_bytes(), &["--greedy"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("error: "), "{}", stderr(&out));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
+    assert_eq!(lines.len(), 2, "{text:?}");
+    for line in lines {
+        let turn: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(turn["ids"].is_array(), "{line}");
+    }
+}
+
+/// `turbonnx info`'s text and `--json` output, pinned on a model built here: a fixed, a
+/// symbolic and a valueless dim, a tensor with no shape, a scalar, a sequence input, an element
+/// type turbonnx can't hold, both spellings of the default domain, a custom domain, and an
+/// unsupported op seen twice.
+#[test]
+fn info_output_is_pinned() {
+    use prost::Message;
+    use turbonnx_onnx::__private::onnx::tensor_shape_proto::{Dimension, dimension::Value as Dim};
+    use turbonnx_onnx::__private::onnx::{
+        GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorShapeProto, TypeProto,
+        ValueInfoProto, type_proto,
+    };
+
+    let tensor = |name: &str, elem_type: i32, dims: Option<Vec<Option<Dim>>>| ValueInfoProto {
+        name: name.to_string(),
+        r#type: Some(TypeProto {
+            value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                elem_type,
+                shape: dims.map(|d| TensorShapeProto {
+                    dim: d
+                        .into_iter()
+                        .map(|value| Dimension {
+                            value,
+                            ..Default::default()
+                        })
+                        .collect(),
+                }),
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sequence = ValueInfoProto {
+        name: "seq".to_string(),
+        r#type: Some(TypeProto {
+            value: Some(type_proto::Value::SequenceType(Box::default())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let node = |domain: &str, op: &str| NodeProto {
+        domain: domain.to_string(),
+        op_type: op.to_string(),
+        input: vec!["x".to_string()],
+        output: vec![format!("{op}_{domain}")],
+        ..Default::default()
+    };
+    let opset = |domain: &str, version: i64| OperatorSetIdProto {
+        domain: domain.to_string(),
+        version,
+    };
+    let model = ModelProto {
+        ir_version: 9,
+        opset_import: vec![
+            opset("", 17),
+            opset("com.microsoft", 1),
+            opset("ai.onnx.ml", 3),
+        ],
+        graph: Some(GraphProto {
+            node: vec![
+                node("", "Relu"),
+                node("ai.onnx", "Relu"),
+                node("com.microsoft", "Gelu"),
+                node("", "Foo"),
+                node("ai.onnx", "Foo"),
+                node("ai.onnx.ml", "Bar"),
+            ],
+            input: vec![
+                tensor(
+                    "x",
+                    1,
+                    Some(vec![
+                        Some(Dim::DimValue(1)),
+                        Some(Dim::DimParam("batch".to_string())),
+                        None,
+                    ]),
+                ),
+                tensor("half", 10, Some(vec![Some(Dim::DimValue(2))])),
+                tensor("ids", 7, None),
+                sequence,
+            ],
+            output: vec![
+                tensor("y", 1, Some(vec![Some(Dim::DimParam("batch".to_string()))])),
+                tensor("flag", 9, Some(vec![])),
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let tmp = TempDir::new("info_pinned");
+    let path = tmp.path().join("model.onnx");
+    std::fs::write(&path, model.encode_to_vec()).unwrap();
+    let path = path.to_str().unwrap();
+
+    let text = turbonnx(&["info", path]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    let json = turbonnx(&["info", path, "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let want_text = "\
+IR version: 9
+Opsets:
+  ai.onnx: 17
+  com.microsoft: 1
+  ai.onnx.ml: 3
+Inputs:
+  x: f32 [1, batch, ?]
+  half: onnx_dtype_10 [2]
+  ids: i64 []
+  seq: unknown []
+Outputs:
+  y: f32 [batch]
+  flag: bool []
+Ops:
+  Foo: 2
+  Relu: 2
+  ai.onnx.ml::Bar: 1
+  com.microsoft::Gelu: 1
+Unsupported ops: com.microsoft::Gelu, Foo, ai.onnx.ml::Bar
+";
+    assert_eq!(stdout(&text), want_text);
+    let want_json = concat!(
+        r#"{"ir_version":9,"opsets":[{"domain":"","version":17},"#,
+        r#"{"domain":"com.microsoft","version":1},{"domain":"ai.onnx.ml","version":3}],"#,
+        r#""inputs":[{"name":"x","dtype":"f32","dims":[1,"batch",null]},"#,
+        r#"{"name":"half","dtype":"onnx_dtype_10","dims":[2]},"#,
+        r#"{"name":"ids","dtype":"i64","dims":[]},{"name":"seq","dtype":"unknown","dims":[]}],"#,
+        r#""outputs":[{"name":"y","dtype":"f32","dims":["batch"]},"#,
+        r#"{"name":"flag","dtype":"bool","dims":[]}],"#,
+        r#""ops":{"Foo":2,"Relu":2,"ai.onnx.ml::Bar":1,"com.microsoft::Gelu":1},"#,
+        r#""unsupported":["com.microsoft::Gelu","Foo","ai.onnx.ml::Bar"]}"#,
+        "\n"
+    );
+    assert_eq!(stdout(&json), want_json);
 }

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 use turbonnx_core::{Result, TurbonnxError};
@@ -14,7 +15,9 @@ use super::{INDEX_FILE, NON_WEIGHT_FILES, is_root_safetensors, sha256_file};
 use crate::path_error;
 
 const LOCK_FILE: &str = ".turbonnx-fetch.lock";
-const MANIFEST_FILE: &str = ".turbonnx-fetch.json";
+pub(super) const MANIFEST_FILE: &str = ".turbonnx-fetch.json";
+/// How long [`prepare_dest`] waits for a held lock before it fails.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// `owner/name`, each part `[A-Za-z0-9._-]+`, not starting with `.` or `-`,
 /// and no `..` anywhere.
@@ -52,10 +55,12 @@ pub(super) fn check_remote_path(path: &str) -> Result<()> {
     }
 }
 
-/// Creates `dest` and takes an OS lock on its lock file; a second fetch into it fails while
-/// the returned file is open. The kernel drops the lock when the process ends, however it ends,
-/// so the file stays (unlinking a locked file would let a waiter lock a dead inode). A symlink
-/// at the lock file's name is refused, not followed.
+/// Creates `dest` and takes an OS lock on its lock file, waiting up to [`LOCK_WAIT`] for it; a
+/// second fetch into it fails while the returned file is open, and so does one that starts
+/// while [`add_stamps`] holds the lock for longer than that.
+/// The kernel drops the lock when the process ends, however it ends, so the file stays
+/// (unlinking a locked file would let a waiter lock a dead inode). A symlink at the lock file's
+/// name is refused, not followed.
 pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, File)> {
     fs::create_dir_all(dest)?;
     let dest = dest.canonicalize()?;
@@ -65,10 +70,19 @@ pub(super) fn prepare_dest(dest: &Path) -> Result<(PathBuf, File)> {
     let lock = no_follow(&mut options)
         .open(&path)
         .map_err(|e| path_error(&path, e))?;
-    match lock.try_lock() {
+    // A process spawned by any thread while a fetch holds the lock shares it until that
+    // process execs, so a lock can outlive its fetch by a moment: wait that out.
+    let deadline = Instant::now() + LOCK_WAIT;
+    let mut tried = lock.try_lock();
+    while matches!(tried, Err(TryLockError::WouldBlock)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+        tried = lock.try_lock();
+    }
+    match tried {
         Ok(()) => Ok((dest, lock)),
         Err(TryLockError::WouldBlock) => Err(TurbonnxError::Io(io::Error::other(format!(
-            "another turbonnx fetch is writing to {}",
+            "another turbonnx fetch is writing to {}, or a prompt-cache fingerprint is \
+             recording its files' stamps there for a moment; try again once it is done",
             dest.display()
         )))),
         Err(TryLockError::Error(e)) => Err(path_error(&path, e)),
@@ -92,13 +106,39 @@ pub(super) fn no_follow(options: &mut OpenOptions) -> &mut OpenOptions {
     options
 }
 
-/// A regular file with no other hard link, so writing it changes no other name.
-pub(super) fn is_own_file(meta: &Metadata) -> bool {
+/// `meta` (of `path`, not followed) is a regular file with no other hard link, so writing it
+/// changes no other name.
+pub(super) fn is_own_file(path: &Path, meta: &Metadata) -> bool {
+    meta.is_file() && single_link(meta, || File::open(path))
+}
+
+/// [`is_own_file`] for the file `file` has open, read from its handle rather than a name.
+pub(super) fn is_own_open_file(file: &File) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    Ok(meta.is_file() && single_link(&meta, || file.try_clone()))
+}
+
+/// A regular file's link count is 1: from `meta` on Unix, from the handle `open` gives on
+/// Windows (a file that can't be read is not taken as single), and taken as 1 elsewhere.
+fn single_link(meta: &Metadata, open: impl FnOnce() -> io::Result<File>) -> bool {
     #[cfg(unix)]
-    let single = std::os::unix::fs::MetadataExt::nlink(meta) == 1;
-    #[cfg(not(unix))]
-    let single = true;
-    meta.is_file() && single
+    let single = {
+        let _ = open;
+        std::os::unix::fs::MetadataExt::nlink(meta) == 1
+    };
+    #[cfg(windows)]
+    let single = {
+        let _ = meta;
+        open()
+            .and_then(|f| turbonnx_core::file_id::file_identity(&f))
+            .is_ok_and(|(links, _)| links == 1)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let single = {
+        let _ = (meta, open);
+        true
+    };
+    single
 }
 
 /// Creates `path` empty and new: whatever is at the name (a symlink, a hard link, an older
@@ -116,24 +156,65 @@ pub(super) fn create_new(path: &Path) -> Result<File> {
 }
 
 /// What a name held when fetch checked it: device, inode, size and modification time.
-type Identity = (u64, u64, u64, Option<SystemTime>);
+type Identity = (u64, u128, u64, Option<SystemTime>);
 
-fn identity(meta: &Metadata) -> Identity {
+fn identity(path: &Path, meta: &Metadata) -> Identity {
     #[cfg(unix)]
     let (dev, ino) = {
         use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
+        let _ = path;
+        (meta.dev(), u128::from(meta.ino()))
     };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0, 0);
+    // A file whose id can't be read keeps (0, 0); its size and modification time still count.
+    #[cfg(windows)]
+    let (dev, ino) = if meta.is_file() {
+        File::open(path)
+            .and_then(|f| turbonnx_core::file_id::file_identity(&f))
+            .map_or((0, 0), |(_, id)| id)
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (dev, ino) = {
+        let _ = path;
+        (0, 0)
+    };
     (dev, ino, meta.len(), meta.modified().ok())
+}
+
+/// A file's device, inode and status-change time (seconds, nanoseconds). User tools cannot set
+/// ctime back, and replacing a file (`cp -p` over it, `mv` onto it, any write) changes it.
+/// On a filesystem with coarse timestamps (1 s on HFS+ and ext3) a write within the same tick
+/// as the recorded stamp keeps the ctime; the inode and size still have to match.
+pub(super) type Stamp = (u64, u64, i64, i64);
+
+/// `None` where the platform has no inode or ctime: such a file is always hashed.
+pub(super) fn stamp(meta: &Metadata) -> Option<Stamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// A recorded file: its size and sha256 when written and, once known, its [`Stamp`] then.
+#[derive(Debug, Clone)]
+pub(super) struct Entry {
+    pub(super) size: u64,
+    pub(super) sha256: String,
+    pub(super) stamp: Option<Stamp>,
 }
 
 /// The files fetch wrote in a destination, each with the size and sha256 it had when written,
 /// and what this fetch found at the names it may replace or remove.
 pub(super) struct Record {
     dest: PathBuf,
-    files: BTreeMap<String, (u64, String)>,
+    files: BTreeMap<String, Entry>,
     /// The recorded files `claim` verified, as they were then; any other name must be empty.
     seen: HashMap<String, Identity>,
     /// Recorded files whose sha256 is the listing's, so they need no download.
@@ -153,7 +234,7 @@ impl Record {
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(path_error(&path, e)),
-            Ok(meta) if self.seen.get(name) == Some(&identity(&meta)) => Ok(()),
+            Ok(meta) if self.seen.get(name) == Some(&identity(&path, &meta)) => Ok(()),
             Ok(_) => refuse_if_any(
                 &self.dest,
                 vec![name.to_string()],
@@ -176,11 +257,17 @@ impl Record {
 
     /// Moves the finished `from` to `name` and records it with `sha256`. The record is saved
     /// before the rename, so a fetch killed at any point leaves every file at a managed name
-    /// recorded: `name` is empty or holds the recorded file.
+    /// recorded: `name` is empty or holds the recorded file. The file's [`Stamp`] after the
+    /// rename (which changes its ctime) is recorded after it.
     pub(super) fn place(&mut self, from: &Path, name: &str, sha256: String) -> Result<()> {
         self.remove(name)?;
         let size = fs::metadata(from).map_err(|e| path_error(from, e))?.len();
-        self.files.insert(name.to_string(), (size, sha256));
+        let entry = Entry {
+            size,
+            sha256,
+            stamp: None,
+        };
+        self.files.insert(name.to_string(), entry);
         self.save()?;
         if let Err(e) = self.check(name) {
             self.files.remove(name);
@@ -188,14 +275,28 @@ impl Record {
             return Err(e);
         }
         let target = self.dest.join(name);
-        fs::rename(from, &target).map_err(|e| path_error(&target, e))
+        fs::rename(from, &target).map_err(|e| path_error(&target, e))?;
+        if let (Ok(meta), Some(entry)) = (fs::symlink_metadata(&target), self.files.get_mut(name)) {
+            entry.stamp = stamp(&meta);
+            // a record left without the stamp only means the file is hashed once more.
+            let _ = self.save();
+        }
+        Ok(())
     }
 
     fn save(&self) -> Result<()> {
         let files: Map<String, Value> = self
             .files
             .iter()
-            .map(|(name, (size, sha))| (name.clone(), json!({"size": size, "sha256": sha})))
+            .map(|(name, e)| {
+                let mut v = json!({"size": e.size, "sha256": e.sha256});
+                if let Some((dev, ino, sec, nsec)) = e.stamp {
+                    v["dev"] = dev.into();
+                    v["ino"] = ino.into();
+                    v["ctime"] = json!([sec, nsec]);
+                }
+                (name.clone(), v)
+            })
             .collect();
         let json = serde_json::to_vec_pretty(&json!({ "files": files }))
             .map_err(|e| TurbonnxError::Model(format!("cannot write {MANIFEST_FILE}: {e}")))?;
@@ -208,8 +309,47 @@ impl Record {
     }
 }
 
-/// Reads `dest`'s record; an empty one when there is none.
-fn read_record(dest: &Path) -> Result<BTreeMap<String, (u64, String)>> {
+/// Records the stamps of files whose sha256 was just computed to be the recorded one, under the
+/// fetch lock; `found` holds `(name, size, sha256, stamp)`. Best effort: a held lock, a changed
+/// entry or any error leaves the record as it was, and the files are hashed again next time.
+/// A `turbonnx fetch` into `dest` that starts while this holds the lock waits up to
+/// [`LOCK_WAIT`] for it, and fails, saying so, only if this still holds it then.
+pub(super) fn add_stamps(dest: &Path, found: &[(String, u64, String, Stamp)]) {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    let Ok(lock) = no_follow(&mut options).open(dest.join(LOCK_FILE)) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let Ok(mut files) = read_record(dest) else {
+        return;
+    };
+    let mut changed = false;
+    for (name, size, sha, st) in found {
+        if let Some(e) = files.get_mut(name)
+            && e.size == *size
+            && e.sha256 == *sha
+        {
+            e.stamp = Some(*st);
+            changed = true;
+        }
+    }
+    if changed {
+        let record = Record {
+            dest: dest.to_path_buf(),
+            files,
+            seen: HashMap::new(),
+            known_good: HashSet::new(),
+        };
+        let _ = record.save();
+    }
+}
+
+/// Reads `dest`'s record; an empty one when there is none. A stamp that is missing or
+/// malformed is `None`.
+pub(super) fn read_record(dest: &Path) -> Result<BTreeMap<String, Entry>> {
     let path = dest.join(MANIFEST_FILE);
     let raw = match fs::read(&path) {
         Ok(raw) => raw,
@@ -240,7 +380,24 @@ fn read_record(dest: &Path) -> Result<BTreeMap<String, (u64, String)>> {
         let (Some(size), Some(sha)) = (size, sha) else {
             return Err(bad(format!("{name:?} has no size and sha256")));
         };
-        out.insert(name.clone(), (size, sha.to_ascii_lowercase()));
+        let ctime = entry.get("ctime").and_then(Value::as_array);
+        let stamp = match (
+            entry.get("dev").and_then(Value::as_u64),
+            entry.get("ino").and_then(Value::as_u64),
+            ctime.and_then(|t| t.first()?.as_i64()),
+            ctime.and_then(|t| t.get(1)?.as_i64()),
+        ) {
+            (Some(dev), Some(ino), Some(sec), Some(nsec)) if ctime.map(Vec::len) == Some(2) => {
+                Some((dev, ino, sec, nsec))
+            }
+            _ => None,
+        };
+        let entry = Entry {
+            size,
+            sha256: sha.to_ascii_lowercase(),
+            stamp,
+        };
+        out.insert(name.clone(), entry);
     }
     Ok(out)
 }
@@ -282,7 +439,13 @@ pub(super) fn claim(dest: &Path, keep: &[&str], writes: &[(&str, Option<&str>)])
     let mut changed = Vec::new();
     let mut seen = HashMap::new();
     let mut known_good = HashSet::new();
-    for (name, (size, sha)) in &previous {
+    for (
+        name,
+        Entry {
+            size, sha256: sha, ..
+        },
+    ) in &previous
+    {
         let write = writes.iter().find(|(n, _)| n == name);
         if write.is_none() && keep.contains(&name.as_str()) {
             continue;
@@ -291,11 +454,11 @@ pub(super) fn claim(dest: &Path, keep: &[&str], writes: &[(&str, Option<&str>)])
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !is_own_file(&meta) || meta.len() != *size || sha256_file(&path)? != *sha {
+        if !is_own_file(&path, &meta) || meta.len() != *size || sha256_file(&path)? != *sha {
             changed.push(name.clone());
             continue;
         }
-        seen.insert(name.clone(), identity(&meta));
+        seen.insert(name.clone(), identity(&path, &meta));
         if write.is_some_and(|(_, listed)| *listed == Some(sha.as_str())) {
             known_good.insert(name.clone());
         }
@@ -347,7 +510,10 @@ pub(super) fn check_free_space(dir: &Path, planned: u64, min_free: u64) -> Resul
         .ancestors()
         .find(|a| a.is_dir())
         .unwrap_or(Path::new("."));
-    let free = free_bytes(existing)?;
+    // ponytail: a platform with no free-space query (neither unix nor windows) proceeds unchecked.
+    let Some(free) = free_bytes(existing)? else {
+        return Ok(());
+    };
     if free.saturating_sub(planned) < min_free {
         return Err(TurbonnxError::Io(io::Error::other(format!(
             "not enough disk space in {}: {free} bytes free, {planned} bytes planned, {min_free} bytes must stay free",
@@ -357,14 +523,41 @@ pub(super) fn check_free_space(dir: &Path, planned: u64, min_free: u64) -> Resul
     Ok(())
 }
 
+/// Bytes free to this user on `dir`'s disk; `None` where the platform has no way to ask.
 #[cfg(unix)]
-fn free_bytes(dir: &Path) -> Result<u64> {
+fn free_bytes(dir: &Path) -> Result<Option<u64>> {
     let stat = rustix::fs::statvfs(dir).map_err(io::Error::from)?;
-    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    Ok(Some(stat.f_bavail.saturating_mul(stat.f_frsize)))
 }
 
-#[cfg(not(unix))]
-fn free_bytes(_dir: &Path) -> Result<u64> {
-    // ponytail: no free-space query off unix; the guard never trips there.
-    Ok(u64::MAX)
+// Compile-checked only by CI's windows cell (no Windows std on the development host).
+#[cfg(windows)]
+fn free_bytes(dir: &Path) -> Result<Option<u64>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    // The `\\?\` form `canonicalize` gives reaches past MAX_PATH (260 characters). Some
+    // volumes (RAM disks, redirected or virtual filesystems) can't be canonicalized: their
+    // plain path is asked instead.
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated and outlives the call, which writes only `free` (the
+    // two other outputs are optional and null).
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    if !ok {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(Some(free))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn free_bytes(_dir: &Path) -> Result<Option<u64>> {
+    Ok(None)
 }

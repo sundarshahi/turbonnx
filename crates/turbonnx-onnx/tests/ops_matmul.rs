@@ -3,8 +3,8 @@
 mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_f32};
+use turbonnx_onnx::__private::onnx::AttributeProto;
 use turbonnx_onnx::TurbonnxError;
-use turbonnx_onnx::onnx::AttributeProto;
 
 /// The ops this file covers.
 const OPS: &[&str] = &["MatMul", "Gemm"];

@@ -6,15 +6,18 @@
 //! input tensor. Identity copies exactly when its input was lent, not moved,
 //! so it doubles as the probe for which values the executor moved.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto, ValueInfoProto,
 };
-use turbonnx_onnx::{Session, Tensor, ops};
+use turbonnx_onnx::__private::ops;
+use turbonnx_onnx::{Session, SessionOptions, Tensor};
 
 /// The copy counter is process-wide: tests that read it run one at a time.
 static COUNTER: Mutex<()> = Mutex::new(());
@@ -247,12 +250,13 @@ fn matmul_and_gemm_never_copy_an_initializer() {
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
     let w = ramp(&[3, 2]);
     let mut gemm = node("Gemm", &["x", "w2"], &["g"]);
-    gemm.attribute.push(turbonnx_onnx::onnx::AttributeProto {
-        name: "transB".to_string(),
-        r#type: 2, // INT
-        i: 1,
-        ..Default::default()
-    });
+    gemm.attribute
+        .push(turbonnx_onnx::__private::onnx::AttributeProto {
+            name: "transB".to_string(),
+            r#type: 2, // INT
+            i: 1,
+            ..Default::default()
+        });
     let s = session(
         vec![node("MatMul", &["x", "w"], &["m"]), gemm],
         &["x"],
@@ -330,7 +334,7 @@ fn from_path_closes_the_mapping_before_it_returns() {
     let mut constant = node("Constant", &[], &["c"]);
     constant
         .attribute
-        .push(turbonnx_onnx::onnx::AttributeProto {
+        .push(turbonnx_onnx::__private::onnx::AttributeProto {
             name: "value".to_string(),
             r#type: 4, // TENSOR
             t: Some(ramp(&[3]).to_proto("")),
@@ -362,7 +366,7 @@ fn from_path_closes_the_mapping_before_it_returns() {
 
     let s = Session::from_path(&path).expect("from_path");
     assert_eq!(
-        turbonnx_onnx::onnx::live_mappings(),
+        turbonnx_onnx::__private::onnx::live_mappings(),
         0,
         "the file is still mapped"
     );
@@ -378,23 +382,8 @@ fn from_path_closes_the_mapping_before_it_returns() {
 
 /// Set by `load_peak_rss_is_near_weight_size` for the child it spawns.
 const CHILD_ENV: &str = "TURBONNX_OWNERSHIP_LOAD_CHILD";
-
-/// Peak RSS of this process in bytes (`ru_maxrss`: bytes on macOS, KiB
-/// elsewhere).
-fn max_rss_bytes() -> u64 {
-    // SAFETY: `getrusage` only writes the plain-integer struct we pass.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
-        usage
-    };
-    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_vendor = "apple") {
-        raw
-    } else {
-        raw * 1024
-    }
-}
+/// Set beside `CHILD_ENV`: the child loads with `SessionOptions::prefer_speed(true)`.
+const PREFER_SPEED_ENV: &str = "TURBONNX_OWNERSHIP_LOAD_PREFER_SPEED";
 
 /// The child half of the load test: loads one model and prints its peak.
 /// A no-op unless the parent set `CHILD_ENV`.
@@ -404,9 +393,53 @@ fn load_rss_child() {
     let Some(path) = std::env::var_os(CHILD_ENV) else {
         return;
     };
-    let session = Session::from_path(&PathBuf::from(path)).expect("load");
-    println!("LOAD_MAX_RSS={}", max_rss_bytes());
+    let fast = std::env::var_os(PREFER_SPEED_ENV).is_some();
+    let opts = SessionOptions::default().prefer_speed(fast);
+    let session = Session::from_path_with_options(&PathBuf::from(path), opts).expect("load");
+    println!(
+        "LOAD_MAX_RSS={}",
+        common::peak_rss_bytes().expect("the load-peak bar is measured on Unix only")
+    );
     drop(session);
+}
+
+/// `$TURBONNX_FIXTURES`.
+fn fixtures_root() -> PathBuf {
+    std::env::var_os("TURBONNX_FIXTURES")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .expect("TURBONNX_FIXTURES is unset or empty")
+}
+
+/// The load peak of `model` in a fresh child process, with `prefer_speed` as given.
+fn child_load_peak(model: &std::path::Path, prefer_speed: bool) -> u64 {
+    let mut cmd = Command::new(std::env::current_exe().expect("test binary path"));
+    cmd.args(["--exact", "load_rss_child", "--ignored", "--nocapture"])
+        .env(CHILD_ENV, model);
+    if prefer_speed {
+        cmd.env(PREFER_SPEED_ENV, "1");
+    } else {
+        cmd.env_remove(PREFER_SPEED_ENV);
+    }
+    let out = cmd.output().expect("spawn child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{model:?} child failed: {stdout}");
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("LOAD_MAX_RSS="))
+        .unwrap_or_else(|| panic!("{model:?}: no LOAD_MAX_RSS in {stdout}"))
+        .trim()
+        .parse()
+        .expect("integer")
+}
+
+/// The load bar over `weights` bytes: the weights, and 0.3x them + 30 MiB of slack.
+fn load_bar(weights: u64) -> u64 {
+    weights * 13 / 10 + (30 << 20)
+}
+
+fn mib(b: u64) -> f64 {
+    b as f64 / 1048576.0
 }
 
 #[test]
@@ -414,33 +447,15 @@ fn load_rss_child() {
 fn load_peak_rss_is_near_weight_size() {
     // Held so the children it spawns never inherit `OptimiserOff`'s variable.
     let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
-    let root = std::env::var_os("TURBONNX_FIXTURES")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .expect("TURBONNX_FIXTURES is unset or empty");
-    let exe = std::env::current_exe().expect("test binary path");
+    let root = fixtures_root();
     let mut over = Vec::new();
     for name in ["auraface", "stt_int8"] {
         let model = root.join(name).join("model.onnx");
         // The file holds the weights plus a little protobuf framing, so
         // its size is a (slightly generous) stand-in for the weight bytes.
         let weights = std::fs::metadata(&model).expect("fixture model").len();
-        let out = Command::new(&exe)
-            .args(["--exact", "load_rss_child", "--ignored", "--nocapture"])
-            .env(CHILD_ENV, &model)
-            .output()
-            .expect("spawn child");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "{name} child failed: {stdout}");
-        let rss: u64 = stdout
-            .lines()
-            .find_map(|l| l.strip_prefix("LOAD_MAX_RSS="))
-            .unwrap_or_else(|| panic!("{name}: no LOAD_MAX_RSS in {stdout}"))
-            .trim()
-            .parse()
-            .expect("integer");
-        let bar = weights * 13 / 10 + (30 << 20);
-        let mib = |b: u64| b as f64 / 1048576.0;
+        let rss = child_load_peak(&model, false);
+        let bar = load_bar(weights);
         println!(
             "{name}: load peak {:.1} MiB, weights {:.1} MiB, bar {:.1} MiB",
             mib(rss),
@@ -457,6 +472,82 @@ fn load_peak_rss_is_near_weight_size() {
     }
     // Both models are measured before failing, so a revert shows both.
     assert!(over.is_empty(), "{over:?}");
+}
+
+/// AuraFace with `prefer_speed` loads and runs under a memory budget of 1.2x its own load peak
+/// (`SessionOptions::max_session_bytes`).
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES (auraface); run with --release"]
+fn auraface_prefer_speed_fits_a_budget_of_its_load_peak() {
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = fixtures_root().join("auraface");
+    let model = dir.join("model.onnx");
+    let peak = child_load_peak(&model, true);
+    let limit = peak * 12 / 10;
+    let opts = SessionOptions::default()
+        .prefer_speed(true)
+        .max_session_bytes(Some(limit));
+    let s = Session::from_path_with_options(&model, opts).expect("load within the budget");
+    let held = s.budget_used().expect("a budget");
+    let input = common::read_pb(dir.join("test_data_set_0").join("input_0.pb"));
+    let name = s.input_names().remove(0);
+    s.run(vec![(name, input)]).expect("run within the budget");
+    println!(
+        "auraface prefer_speed: load peak {:.1} MiB, budget {:.1} MiB, held after load {:.1} MiB",
+        mib(peak),
+        mib(limit),
+        mib(held as u64)
+    );
+}
+
+/// AuraFace with `prefer_speed(true)` loads within `load_peak_rss_is_near_weight_size`'s bar
+/// plus what prefer_speed adds over the default plan: 7/9 of the f32 weight bytes of the convs
+/// it holds in Winograd's form and the default plan does not (both sets from the real plans,
+/// `Session::winograd_weights`), since U's first nine planes take W's own buffer and only
+/// planes 9-15 are new. The default plan's own U is already inside the default bar.
+/// Winograd runs on aarch64 only: elsewhere both plans hold no U.
+#[test]
+#[cfg(target_arch = "aarch64")]
+#[ignore = "needs TURBONNX_FIXTURES (auraface); run with --release"]
+fn prefer_speed_load_peak_is_near_weights_and_u() {
+    use std::collections::HashSet;
+    let _guard = COUNTER.lock().unwrap_or_else(|e| e.into_inner());
+    let model = fixtures_root().join("auraface").join("model.onnx");
+    let weights = std::fs::metadata(&model).expect("fixture model").len();
+    let held = |fast: bool| {
+        let opts = SessionOptions::default().prefer_speed(fast);
+        Session::from_path_with_options(&model, opts)
+            .expect("load auraface")
+            .winograd_weights()
+    };
+    let default: HashSet<String> = held(false).into_iter().map(|(w, _)| w).collect();
+    let added: Vec<(String, usize)> = held(true)
+        .into_iter()
+        .filter(|(w, _)| !default.contains(w))
+        .collect();
+    assert!(
+        !added.is_empty(),
+        "prefer_speed holds no conv the default plan does not"
+    );
+    let added_bytes = added.iter().map(|(_, n)| *n as u64 * 4).sum::<u64>();
+    let u_beyond_w = added_bytes / 9 * 7;
+    let rss = child_load_peak(&model, true);
+    let bar = load_bar(weights) + u_beyond_w;
+    println!(
+        "auraface prefer_speed: load peak {:.1} MiB, bar {:.1} MiB (1.3 x {:.1} MiB + 30 MiB + \
+         7/9 of {} added convs' {:.1} MiB)",
+        mib(rss),
+        mib(bar),
+        mib(weights),
+        added.len(),
+        mib(added_bytes)
+    );
+    assert!(
+        rss <= bar,
+        "auraface prefer_speed: load peak {:.1} MiB > bar {:.1} MiB",
+        mib(rss),
+        mib(bar)
+    );
 }
 
 /// A binary op copies a strided F32 operand to standard layout once and takes the run kernel,

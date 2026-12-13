@@ -3,24 +3,289 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Third-party actions are pinned by commit, tag in the comment; Dependabot keeps them current.
+# Timeouts are the measured time plus about 50 %.
 
 jobs:
   test:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    name: test (${{ matrix.os }})
     strategy:
+      # One cell failing must not cancel the others and hide their failures.
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          # x86_64. The checked runs here and on macOS catch integer overflow and failed
+          # debug_assert!s on both arches.
+          - os: ubuntu-latest
+            fmt: true
+            checked: true
+            timeout: 15
+          # aarch64 Linux, the deployment target.
+          - os: ubuntu-24.04-arm
+            isa: true
+            timeout: 15
+          # aarch64 (Apple Silicon).
+          - os: macos-latest
+            checked: true
+            isa: true
+            timeout: 35
     runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: cargo fmt --check
-        run: cargo fmt --check
-      - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: cargo test
-        run: cargo test
-      - name: no C build tool in the dependency graph
+    timeout-minutes: ${{ matrix.timeout }}
+    defaults:
+      run:
         shell: bash
-        run: "! cargo tree -e normal,build,dev --target all --prefix none | grep -E '^(cc|cmake|bindgen|openssl-sys|ring|aws-lc-sys) '"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}
+          # Pull requests reuse the branch's cache but don't add their own copy.
+          save-if: ${{ github.event_name == 'push' }}
+      # Every check after the toolchain runs even when an earlier one failed, so each reports.
+      - name: cargo fmt --check
+        if: ${{ !cancelled() && matrix.fmt }}
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo clippy --all-features
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # Broken intra-doc links and other rustdoc warnings; one Linux cell is enough.
+      - name: cargo doc
+        if: ${{ !cancelled() && matrix.fmt }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features
+      # Release code with debug assertions and overflow checks (`[profile.ci-checked]`). A
+      # debug-profile run catches the same panics but took 30-50 min here.
+      - name: cargo test --profile ci-checked
+        if: ${{ !cancelled() && matrix.checked }}
+        run: cargo test --workspace --profile ci-checked --no-fail-fast
+      - name: cargo test --release
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --release --no-fail-fast
+      - name: cargo test --release, turbonnx-cli test hooks
+        if: ${{ !cancelled() }}
+        run: cargo test --release -p turbonnx-cli --features test-hooks --no-fail-fast
+      # One step per level, so every level reports. Each level must be one this runner has: a
+      # level above the CPU is capped to a lower one, and the run would repeat that level.
+      - name: TURBONNX_ISA=dotprod cargo test --release
+        if: ${{ !cancelled() && matrix.isa }}
+        env:
+          TURBONNX_ISA: dotprod
+        run: |
+          out=$(cargo run --release -q -p turbonnx-cli -- isa)
+          echo "$out"
+          grep -qx "effective: $TURBONNX_ISA" <<<"$out"
+          cargo test --workspace --release --no-fail-fast
+      - name: TURBONNX_ISA=neon cargo test --release
+        if: ${{ !cancelled() && matrix.isa }}
+        env:
+          TURBONNX_ISA: neon
+        run: |
+          out=$(cargo run --release -q -p turbonnx-cli -- isa)
+          echo "$out"
+          grep -qx "effective: $TURBONNX_ISA" <<<"$out"
+          cargo test --workspace --release --no-fail-fast
+      - name: TURBONNX_ISA=scalar cargo test --release
+        if: ${{ !cancelled() && matrix.isa }}
+        env:
+          TURBONNX_ISA: scalar
+        run: |
+          out=$(cargo run --release -q -p turbonnx-cli -- isa)
+          echo "$out"
+          grep -qx "effective: $TURBONNX_ISA" <<<"$out"
+          cargo test --workspace --release --no-fail-fast
+      - name: no C build tool in the dependency graph
+        if: ${{ !cancelled() }}
+        run: |
+          tree=$(cargo tree -e normal,build,dev --target all --prefix none)
+          [ -n "$tree" ]
+          ! grep -E '^(cc|cmake|bindgen|openssl-sys|ring|aws-lc-sys) ' <<<"$tree"
+
+  windows:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    runs-on: windows-latest
+    # Not yet measured with every test binary running.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - run: cargo build --workspace
+      # Every test binary runs, so one failure doesn't hide the binaries after it.
+      - run: cargo test --workspace --release --no-fail-fast
+
+  # The declared rust-version.
+  msrv:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - run: cargo check --workspace --all-targets
+
+  # Compile only (no linker, no runner): the BSD arms of the external-data open.
+  bsd:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-freebsd, x86_64-unknown-netbsd]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' }}
+      - run: cargo check --workspace --target ${{ matrix.target }}
+
+  # Each cargo-fuzz target for 60 s, on aarch64 Linux where the SIMD paths run: a smoke run on
+  # every push (nightly is the toolchain libFuzzer needs), not continuous fuzzing.
+  fuzz:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.event_name == 'push' }}
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: cargo fuzz run, 60 s per target
+        shell: bash
+        run: |
+          targets=$(cargo fuzz list)
+          [ -n "$targets" ]
+          for target in $targets; do
+            echo "::group::$target"
+            cargo fuzz run "$target" -- -max_total_time=60
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
+  # The only job a manual dispatch (`gh workflow run ci.yml`) runs: every other job skips on
+  # workflow_dispatch, and this one runs on nothing else. Line coverage of turbonnx-cpu's isa,
+  # qgemm and kernels suites, unioned over the runner's own level and every level below it, so
+  # each dispatch arm shows whether some level reached it. One thread and one test at a time:
+  # instrumented counters shared across threads made the qgemm suite run for over 90 min. Two
+  # qgemm tests are skipped here only: instrumented at one thread on an M2 they took 1111 s and
+  # 1049 s (14 s for the whole suite without coverage), about 3 h over 4 levels with the other
+  # slow tests. They check exact values and thread invariance, run in the test jobs, and the
+  # other qgemm tests reach the same ISA arms.
+  coverage:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-llvm-cov
+      # A failing test still leaves its coverage: the exit codes go in the artifact, and the job
+      # fails at the end.
+      - name: cargo llvm-cov per level, one report
+        run: |
+          mkdir -p coverage
+          cargo run --release -q -p turbonnx-cli -- isa | tee coverage/isa.txt
+          cargo llvm-cov clean --workspace
+          export RAYON_NUM_THREADS=1
+          status=0
+          for level in default dotprod neon scalar; do
+            if [ "$level" = default ]; then unset TURBONNX_ISA; else export TURBONNX_ISA=$level; fi
+            rc=0
+            cargo llvm-cov --no-report --release --no-fail-fast -p turbonnx-cpu \
+              --test isa --test qgemm --test kernels -- --test-threads=1 \
+              --skip qgemm_matches_reference_on_every_isa_and_layout \
+              --skip small_m_split_threads_do_not_change_result || rc=$?
+            echo "$level exit=$rc" | tee -a coverage/exit-codes.txt
+            [ "$rc" = 0 ] || status=1
+          done
+          unset TURBONNX_ISA
+          cargo llvm-cov report --release --summary-only | tee coverage/summary.txt
+          cargo llvm-cov report --release --lcov --output-path coverage/lcov.info
+          exit $status
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage
+          path: coverage
+
+  cargo-deny:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        checks:
+          - advisories
+          - bans licenses sources
+    # A new advisory can appear on any day without a code change; report it, do not block.
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check ${{ matrix.checks }}

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{assert_close, run_node, t_f32, t_i8, t_i32, t_u8};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, SparseTensorProto,
     TensorProto, ValueInfoProto,
 };
@@ -215,7 +215,7 @@ fn cycle_is_model_error() {
 
 #[test]
 fn missing_feed_is_model_error() {
-    let model = turbonnx_onnx::onnx::load_model(std::path::Path::new(
+    let model = turbonnx_onnx::__private::onnx::load_model(std::path::Path::new(
         "tests/data/node/test_add/model.onnx",
     ))
     .expect("vendored Add model should load");
@@ -1265,5 +1265,225 @@ fn only_weight_layers_feeding_a_dynamic_quantize_keep_the_gemm_crate() {
     assert_eq!(s.gemm_crate_nodes(), 1);
     if cfg!(target_arch = "aarch64") {
         assert_eq!(s.prepacked_f32_weights(), (1, 0), "only w2's reader packs");
+    }
+}
+
+/// A ConvTranspose's constant W is transposed once at load and the decoded W dropped, so one
+/// copy is held, and nodes reading it with the same group share it. Each gives the bits of the
+/// same op with W fed (transposed per run): the 2x2 stride-2 direct path, and the grouped
+/// col2im one.
+#[test]
+fn conv_transpose_holds_w_transposed_once() {
+    let w = t_f32(
+        &[4, 3, 2, 2],
+        (0..48).map(|v| (v as f32 * 0.37).sin()).collect(),
+    );
+    let x = t_f32(
+        &[1, 4, 3, 5],
+        (0..60).map(|v| (v as f32 * 0.21).cos()).collect(),
+    );
+    let strides = AttributeProto {
+        name: "strides".to_string(),
+        ints: vec![2, 2],
+        ..Default::default()
+    };
+    let mut nodes = Vec::new();
+    for y in ["y1", "y2"] {
+        let mut n = op_node("ConvTranspose", &["x", "w"], y, &[], &[]);
+        n.attribute.push(strides.clone());
+        nodes.push(n);
+    }
+    nodes.push(op_node(
+        "ConvTranspose",
+        &["x", "w"],
+        "y3",
+        &[("group", 2)],
+        &[],
+    ));
+    let s = f32_model(nodes.clone(), &[("w", &w)], &["y1", "y2", "y3"]);
+    assert_eq!(s.prepacked_conv_t_weights(), (3, 0));
+    let got = s.run(vec![("x".to_string(), x.clone())]).expect("run");
+    for (node, (name, y)) in nodes.into_iter().zip(got) {
+        let fed = run_node(
+            "ConvTranspose",
+            13,
+            node.attribute,
+            vec![x.clone(), w.clone()],
+            1,
+        )
+        .expect("fed W")
+        .remove(0);
+        assert_close(&name, &y, &fed, 0.0, 0.0);
+    }
+}
+
+/// x -> Relu -> Mul(2) named `name` -> Add(x) -> y, on 256 KiB values (so the arena holds
+/// slots), and a constant `c = Add(k, k)` that the optimiser folds at load.
+fn panic_model(name: &str, fold_name: &str) -> ModelProto {
+    let node = |op: &str, ins: &[&str], out: &str, node_name: &str| NodeProto {
+        op_type: op.to_string(),
+        input: ins.iter().map(|s| s.to_string()).collect(),
+        output: vec![out.to_string()],
+        name: node_name.to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            node("Add", &["k", "k"], "c", fold_name),
+            node("Relu", &["x"], "r", "relu"),
+            node("Mul", &["r", "c"], "m", name),
+            node("Add", &["m", "x"], "y", "add"),
+        ],
+        initializer: vec![t_f32(&[1], vec![1.0]).to_proto("k")],
+        input: vec![value_info("x")],
+        output: vec![value_info("y")],
+        ..Default::default()
+    };
+    ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    }
+}
+
+fn panic_feed() -> Vec<(String, Tensor)> {
+    let n = 64 * 32 * 32;
+    let x = (0..n).map(|i| (i % 97) as f32 - 48.0).collect();
+    vec![("x".to_string(), t_f32(&[1, 64, 32, 32], x))]
+}
+
+fn f32_bits(t: &Tensor) -> Vec<u32> {
+    match t {
+        Tensor::F32(a) => a.iter().map(|v| v.to_bits()).collect(),
+        other => panic!("expected F32, got {other:?}"),
+    }
+}
+
+/// A panic inside an op, on a pool worker, is an `Err` from `run`; the same session's next run
+/// gives a fresh session's bits, its slots and budget charge are back as they were, and `trim`
+/// still works.
+#[test]
+fn a_panic_inside_an_op_is_an_error_and_the_session_recovers() {
+    const NODE: &str = "forced_panic_in_a_run";
+    let s = Session::new(panic_model(NODE, "fold")).expect("load");
+    let want = f32_bits(
+        &Session::new(panic_model(NODE, "fold"))
+            .unwrap()
+            .run(panic_feed())
+            .unwrap()[0]
+            .1,
+    );
+    s.run(panic_feed()).expect("a run before the panic");
+    assert!(s.arena_stats().is_some(), "the slots are parked");
+    let held = s.budget_used();
+
+    turbonnx_onnx::__private::ops::set_panic_node(NODE, true);
+    let got = s.run(panic_feed());
+    turbonnx_onnx::__private::ops::set_panic_node(NODE, false);
+    let msg = got.expect_err("the forced panic").to_string();
+    assert!(
+        msg.contains("panicked") && msg.contains("forced panic in node"),
+        "{msg}"
+    );
+    assert!(
+        s.arena_stats().is_none(),
+        "the panicked run's slots were not freed"
+    );
+    assert_eq!(s.budget_used(), held, "the panicked run left bytes charged");
+
+    for round in ["after the panic", "again"] {
+        let out = s
+            .run(panic_feed())
+            .unwrap_or_else(|e| panic!("{round}: {e}"));
+        assert_eq!(f32_bits(&out[0].1), want, "{round}");
+    }
+    assert!(s.arena_stats().is_some());
+    s.trim();
+    assert!(s.arena_stats().is_none(), "trim freed the slots");
+    let out = s.run(panic_feed()).expect("after trim");
+    assert_eq!(f32_bits(&out[0].1), want, "after trim");
+}
+
+/// A panic while the load prepares a node is an `Err` from `Session::new`.
+#[test]
+fn a_panic_while_loading_is_an_error() {
+    const NODE: &str = "forced_panic_at_load";
+    const HOOK: &str = "prepare:forced_panic_at_load";
+    turbonnx_onnx::__private::ops::set_panic_node(HOOK, true);
+    let got = Session::new(panic_model(NODE, "fold"));
+    turbonnx_onnx::__private::ops::set_panic_node(HOOK, false);
+    let msg = got.expect_err("the forced panic").to_string();
+    assert!(msg.contains("loading the model panicked"), "{msg}");
+}
+
+/// A panic in an op constant folding runs at load leaves that node unfolded: the load
+/// succeeds, the node runs with the graph, and the outputs are a fresh session's.
+#[test]
+fn a_panic_while_folding_leaves_the_node_unfolded() {
+    const NODE: &str = "forced_panic_in_a_fold";
+    let want = Session::new(panic_model("mul", NODE)).expect("load");
+    assert_eq!(want.opt_stats().0["const_fold"], 1, "the constant folds");
+    let want = f32_bits(&want.run(panic_feed()).expect("run")[0].1);
+    turbonnx_onnx::__private::ops::set_panic_node(NODE, true);
+    let got = Session::new(panic_model("mul", NODE));
+    turbonnx_onnx::__private::ops::set_panic_node(NODE, false);
+    let s = got.expect("a fold that panics is skipped, not an error");
+    assert_eq!(
+        s.opt_stats().0["const_fold"],
+        0,
+        "the panicking fold stays a node"
+    );
+    let out = s.run(panic_feed()).expect("run");
+    assert_eq!(f32_bits(&out[0].1), want);
+}
+
+/// Two initializers of one name, dense or sparse, are a model error: neither silently wins
+/// (ORT refuses such a file too).
+#[test]
+fn a_duplicate_initializer_name_is_a_model_error() {
+    let dense = |v: f32| t_f32(&[2, 2], vec![v; 4]).to_proto("w");
+    let sparse = || sparse_w(vec![2], vec![1, 2]);
+    let cases: [(&str, Vec<TensorProto>, Vec<SparseTensorProto>); 3] = [
+        ("dense twice", vec![dense(1.0), dense(2.0)], vec![]),
+        ("dense and sparse", vec![dense(1.0)], vec![sparse()]),
+        ("sparse twice", vec![], vec![sparse(), sparse()]),
+    ];
+    for (label, initializer, sparse_initializer) in cases {
+        let graph = GraphProto {
+            node: vec![NodeProto {
+                input: vec!["x".to_string(), "w".to_string()],
+                output: vec!["y".to_string()],
+                op_type: "Add".to_string(),
+                ..Default::default()
+            }],
+            initializer,
+            sparse_initializer,
+            input: vec![value_info("x")],
+            output: vec![value_info("y")],
+            ..Default::default()
+        };
+        let model = ModelProto {
+            ir_version: 10,
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 14,
+            }],
+            graph: Some(graph),
+            ..Default::default()
+        };
+        match Session::new(model) {
+            Err(TurbonnxError::Model(msg)) => {
+                assert!(
+                    msg.contains("'w'") && msg.contains("more than once"),
+                    "{label}: {msg}"
+                )
+            }
+            Err(other) => panic!("{label}: expected Model, got {other:?}"),
+            Ok(_) => panic!("{label}: loaded"),
+        }
     }
 }

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use turbonnx_onnx::onnx::{self, tensor_shape_proto, type_proto};
-use turbonnx_onnx::{DType, NodeTiming, Session, Tensor};
+use ndarray::{ArrayD, IxDyn};
+use turbonnx_onnx::{DType, Dim, NodeTiming, Session, SessionOptions, Tensor, ValueInfo};
 
 use crate::CliError;
 
@@ -21,6 +21,7 @@ pub(crate) struct BenchArgs {
     /// graph input (the order `real_models.rs` and the oracle use).
     pub(crate) inputs: Option<PathBuf>,
     pub(crate) profile: bool,
+    pub(crate) prefer_speed: bool,
 }
 
 pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliError> {
@@ -32,13 +33,15 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
         json,
         inputs,
         profile,
+        prefer_speed,
     } = args;
-    let session = Session::from_path(model_path)?;
+    let opts = SessionOptions::default().prefer_speed(prefer_speed);
+    let session = Session::from_path_with_options(model_path, opts)?;
     let load_max_rss_bytes = max_rss_bytes();
 
     let base_inputs = match &inputs {
         Some(dir) => fixture_inputs(&session, dir)?,
-        None => noise_inputs(&session, session.graph_inputs(), &dims_map, seed)?,
+        None => noise_inputs(&session, &session.graph_inputs(), &dims_map, seed)?,
     };
 
     for _ in 0..warmup {
@@ -47,6 +50,7 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
 
     let mut samples_ms = Vec::with_capacity(iters as usize);
     let mut op_samples: Vec<OpSamples> = Vec::new();
+    let mut node_samples: Vec<NodeSamples> = Vec::new();
     for _ in 0..iters {
         let feed = base_inputs.clone();
         let start = Instant::now();
@@ -54,6 +58,7 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
             let (_, timings) = session.run_profiled(feed)?;
             let wall = start.elapsed();
             record_profile(&mut op_samples, &timings, wall.as_nanos());
+            record_nodes(&mut node_samples, &timings);
             samples_ms.push(wall.as_secs_f64() * 1000.0);
         } else {
             session.run(feed)?;
@@ -82,6 +87,7 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
             "warmup": warmup,
             "inputs": inputs_kind,
             "load_max_rss_bytes": load_max_rss_bytes,
+            "prefer_speed": prefer_speed,
         });
         if let Some(rows) = &rows {
             out["profile"] = rows
@@ -92,6 +98,16 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
                         "nodes": r.nodes,
                         "median_ms": r.median_ms,
                         "percent": r.percent,
+                    })
+                })
+                .collect();
+            out["node_profile"] = node_samples
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "name": s.name,
+                        "op_type": s.op_type,
+                        "median_ms": nanos_median_ms(&s.nanos),
                     })
                 })
                 .collect();
@@ -114,12 +130,137 @@ pub(crate) fn bench_cmd(model_path: &Path, args: BenchArgs) -> Result<(), CliErr
             }
         }
         println!(
-            "max RSS: {:.1} MiB (after load: {:.1} MiB)",
-            max_rss_bytes() as f64 / MIB,
-            load_max_rss_bytes as f64 / MIB
+            "max RSS: {} (after load: {})",
+            mib_or_unmeasured(max_rss_bytes()),
+            mib_or_unmeasured(load_max_rss_bytes)
         );
     }
     Ok(())
+}
+
+pub(crate) struct RowsArgs {
+    pub(crate) iters: u32,
+    pub(crate) warmup: u32,
+    pub(crate) seed: u64,
+    pub(crate) json: bool,
+    /// Every row's logits (`forward_rows`), not the last row's.
+    pub(crate) all_logits: bool,
+}
+
+/// `turbonnx bench <model dir>`: one forward of m seeded ids after `context` cached positions,
+/// for each m in `rows`. Each iteration runs every m once, starting at a rotated m, and rolls
+/// the cache back to `context` after each; the medians are per m.
+pub(crate) fn rows_cmd(
+    dir: &Path,
+    rows: &[usize],
+    context: usize,
+    args: RowsArgs,
+) -> Result<(), CliError> {
+    let RowsArgs {
+        iters,
+        warmup,
+        seed,
+        json,
+        all_logits,
+    } = args;
+    if rows.is_empty() || rows.contains(&0) {
+        return Err(CliError::Runtime(
+            "--rows needs one or more counts above 0".into(),
+        ));
+    }
+    let model = turbonnx_llm::Decoder::load(dir)?;
+    let vocab = model.spec().vocab_size;
+    let mut rng = SplitMix64::new(seed);
+    let mut ids = |n: usize| -> Vec<u32> {
+        (0..n)
+            .map(|_| (rng.next_unit() * vocab as f64) as u32)
+            .collect()
+    };
+    let mut cache = turbonnx_llm::KvCache::new(&model);
+    if context > 0 {
+        model.forward(&ids(context), &mut cache, None)?;
+    }
+    let load_before = load_average();
+    let mut samples = vec![Vec::with_capacity(iters as usize); rows.len()];
+    for it in 0..warmup + iters {
+        for j in 0..rows.len() {
+            let r = (j + it as usize) % rows.len();
+            let step = ids(rows[r]);
+            let start = Instant::now();
+            if all_logits {
+                model.forward_rows(&step, &mut cache, 0)?;
+            } else {
+                model.forward(&step, &mut cache, None)?;
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            cache.truncate(context);
+            if it >= warmup {
+                samples[r].push(ms);
+            }
+        }
+    }
+    let load_after = load_average();
+    let medians: Vec<f64> = samples
+        .iter_mut()
+        .map(|s| {
+            s.sort_by(f64::total_cmp);
+            median(s)
+        })
+        .collect();
+    if json {
+        let per: Vec<_> = rows
+            .iter()
+            .zip(&medians)
+            .zip(&samples)
+            .map(|((&m, &med), s)| {
+                serde_json::json!({
+                    "rows": m,
+                    "median_ms": med,
+                    "p90_ms": percentile(s, 0.9),
+                    "ratio": med / medians[0],
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "context": context,
+            "iters": iters,
+            "warmup": warmup,
+            "all_logits": all_logits,
+            "load_before": load_before,
+            "load_after": load_after,
+            "context_after": cache.len(),
+            "forward": per,
+        });
+        println!("{out}");
+    } else {
+        println!("context: {context}  iters: {iters}  warmup: {warmup}");
+        println!(
+            "{:>6} {:>12} {:>12} {:>8}",
+            "rows", "median ms", "p90 ms", "ratio"
+        );
+        for ((&m, &med), s) in rows.iter().zip(&medians).zip(&samples) {
+            let p90 = percentile(s, 0.9);
+            println!("{m:>6} {med:>12.3} {p90:>12.3} {:>8.3}", med / medians[0]);
+        }
+        match (load_before, load_after) {
+            (Some(b), Some(a)) => println!("load: {b:.2} before, {a:.2} after"),
+            _ => println!("load: unmeasured"),
+        }
+    }
+    Ok(())
+}
+
+/// The one-minute load average; `None` where it can't be read, so no 0 passes for a measurement.
+#[cfg(unix)]
+fn load_average() -> Option<f64> {
+    let mut load = [0f64; 3];
+    // SAFETY: `getloadavg` writes at most the one sample it is asked for into `load`.
+    (unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1).then_some(load[0])
+}
+
+#[cfg(not(unix))]
+fn load_average() -> Option<f64> {
+    None
 }
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -132,6 +273,13 @@ const BOOKKEEPING: &str = "_session_bookkeeping";
 struct OpSamples {
     op_type: String,
     nodes: usize,
+    nanos: Vec<u128>,
+}
+
+/// One executed node's kernel time per iteration, by its position in the run.
+struct NodeSamples {
+    name: String,
+    op_type: String,
     nanos: Vec<u128>,
 }
 
@@ -170,14 +318,32 @@ fn record_profile(acc: &mut Vec<OpSamples>, timings: &[NodeTiming], wall: u128) 
     }
 }
 
+/// Adds one iteration's per-node times: the nodes run in the same order every run.
+fn record_nodes(acc: &mut Vec<NodeSamples>, timings: &[NodeTiming]) {
+    for (i, t) in timings.iter().enumerate() {
+        match acc.get_mut(i) {
+            Some(s) => s.nanos.push(u128::from(t.nanos)),
+            None => acc.push(NodeSamples {
+                name: t.node_name.clone(),
+                op_type: t.op_type.clone(),
+                nanos: vec![u128::from(t.nanos)],
+            }),
+        }
+    }
+}
+
+fn nanos_median_ms(nanos: &[u128]) -> f64 {
+    let mut ms: Vec<f64> = nanos.iter().map(|&n| n as f64 / 1e6).collect();
+    ms.sort_by(f64::total_cmp);
+    median(&ms)
+}
+
 /// Median ms per op type, slowest first; `percent` is of the median run.
 fn profile_rows(acc: Vec<OpSamples>, run_median_ms: f64) -> Vec<ProfileRow> {
     let mut rows: Vec<ProfileRow> = acc
         .into_iter()
         .map(|s| {
-            let mut ms: Vec<f64> = s.nanos.iter().map(|&n| n as f64 / 1e6).collect();
-            ms.sort_by(f64::total_cmp);
-            let median_ms = median(&ms);
+            let median_ms = nanos_median_ms(&s.nanos);
             let percent = if run_median_ms > 0.0 {
                 median_ms / run_median_ms * 100.0
             } else {
@@ -196,30 +362,37 @@ fn profile_rows(acc: Vec<OpSamples>, run_median_ms: f64) -> Vec<ProfileRow> {
 }
 
 /// Peak resident set size of this process so far, in bytes (`getrusage`'s
-/// `ru_maxrss`: bytes on macOS, KiB on Linux and the BSDs). 0 where it
-/// can't be read.
+/// `ru_maxrss`: bytes on macOS, KiB on Linux and the BSDs). `None` where it
+/// can't be read, so no 0 passes for a measurement.
 #[cfg(unix)]
-fn max_rss_bytes() -> u64 {
+fn max_rss_bytes() -> Option<u64> {
     // SAFETY: `getrusage` only writes the `rusage` we hand it; an all-zero
     // `rusage` is a valid value of that plain-integer C struct.
     let usage = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
         if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
-            return 0;
+            return None;
         }
         usage
     };
-    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_vendor = "apple") {
+    let raw = u64::try_from(usage.ru_maxrss).ok()?;
+    Some(if cfg!(target_vendor = "apple") {
         raw
     } else {
         raw.saturating_mul(1024)
-    }
+    })
 }
 
 #[cfg(not(unix))]
-fn max_rss_bytes() -> u64 {
-    0
+fn max_rss_bytes() -> Option<u64> {
+    None
+}
+
+/// `bytes` in MiB to one decimal, or `unmeasured`.
+fn mib_or_unmeasured(bytes: Option<u64>) -> String {
+    bytes.map_or("unmeasured".into(), |b| {
+        format!("{:.1} MiB", b as f64 / MIB)
+    })
 }
 
 /// `input_<i>.pb` from `dir` for each non-initializer graph input, in order.
@@ -242,7 +415,7 @@ fn fixture_inputs(session: &Session, dir: &Path) -> Result<Vec<(String, Tensor)>
 
 fn noise_inputs(
     session: &Session,
-    graph_inputs: &[onnx::ValueInfoProto],
+    graph_inputs: &[ValueInfo],
     dims_map: &HashMap<String, i64>,
     seed: u64,
 ) -> Result<Vec<(String, Tensor)>, CliError> {
@@ -316,41 +489,31 @@ pub(crate) fn parse_dims(arg: &str) -> Result<HashMap<String, i64>, String> {
 /// data, and "uniform [0,1) cast to the dtype" would just be zero anyway
 /// for anything stricter than a float).
 fn build_bench_input(
-    vi: &onnx::ValueInfoProto,
+    vi: &ValueInfo,
     dims_map: &HashMap<String, i64>,
     rng: &mut SplitMix64,
 ) -> Result<Tensor, CliError> {
-    let tensor_type = match vi.r#type.as_ref().and_then(|t| t.value.as_ref()) {
-        Some(type_proto::Value::TensorType(t)) => t,
-        _ => {
-            return Err(CliError::Runtime(format!(
-                "input '{}' is not a plain tensor type; bench can't fill it",
-                vi.name
-            )));
-        }
+    let Some(elem_type) = vi.elem_type else {
+        return Err(CliError::Runtime(format!(
+            "input '{}' is not a plain tensor type; bench can't fill it",
+            vi.name
+        )));
     };
-    let dtype = DType::from_onnx(tensor_type.elem_type)
+    let dtype = DType::from_onnx(elem_type)
         .map_err(|e| CliError::Runtime(format!("input '{}': {e}", vi.name)))?;
 
-    let dim_protos: &[tensor_shape_proto::Dimension] = tensor_type
-        .shape
-        .as_ref()
-        .map(|s| s.dim.as_slice())
-        .unwrap_or(&[]);
-
-    let mut shape = Vec::with_capacity(dim_protos.len());
-    for d in dim_protos {
-        let value: i64 = match &d.value {
-            Some(tensor_shape_proto::dimension::Value::DimValue(v)) => *v,
-            Some(tensor_shape_proto::dimension::Value::DimParam(p)) => {
-                *dims_map.get(p).ok_or_else(|| {
-                    CliError::Runtime(format!(
-                        "missing --dims for dim_param '{p}' (input '{}')",
-                        vi.name
-                    ))
-                })?
-            }
-            None => {
+    let dims: &[Dim] = vi.dims.as_deref().unwrap_or(&[]);
+    let mut shape = Vec::with_capacity(dims.len());
+    for d in dims {
+        let value: i64 = match d {
+            Dim::Fixed(v) => *v,
+            Dim::Symbolic(p) => *dims_map.get(p).ok_or_else(|| {
+                CliError::Runtime(format!(
+                    "missing --dims for dim_param '{p}' (input '{}')",
+                    vi.name
+                ))
+            })?,
+            _ => {
                 return Err(CliError::Runtime(format!(
                     "input '{}' has a dimension with no value and no dim_param",
                     vi.name
@@ -381,11 +544,8 @@ fn dtype_elem_size(dtype: DType) -> usize {
     }
 }
 
-/// Builds a `Tensor` by hand-assembling a `TensorProto` (dims, data_type,
-/// raw_data) and decoding it through `Tensor::from_proto` -- the same path
-/// every other tensor in this crate takes, and the only one available
-/// without `turbonnx-cli` depending on `ndarray` or `prost` directly just
-/// to build an array.
+/// A `dtype` tensor of `shape` (`len` values): uniform [0,1) for the float
+/// types, drawn in row-major order, and zero for the rest.
 fn build_uniform_tensor(
     dtype: DType,
     shape: &[usize],
@@ -393,36 +553,35 @@ fn build_uniform_tensor(
     rng: &mut SplitMix64,
 ) -> Result<Tensor, CliError> {
     let elem_size = dtype_elem_size(dtype);
-    turbonnx_onnx::ops::check_tensor_bytes("bench input", len, elem_size)?;
-    let total_bytes = len
-        .checked_mul(elem_size)
-        .ok_or_else(|| CliError::Runtime(format!("shape {shape:?}: the byte size overflows")))?;
+    turbonnx_onnx::check_tensor_bytes("bench input", len, elem_size)?;
+    Ok(match dtype {
+        DType::F32 => Tensor::F32(filled(shape, len, elem_size, || rng.next_unit() as f32)?),
+        DType::F64 => Tensor::F64(filled(shape, len, elem_size, || rng.next_unit())?),
+        DType::I64 => Tensor::I64(filled(shape, len, elem_size, || 0)?),
+        DType::I32 => Tensor::I32(filled(shape, len, elem_size, || 0)?),
+        DType::I8 => Tensor::I8(filled(shape, len, elem_size, || 0)?),
+        DType::U8 => Tensor::U8(filled(shape, len, elem_size, || 0)?),
+        DType::Bool => Tensor::Bool(filled(shape, len, elem_size, || false)?),
+    })
+}
 
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(total_bytes).map_err(|_| {
+/// A `shape` array of `len` values (`elem_size` bytes each, which
+/// `check_tensor_bytes` has passed) from `next`, its buffer reserved up front.
+fn filled<T>(
+    shape: &[usize],
+    len: usize,
+    elem_size: usize,
+    next: impl FnMut() -> T,
+) -> Result<ArrayD<T>, CliError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| {
         CliError::Runtime(format!(
-            "allocating {total_bytes} bytes for shape {shape:?} failed (too large for this machine)"
+            "allocating {} bytes for shape {shape:?} failed (too large for this machine)",
+            len * elem_size
         ))
     })?;
-
-    for _ in 0..len {
-        match dtype {
-            DType::F32 => raw.extend_from_slice(&(rng.next_unit() as f32).to_le_bytes()),
-            DType::F64 => raw.extend_from_slice(&rng.next_unit().to_le_bytes()),
-            DType::I64 => raw.extend_from_slice(&0i64.to_le_bytes()),
-            DType::I32 => raw.extend_from_slice(&0i32.to_le_bytes()),
-            DType::I8 | DType::U8 | DType::Bool => raw.push(0u8),
-        }
-    }
-
-    let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
-    let proto = onnx::TensorProto {
-        dims,
-        data_type: dtype.onnx_code(),
-        raw_data: raw.into(),
-        ..Default::default()
-    };
-    Tensor::from_proto(&proto).map_err(CliError::from)
+    v.extend(std::iter::repeat_with(next).take(len));
+    Ok(ArrayD::from_shape_vec(IxDyn(shape), v).expect("len is the shape's product"))
 }
 
 /// splitmix64 (Vigna, 2015): a small, deterministic, dependency-free PRNG,

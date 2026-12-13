@@ -1,6 +1,7 @@
 //! Every L1 family end to end against transformers, without downloads: `tools/tiny_llm_models.py`
 //! builds a tiny random model per family and dumps its oracle; `turbonnx verify` must pass every
-//! layer per row and `turbonnx generate --temperature 0` must reproduce `greedy_ids`.
+//! layer per row and `turbonnx generate --temperature 0` must reproduce `greedy_ids`, as must
+//! `generate --greedy --lookup 15`.
 //!
 //! Needs tools/.venv (see tools/requirements-llm.txt):
 //!     cargo test -p turbonnx-cli --test tiny_parity -- --ignored --nocapture
@@ -123,28 +124,39 @@ fn tiny_models_match_transformers() {
             failures.push(format!("{family}: verify: {stderr}"));
         }
 
-        let (ok, stdout, stderr) = turbonnx(&[
-            "generate",
-            model.to_str().unwrap(),
-            "--prompt",
-            &prompt,
-            "--temperature",
-            "0",
-            "--max-tokens",
-            GENERATE,
-            "--json",
-        ]);
-        let greedy = if ok {
-            let out: Value = serde_json::from_str(&stdout).unwrap();
-            let mut got = ids(&out["prompt_ids"]);
-            got.extend(ids(&out["ids"]));
-            got == greedy_ids(&oracle)
-        } else {
-            failures.push(format!("{family}: generate: {stderr}"));
-            false
-        };
-        if !greedy {
-            failures.push(format!("{family}: greedy ids differ from the oracle's"));
+        // plain, and with prompt lookup (bar ii of G1 Task 9j): both must give the oracle's ids.
+        let mut greedy = true;
+        for sampling in [&["--temperature", "0"][..], &["--greedy", "--lookup", "15"]] {
+            let (ok, stdout, stderr) = turbonnx(
+                &[
+                    &[
+                        "generate",
+                        model.to_str().unwrap(),
+                        "--prompt",
+                        &prompt,
+                        "--max-tokens",
+                        GENERATE,
+                        "--json",
+                    ][..],
+                    sampling,
+                ]
+                .concat(),
+            );
+            let same = if ok {
+                let out: Value = serde_json::from_str(&stdout).unwrap();
+                let mut got = ids(&out["prompt_ids"]);
+                got.extend(ids(&out["ids"]));
+                got == greedy_ids(&oracle)
+            } else {
+                failures.push(format!("{family}: generate {sampling:?}: {stderr}"));
+                false
+            };
+            if !same {
+                failures.push(format!(
+                    "{family}: greedy ids ({sampling:?}) differ from the oracle's"
+                ));
+            }
+            greedy &= same;
         }
         println!(
             "{family:<24} {:<16.3e} {max_norm:<18.3e} {}",

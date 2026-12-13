@@ -1,9 +1,9 @@
 //! Direct 2-D depthwise convolution over NCHW f32, with the conv's bias,
 //! residual and activation applied to each output row while it is hot.
 //!
-//! Each `(n, c)` plane is first copied into a padded plane (zeros outside
-//! the input), so every output window lies inside it and no tap needs a
-//! bounds test. Every output is then one chain of multiply-adds over all
+//! The input rows a few output rows read are first copied into a padded
+//! band (zeros outside the input), so every output window lies inside it
+//! and no tap needs a bounds test. Every output is then one chain of multiply-adds over all
 //! `kh * kw` taps, `ky` then `kx` ascending, from 0 -- im2col's terms, padding
 //! zeros included. The NEON path (four output columns per vector, up to
 //! four rows at once, `vfmaq_f32`; a row's last partial vector is computed
@@ -13,6 +13,8 @@
 //! threads by whole planes, or by bands of output rows when planes are few;
 //! either way each output is one chain, so the thread count never changes a
 //! bit either.
+
+use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
 
@@ -44,9 +46,10 @@ pub struct Conv2dGeom {
 
 impl Conv2dGeom {
     /// Checks the geometry against `x` and `out` and returns the input and
-    /// output plane sizes. `Err` on a zero kernel, stride or dilation, on
-    /// lengths that are not `n * c` planes, on window coordinates that do
-    /// not fit `isize`, or on a padded plane `padded_plane` refuses.
+    /// output plane sizes. `Err` on a zero kernel, stride or dilation, on a
+    /// size (`kh * kw` included) that overflows, on lengths that are not
+    /// `n * c` planes, on window coordinates that do not fit `isize`, or on
+    /// a padded plane `padded_plane` refuses.
     pub(crate) fn planes(&self, x_len: usize, out_len: usize) -> Result<(usize, usize)> {
         let g = self;
         let bad = |what: &str| Err(TurbonnxError::Shape(format!("Conv2dGeom: {what} in {g:?}")));
@@ -54,9 +57,14 @@ impl Conv2dGeom {
             return bad("zero kernel, stride or dilation");
         }
         let mul = |a: usize, b: usize| a.checked_mul(b);
-        let (Some(x_plane), Some(out_plane), Some(planes)) =
-            (mul(g.h, g.w), mul(g.oh, g.ow), mul(g.n, g.c))
-        else {
+        // The kernel area is checked even for an empty output, which skips
+        // the padded-plane bound below.
+        let (Some(x_plane), Some(out_plane), Some(planes), Some(_)) = (
+            mul(g.h, g.w),
+            mul(g.oh, g.ow),
+            mul(g.n, g.c),
+            mul(g.kh, g.kw),
+        ) else {
             return bad("size overflows");
         };
         if Some(x_len) != mul(planes, x_plane) {
@@ -180,47 +188,40 @@ pub(crate) fn taps(base: isize, d: usize, kn: usize, len: usize) -> (usize, usiz
     (lo, hi.clamp(lo, kn))
 }
 
-/// Fewest multiply-adds (or window reads) per rayon task: waking the pool
-/// for less costs more than the split saves. A job under four times this
-/// runs on the calling thread: waking rayon's sleeping workers costs
-/// 10-30 us on this Mac, which a job that small does not win back.
-const PAR_WORK: usize = 64 * 1024;
-
 /// Runs `f(scratch, plane_index, oy0, band, tile)` over `out`'s `(n, c)`
 /// planes of `g`, where `tile` is output rows `oy0..` of plane
 /// `plane_index` and `band` their geometry (`g` itself for a whole plane).
-/// The job goes to rayon threads when it is worth it: by whole planes when
-/// there are plenty, else by bands of rows, about four tasks per thread.
+/// The job goes to rayon threads in `par::parts` parts of its multiply-adds
+/// (or window reads): by whole planes when there are as many, else by bands
+/// of rows.
 /// One scratch buffer per worker. Each output is computed by one call, so
 /// the split never changes a value. The first `Err` of `f` is returned.
-pub(crate) fn for_tiles(
-    out: &mut [f32],
+pub(crate) fn for_tiles<T: Send>(
+    out: &mut [T],
     g: &Conv2dGeom,
     work_per_row: usize,
-    f: impl Fn(&mut Vec<f32>, usize, usize, &Conv2dGeom, &mut [f32]) -> Result<()> + Sync,
+    f: impl Fn(&mut Vec<f32>, usize, usize, &Conv2dGeom, &mut [T]) -> Result<()> + Sync,
 ) -> Result<()> {
     let plane = g.oh * g.ow;
     if plane == 0 || out.is_empty() {
         return Ok(());
     }
     let (planes, row) = (out.len() / plane, work_per_row.max(1));
-    let threads = rayon::current_num_threads();
-    if threads == 1 || row.saturating_mul(g.oh).saturating_mul(planes) < 4 * PAR_WORK {
+    let rows = g.oh.saturating_mul(planes);
+    let parts = crate::par::parts(row.saturating_mul(rows), crate::par::Work::Macs, rows);
+    if parts <= 1 {
         let mut buf = Vec::new();
         for (p, o) in out.chunks_mut(plane).enumerate() {
             f(&mut buf, p, 0, g, o)?;
         }
         Ok(())
-    } else if planes >= 4 * threads || g.oh == 1 {
+    } else if planes >= parts || g.oh == 1 {
         out.par_chunks_mut(plane)
-            .with_min_len(PAR_WORK.div_ceil(row.saturating_mul(g.oh)))
+            .with_min_len(planes.div_ceil(parts))
             .enumerate()
             .try_for_each_init(Vec::new, |buf, (p, o)| f(buf, p, 0, g, o))
     } else {
-        let band = (g.oh * planes)
-            .div_ceil(4 * threads)
-            .max(PAR_WORK.div_ceil(row))
-            .min(g.oh);
+        let band = rows.div_ceil(parts).min(g.oh);
         out.par_chunks_mut(plane)
             .enumerate()
             .try_for_each(|(p, o)| {
@@ -261,15 +262,33 @@ pub fn depthwise_conv2d_f32(
     bias: Option<&[f32]>,
     z: Option<&[f32]>,
     g: &Conv2dGeom,
-    ep: Epilogue,
+    ep: &Epilogue,
     out: &mut [f32],
 ) -> Result<()> {
+    let len = out.len();
+    // SAFETY: `MaybeUninit<f32>` has `f32`'s layout, and only initialised values are written.
+    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), len) };
+    depthwise_conv2d_f32_uninit(x, w, bias, z, g, ep, out)
+}
+
+/// `depthwise_conv2d_f32` into memory not yet written, such as a `Vec`'s spare capacity: on
+/// `Ok` every element of `out` holds its value, so the caller skips zero-filling it.
+pub fn depthwise_conv2d_f32_uninit(
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    z: Option<&[f32]>,
+    g: &Conv2dGeom,
+    ep: &Epilogue,
+    out: &mut [MaybeUninit<f32>],
+) -> Result<()> {
     let (x_plane, out_plane) = g.planes(x.len(), out.len())?;
-    // Fits: `planes` checked the padded plane, at least `kh` by `kw`.
+    // Fits: `planes` checked `kh * kw`.
     let taps_per_channel = g.kh * g.kw;
     if Some(w.len()) != g.c.checked_mul(taps_per_channel)
         || bias.is_some_and(|b| b.len() != g.c)
         || z.is_some_and(|z| z.len() != out.len())
+        || ep.check_channels(g.c).is_err()
     {
         return Err(TurbonnxError::Shape(format!(
             "depthwise: w ({}), bias or z does not match {g:?}",
@@ -281,31 +300,65 @@ pub fn depthwise_conv2d_f32(
     // kernel's four-row groups.
     let chunk = (2048 / g.ow.max(1)).next_multiple_of(4).max(4);
     // With no residual between them, the kernel applies Relu itself.
-    let relu = ep == Epilogue::Relu && z.is_none();
+    let relu = *ep == Epilogue::Relu && z.is_none();
     let work = g.ow.saturating_mul(taps_per_channel);
+    // Only the input rows a band of output rows reads are padded, into a buffer that stays in
+    // cache for the kernel, not the whole plane: a large plane's padded copy falls out of cache
+    // before the kernel reads it back. A band is whole chunks, enough that the rows two bands
+    // both copy (the kernel's reach) are at most a quarter of one. Saturating: a huge row stride
+    // makes one chunk a band.
+    let reach = (g.kh - 1) * g.dh;
+    let per_band = reach
+        .saturating_mul(4)
+        .div_ceil(chunk.saturating_mul(g.sh))
+        .max(1)
+        .saturating_mul(chunk);
+    // Whether a whole plane's padded copy fits L1 (8 Ki values, 32 KiB): a band of it does too.
+    let small = g
+        .padded_plane()
+        .is_some_and(|(rows, cols)| rows.saturating_mul(cols) <= 8 << 10);
     for_tiles(out, g, work, |buf, p, oy0, gb, o| {
         let ch = p % g.c;
-        let pw = gb.pad_plane(&x[p * x_plane..(p + 1) * x_plane], 0.0, buf)?;
+        let x_ch = &x[p * x_plane..(p + 1) * x_plane];
         let w_ch = &w[ch * taps_per_channel..(ch + 1) * taps_per_channel];
         let z_ch = z.map(|z| &z[p * out_plane + oy0 * g.ow..][..o.len()]);
+        // The band padded into `buf`: its first output row, its geometry and row length. A
+        // plane of one band, or whose padded copy fits L1 anyway, is padded whole up front:
+        // bands there would only re-copy the rows they share.
+        let whole = small || gb.oh <= per_band;
+        let per_band = if whole { usize::MAX } else { per_band };
+        let mut band: Option<(usize, Conv2dGeom, usize)> = None;
+        if whole {
+            band = Some((0, *gb, gb.pad_plane(x_ch, 0.0, buf)?));
+        }
         for (i, rows) in o.chunks_mut(chunk * g.ow).enumerate() {
             let oy = i * chunk;
+            let by = oy / per_band * per_band;
+            let (_, gs, pw) = match band {
+                Some(b) if b.0 == by => b,
+                _ => {
+                    let gs = gb.band(by, (gb.oh - by).min(per_band));
+                    *band.insert((by, gs, gs.pad_plane(x_ch, 0.0, buf)?))
+                }
+            };
             let sub = Conv2dGeom {
                 oh: rows.len() / g.ow,
-                ..*gb
+                ..gs
             };
             let post = Post {
                 bias: bias.map(|b| b[ch]),
                 relu,
             };
-            dw_plane(&buf[oy * g.sh * pw..], pw, (w_ch, post), &sub, rows);
+            dw_plane(&buf[(oy - by) * g.sh * pw..], pw, (w_ch, post), &sub, rows);
+            // SAFETY: `dw_plane` has written every element of `rows`.
+            let rows = unsafe { &mut *(rows as *mut [MaybeUninit<f32>] as *mut [f32]) };
             // Then `+ z` and `ep`, as separate ops round them.
             if let Some(z) = z_ch {
                 let z = &z[oy * g.ow..][..rows.len()];
                 rows.iter_mut().zip(z).for_each(|(v, &zv)| *v += zv);
             }
             if !relu {
-                ep.apply(rows);
+                ep.apply(rows, ch);
             }
         }
         Ok(())
@@ -334,11 +387,17 @@ impl Post {
 }
 
 /// One channel's output plane, each output its tap sum after `post`, from
-/// its padded plane `pad` (rows of `pw`).
-fn dw_plane(pad: &[f32], pw: usize, (w_ch, post): (&[f32], Post), g: &Conv2dGeom, out: &mut [f32]) {
-    // Columns `..done` of every row are done on NEON.
+/// its padded plane `pad` (rows of `pw`). Writes every element of `out`.
+fn dw_plane(
+    pad: &[f32],
+    pw: usize,
+    (w_ch, post): (&[f32], Post),
+    g: &Conv2dGeom,
+    out: &mut [MaybeUninit<f32>],
+) {
+    // Columns `..done` of every row are done on NEON (at the `neon` ISA level and above).
     #[cfg(target_arch = "aarch64")]
-    let done = if g.sw <= 2 {
+    let done = if g.sw <= 2 && crate::isa::caps().neon {
         // SAFETY: `pad` starts at the padded plane row of `g`'s first
         // output row and holds every tap of every output window (whole
         // vectors of four included, `padded_plane`), and `out` is `oh * ow`.
@@ -358,7 +417,7 @@ fn dw_plane(pad: &[f32], pw: usize, (w_ch, post): (&[f32], Post), g: &Conv2dGeom
                     acc = madd(pr[kx * g.dw], wv, acc);
                 }
             }
-            *v = post.apply(acc);
+            v.write(post.apply(acc));
         }
     }
 }
@@ -487,9 +546,13 @@ pub(crate) mod neon {
         (w, post): (&[f32], Post),
         g: &Conv2dGeom,
         k: (usize, usize),
-        out: &mut [f32],
+        out: &mut [core::mem::MaybeUninit<f32>],
     ) {
-        let (pp, wp, op) = (pad.as_ptr(), (w.as_ptr(), post), out.as_mut_ptr());
+        let (pp, wp, op) = (
+            pad.as_ptr(),
+            (w.as_ptr(), post),
+            out.as_mut_ptr().cast::<f32>(),
+        );
         let mut oy = 0;
         unsafe {
             while oy + 4 <= g.oh {
@@ -511,7 +574,7 @@ pub(crate) mod neon {
         pw: usize,
         w: (&[f32], Post),
         g: &Conv2dGeom,
-        out: &mut [f32],
+        out: &mut [core::mem::MaybeUninit<f32>],
     ) -> usize {
         // The common kernel sizes get the tap loops unrolled.
         unsafe {

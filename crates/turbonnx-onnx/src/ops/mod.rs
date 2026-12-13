@@ -2,6 +2,7 @@
 //! `run_op` matches on `op_type` to call the implementation.
 
 pub(crate) mod arena;
+pub(crate) mod budget;
 mod cast;
 mod conv;
 pub(crate) mod elementwise;
@@ -17,7 +18,7 @@ mod softmax;
 mod topk;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,13 +27,17 @@ use crate::error::{Result, TurbonnxError};
 use crate::onnx::{AttributeProto, NodeProto};
 use crate::tensor::Tensor;
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_cpu::{BinOp, PackedB, PackedF32};
+use turbonnx_cpu::{BinOp, PackedB, PackedF32, WinogradWeights};
 
 #[doc(hidden)]
 pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use arena::{arena_calls, set_arena_poison};
+pub use budget::MAX_SESSION_BYTES_ENV;
+pub(crate) use fused::SharedAScope;
+#[doc(hidden)]
+pub use fused::i32_intermediates;
 
 /// Per-node data `Session::new` prepares once, so `run` doesn't redo it.
 #[derive(Debug, Default)]
@@ -43,25 +48,52 @@ pub(crate) struct NodeCache {
     /// MatMul's or Gemm's constant f32 B, packed for `turbonnx_cpu::Sgemm`;
     /// shared as `packed_b` is.
     pub(crate) packed_f32: Option<Arc<PackedF32>>,
-    /// The shape of the weight `packed_b` holds, so the node can run once
-    /// the session has dropped the weight itself.
+    /// The shape of the weight `packed_b` or `conv_t` holds, so the node can
+    /// run once the session has dropped the weight itself.
     pub(crate) weight_shape: Vec<usize>,
-    /// The node's f32 products run on the gemm crate, never `Sgemm`: a layer
-    /// with a constant weight (input 1) whose output a dynamic quantize reads,
-    /// directly or through other nodes (`Session::new`). The quantize's
-    /// rounding turns last-bit differences into whole levels, so such a node
-    /// keeps the summation order it had before Task 8e. A measured choice,
-    /// not a derived one (Task 8e fix round 1): stt_int8's eight convs on
-    /// `Sgemm` flip one frame's argmax of 149 (ONNX Runtime's own 2-thread
-    /// run flips two), while its 48 attention products of two activations,
-    /// and rfdetr_nano_int8's 28, pass on `Sgemm`.
+    /// A ConvTranspose's constant f32 W, each group's `W^T` as the run's GEMM
+    /// reads it (`conv_transpose::pack_conv_transpose_w`), transposed once at
+    /// load; shared as `packed_b` is. The session then drops W, so one copy is held.
+    pub(crate) conv_t: Option<Arc<Vec<f32>>>,
+    /// The node's f32 products run on the gemm crate, never `Sgemm`: a MatMul,
+    /// Gemm or ConvTranspose layer with a constant weight (input 1) whose
+    /// output a dynamic quantize reads, directly or through other nodes
+    /// (`Session::new`). The quantize's rounding turns last-bit differences
+    /// into whole levels, so such a node keeps the summation order it had
+    /// before Task 8e. A Conv or FusedConv never is: the gemm crate sizes its
+    /// blocks from the host's caches, so its bits, and stt_int8's argmax, moved
+    /// with the host (G1 Task 9c: 0.9799 on a glibc VM, 1.0000 on macOS); on
+    /// `Sgemm` stt_int8's logits are the same bits on every host.
     pub(crate) gemm_crate: bool,
+    /// A DynamicQuantizeMatMul's count of DynamicQuantizeMatMuls (itself
+    /// included) quantising the same input: from 2 they quantise and pack it
+    /// once per run (`fused::shared_a`).
+    pub(crate) a_readers: usize,
+    /// A Softmax whose output a dynamic quantize reads, directly or through
+    /// other nodes (`Session::new`, the `gemm_crate` mask): it keeps the libm
+    /// arithmetic it had before G1, never MLAS's. On stt_int8 and
+    /// rfdetr_nano_int8 every Softmax reaches one through its attention MatMul;
+    /// with MLAS's bits there, stt_int8's argmax fell to 0.9933 with the
+    /// optimiser off and rfdetr_nano_int8's min IoU to 0.9641 (G1 Task 6).
+    /// Constant folding sets it the same way (`optimize::fold::const_fold`).
+    pub(crate) reaches_quantize: bool,
+    /// A Conv's or FusedConv's constant 3x3 weight in Winograd's form, when the node's static
+    /// attributes and weight fit its class (G-R13: `conv::winograd_fits`), the node is not
+    /// `gemm_crate`, the target is aarch64, `TURBONNX_DISABLE_OPT` does not name `winograd`
+    /// and `winograd_stored` holds it (its output's static size and the session's budget).
+    /// The node runs from U at every output size and the session drops W (one copy,
+    /// `holds_packed`); U's first nine planes are W's own buffer where the node was W's last
+    /// reader. Nodes sharing the weight share one packing, charged once.
+    pub(crate) winograd: Option<Arc<WinogradWeights>>,
 }
 
 impl NodeCache {
     /// Whether the node holds its input 1 packed, int8 or f32.
     pub(crate) fn holds_packed(&self) -> bool {
-        self.packed_b.is_some() || self.packed_f32.is_some()
+        self.packed_b.is_some()
+            || self.packed_f32.is_some()
+            || self.conv_t.is_some()
+            || self.winograd.is_some()
     }
 }
 
@@ -70,7 +102,11 @@ static EMPTY_CACHE: NodeCache = NodeCache {
     packed_b: None,
     packed_f32: None,
     weight_shape: Vec::new(),
+    conv_t: None,
     gemm_crate: false,
+    a_readers: 0,
+    reaches_quantize: false,
+    winograd: None,
 };
 
 /// The weights one `Session::new` has packed so far, by initializer name and
@@ -82,6 +118,10 @@ pub(crate) struct Packings {
     f32: HashMap<(String, bool), Arc<PackedF32>>,
     /// By (name, ConvInteger's group, or `None` for the MatMul family).
     int8: HashMap<(String, Option<i64>), Arc<PackedB>>,
+    /// By name.
+    winograd: HashMap<String, Arc<WinogradWeights>>,
+    /// By (name, ConvTranspose's group).
+    conv_t: HashMap<(String, i64), Arc<Vec<f32>>>,
 }
 
 /// The packing under `key`, made by `pack` the first time it is asked for.
@@ -105,14 +145,19 @@ fn shared<K: Eq + Hash, T>(
 /// FusedConv `NodeCache::gemm_crate`. `owned` is input
 /// 1's initializer when this node is its last reader and the session may
 /// drop it: a packing may then take its buffer. Whatever is not taken comes
-/// back.
+/// back. `winograd`: `None` when Winograd is off, else the weights the session holds in
+/// Winograd's form (`winograd_stored`); a node that reads one of them packs it, in W's own
+/// buffer when it is W's last reader (`owned`), or shares its packing (`NodeCache::winograd`).
 pub(crate) fn node_cache<'t>(
     proto: &NodeProto,
     fixed: impl Fn(&str) -> Option<&'t Tensor>,
     feeds_quantize: bool,
+    winograd: Option<&HashSet<String>>,
     packings: &mut Packings,
     mut owned: Option<Tensor>,
 ) -> (NodeCache, Option<Tensor>) {
+    #[cfg(feature = "test-hooks")]
+    panic_hook::maybe_panic(&format!("prepare:{}", proto.name));
     let Some(name) = proto.input.get(1) else {
         return (NodeCache::default(), owned);
     };
@@ -121,10 +166,11 @@ pub(crate) fn node_cache<'t>(
     // Only the ops whose f32 products `matmul::own_sgemm` places carry it.
     let sgemm_op = match proto.op_type.as_str() {
         "Conv" | "ConvTranspose" | "MatMul" | "Gemm" => onnx,
-        "FusedConv" => internal,
+        "FusedConv" | "MatMulBias" => internal,
         _ => false,
     };
-    let gemm_crate = feeds_quantize && sgemm_op;
+    let conv = matches!(proto.op_type.as_str(), "Conv" | "FusedConv");
+    let gemm_crate = feeds_quantize && sgemm_op && !conv;
     let trans_b = proto
         .attribute
         .iter()
@@ -148,16 +194,38 @@ pub(crate) fn node_cache<'t>(
             Err(w) => owned = Some(Tensor::F32(w)),
         }
     }
+    if winograd.is_some_and(|held| held.contains(name))
+        && !packings.winograd.contains_key(name)
+        && let Some(Tensor::F32(w)) = owned.take()
+    {
+        match conv::pack_winograd_owned(w) {
+            Ok(u) => {
+                WINOGRAD_IN_W.set(WINOGRAD_IN_W.get() + 1);
+                let u = Arc::new(u);
+                packings.winograd.insert(name.clone(), Arc::clone(&u));
+                let cache = NodeCache {
+                    weight_shape: vec![u.c_out(), u.c_in(), 3, 3],
+                    winograd: Some(u),
+                    ..NodeCache::default()
+                };
+                return (cache, None);
+            }
+            Err(w) => owned = Some(Tensor::F32(w)),
+        }
+    }
     let weight = match owned.as_ref() {
         Some(w) => Some(w),
         None => fixed(name),
     };
     let packed_f32 = match proto.op_type.as_str() {
-        _ if gemm_crate || !onnx => None,
-        "MatMul" => shared(&mut packings.f32, f32_key, || {
+        _ if gemm_crate => None,
+        "MatMul" if onnx => shared(&mut packings.f32, f32_key, || {
             matmul::pack_matmul_b_f32(weight?)
         }),
-        "Gemm" => shared(&mut packings.f32, f32_key, || {
+        "MatMulBias" if internal => shared(&mut packings.f32, f32_key, || {
+            matmul::pack_matmul_b_f32(weight?)
+        }),
+        "Gemm" if onnx => shared(&mut packings.f32, f32_key, || {
             matmul::pack_gemm_b(weight?, trans_b)
         }),
         _ => None,
@@ -196,21 +264,180 @@ pub(crate) fn node_cache<'t>(
         }
         _ => None,
     };
-    let weight_shape = match packed_b {
-        Some(_) => weight.shape().to_vec(),
-        None => Vec::new(),
+    let conv_t = (proto.op_type == "ConvTranspose" && onnx)
+        .then(|| {
+            let group = proto
+                .attribute
+                .iter()
+                .find(|a| a.name == "group")
+                .map_or(1, |a| a.i);
+            shared(
+                &mut packings.conv_t,
+                (proto.input[1].clone(), group),
+                || conv::pack_conv_transpose_w(proto, weight),
+            )
+        })
+        .flatten();
+    let winograd = winograd
+        .filter(|held| held.contains(&proto.input[1]))
+        .and_then(|_| {
+            shared(&mut packings.winograd, proto.input[1].clone(), || {
+                conv::pack_winograd(weight)
+            })
+        });
+    let weight_shape = match (&packed_b, &conv_t, &winograd) {
+        (None, None, None) => Vec::new(),
+        _ => weight.shape().to_vec(),
     };
     let cache = NodeCache {
         packed_b,
         packed_f32: None,
         weight_shape,
+        conv_t,
         gemm_crate,
+        a_readers: 0,
+        reaches_quantize: false,
+        winograd,
     };
     (cache, owned)
 }
 
-/// The ops that, holding their input 1 packed (`NodeCache::packed_b` or
-/// `packed_f32`), never read the input itself, so the session may drop it.
+/// Whether a node with constant weight `weight` may take Winograd: a Conv or FusedConv on
+/// aarch64 whose output no dynamic quantize reads (`feeds_quantize`, the `gemm_crate` mask) and
+/// whose attributes and weight fit the class (G-R13: `conv::winograd_fits`).
+fn winograd_candidate(proto: &NodeProto, weight: &Tensor, feeds_quantize: bool) -> bool {
+    let conv_op = match proto.op_type.as_str() {
+        "Conv" => is_onnx_domain(&proto.domain),
+        "FusedConv" => proto.domain == INTERNAL_DOMAIN,
+        _ => false,
+    };
+    conv_op
+        && !feeds_quantize
+        && cfg!(target_arch = "aarch64")
+        && conv::winograd_fits(proto, weight)
+}
+
+/// The smallest static output side a conv stores U for: 7x7 (16 tiles) measured 1.80x / 1.72x of
+/// im2col at 1 / default threads (512 -> 512), 8x6 (12 tiles) 0.96-1.05x / 0.92-1.13x
+/// (192 -> 192), under G-R13's 1.15x (G1 Task 7b).
+const WINOGRAD_MIN_SIDE: usize = 7;
+
+/// The weights a session holds in Winograd's form, by name: those whose every reader is a
+/// Winograd candidate reading it as W whose output is not known (`hw`, from `static_hw`) to be
+/// under `WINOGRAD_MIN_SIDE` a side, so every reader runs from U, at any size it meets (partial
+/// tiles), and the session drops W; not a graph output. Each adds what U holds beyond W, 7
+/// values a 3x3 filter, or a whole U, 16, when more than one node reads it (its first reader
+/// packs a copy, so W stays beside U until its last), charged once, first-fit within `budget`
+/// in graph order, so the early layers, whose large outputs save the most per value, come
+/// first. `fixed` and `feeds` as `node_cache`'s.
+pub(crate) fn winograd_stored<'t>(
+    graph: &crate::onnx::GraphProto,
+    fixed: impl Fn(&str) -> Option<&'t Tensor>,
+    feeds: &[bool],
+    hw: &HashMap<String, [usize; 2]>,
+    mut budget: usize,
+) -> HashSet<String> {
+    let mut ok: HashMap<&str, bool> = HashMap::new();
+    let mut readers: HashMap<&str, usize> = HashMap::new();
+    for (node, &feeds) in graph.node.iter().zip(feeds) {
+        for (i, name) in node.input.iter().enumerate() {
+            *readers.entry(name).or_default() += 1;
+            let fits = i == 1
+                && fixed(name).is_some_and(|w| winograd_candidate(node, w, feeds))
+                && node
+                    .output
+                    .first()
+                    .and_then(|y| hw.get(y))
+                    .is_none_or(|&[h, w]| h >= WINOGRAD_MIN_SIDE && w >= WINOGRAD_MIN_SIDE);
+            *ok.entry(name).or_insert(true) &= fits;
+        }
+    }
+    let mut held = HashSet::new();
+    for node in &graph.node {
+        let Some(name) = node.input.get(1) else {
+            continue;
+        };
+        let per_filter = if readers.get(name.as_str()) > Some(&1) {
+            16
+        } else {
+            7
+        };
+        let growth = fixed(name).map_or(usize::MAX, |w| w.len() / 9 * per_filter);
+        if ok.get(name.as_str()) == Some(&true)
+            && !held.contains(name)
+            && !graph.output.iter().any(|o| &o.name == name)
+            && growth <= budget
+        {
+            budget -= growth;
+            held.insert(name.clone());
+        }
+    }
+    held
+}
+
+/// The static height and width of the 4-D values whose size the graph fixes: from the graph's
+/// inputs and `value_info`, carried in `order` through convs (`conv::conv_output_hw`), ops
+/// whose output has their input 0's shape, and elementwise ops whose operands all have one
+/// size (or are constants of size 1 in both). Anything else is unknown.
+/// ponytail: no pools, resizes or reshapes; add an op here when a model needs one.
+pub(crate) fn static_hw<'t>(
+    graph: &crate::onnx::GraphProto,
+    order: &[usize],
+    fixed: impl Fn(&str) -> Option<&'t Tensor>,
+) -> HashMap<String, [usize; 2]> {
+    let mut hw = HashMap::new();
+    for vi in graph.input.iter().chain(&graph.value_info) {
+        use crate::onnx::{tensor_shape_proto::dimension::Value::DimValue, type_proto};
+        let Some(type_proto::Value::TensorType(t)) =
+            vi.r#type.as_ref().and_then(|t| t.value.as_ref())
+        else {
+            continue;
+        };
+        let side = |d: &crate::onnx::tensor_shape_proto::Dimension| match d.value {
+            Some(DimValue(v)) => usize::try_from(v).ok().filter(|&v| v > 0),
+            _ => None,
+        };
+        if let Some([_, _, h, w]) = t.shape.as_ref().map(|s| &s.dim[..])
+            && let (Some(h), Some(w)) = (side(h), side(w))
+        {
+            hw.insert(vi.name.clone(), [h, w]);
+        }
+    }
+    for &i in order {
+        let node = &graph.node[i];
+        let Some(y) = node.output.first().filter(|y| !hw.contains_key(*y)) else {
+            continue;
+        };
+        let x = node.input.first().and_then(|x| hw.get(x)).copied();
+        let out = match node.op_type.as_str() {
+            "Conv" | "FusedConv" => x.and_then(|x| {
+                let w = fixed(node.input.get(1)?)?;
+                let &[_, _, kh, kw] = w.shape() else {
+                    return None;
+                };
+                conv::conv_output_hw(node, x, [kh, kw])
+            }),
+            "BatchNormalization" | "PRelu" | "Relu" | "LeakyRelu" | "Sigmoid" | "HardSigmoid"
+            | "HardSwish" | "Clip" | "Identity" | "Erf" | "Tanh" | "Elu" | "Softplus" => x,
+            "Add" | "Sub" | "Mul" | "Div" => {
+                let same = node.input.iter().all(|v| match (hw.get(v), fixed(v)) {
+                    (Some(&s), _) => Some(s) == x,
+                    (None, Some(c)) => c.shape().iter().rev().take(2).all(|&d| d == 1),
+                    (None, None) => false,
+                });
+                x.filter(|_| same)
+            }
+            _ => None,
+        };
+        if let Some(out) = out {
+            hw.insert(y.clone(), out);
+        }
+    }
+    hw
+}
+
+/// The ops that, holding their input 1 packed (`NodeCache::holds_packed`),
+/// never read the input itself, so the session may drop it.
 /// `Session::new` refuses a node outside this list that holds a packed
 /// weight.
 const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
@@ -218,6 +445,10 @@ const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
     ("", "Gemm"),
     ("", "MatMulInteger"),
     ("", "ConvInteger"),
+    ("", "ConvTranspose"),
+    ("", "Conv"),
+    (INTERNAL_DOMAIN, "FusedConv"),
+    (INTERNAL_DOMAIN, "MatMulBias"),
     (INTERNAL_DOMAIN, "MatMulIntegerToFloat"),
     (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
 ];
@@ -315,6 +546,36 @@ pub fn direct_window_runs() -> u64 {
     DIRECT.get()
 }
 
+thread_local! {
+    static WINOGRAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Conv nodes this thread has run on Winograd (`turbonnx_cpu::winograd_3x3_f32`): the probe
+/// tests use to prove that path ran. Per calling thread, as `direct_window_runs`.
+#[doc(hidden)]
+pub fn winograd_runs() -> u64 {
+    WINOGRAD.get()
+}
+
+thread_local! {
+    static WINOGRAD_IN_W: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Conv weights this thread's sessions have packed for Winograd in W's own buffer
+/// (`conv::pack_winograd_owned`): the probe tests use to prove one copy by construction.
+#[doc(hidden)]
+pub fn winograd_packed_in_w() -> u64 {
+    WINOGRAD_IN_W.get()
+}
+
+pub(crate) fn count_winograd() {
+    WINOGRAD.set(WINOGRAD.get() + 1);
+}
+
+pub(crate) fn add_winograd(n: u64) {
+    WINOGRAD.set(WINOGRAD.get() + n);
+}
+
 pub(crate) fn count_direct() {
     add_direct(1);
 }
@@ -323,13 +584,22 @@ pub(crate) fn add_direct(n: u64) {
     DIRECT.set(DIRECT.get() + n);
 }
 
-/// `f`'s result and the direct-kernel runs it counted on this thread,
+/// `f`'s result and the direct-kernel and Winograd runs it counted on this thread,
 /// leaving this thread's own count as it was: a run nested inside another
-/// on one pool worker counts for its own caller only.
-pub(crate) fn counting_direct<R>(f: impl FnOnce() -> R) -> (R, u64) {
-    let saved = DIRECT.replace(0);
+/// on one pool worker counts for its own caller only. Put back also when `f` panics.
+pub(crate) fn counting_direct<R>(f: impl FnOnce() -> R) -> (R, [u64; 2]) {
+    struct Restore(u64, u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DIRECT.set(self.0);
+            WINOGRAD.set(self.1);
+        }
+    }
+    let restore = Restore(DIRECT.replace(0), WINOGRAD.replace(0));
     let r = f();
-    (r, DIRECT.replace(saved))
+    let counted = [DIRECT.get(), WINOGRAD.get()];
+    drop(restore);
+    (r, counted)
 }
 
 /// The tensor itself when this node owns it, else a counted copy.
@@ -415,9 +685,45 @@ impl<'a> Node<'a> {
     }
 }
 
+/// Test probe, compiled only with the `test-hooks` feature: a forced panic inside an op.
+#[cfg(feature = "test-hooks")]
+mod panic_hook {
+    use std::sync::Mutex;
+
+    static NODES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// While `armed`, `run_op` panics, on a pool worker, in every node named `name`, as a bug
+    /// in an op's code would; `prepare:<node name>` panics as the load prepares that node.
+    /// Each name is armed and disarmed on its own, so tests that run at once, each with its
+    /// own node name, do not undo each other's.
+    pub fn set_panic_node(name: &str, armed: bool) {
+        let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
+        nodes.retain(|n| n != name);
+        if armed {
+            nodes.push(name.to_string());
+        }
+    }
+
+    pub(super) fn maybe_panic(name: &str) {
+        let armed = NODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|n| n == name);
+        if armed {
+            rayon::scope(|s| s.spawn(|_| panic!("forced panic in node '{name}'")));
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use panic_hook::set_panic_node;
+
 /// Ops with a working implementation; equal to `tools/m1_ops.txt`.
 pub const SUPPORTED: &[&str] = &[
     "Identity",
+    "Dropout",
     "Constant",
     "Clip",
     "Add",
@@ -465,6 +771,7 @@ pub const SUPPORTED: &[&str] = &[
     "Softmax",
     "LayerNormalization",
     "BatchNormalization",
+    "InstanceNormalization",
     "GlobalAveragePool",
     "TopK",
     "MatMul",
@@ -503,13 +810,22 @@ pub(crate) fn shape_overflow(op: &str) -> TurbonnxError {
 
 /// Checked total element count of `dims`: guards the `usize` multiply
 /// itself against overflow (`Err(Shape)` instead of silently wrapping),
-/// nothing more. An element count that fits `usize` can still be far too
+/// and the product of the non-zero dims against `isize::MAX`, which
+/// ndarray refuses (with a panic, at an `expect`) even for an empty array,
+/// such as `[0, 2^40, 2^40]`. An element count that fits `usize` can still be far too
 /// large to allocate, so a buffer sized from a model goes through
 /// `checked_alloc` (or `try_filled_vec`/`try_reserved_vec`) instead.
 pub(crate) fn checked_product(op: &str, dims: &[usize]) -> Result<usize> {
     dims.iter()
+        .filter(|&&d| d != 0)
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| shape_overflow(op))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| shape_overflow(op))?;
+    Ok(if dims.contains(&0) {
+        0
+    } else {
+        dims.iter().product()
+    })
 }
 
 /// The environment variable that overrides the per-tensor byte cap.
@@ -545,24 +861,25 @@ fn max_tensor_bytes() -> Result<usize> {
 /// The one gate every tensor-sized allocation passes: `len` elements of
 /// `elem_size` bytes each must fit both `isize::MAX` bytes and the
 /// per-tensor cap (default 4 GiB, `TURBONNX_MAX_TENSOR_BYTES` overrides
-/// it). Checked before allocating, because the allocator on macOS grants
+/// it), and, on the thread running a session's nodes, that session's
+/// memory budget (`budget`), which the bytes are charged to until the op
+/// returns. Over the cap or the budget is `Err(TurbonnxError::Budget)`, its `kind`
+/// saying which. Checked before allocating, because the allocator on macOS grants
 /// reservations of many terabytes and the failure only shows up as swap
 /// once the buffer is written.
 pub fn check_tensor_bytes(op: &str, len: usize, elem_size: usize) -> Result<()> {
     let cap = max_tensor_bytes()?;
     let bytes = len.checked_mul(elem_size);
     match bytes {
-        Some(b) if b <= cap && b <= isize::MAX as usize => Ok(()),
-        _ => {
-            let size = match bytes {
-                Some(b) => format!("{b} bytes"),
-                None => format!("{len} elements of {elem_size} bytes"),
-            };
-            Err(TurbonnxError::Shape(format!(
-                "{op}: a tensor of {size} exceeds the per-tensor limit of {cap} bytes \
-                 (set {MAX_TENSOR_BYTES_ENV} to raise it)"
-            )))
-        }
+        Some(b) if b <= cap && b <= isize::MAX as usize => budget::charge_pending(op, b),
+        _ => Err(TurbonnxError::Budget {
+            what: op.to_string(),
+            // A product past `usize` is past any cap: report it saturated.
+            needed: u64::try_from(len as u128 * elem_size as u128).unwrap_or(u64::MAX),
+            used: 0,
+            limit: cap.min(isize::MAX as usize) as u64,
+            kind: crate::error::BudgetKind::Tensor,
+        }),
     }
 }
 
@@ -593,6 +910,21 @@ pub(crate) fn try_filled_vec<T: Clone + 'static>(op: &str, len: usize, val: T) -
     let mut v = try_reserved_vec(op, len)?;
     v.resize(len, val);
     Ok(v)
+}
+
+/// Row-major strides of an operand of shape `own` inside a broadcast shape of `rank` axes:
+/// right-aligned (numpy), 0 on every axis the operand broadcasts along (its size-1 dims and the
+/// leading dims it does not reach), so each output coordinate maps to the one stored value.
+pub(crate) fn broadcast_strides(own: &[usize], rank: usize) -> Vec<usize> {
+    let mut strides = vec![0usize; rank];
+    let mut step = 1;
+    for (d, &n) in own.iter().enumerate().rev() {
+        if n != 1 {
+            strides[rank - own.len() + d] = step;
+        }
+        step *= n;
+    }
+    strides
 }
 
 /// Like `try_filled_vec`, but reserves capacity without writing any
@@ -676,7 +1008,6 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
     let err = match node.op_type {
         "Resize" => resize::static_unsupported(&node),
         "GridSample" => resize::grid_sample_static_unsupported(&node),
-        "Slice" if opset < 10 => Some(unsupported("Slice")),
         "Constant" if !CONSTANT_VALUE_ATTRS.iter().any(|a| node.attr(a).is_some()) => {
             Some(unsupported("Constant"))
         }
@@ -693,14 +1024,32 @@ pub fn check_node(proto: &NodeProto, opset: i64) -> Result<()> {
 /// moves a value into its last reader, never an initializer or a graph
 /// output), so an op may reuse that buffer; every other op just borrows.
 pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
+    #[cfg(feature = "test-hooks")]
+    panic_hook::maybe_panic(&node.proto.name);
     if node.proto.domain == INTERNAL_DOMAIN {
         let lend = elementwise::lend;
         return match node.op_type {
             "FusedConv" => fused_conv::fused_conv(node, inputs),
+            "MatMulBias" => {
+                let refs = lend(&inputs);
+                let out = matmul::matmul_bias(node, &refs);
+                drop(refs);
+                arena::recycle_owned(inputs);
+                out
+            }
             "Gelu" => fused::gelu(node, inputs),
             "QuickGelu" => fused::quick_gelu(node, inputs),
-            "MatMulIntegerToFloat" => fused::matmul_integer_to_float(node, &lend(&inputs)),
-            "DynamicQuantizeMatMul" => fused::dynamic_quantize_matmul(node, &lend(&inputs)),
+            "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" => {
+                let refs = lend(&inputs);
+                let out = if node.op_type == "DynamicQuantizeMatMul" {
+                    fused::dynamic_quantize_matmul(node, &refs)
+                } else {
+                    fused::matmul_integer_to_float(node, &refs)
+                };
+                drop(refs);
+                arena::recycle_owned(inputs);
+                out
+            }
             other => Err(TurbonnxError::Unsupported {
                 op: other.to_string(),
                 domain: INTERNAL_DOMAIN.to_string(),
@@ -710,6 +1059,7 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
     }
     match node.op_type {
         "Identity" => return Ok(vec![into_owned(take_input(&mut inputs, 0)?)]),
+        "Dropout" => return dropout(node, inputs),
         "Reshape" => return shape::reshape(node, inputs),
         "Flatten" => return shape::flatten(node, inputs),
         "Squeeze" => return shape::squeeze(node, inputs),
@@ -729,6 +1079,7 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
         "HardSigmoid" => return elementwise::unary(node, inputs, elementwise::hard_sigmoid),
         "HardSwish" => return elementwise::unary(node, inputs, elementwise::hard_swish),
         "BatchNormalization" => return layer_norm::batch_normalization_owned(node, inputs),
+        "InstanceNormalization" => return layer_norm::instance_normalization(node, inputs),
         "Softmax" => return softmax::softmax(node, inputs),
         _ => {}
     }
@@ -792,6 +1143,75 @@ fn run_lent(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     }
 }
 
+/// A Dropout `ratio` input's value: one F32 or F64 in [0, 1), else `Err`.
+/// Stricter than ORT's default session, which removes the node before its
+/// kernel checks; matches ORT with optimisations off (`GetRatioOrDefault`).
+/// Checked either way so turbonnx gives one result with its optimiser on
+/// and off. The `ratio` attribute of opsets 7-11 is not checked, as in ORT.
+pub(crate) fn dropout_ratio(r: &Tensor) -> Result<f64> {
+    let v = match r {
+        Tensor::F32(a) if a.len() == 1 => a.iter().next().map(|&v| f64::from(v)),
+        Tensor::F64(a) if a.len() == 1 => a.iter().next().copied(),
+        _ => None,
+    };
+    v.filter(|v| (0.0..1.0).contains(v)).ok_or_else(|| {
+        TurbonnxError::Model(format!(
+            "Dropout: 'ratio' must be one value in [0, 1), got {:?} of shape {:?}",
+            r.dtype(),
+            r.shape()
+        ))
+    })
+}
+
+/// Dropout at inference: Y is X, moved when the node owns it. A mask output,
+/// when the node names one, is what onnxruntime 1.32.0 writes: zeros of X's
+/// type at opsets 7-9, false at 10 and 11, true from 12. Below 7 ORT has no
+/// Dropout kernel; the zeros of opsets 7-9 there are extrapolated. Training
+/// mode with a nonzero ratio drops at random: `Err(Unsupported)`, never X.
+fn dropout(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<Vec<Tensor>> {
+    let given = |i: usize| inputs.get(i).and_then(Option::as_deref);
+    let training = match given(2) {
+        None => false,
+        Some(Tensor::Bool(t)) => t.iter().any(|&b| b),
+        Some(t) => {
+            return Err(TurbonnxError::Type(format!(
+                "Dropout: 'training_mode' must be bool, got {:?}",
+                t.dtype()
+            )));
+        }
+    };
+    let ratio = given(1).map(dropout_ratio).transpose()?;
+    if training && ratio.unwrap_or(0.5) != 0.0 {
+        return Err(TurbonnxError::Unsupported {
+            op: "Dropout (training_mode)".to_string(),
+            domain: node.proto.domain.clone(),
+            opset: node.opset,
+        });
+    }
+    let y = into_owned(take_input(&mut inputs, 0)?);
+    arena::recycle_owned(inputs);
+    if node.proto.output.get(1).is_none_or(String::is_empty) {
+        return Ok(vec![y]);
+    }
+    fn filled<T: Clone + 'static>(like: &Tensor, v: T) -> Result<ArrayD<T>> {
+        let v = try_filled_vec("Dropout", like.len(), v)?;
+        Ok(ArrayD::from_shape_vec(IxDyn(like.shape()), v).expect("length matches shape"))
+    }
+    let mask = match (node.opset, &y) {
+        (12.., _) => Tensor::Bool(filled(&y, true)?),
+        (10 | 11, _) => Tensor::Bool(filled(&y, false)?),
+        (_, Tensor::F32(_)) => Tensor::F32(filled(&y, 0.0)?),
+        (_, Tensor::F64(_)) => Tensor::F64(filled(&y, 0.0)?),
+        (_, t) => {
+            return Err(TurbonnxError::Type(format!(
+                "Dropout: no mask of {:?} before opset 10",
+                t.dtype()
+            )));
+        }
+    };
+    Ok(vec![y, mask])
+}
+
 fn constant(node: &Node, _inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     if let Some(t) = node.attr_t("value") {
         return Ok(vec![t?]);
@@ -838,9 +1258,9 @@ mod tests {
     fn counting_direct_nests() {
         let start = super::direct_window_runs();
         super::count_direct();
-        let ((), outer) = super::counting_direct(|| {
+        let ((), [outer, _]) = super::counting_direct(|| {
             super::count_direct();
-            let ((), inner) = super::counting_direct(|| {
+            let ((), [inner, _]) = super::counting_direct(|| {
                 super::add_direct(3);
             });
             assert_eq!(inner, 3);
@@ -893,6 +1313,19 @@ mod tests {
     #[test]
     fn a_terabyte_request_is_refused_by_the_byte_cap() {
         let err = try_reserved_vec::<f32>("Test", 1usize << 38).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::TurbonnxError::Budget {
+                    needed: 1099511627776,
+                    used: 0,
+                    limit: 4294967296,
+                    kind: crate::BudgetKind::Tensor,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("1099511627776 bytes"), "{msg}");
         assert!(msg.contains("4294967296 bytes"), "{msg}");

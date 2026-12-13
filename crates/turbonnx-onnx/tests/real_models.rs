@@ -2,10 +2,11 @@
 //! (written by `tools/oracle.py` from `tools/fixtures.toml`) runs each of its
 //! data sets through `Session` and is checked against onnxruntime 1.32.0.
 //! Element-wise models must match every output element at `meta.json`'s
-//! tolerances. Semantic models (the dynamic-int8 ones) must agree with ORT's
-//! default graph at least as well as ORT's own unfused graph does, and each
-//! of their ConvInteger/MatMulInteger nodes must reproduce ORT's outputs
-//! exactly. Every model runs; all failures are reported together at the end.
+//! tolerances. Semantic models (the dynamic-int8 ones) are checked by meaning:
+//! detections at least as close to ORT's default graph as ORT's own unfused
+//! graph is, CTC frames by `check_ctc`'s bar, and each of their
+//! ConvInteger/MatMulInteger nodes must reproduce ORT's outputs exactly.
+//! Every model runs; all failures are reported together at the end.
 
 mod common;
 
@@ -17,10 +18,10 @@ use std::time::Instant;
 use common::{close, try_read_pb};
 use ndarray::{ArrayD, IxDyn};
 use prost::Message;
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto, load_model,
 };
-use turbonnx_onnx::{Session, Tensor};
+use turbonnx_onnx::{Session, SessionOptions, Tensor};
 
 const EXPECTED_MODELS: usize = 10;
 const EXPECTED_SETS: usize = 12;
@@ -247,18 +248,6 @@ fn argmax(values: &[f32]) -> usize {
     best
 }
 
-/// Per batch row, the argmax token of each frame of `[N, T, V]` logits.
-fn frame_tokens(t: &Tensor) -> Result<Vec<Vec<usize>>, String> {
-    let (values, [_, frames, vocab]) = rank3_f32(t, "CTC logits")?;
-    if frames == 0 || vocab == 0 {
-        return Err(format!("CTC logits have an empty axis: {:?}", t.shape()));
-    }
-    Ok(values
-        .chunks(frames * vocab)
-        .map(|row| row.chunks(vocab).map(argmax).collect())
-        .collect())
-}
-
 /// Greedy CTC: merge repeated frame tokens, then drop the blank.
 fn ctc_collapse(frames: &[usize], blank: usize) -> Vec<usize> {
     let mut out = Vec::new();
@@ -272,14 +261,23 @@ fn ctc_collapse(frames: &[usize], blank: usize) -> Vec<usize> {
     out
 }
 
-/// stt_int8's check: (a) per-frame argmax agreement with ORT default reaches
-/// ORT unfused's (`min_agreement`); (b) the CTC sequences are equal.
-fn check_ctc(
-    got: &Tensor,
-    want: &Tensor,
-    blank: usize,
-    min_agreement: f64,
-) -> Result<String, String> {
+/// ORT's logit margin of its token over ours below which a frame is a near-tie, exempt from
+/// matching ORT.
+const CTC_NEAR_TIE: f32 = 0.5;
+/// The share of all frames that must still take ORT's token.
+const CTC_MIN_AGREEMENT: f64 = 0.99;
+
+/// stt_int8's check against ORT's logits. In int8 STT a frame where ORT scores our token
+/// nearly as high as its own is a rounding coin flip: a last-bit difference before a
+/// DynamicQuantizeLinear moves a whole quantization level, and ORT's own unfused and threaded
+/// runs disagree on such frames. So (a) every frame where ORT's margin over our token (ORT's
+/// logit for its token minus its logit for ours) is at least `CTC_NEAR_TIE` must take ORT's
+/// token, and (b) at least `CTC_MIN_AGREEMENT` of all frames must. A token ORT ranks far
+/// below its best is never exempt, even when ORT's own top two are close. The exempted frames
+/// are named with ORT's margin over our token. (c) Per row, the decoded CTC sequence may differ
+/// from ORT's by at most one token edit (Levenshtein over token IDs) per exempted frame of that
+/// row: an exempted frame can change a token, nothing else may.
+fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String> {
     if got.shape() != want.shape() {
         return Err(format!(
             "CTC logits shape {:?}, ORT has {:?}",
@@ -287,30 +285,85 @@ fn check_ctc(
             want.shape()
         ));
     }
-    let (g, w) = (frame_tokens(got)?, frame_tokens(want)?);
-    let total: usize = w.iter().map(Vec::len).sum();
-    let same: usize = g
-        .iter()
-        .zip(&w)
-        .map(|(a, b)| a.iter().zip(b).filter(|(x, y)| x == y).count())
-        .sum();
-    let agreement = same as f64 / total as f64;
-    if agreement < min_agreement {
-        return Err(format!(
-            "per-frame argmax agreement {agreement:.4} is below ORT unfused's {min_agreement:.4}"
-        ));
+    let (g, [rows, frames, vocab]) = rank3_f32(got, "CTC logits")?;
+    let (w, _) = rank3_f32(want, "ORT CTC logits")?;
+    if frames == 0 || vocab == 0 {
+        return Err(format!("CTC logits have an empty axis: {:?}", got.shape()));
     }
-    for (row, (a, b)) in g.iter().zip(&w).enumerate() {
-        let (ga, wa) = (ctc_collapse(a, blank), ctc_collapse(b, blank));
-        if ga != wa {
-            return Err(format!(
-                "row {row}: CTC sequence differs: got {ga:?}, want {wa:?}"
+    let (mut same, mut missed, mut exempt) = (0usize, Vec::new(), Vec::new());
+    let (mut edits, mut over) = (0usize, Vec::new());
+    for row in 0..rows {
+        let (mut gt, mut wt, row_exempt) = (Vec::new(), Vec::new(), exempt.len());
+        for f in 0..frames {
+            let at = (row * frames + f) * vocab;
+            let (gf, wf) = (&g[at..at + vocab], &w[at..at + vocab]);
+            let (ga, wa) = (argmax(gf), argmax(wf));
+            let margin = wf[wa] - wf[ga];
+            gt.push(ga);
+            wt.push(wa);
+            if ga == wa {
+                same += 1;
+            } else {
+                let line = format!(
+                    "row {row} frame {f}: got {ga}, ORT {wa} (ORT margin over our token {margin:.3})"
+                );
+                if margin >= CTC_NEAR_TIE {
+                    missed.push(line);
+                } else {
+                    exempt.push(line);
+                }
+            }
+        }
+        let (gs, ws) = (ctc_collapse(&gt, blank), ctc_collapse(&wt, blank));
+        let (d, allowed) = (edit_distance(&gs, &ws), exempt.len() - row_exempt);
+        edits += d;
+        if d > allowed {
+            over.push(format!(
+                "row {row}: CTC sequence {d} token edits from ORT's, over the {allowed} \
+                 near-tie frames: got {gs:?}, ORT {ws:?}"
             ));
         }
     }
-    Ok(format!(
-        "argmax agreement {agreement:.4} >= {min_agreement:.4}, CTC sequence equal"
-    ))
+    let agreement = same as f64 / (rows * frames) as f64;
+    let exempt = if exempt.is_empty() {
+        "none".to_string()
+    } else {
+        exempt.join("; ")
+    };
+    let report = format!(
+        "argmax agreement {agreement:.4}, near-ties exempted: {exempt}, CTC edit distance {edits}"
+    );
+    if !missed.is_empty() {
+        return Err(format!(
+            "frames where ORT's margin over our token >= {CTC_NEAR_TIE} took another token: \
+             {}; {report}",
+            missed.join("; ")
+        ));
+    }
+    if agreement < CTC_MIN_AGREEMENT {
+        return Err(format!(
+            "per-frame argmax agreement {agreement:.4} is below {CTC_MIN_AGREEMENT}; {report}"
+        ));
+    }
+    if !over.is_empty() {
+        return Err(format!("{}; {report}", over.join("; ")));
+    }
+    Ok(report)
+}
+
+/// Levenshtein distance between two token sequences: insertions, deletions and substitutions.
+fn edit_distance(a: &[usize], b: &[usize]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, y) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(x != y))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 /// One query that passed the score threshold: batch row, class, and its
@@ -443,10 +496,7 @@ fn check_set(
         "\"semantic\"" => match meta_raw(meta, "metric")? {
             "\"ctc\"" => {
                 let blank = meta_number(meta, "blank")? as usize;
-                let min_agreement = *meta_list(meta, "ort_unfused_argmax_agreement")?
-                    .get(k)
-                    .ok_or("meta.json has no ORT unfused argmax agreement for this set")?;
-                check_ctc(&got[0].1, &want[0], blank, min_agreement)
+                check_ctc(&got[0].1, &want[0], blank)
             }
             "\"detection\"" => {
                 if got.len() < 2 {
@@ -496,7 +546,7 @@ fn check_model(name: &str, model_dir: &Path) -> (String, Vec<String>) {
         Err(e) => return failed(format!("read {meta_path:?}: {e}")),
     };
     // The CLI's path: the file mapped, not read onto the heap.
-    let session = match Session::from_path(&model_dir.join("model.onnx"))
+    let session = match Session::from_path_with_options(&model_dir.join("model.onnx"), options())
         .map_err(|e| format!("Session::from_path: {e}"))
     {
         Ok(s) => s,
@@ -607,9 +657,18 @@ fn real_models_match_ort() {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let i32_before = turbonnx_onnx::__private::ops::i32_intermediates();
         let (row, model_failures) = check_model(&name, &model_dir);
         println!("{row}");
         failures.extend(model_failures);
+        // The fused int8 ops write f32 straight from the GEMM on the real models: no
+        // MatMulInteger result tensor (only their `to_float` fallback builds one).
+        let built = turbonnx_onnx::__private::ops::i32_intermediates() - i32_before;
+        if built != 0 {
+            failures.push(format!(
+                "{name}: the fused int8 ops built {built} i32 tensors"
+            ));
+        }
         ran += 1;
         sets += try_subdirs(&model_dir, |n| n.starts_with("test_data_set_")).map_or(0, |s| s.len());
         match fs::read_to_string(model_dir.join("meta.json")) {
@@ -656,11 +715,45 @@ fn real_models_match_ort_optimiser_off() {
         .env("TURBONNX_DISABLE_OPT", "all")
         .output()
         .expect("spawn child");
+    // The child's output is shown only on failure: its own "1 passed" line would otherwise read
+    // as one more result in this binary's count.
     let stdout = String::from_utf8_lossy(&out.stdout);
-    println!("{stdout}");
     assert!(
         out.status.success() && stdout.contains("1 passed"),
         "real_models_match_ort with the optimiser off failed:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Set by the `_prefer_speed` tests in the children they spawn: those children build every
+/// session with `SessionOptions::prefer_speed(true)`.
+const PREFER_SPEED_CHILD_ENV: &str = "TURBONNX_TEST_PREFER_SPEED";
+
+/// The options this process builds the fixtures' sessions with (`PREFER_SPEED_CHILD_ENV`).
+fn options() -> SessionOptions {
+    SessionOptions::default().prefer_speed(std::env::var_os(PREFER_SPEED_CHILD_ENV).is_some())
+}
+
+/// `real_models_match_ort` again with `prefer_speed(true)`, in a child process: holding U for
+/// every eligible conv, the models meet the same bars.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn real_models_match_ort_prefer_speed() {
+    let out = Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "real_models_match_ort",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TURBONNX_FIXTURES", fixtures_root())
+        .env(PREFER_SPEED_CHILD_ENV, "1")
+        .output()
+        .expect("spawn child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "real_models_match_ort with prefer_speed failed:\n{stdout}{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -678,8 +771,9 @@ fn fixtures_root() -> PathBuf {
         )
 }
 
-/// The child half of `real_models_thread_invariant`: with the parent's `RAYON_NUM_THREADS`,
-/// runs every data set of every model and writes each output as
+/// The child half of `real_models_thread_invariant` and `real_models_isa_invariant`: with the
+/// parent's `RAYON_NUM_THREADS` and `TURBONNX_ISA`, runs every data set of every model and
+/// writes each output as
 /// `<out>/<model>/<set>_<output>.pb`. A no-op unless the parent set `THREADS_CHILD_ENV`.
 #[test]
 #[ignore = "spawned by real_models_thread_invariant"]
@@ -691,7 +785,7 @@ fn thread_invariant_child() {
         let name = model_dir.file_name().expect("model dir name");
         let dest = out.join(name);
         fs::create_dir_all(&dest).expect("create output dir");
-        let session = Session::from_path(&model_dir.join("model.onnx"))
+        let session = Session::from_path_with_options(&model_dir.join("model.onnx"), options())
             .unwrap_or_else(|e| panic!("{name:?}: Session::from_path: {e}"));
         let mut sets = subdirs(&model_dir, |n| n.starts_with("test_data_set_"));
         sets.sort_by_key(|p| data_set_number(p));
@@ -722,30 +816,92 @@ fn thread_invariant_child() {
 #[test]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
 fn real_models_thread_invariant() {
+    thread_invariant(None);
+}
+
+/// `real_models_thread_invariant` with `prefer_speed(true)`.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn real_models_thread_invariant_prefer_speed() {
+    thread_invariant(Some("1"));
+}
+
+/// `real_models_thread_invariant`, with `PREFER_SPEED_CHILD_ENV` set to `prefer_speed`.
+fn thread_invariant(prefer_speed: Option<&str>) {
     let root = fixtures_root();
     let dir = tempfile::tempdir().expect("tempdir");
     for threads in ["1", "8"] {
-        let out = Command::new(std::env::current_exe().expect("test binary path"))
-            .args([
-                "--exact",
-                "thread_invariant_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(THREADS_CHILD_ENV, dir.path().join(threads))
-            .env("TURBONNX_FIXTURES", &root)
-            .env("RAYON_NUM_THREADS", threads)
-            .output()
-            .expect("spawn child");
-        assert!(
-            out.status.success(),
-            "child at {threads} threads failed:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let env = [
+            ("RAYON_NUM_THREADS", Some(threads)),
+            (PREFER_SPEED_CHILD_ENV, prefer_speed),
+        ];
+        run_outputs_child(&root, &dir.path().join(threads), &env);
     }
     let (one, eight) = (dir.path().join("1"), dir.path().join("8"));
-    let models = subdirs(&one, |_| true);
+    assert_same_outputs(&one, &eight, "1 and 8 threads");
+}
+
+/// Every output of every data set of the 10 real models is the same bits at every ISA level
+/// this host runs (`TURBONNX_ISA`) as at its native level, each in its own child process, all
+/// from this one binary (G-R3).
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn real_models_isa_invariant() {
+    isa_invariant(None);
+}
+
+/// `real_models_isa_invariant` with `prefer_speed(true)`.
+#[test]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn real_models_isa_invariant_prefer_speed() {
+    isa_invariant(Some("1"));
+}
+
+/// `real_models_isa_invariant`, with `PREFER_SPEED_CHILD_ENV` set to `prefer_speed`.
+fn isa_invariant(prefer_speed: Option<&str>) {
+    let root = fixtures_root();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let native = dir.path().join("native");
+    let speed = (PREFER_SPEED_CHILD_ENV, prefer_speed);
+    run_outputs_child(&root, &native, &[("TURBONNX_ISA", None), speed]);
+    for level in turbonnx_cpu::isa::levels_available() {
+        let out = dir.path().join(level.name());
+        run_outputs_child(&root, &out, &[("TURBONNX_ISA", Some(level.name())), speed]);
+        assert_same_outputs(&native, &out, &format!("native and {}", level.name()));
+    }
+}
+
+/// Runs `thread_invariant_child` in a fresh process writing under `out`, with `env` set (a
+/// `None` value removes the variable).
+fn run_outputs_child(root: &Path, out: &Path, env: &[(&str, Option<&str>)]) {
+    let mut cmd = Command::new(std::env::current_exe().expect("test binary path"));
+    cmd.args([
+        "--exact",
+        "thread_invariant_child",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env(THREADS_CHILD_ENV, out)
+    .env("TURBONNX_FIXTURES", root);
+    for &(key, value) in env {
+        match value {
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
+    }
+    let got = cmd.output().expect("spawn child");
+    assert!(
+        got.status.success(),
+        "child with {env:?} failed:\n{}{}",
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&got.stderr)
+    );
+}
+
+/// Every output file a child wrote under `one` is byte-identical to the same file under
+/// `other`, and every model and data set ran.
+fn assert_same_outputs(one: &Path, other: &Path, what: &str) {
+    let models = subdirs(one, |_| true);
     assert_eq!(models.len(), EXPECTED_MODELS, "models run: {models:?}");
     let (mut files, mut sets, mut differ) = (0, 0, Vec::new());
     for model in &models {
@@ -768,29 +924,29 @@ fn real_models_thread_invariant() {
         sets += set_ids.len();
         assert_eq!(
             outputs.len(),
-            fs::read_dir(eight.join(name))
+            fs::read_dir(other.join(name))
                 .expect("read child output")
                 .count(),
-            "{name:?}: output count differs between 1 and 8 threads"
+            "{name:?}: output count differs between {what}"
         );
         for path in outputs {
             let file = path.file_name().expect("file name");
             files += 1;
             if fs::read(&path).expect("read")
-                != fs::read(eight.join(name).join(file)).expect("read")
+                != fs::read(other.join(name).join(file)).expect("read")
             {
                 differ.push(format!("{name:?} {file:?}"));
             }
         }
     }
     println!(
-        "{files} outputs of {sets} data sets of {} models compared at 1 and 8 threads",
+        "{files} outputs of {sets} data sets of {} models compared: {what}",
         models.len()
     );
     assert_eq!(sets, EXPECTED_SETS, "data sets with outputs");
     assert!(
         differ.is_empty(),
-        "{} of {files} outputs differ between 1 and 8 threads:\n{}",
+        "{} of {files} outputs differ between {what}:\n{}",
         differ.len(),
         differ.join("\n")
     );
@@ -828,6 +984,72 @@ fn check_detection_also_enforces_orts_own_self_agreement_floor() {
     )
     .expect_err("matched IoU ~0.9608 must not clear a 0.98 floor");
     assert!(err.contains("self-agreement"), "unexpected error: {err}");
+}
+
+/// The CTC bar: a flip on a near-tie frame passes and is named, a flip where ORT's margin over
+/// our token is at least `CTC_NEAR_TIE` fails (also when ORT's own top two are close), and so
+/// does agreement under `CTC_MIN_AGREEMENT`; a decoded
+/// sequence as many token edits from ORT's as there are exempt frames passes, one more fails.
+#[test]
+fn ctc_bar_exempts_only_near_ties() {
+    let logits = |frames: &[[f32; 3]]| {
+        let v: Vec<f32> = frames.iter().flatten().copied().collect();
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1, frames.len(), 3]), v).unwrap())
+    };
+    // ORT: 100 frames of token 1 by 2.0, then one near-tie (token 1 by 0.1).
+    let mut ort = vec![[0.0, 2.0, 0.0]; 100];
+    ort.push([0.0, 1.0, 0.9]);
+    let want = logits(&ort);
+
+    let mut tie = ort.clone();
+    tie[100] = [0.0, 0.9, 1.0];
+    let ok = check_ctc(&logits(&tie), &want, 0).expect("a near-tie flip is exempt");
+    assert!(
+        ok.contains("frame 100: got 2, ORT 1 (ORT margin over our token 0.100)"),
+        "{ok}"
+    );
+    // ORT decodes [1], ours [1, 2]: 1 token edit for 1 exempt frame.
+    assert!(ok.contains("CTC edit distance 1"), "{ok}");
+
+    // Blanks, then 1, a near-tie 2, 1: ORT decodes [1, 2, 1]. Our one near-tie flip of the 2 to
+    // a 1 merges the run into [1]: 2 token edits for 1 exempt frame.
+    let mut merge = vec![[2.0, 0.0, 0.0]; 100];
+    merge.extend([[0.0, 2.0, 0.0], [0.0, 0.9, 1.0], [0.0, 2.0, 0.0]]);
+    let mut merged = merge.clone();
+    merged[101] = [0.0, 1.0, 0.9];
+    let err = check_ctc(&logits(&merged), &logits(&merge), 0)
+        .expect_err("2 token edits for 1 near-tie frame fail");
+    assert!(
+        err.contains("2 token edits from ORT's, over the 1"),
+        "{err}"
+    );
+
+    let mut sure = ort.clone();
+    sure[3] = [0.0, 0.0, 2.0];
+    let err = check_ctc(&logits(&sure), &want, 0).expect_err("a flip by margin 2.0 fails");
+    assert!(
+        err.contains("frame 3: got 2, ORT 1 (ORT margin over our token 2.000)"),
+        "{err}"
+    );
+
+    // ORT's top two are close (1.0 vs 0.9) but we take its third token, 3.0 below its best:
+    // not a coin flip, so not exempt.
+    let mut close = ort.clone();
+    close[50] = [-2.0, 1.0, 0.9];
+    let mut third = close.clone();
+    third[50] = [1.0, 0.0, 0.0];
+    let err = check_ctc(&logits(&third), &logits(&close), 0)
+        .expect_err("a token ORT ranks 3.0 below its best fails");
+    assert!(
+        err.contains("frame 50: got 0, ORT 1 (ORT margin over our token 3.000)"),
+        "{err}"
+    );
+
+    // Two near-tie flips of 3 frames: agreement 1/3, under the floor.
+    let short = logits(&[[0.0, 1.0, 0.9], [0.0, 1.0, 0.9], [0.0, 2.0, 0.0]]);
+    let flipped = logits(&[[0.0, 0.9, 1.0], [0.0, 0.9, 1.0], [0.0, 2.0, 0.0]]);
+    let err = check_ctc(&flipped, &short, 0).expect_err("agreement 0.33 fails");
+    assert!(err.contains("below 0.99"), "{err}");
 }
 
 #[test]
@@ -951,7 +1173,7 @@ fn unreadable_set_directory_is_a_collected_failure_not_a_panic() {
 
 /// The f32 models' constant MatMul and Gemm weights are held once on aarch64,
 /// where `Sgemm` runs: each is packed at load and its decoded initializer is
-/// gone, and that same session matches ORT.
+/// gone, and that same session matches ORT. So are the Conv weights held in Winograd's form.
 #[test]
 #[cfg(target_arch = "aarch64")]
 #[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
@@ -972,10 +1194,60 @@ fn f32_weights_are_held_once() {
             packed,
             "{name}: a packing is shared"
         );
+        let (wino, wino_held) = session.prepacked_winograd_weights();
+        // One copy on every node: a conv holding U has dropped W. RF-DETR's input size is
+        // symbolic, so its convs hold U too, run at whatever size they meet.
+        assert_eq!(
+            (wino > 0, wino_held),
+            (name != "ppocr_v5_rec_deva", 0),
+            "{name}: {wino_held} of {wino} Winograd weights are held twice"
+        );
         let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
         let (row, failures) = check_session(name, &dir, &meta, &session);
         assert!(failures.is_empty(), "{row}\n{}", failures.join("\n"));
-        println!("{name}: {packed} prepacked f32 weights, none held twice; {row}");
+        println!(
+            "{name}: {packed} prepacked f32 weights and {wino} in Winograd's form, none held \
+             twice; {row}"
+        );
+    }
+    // PP-OCRv6 det holds no constant MatMul, only convs, and its input size is symbolic.
+    let session =
+        Session::from_path(&root.join("ppocr_v6_det/model.onnx")).expect("load ppocr_v6_det");
+    let (wino, wino_held) = session.prepacked_winograd_weights();
+    assert!(
+        wino > 0 && wino_held == 0,
+        "ppocr_v6_det: {wino_held} of {wino} held twice"
+    );
+}
+
+/// AuraFace's convs Winograd may take (`common::winograd_eligible_convs`), counted from the
+/// file. Its input is 112x112, so none has a static output under 7x7, no weight is shared, and
+/// no dynamic quantize reads any. `prefer_speed(true)` holds U for every one of them and none
+/// beside W; the default budget holds fewer. Both sessions match ORT.
+#[test]
+#[cfg(target_arch = "aarch64")]
+#[ignore = "needs TURBONNX_FIXTURES; run: cargo test -p turbonnx-onnx --release -- --ignored"]
+fn prefer_speed_stores_every_eligible_conv() {
+    let dir = fixtures_root().join("auraface");
+    let path = dir.join("model.onnx");
+    let eligible = common::winograd_eligible_convs(&load_model(&path).expect("load auraface"));
+    let meta = fs::read_to_string(dir.join("meta.json")).expect("meta.json");
+    let fast = SessionOptions::default().prefer_speed(true);
+    let speed = Session::from_path_with_options(&path, fast).expect("load prefer_speed");
+    let plain = Session::from_path(&path).expect("load");
+    let (stored, held) = speed.prepacked_winograd_weights();
+    let default = plain.winograd_outputs().len();
+    println!("auraface: {eligible} eligible convs; prefer_speed holds {stored}, default {default}");
+    assert!(eligible > 0);
+    assert_eq!((stored, held), (eligible, 0), "prefer_speed");
+    assert!(default < eligible, "the default budget holds every conv");
+    for (what, session) in [("prefer_speed", &speed), ("default", &plain)] {
+        let (row, failures) = check_session("auraface", &dir, &meta, session);
+        assert!(
+            failures.is_empty(),
+            "{what}: {row}\n{}",
+            failures.join("\n")
+        );
     }
 }
 

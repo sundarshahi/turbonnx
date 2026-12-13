@@ -25,17 +25,21 @@ use std::sync::Mutex;
 /// bytes read from the referenced external file and inlined into
 /// `raw_data`, with `data_location` reset to `DEFAULT`. The external file's
 /// `location` must be a relative path, with no `..` component and no root,
-/// that stays inside the model's own directory once canonicalized. The same
-/// inlining applies to a sparse initializer's `values` and `indices`
-/// tensors.
+/// that stays inside the model's own directory once canonicalized, with no
+/// symbolic link on it (on Unix; it is opened one component at a time), and name a
+/// regular file with no other hard link (a hard link to a file elsewhere
+/// would pass the path check). The file is checked on the handle the bytes
+/// are then read from, so it cannot be swapped in between. The same inlining
+/// applies to a sparse initializer's `values` and `indices` tensors and to
+/// tensor-valued node attributes (a Constant's `value`).
 pub fn load_model(path: &Path) -> Result<ModelProto> {
     load(path, false)
 }
 
 /// `load_model`, except every tensor's `raw_data` borrows a read-only
 /// mapping of the file (and of any external-data file) instead of a heap
-/// copy. Crate-private: only `Session::from_path` calls it, and it drops
-/// the model, and with it the mapping, before returning. A file truncated
+/// copy. Crate-private: only `Session::from_path` and `ModelInfo::from_path`
+/// call it, and each drops the model, and with it the mapping, before returning. A file truncated
 /// while it is mapped faults the process (SIGBUS), so no mapped model may
 /// outlive that one call.
 pub(crate) fn load_model_mapped(path: &Path) -> Result<ModelProto> {
@@ -51,81 +55,91 @@ fn open(path: &Path, mapped: bool) -> Result<Bytes> {
     }
 }
 
+fn decode(bytes: impl prost::bytes::Buf) -> Result<ModelProto> {
+    ModelProto::decode(bytes).map_err(|e| TurbonnxError::Model(format!("invalid ONNX model: {e}")))
+}
+
+/// Decodes a model held in memory, for `Session::from_bytes`. A tensor stored as external
+/// data is refused: with no file, there is no directory to read it from.
+pub(crate) fn decode_model(bytes: &[u8]) -> Result<ModelProto> {
+    let mut model = decode(bytes)?;
+    if let Some(graph) = model.graph.as_mut() {
+        for_each_tensor(graph, &mut |t| {
+            if t.data_location() != tensor_proto::DataLocation::External {
+                return Ok(());
+            }
+            Err(TurbonnxError::Model(format!(
+                "tensor '{}' is stored as external data, which a model loaded from bytes has \
+                 no directory to read from: load it with Session::from_path, or save the \
+                 model with its data inside",
+                t.name
+            )))
+        })?;
+    }
+    Ok(model)
+}
+
 fn load(path: &Path, mapped: bool) -> Result<ModelProto> {
-    let bytes = open(path, mapped)?;
-    // Mapped: one mapping per external file for the whole load, however
-    // many tensors it holds. Dropped on return; the tensors keep it alive.
-    let mut maps: Option<HashMap<PathBuf, Bytes>> = mapped.then(HashMap::new);
-    let mut model = ModelProto::decode(bytes)
-        .map_err(|e| TurbonnxError::Model(format!("invalid ONNX model: {e}")))?;
+    let mut model = decode(open(path, mapped)?)?;
 
     // A bare file name has an empty parent, which `canonicalize` rejects.
     let model_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let canonical_model_dir = model_dir.canonicalize()?;
+    let mut ext = ExternalData {
+        dir: model_dir,
+        canonical_dir: model_dir.canonicalize()?,
+        #[cfg(unix)]
+        dir_fd: None,
+        // Mapped: one mapping per external file for the whole load, however
+        // many tensors it holds. Dropped on return; the tensors keep it alive.
+        maps: mapped.then(HashMap::new),
+    };
 
     if let Some(graph) = model.graph.as_mut() {
-        inline_external_data_in_graph(graph, model_dir, &canonical_model_dir, maps.as_mut())?;
+        for_each_tensor(graph, &mut |t| inline_external_data_in_tensor(t, &mut ext))?;
     }
 
     Ok(model)
 }
 
-/// The mapped external files of one `load`, by canonical path; `None` on
-/// the heap path.
-type Maps<'m> = Option<&'m mut HashMap<PathBuf, Bytes>>;
+/// Where one `load` finds its external data.
+struct ExternalData<'p> {
+    /// The model's directory, as given.
+    dir: &'p Path,
+    /// Its canonical path, which every external file must lie inside.
+    canonical_dir: PathBuf,
+    /// A handle on `dir`, opened at the first external tensor and reused for every other
+    /// one, that `open_beneath` walks from.
+    #[cfg(unix)]
+    dir_fd: Option<std::os::fd::OwnedFd>,
+    /// The mapped external files, by canonical path; `None` on the heap path.
+    maps: Option<HashMap<PathBuf, Bytes>>,
+}
 
-fn inline_external_data_in_graph(
+/// Calls `f` on every tensor of `graph` that may be stored as external data: each
+/// initializer, a sparse initializer's values and indices, and each tensor-valued node
+/// attribute (a Constant's `value`), in every subgraph too.
+fn for_each_tensor(
     graph: &mut GraphProto,
-    model_dir: &Path,
-    canonical_model_dir: &Path,
-    mut maps: Maps<'_>,
+    f: &mut impl FnMut(&mut TensorProto) -> Result<()>,
 ) -> Result<()> {
     for tensor in &mut graph.initializer {
-        inline_external_data_in_tensor(
-            tensor,
-            model_dir,
-            canonical_model_dir,
-            maps.as_deref_mut(),
-        )?;
+        f(tensor)?;
     }
     for sparse in &mut graph.sparse_initializer {
-        if let Some(values) = sparse.values.as_mut() {
-            inline_external_data_in_tensor(
-                values,
-                model_dir,
-                canonical_model_dir,
-                maps.as_deref_mut(),
-            )?;
-        }
-        if let Some(indices) = sparse.indices.as_mut() {
-            inline_external_data_in_tensor(
-                indices,
-                model_dir,
-                canonical_model_dir,
-                maps.as_deref_mut(),
-            )?;
+        for t in sparse.values.iter_mut().chain(sparse.indices.iter_mut()) {
+            f(t)?;
         }
     }
     for node in &mut graph.node {
         for attr in &mut node.attribute {
-            if let Some(subgraph) = attr.g.as_mut() {
-                inline_external_data_in_graph(
-                    subgraph,
-                    model_dir,
-                    canonical_model_dir,
-                    maps.as_deref_mut(),
-                )?;
+            for t in attr.t.iter_mut().chain(attr.tensors.iter_mut()) {
+                f(t)?;
             }
-            for subgraph in &mut attr.graphs {
-                inline_external_data_in_graph(
-                    subgraph,
-                    model_dir,
-                    canonical_model_dir,
-                    maps.as_deref_mut(),
-                )?;
+            for subgraph in attr.g.iter_mut().chain(attr.graphs.iter_mut()) {
+                for_each_tensor(subgraph, f)?;
             }
         }
     }
@@ -134,9 +148,7 @@ fn inline_external_data_in_graph(
 
 fn inline_external_data_in_tensor(
     tensor: &mut TensorProto,
-    model_dir: &Path,
-    canonical_model_dir: &Path,
-    maps: Maps<'_>,
+    ext: &mut ExternalData<'_>,
 ) -> Result<()> {
     if tensor.data_location() != tensor_proto::DataLocation::External {
         return Ok(());
@@ -169,12 +181,14 @@ fn inline_external_data_in_tensor(
             "external_data 'location' is empty".to_string(),
         ));
     }
-    let canonical_target = resolve_external_data_path(location, model_dir, canonical_model_dir)?;
+    let (canonical_target, file) = open_external_data(location, ext)?;
 
     let range = |file_len: usize| {
-        let start = offset as usize;
+        // A u64 that does not fit this target's usize (32-bit) is out of range, not truncated.
+        let too_big = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let start = too_big(offset);
         let end = match length {
-            Some(len) => start.saturating_add(len as usize),
+            Some(len) => start.saturating_add(too_big(len)),
             None => file_len,
         };
         if start > end || end > file_len {
@@ -185,12 +199,12 @@ fn inline_external_data_in_tensor(
         Ok(start..end)
     };
 
-    tensor.raw_data = match maps {
+    tensor.raw_data = match ext.maps.as_mut() {
         Some(maps) => {
             let file_bytes = match maps.entry(canonical_target) {
                 Entry::Occupied(e) => e.get().clone(),
                 Entry::Vacant(e) => {
-                    let mapped = map_file(e.key())?;
+                    let mapped = map_open_file(&file)?;
                     e.insert(mapped).clone()
                 }
             };
@@ -199,7 +213,7 @@ fn inline_external_data_in_tensor(
         // The heap path reads only the tensor's own range, so a file of many
         // tensors is never read whole once per tensor.
         None => {
-            let mut file = std::fs::File::open(&canonical_target)?;
+            let mut file = file;
             let r = range(usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX))?;
             file.seek(SeekFrom::Start(r.start as u64))?;
             let mut buf = vec![0u8; r.len()];
@@ -213,41 +227,203 @@ fn inline_external_data_in_tensor(
     Ok(())
 }
 
-/// Resolves `location` relative to `model_dir`, rejecting any path that
-/// escapes the model's directory, and returns the canonicalized target path.
-fn resolve_external_data_path(
+/// Opens `location`, relative to the model's directory, once its canonical path lies
+/// inside that directory's canonical path and names a regular file, and then checks the
+/// opened file again: a regular file, with no other hard link, whose canonical
+/// path still lies inside the directory and names this same file (device and
+/// inode). Returns that path and the open file, which is what is read or
+/// mapped, so nothing can be swapped in between the check and the read.
+/// On Windows the volume serial number and 128-bit file id stand in for
+/// device and inode. Elsewhere there is no hard-link or device-and-inode check: only
+/// the path checks before and after the open.
+fn open_external_data(
     location: &str,
-    model_dir: &Path,
-    canonical_model_dir: &Path,
-) -> Result<std::path::PathBuf> {
+    ext: &mut ExternalData<'_>,
+) -> Result<(PathBuf, std::fs::File)> {
+    let outside = || {
+        TurbonnxError::Model(format!(
+            "external_data location '{location}' is outside the model directory"
+        ))
+    };
     let rel_path = Path::new(location);
     for component in rel_path.components() {
         if matches!(
             component,
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         ) {
-            return Err(TurbonnxError::Model(format!(
-                "external_data location '{location}' is outside the model directory"
-            )));
+            return Err(outside());
         }
     }
 
-    let resolved = model_dir.join(rel_path);
-    let canonical_target = resolved.canonicalize()?;
-    if !canonical_target.starts_with(canonical_model_dir) {
-        return Err(TurbonnxError::Model(format!(
-            "external_data location '{location}' is outside the model directory"
-        )));
-    }
-    // Reading a FIFO would block forever, and a directory or device is
-    // never tensor data.
-    if !canonical_target.metadata()?.is_file() {
-        return Err(TurbonnxError::Model(format!(
+    let resolved = ext.dir.join(rel_path);
+    let not_a_file = || {
+        TurbonnxError::Model(format!(
             "external_data location '{location}' is not a regular file"
-        )));
+        ))
+    };
+    // Checked before the open, so nothing outside the directory and no device or FIFO is
+    // opened, unless the path is swapped between this check and the open. On Unix the open
+    // (`open_beneath`) follows no link on the path, so a link swapped in since fails it; a
+    // FIFO swapped in opens without blocking, and the checks on the opened file below refuse
+    // it. Elsewhere the checks on the opened file are what refuse a swap.
+    let canonical_target = resolved.canonicalize()?;
+    if !canonical_target.starts_with(&ext.canonical_dir) {
+        return Err(outside());
     }
+    if !std::fs::metadata(&canonical_target)?.is_file() {
+        return Err(not_a_file());
+    }
+    #[cfg(unix)]
+    let file = {
+        let dir_fd = match ext.dir_fd.take() {
+            Some(fd) => fd,
+            None => open_dir(ext.dir)?,
+        };
+        open_beneath(ext.dir_fd.insert(dir_fd), rel_path).map_err(|e| match e.raw_os_error() {
+            Some(n) if is_link_refusal(n) => TurbonnxError::Model(format!(
+                "external_data location '{location}' is a symbolic link, which turbonnx does \
+                 not follow inside a model directory; put the file itself there"
+            )),
+            // What a link opened as a directory gives, and what a directory swapped for a
+            // file while this runs gives.
+            Some(libc::ENOTDIR) => TurbonnxError::Model(format!(
+                "external_data location '{location}' has a symbolic link or a changed directory \
+                 on its path (turbonnx follows no link inside a model directory); put the file \
+                 itself there"
+            )),
+            _ => e.into(),
+        })?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&canonical_target)?;
+    let meta = file.metadata()?;
+    // A directory or device is never tensor data either.
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    let canonical_target = resolved.canonicalize()?;
+    if !canonical_target.starts_with(&ext.canonical_dir) {
+        return Err(outside());
+    }
+    // The opened file's link count and (device, inode), and the (device, inode) the name
+    // holds now.
+    #[cfg(unix)]
+    let (links, opened, named) = {
+        use std::os::unix::fs::MetadataExt;
+        let named = std::fs::metadata(&canonical_target)?;
+        let ids = (meta.dev(), meta.ino());
+        (meta.nlink(), ids, (named.dev(), named.ino()))
+    };
+    #[cfg(windows)]
+    let (links, opened, named) = {
+        let (links, opened) = turbonnx_core::file_id::file_identity(&file)?;
+        let named =
+            turbonnx_core::file_id::file_identity(&std::fs::File::open(&canonical_target)?)?.1;
+        (links, opened, named)
+    };
+    #[cfg(any(unix, windows))]
+    {
+        if links > 1 {
+            return Err(TurbonnxError::Model(format!(
+                "external_data location '{location}' has another hard link, which may lie \
+                 outside the model directory; copy the file into the model directory (`cp`, \
+                 not `ln`) so it has a single link"
+            )));
+        }
+        if named != opened {
+            return Err(TurbonnxError::Model(format!(
+                "external_data location '{location}' changed while it was opened"
+            )));
+        }
+    }
+    Ok((canonical_target, file))
+}
 
-    Ok(canonical_target)
+/// The errno an `O_NOFOLLOW` open of a symbolic link fails with: `ELOOP`, or `EMLINK` on
+/// FreeBSD.
+#[cfg(unix)]
+fn is_link_refusal(errno: i32) -> bool {
+    errno == libc::ELOOP || (cfg!(target_os = "freebsd") && errno == libc::EMLINK)
+}
+
+/// The flags that open a directory as a handle to look names up in. `O_PATH` (Linux) and
+/// `O_SEARCH` (Apple, FreeBSD, NetBSD) need only search (x) permission on it, as a plain path
+/// open does; elsewhere `O_RDONLY` also needs read permission.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DIR_SEARCH: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+const DIR_SEARCH: libc::c_int = libc::O_SEARCH | libc::O_DIRECTORY;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))
+))]
+const DIR_SEARCH: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+
+/// `openat(at, name, flags | O_CLOEXEC)`.
+#[cfg(unix)]
+fn open_at(
+    at: std::os::fd::RawFd,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `name` is NUL-terminated and `at` is an open directory or `AT_FDCWD`. There
+    // is no O_CREAT, so no mode argument.
+    let fd = unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened here, and nothing else owns it.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// A handle on the directory `dir` for `open_beneath` to walk from (a link at `dir` itself
+/// is followed: it is where the caller put the model).
+#[cfg(unix)]
+fn open_dir(dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    open_at(libc::AT_FDCWD, dir.as_os_str(), DIR_SEARCH)
+}
+
+/// Opens `rel`, a relative path, for reading beneath the directory `dir` (from `open_dir`),
+/// one component at a time, following no symbolic link: each directory with
+/// `DIR_SEARCH | O_NOFOLLOW`, the last component with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`.
+/// A link anywhere on the path, even one swapped in while this runs, fails the open
+/// (`ENOTDIR` for a directory, `is_link_refusal` for the last component) instead of
+/// reaching its target, and a FIFO does not block it. A `..`, root or prefix component is
+/// refused (`InvalidInput`); `.` is skipped.
+#[cfg(unix)]
+fn open_beneath(dir: &std::os::fd::OwnedFd, rel: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let mut names = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(name) => names.push(name),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid());
+            }
+        }
+    }
+    let (last, dirs) = names.split_last().ok_or_else(invalid)?;
+    let mut owned = None;
+    for name in dirs {
+        let at = owned.as_ref().unwrap_or(dir).as_raw_fd();
+        owned = Some(open_at(at, name, DIR_SEARCH | libc::O_NOFOLLOW)?);
+    }
+    let at = owned.as_ref().unwrap_or(dir).as_raw_fd();
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    Ok(open_at(at, last, flags)?.into())
 }
 
 /// Start and end addresses of every file `map_file` mapped that is still
@@ -286,12 +462,16 @@ pub fn live_mappings() -> usize {
 /// Maps `path` read-only; the returned `Bytes` (and every slice of it)
 /// keeps the mapping alive.
 fn map_file(path: &Path) -> Result<Bytes> {
-    let file = std::fs::File::open(path)?;
+    map_open_file(&std::fs::File::open(path)?)
+}
+
+/// `map_file` for a file already open.
+fn map_open_file(file: &std::fs::File) -> Result<Bytes> {
     // SAFETY: the mapping is read-only; it is undefined behaviour only if
     // another process truncates or rewrites the file while it is mapped,
     // the same contract as any mmap-based loader. The only caller chain is
     // `Session::from_path`, which closes the mapping before it returns.
-    let mmap = unsafe { memmap2::Mmap::map(&file)? };
+    let mmap = unsafe { memmap2::Mmap::map(file)? };
     if mmap.is_empty() {
         return Ok(Bytes::new());
     }
@@ -406,6 +586,103 @@ pub(crate) fn detach_from_file(graph: &mut GraphProto) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A FIFO at `path` (`mkfifo`: opened without `O_NONBLOCK`, it would block).
+    #[cfg(unix)]
+    fn fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path.
+        assert_eq!(
+            unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
+            0,
+            "mkfifo {path:?}"
+        );
+    }
+
+    /// `open_beneath` follows no symbolic link, in the last component or in a directory on
+    /// the path, whether it points out of the directory or within it: the open fails before
+    /// it reaches the target (here a FIFO, which the open would return a handle on). A path
+    /// with no link opens, nested or not.
+    #[cfg(unix)]
+    #[test]
+    fn open_beneath_follows_no_link_on_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (model, out) = (root.path().join("model"), root.path().join("out"));
+        for d in [&model, &out, &model.join("a/b")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        fifo(&out.join("w.bin"));
+        fifo(&model.join("a/b/w.bin"));
+        std::fs::write(model.join("a/b/plain.bin"), [0u8; 4]).unwrap();
+        std::os::unix::fs::symlink(&out, model.join("to_out")).unwrap();
+        std::os::unix::fs::symlink(model.join("a"), model.join("to_a")).unwrap();
+        std::os::unix::fs::symlink("b", model.join("a/to_b")).unwrap();
+        std::os::unix::fs::symlink("b/plain.bin", model.join("a/last")).unwrap();
+        let dir = open_dir(&model).unwrap();
+
+        for rel in [
+            "to_out/w.bin",
+            "to_a/b/w.bin",
+            "a/to_b/w.bin",
+            "a/to_b/plain.bin",
+            "a/last",
+        ] {
+            let err = open_beneath(&dir, Path::new(rel)).expect_err(rel);
+            let n = err.raw_os_error().unwrap_or_default();
+            assert!(n == libc::ENOTDIR || is_link_refusal(n), "{rel}: {err}");
+        }
+        for rel in ["a/b/plain.bin", "./a/b/plain.bin", "a/b/w.bin"] {
+            open_beneath(&dir, Path::new(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        }
+        // Refused on its own, not left to the caller's check.
+        for rel in ["../out/w.bin", "a/../a/b/plain.bin", "/etc/hosts", ""] {
+            let err = open_beneath(&dir, Path::new(rel)).expect_err(rel);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{rel}: {err}");
+        }
+    }
+
+    /// A directory the user may search but not list (mode 0311) opens on the walk, as it does
+    /// on a plain path open: `open_dir` and every directory component take a search handle.
+    /// Skipped as root, whom the mode does not stop. Only where `DIR_SEARCH` is a search
+    /// handle: elsewhere it needs read permission too.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    #[test]
+    fn open_beneath_needs_only_search_permission_on_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let model = root.path().join("model");
+        std::fs::create_dir_all(model.join("a/b")).unwrap();
+        std::fs::write(model.join("a/b/plain.bin"), [7u8; 4]).unwrap();
+        let search_only = std::fs::Permissions::from_mode(0o311);
+        let restore = std::fs::Permissions::from_mode(0o755);
+        for d in [&model.join("a"), &model] {
+            std::fs::set_permissions(d, search_only.clone()).unwrap();
+        }
+        assert!(
+            std::fs::read_dir(&model).is_err(),
+            "0311 must refuse listing"
+        );
+        let got = open_dir(&model).and_then(|dir| open_beneath(&dir, Path::new("a/b/plain.bin")));
+        for d in [&model, &model.join("a")] {
+            std::fs::set_permissions(d, restore.clone()).unwrap();
+        }
+        let mut bytes = Vec::new();
+        got.expect("search-only directories on the path")
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [7u8; 4]);
+    }
 
     /// The `Rss:` of the `/proc/self/smaps` block whose range holds `addr`.
     fn smaps_rss_bytes(smaps: &str, addr: usize) -> Option<u64> {

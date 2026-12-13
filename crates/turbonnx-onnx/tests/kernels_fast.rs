@@ -7,15 +7,16 @@
 
 use std::borrow::Cow;
 
-use ndarray::{ArrayD, IxDyn};
+use ndarray::{ArrayD, IxDyn, ShapeBuilder};
 use turbonnx_cpu::{UnaryOp, unary_f32_in_place};
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto, OperatorSetIdProto};
-use turbonnx_onnx::onnx::{GraphProto, ModelProto, ValueInfoProto};
-use turbonnx_onnx::ops::{self, Node, run_op};
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto, OperatorSetIdProto};
+use turbonnx_onnx::__private::onnx::{GraphProto, ModelProto, ValueInfoProto};
+use turbonnx_onnx::__private::ops::{self, Node, run_op};
 use turbonnx_onnx::{Session, Tensor};
 
-/// Held by the tests that copy whole inputs (`strided_binary_matches_previous`) or read the
-/// process-wide copy counter (`gemm_m1_has_no_operand_copy`), so neither sees the other.
+/// Held by the tests that copy whole inputs (`strided_binary_matches_previous`,
+/// `softmax_guard_keeps_libm_bits_before_a_dql`) or read the process-wide copy counter
+/// (`gemm_m1_has_no_operand_copy`), so neither sees the other.
 static COPIES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Rng(u64);
@@ -251,6 +252,13 @@ fn erf_previous(value: f32) -> f32 {
 
 fn sigmoid_previous(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
+}
+
+/// `turbonnx_cpu::softmax_rows_f32` over rows of `row` of `x`, shape kept.
+fn softmax_mlas(x: &ArrayD<f32>, row: usize) -> ArrayD<f32> {
+    let mut out = x.as_standard_layout().into_owned();
+    turbonnx_cpu::softmax_rows_f32(out.as_slice_mut().unwrap(), row, false).unwrap();
+    out
 }
 
 /// Softmax over the last axis as the general path's lane function: max, `exp(x - max)`
@@ -792,8 +800,11 @@ fn match_previous() {
         });
     }
 
-    // Softmax: last axis (opset 13), the coerced 2-D form (opset 11), rows of 1, 2, 3 and
-    // 300, owned and borrowed; a non-last axis takes the unchanged general path.
+    // Softmax with contiguous rows, outside a session (no dynamic quantize reads it): MLAS's
+    // rows (`turbonnx_cpu::softmax_rows_f32`). Last axis (opset 13), the coerced 2-D form
+    // (opset 11), rows of 1, 2, 3 and 300, owned and borrowed. The path a dynamic quantize
+    // reads keeps `softmax_previous`'s bits: `softmax_guard_keeps_libm_bits_before_a_dql`.
+    // A non-last axis takes the unchanged general path.
     for (shape, opset, axis) in [
         (vec![4, 6, 40, 300], 13, -1i64),
         (vec![8, 300, 16, 2], 13, 3),
@@ -805,15 +816,10 @@ fn match_previous() {
         let row: usize = shape[(axis.rem_euclid(shape.len() as i64)) as usize..]
             .iter()
             .product();
-        let flat = x
-            .clone()
-            .into_shape_with_order(IxDyn(&[x.len() / row, row]))
-            .unwrap();
-        let want = softmax_previous(&flat);
+        let want = softmax_mlas(&x, row);
         for owned in [false, true] {
             let got = softmax_case(&x, opset, axis, owned);
             assert_eq!(got.shape(), x.shape());
-            let want = want.clone().into_shape_with_order(IxDyn(&shape)).unwrap();
             assert_bits(&format!("Softmax {shape:?} owned {owned}"), &got, &want);
         }
     }
@@ -1489,8 +1495,12 @@ fn maxpool_in_place_matches_previous() {
         let in_place = turbonnx_cpu::in_place_max_pools();
         let got = case();
         // The direct 2-D kernel (no dilation, no ceil mode), no leading pad, and not the
-        // separable way (NEON: stride <= 2 and more taps than kh + kw): read in place.
-        let separable = cfg!(target_arch = "aarch64") && s[1] <= 2 && k[0] * k[1] > k[0] + k[1];
+        // separable way (NEON, at the `neon` ISA level and above: stride <= 2 and more taps
+        // than kh + kw): read in place.
+        let separable = cfg!(target_arch = "aarch64")
+            && turbonnx_cpu::isa::caps().neon
+            && s[1] <= 2
+            && k[0] * k[1] > k[0] + k[1];
         let want_in_place = pads[0] == 0 && pads[1] == 0 && d == [1, 1] && ceil == 0 && !separable;
         assert_eq!(
             turbonnx_cpu::in_place_max_pools() - in_place,
@@ -2148,6 +2158,586 @@ fn strided_binary_matches_previous() {
                     });
                 }
             }
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[path = "../../turbonnx-cpu/tests/common/softmax_oracle.rs"]
+mod softmax_oracle;
+
+/// The rows of length 100 of ORT 1.32's Softmax oracle (`tools/softmax_oracle.py`): the input
+/// and ORT's output, each `[32, 100]`.
+fn softmax_oracle_rows_of_100() -> (ArrayD<f32>, ArrayD<f32>) {
+    let case = softmax_oracle::softmax_cases()
+        .into_iter()
+        .find(|c| c.row_len == 100)
+        .expect("rows of 100 in the oracle");
+    let shape = IxDyn(&[case.rows, case.row_len]);
+    (
+        ArrayD::from_shape_vec(shape.clone(), case.x).unwrap(),
+        ArrayD::from_shape_vec(shape, case.softmax).unwrap(),
+    )
+}
+
+/// A session over `x [32, 100] -> Softmax -> s -> MatMul(w) -> m`, then, with `dql`,
+/// `m -> Reshape [32, 16] -> DynamicQuantizeLinear`. With `constant`, `x` is an initializer,
+/// so the optimiser folds the Softmax at load (asserted). Returns `s`.
+fn softmax_before(dql: bool, constant: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
+    let vi = |name: &str| ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let node = |op: &str, inputs: &[&str], outputs: &[&str]| NodeProto {
+        input: inputs.iter().map(|s| s.to_string()).collect(),
+        output: outputs.iter().map(|s| s.to_string()).collect(),
+        op_type: op.into(),
+        ..Default::default()
+    };
+    let w = Tensor::F32(Rng(11).tensor(&[100, 16], 1.0));
+    let shape = Tensor::I64(ArrayD::from_shape_vec(IxDyn(&[2]), vec![32, 16]).unwrap());
+    let mut nodes = vec![
+        node("Softmax", &["x"], &["s"]),
+        node("MatMul", &["s", "w"], &["m"]),
+    ];
+    let mut outputs = vec![vi("s"), vi("m")];
+    if dql {
+        nodes.push(node("Reshape", &["m", "shape"], &["r"]));
+        nodes.push(node("DynamicQuantizeLinear", &["r"], &["q", "scale", "zp"]));
+        outputs.extend([vi("q"), vi("scale"), vi("zp")]);
+    }
+    let mut initializer = vec![w.to_proto("w"), shape.to_proto("shape")];
+    let x = Tensor::F32(x.clone());
+    let (input, feeds) = if constant {
+        initializer.push(x.to_proto("x"));
+        (vec![], vec![])
+    } else {
+        (vec![vi("x")], vec![("x".to_string(), x)])
+    };
+    let graph = GraphProto {
+        node: nodes,
+        input,
+        output: outputs,
+        initializer,
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let session = Session::new(model).expect("valid model");
+    if constant {
+        assert!(
+            session.opt_stats().0["const_fold"] >= 1,
+            "the Softmax did not fold"
+        );
+    }
+    let out = session.run(feeds).expect("run");
+    let Some((_, Tensor::F32(s))) = out.into_iter().find(|(name, _)| name == "s") else {
+        panic!("no F32 s")
+    };
+    s
+}
+
+/// The Softmax fast-path guard (`NodeCache::reaches_quantize`, the `gemm_crate` mask): a
+/// Softmax that a DynamicQuantizeLinear reads through a MatMul keeps the libm bits it had
+/// before (`softmax_previous`); one no dynamic quantize reads takes MLAS's rows, ORT 1.32's
+/// bits on aarch64. The two differ on these rows, so each assertion tells the paths apart.
+/// Constant folding takes the same guard.
+#[test]
+fn softmax_guard_keeps_libm_bits_before_a_dql() {
+    let _copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, ort) = softmax_oracle_rows_of_100();
+    let previous = softmax_previous(&x);
+    let mlas = softmax_mlas(&x, 100);
+    assert!(
+        previous
+            .iter()
+            .zip(&mlas)
+            .any(|(a, b)| a.to_bits() != b.to_bits()),
+        "the oracle rows do not tell libm from MLAS"
+    );
+    // Run at load, or folded as a constant by the optimiser: the same guard either way.
+    for constant in [false, true] {
+        let at = if constant { "folded" } else { "run" };
+        let guarded = softmax_before(true, constant, &x);
+        assert_bits(&format!("Softmax before a DQL, {at}"), &guarded, &previous);
+        let fast = softmax_before(false, constant, &x);
+        assert_bits(&format!("Softmax with no DQL, {at}"), &fast, &mlas);
+        if cfg!(target_arch = "aarch64") {
+            assert_bits(
+                &format!("Softmax with no DQL, {at}, against ORT 1.32"),
+                &fast,
+                &ort,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 8: activation MatMuls; Tile, Where and Concat by rows.
+
+/// `a @ b` (`[batch, m, k]` by `[batch, k, n]`) through the gemm crate, an entry at a time.
+fn matmul_gemm_crate(a: &ArrayD<f32>, b: &ArrayD<f32>) -> Vec<f32> {
+    let (batch, m, k, n) = (a.shape()[0], a.shape()[1], a.shape()[2], b.shape()[2]);
+    let (a, b) = (a.as_slice().unwrap(), b.as_slice().unwrap());
+    let mut out = vec![0.0f32; batch * m * n];
+    for i in 0..batch {
+        // SAFETY: entry `i`'s `m x k` A, `k x n` B and `m x n` C, all in bounds; dst not read.
+        unsafe {
+            gemm::gemm(
+                m,
+                n,
+                k,
+                out[i * m * n..].as_mut_ptr(),
+                1,
+                n as isize,
+                false,
+                a[i * m * k..].as_ptr(),
+                1,
+                k as isize,
+                b[i * k * n..].as_ptr(),
+                1,
+                n as isize,
+                0.0,
+                1.0,
+                false,
+                false,
+                false,
+                gemm::Parallelism::None,
+            );
+        }
+    }
+    out
+}
+
+/// `a @ b` (`[batch, m, k]` by `[batch, k, n]`) through the own Sgemm, an entry at a time, one
+/// thread: the bits MatMul gives when it routes there (Sgemm's bits never depend on the split).
+fn matmul_own_sgemm(a: &ArrayD<f32>, b: &ArrayD<f32>) -> Vec<f32> {
+    let (batch, m, k, n) = (a.shape()[0], a.shape()[1], a.shape()[2], b.shape()[2]);
+    let (a, b) = (a.as_slice().unwrap(), b.as_slice().unwrap());
+    let mut out = vec![0.0f32; batch * m * n];
+    for i in 0..batch {
+        turbonnx_cpu::Sgemm {
+            m,
+            n,
+            k,
+            alpha: 1.0,
+            a: turbonnx_cpu::MatA {
+                data: &a[i * m * k..(i + 1) * m * k],
+                ld: k,
+                trans: false,
+            },
+            b: turbonnx_cpu::MatB::Plain {
+                data: &b[i * k * n..(i + 1) * k * n],
+                ld: n,
+                trans: false,
+            },
+            beta: 0.0,
+            epilogue: None,
+            parallel: false,
+        }
+        .run(&mut out[i * m * n..(i + 1) * m * n], n)
+        .unwrap();
+    }
+    out
+}
+
+/// A MatMul of two activations (no constant B, nothing packed at load) runs on the own Sgemm
+/// on aarch64: batched as rfdetr_nano's (6 and 24 entries) and stt_int8's (16) attention
+/// products, and odd ones. Small-integer inputs (exact sums) give the gemm crate's bits; noise
+/// is within the dot-product bound `k eps sum |a b|` of it. 1, 8 and 3 threads give one set of
+/// bits: on 8 threads the 6, 7 and 24 entries also split their own rows. The route is read
+/// from the bits, not a process-wide call counter other tests also move: on aarch64 the noise
+/// output equals a direct Sgemm's bit for bit and, for at least one shape, differs from the
+/// gemm crate's.
+#[test]
+fn activation_matmul_routes_to_own_sgemm() {
+    let mut rng = Rng(81);
+    let mut differs_from_gemm_crate = false;
+    for (batch, m, k, n) in [
+        (6, 145, 64, 145),
+        (24, 37, 29, 64),
+        (16, 149, 64, 149),
+        (7, 33, 64, 20),
+        (3, 1, 5, 17),
+        (2, 0, 4, 3),
+    ] {
+        let label = format!("{batch} x [{m}, {k}] x [{k}, {n}]");
+        for exact in [true, false] {
+            let (a, b) = if exact {
+                (rng.ints(&[batch, m, k]), rng.ints(&[batch, k, n]))
+            } else {
+                (
+                    rng.tensor(&[batch, m, k], 1.0),
+                    rng.tensor(&[batch, k, n], 1.0),
+                )
+            };
+            let (ta, tb) = (f32t(&a), f32t(&b));
+            let got = run("MatMul", 13, vec![], &[Some(&ta), Some(&tb)], false);
+            let want = matmul_gemm_crate(&a, &b);
+            let got = got.as_slice().unwrap();
+            if cfg!(target_arch = "aarch64") && !exact {
+                assert_within(
+                    &format!("{label} against Sgemm"),
+                    got,
+                    &matmul_own_sgemm(&a, &b),
+                    |_| 0.0,
+                );
+                differs_from_gemm_crate |= got
+                    .iter()
+                    .zip(&want)
+                    .any(|(g, w)| g.to_bits() != w.to_bits());
+            }
+            if exact {
+                assert_within(&label, got, &want, |_| 0.0);
+                continue;
+            }
+            let mag = matmul_gemm_crate(&a.mapv(f32::abs), &b.mapv(f32::abs));
+            assert_within(&label, got, &want, |i| k as f32 * f32::EPSILON * mag[i]);
+            same_bits_on_any_pool(&label, || {
+                run("MatMul", 13, vec![], &[Some(&ta), Some(&tb)], false)
+            });
+        }
+    }
+    if cfg!(target_arch = "aarch64") {
+        assert!(
+            differs_from_gemm_crate,
+            "every noise product gave the gemm crate's bits: the Sgemm check proves nothing"
+        );
+    }
+}
+
+/// A one-node Concat session on `parts` fed as they are (layout included), so the op runs
+/// with the session's arena active.
+fn concat_in_session(parts: &[Tensor], axis: usize) -> ArrayD<f32> {
+    let names: Vec<String> = (0..parts.len()).map(|i| format!("x{i}")).collect();
+    let vi = |name: &str| ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![NodeProto {
+            input: names.clone(),
+            output: vec!["y".into()],
+            op_type: "Concat".into(),
+            attribute: vec![attr_i("axis", axis as i64)],
+            ..Default::default()
+        }],
+        input: names.iter().map(|n| vi(n)).collect(),
+        output: vec![vi("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    let session = Session::new(model).expect("valid model");
+    let feeds = names.into_iter().zip(parts.iter().cloned()).collect();
+    let out = session.run(feeds).expect("run");
+    let Some((_, Tensor::F32(y))) = out.into_iter().next() else {
+        panic!("no F32 y")
+    };
+    y
+}
+
+/// Tile before Task 8: every output index through `ndarray::indices`, each axis modulo the input's.
+fn tile_previous(a: &ArrayD<f32>, repeats: &[usize]) -> ArrayD<f32> {
+    let out_shape: Vec<usize> = a.shape().iter().zip(repeats).map(|(d, r)| d * r).collect();
+    let in_shape = a.shape();
+    let v: Vec<f32> = ndarray::indices(IxDyn(&out_shape))
+        .into_iter()
+        .map(|idx| {
+            let src: Vec<usize> = (0..in_shape.len())
+                .map(|d| idx[d] % in_shape[d].max(1))
+                .collect();
+            a[src.as_slice()]
+        })
+        .collect();
+    ArrayD::from_shape_vec(IxDyn(&out_shape), v).unwrap()
+}
+
+/// Where before Task 8: the three operands broadcast and zipped element by element.
+fn where_previous(
+    c: &ArrayD<bool>,
+    x: &ArrayD<f32>,
+    y: &ArrayD<f32>,
+    shape: &[usize],
+) -> ArrayD<f32> {
+    let s = IxDyn(shape);
+    let (c, x, y) = (
+        c.broadcast(s.clone()).unwrap(),
+        x.broadcast(s.clone()).unwrap(),
+        y.broadcast(s).unwrap(),
+    );
+    let v: Vec<f32> = c
+        .iter()
+        .zip(x.iter())
+        .zip(y.iter())
+        .map(|((&c, &x), &y)| if c { x } else { y })
+        .collect();
+    ArrayD::from_shape_vec(IxDyn(shape), v).unwrap()
+}
+
+/// Seeded shapes of rank 1-4 with dims 0-5, and the real models' long rows: Tile with repeats
+/// 0-3, Where with each operand full, size 1 or missing on each axis (so broadcast conditions,
+/// scalars and per-row conditions), Concat on each axis of 1-4 inputs. Each gives the previous
+/// implementation's bits (NaNs and signed zeros included), from row-major inputs (the fast
+/// paths) and from transposed ones (the general paths), on 1, 8 and 3 threads.
+#[test]
+fn tile_where_concat_fast_paths_bit_identical() {
+    let mut strided_parts = 0usize;
+    let mut rng = Rng(88);
+    let values = |rng: &mut Rng, shape: &[usize]| -> ArrayD<f32> {
+        let mut t = rng.tensor(shape, 4.0);
+        for (i, v) in t.iter_mut().enumerate() {
+            match i % 11 {
+                3 => *v = f32::NAN,
+                7 => *v = -0.0,
+                _ => {}
+            }
+        }
+        t
+    };
+    let mut shapes: Vec<Vec<usize>> = vec![vec![1, 576, 256], vec![1, 300, 64, 1], vec![300, 256]];
+    for _ in 0..60 {
+        let rank = 1 + (rng.next() % 4) as usize;
+        shapes.push((0..rank).map(|_| (rng.next() % 6) as usize).collect());
+    }
+    for shape in &shapes {
+        let x = values(&mut rng, shape);
+        let tx = f32t(&x);
+        // Tile.
+        let reps: Vec<usize> = if shape == &[1, 300, 256] {
+            vec![3, 1, 2]
+        } else {
+            shape.iter().map(|_| (rng.next() % 4) as usize).collect()
+        };
+        let tr = Tensor::I64(
+            ArrayD::from_shape_vec(
+                IxDyn(&[reps.len()]),
+                reps.iter().map(|&r| r as i64).collect(),
+            )
+            .unwrap(),
+        );
+        let want = tile_previous(&x, &reps);
+        let label = format!("Tile {shape:?} x {reps:?}");
+        assert_bits(
+            &label,
+            &run("Tile", 13, vec![], &[Some(&tx), Some(&tr)], false),
+            &want,
+        );
+        let want_t = tile_previous(
+            &x.t().to_owned(),
+            &reps.iter().rev().copied().collect::<Vec<_>>(),
+        );
+        let rt = Tensor::I64(
+            ArrayD::from_shape_vec(
+                IxDyn(&[reps.len()]),
+                reps.iter().rev().map(|&r| r as i64).collect(),
+            )
+            .unwrap(),
+        );
+        assert_bits(
+            &format!("{label} transposed"),
+            &run(
+                "Tile",
+                13,
+                vec![],
+                &[Some(&f32t(&x.t().into_owned())), Some(&rt)],
+                false,
+            ),
+            &want_t,
+        );
+        same_bits_on_any_pool(&label, || {
+            run("Tile", 13, vec![], &[Some(&tx), Some(&tr)], false)
+        });
+        // Where: each operand's own shape from the output's.
+        for _ in 0..3 {
+            let own = |rng: &mut Rng| -> Vec<usize> {
+                let drop = (rng.next() % (shape.len() as u64 + 1)) as usize;
+                shape[drop.min(shape.len())..]
+                    .iter()
+                    .map(|&d| if rng.next().is_multiple_of(3) { 1 } else { d })
+                    .collect()
+            };
+            let (cs, xs, ys) = (own(&mut rng), own(&mut rng), own(&mut rng));
+            let c = ArrayD::from_shape_vec(
+                IxDyn(&cs),
+                (0..cs.iter().product::<usize>())
+                    .map(|_| rng.next().is_multiple_of(2))
+                    .collect(),
+            )
+            .unwrap();
+            let (xv, yv) = (values(&mut rng, &xs), values(&mut rng, &ys));
+            let out = [&cs, &xs, &ys]
+                .iter()
+                .fold(Vec::new(), |acc: Vec<usize>, s| {
+                    let r = acc.len().max(s.len());
+                    (0..r)
+                        .map(|i| {
+                            let a = acc.len().checked_sub(r - i).map(|j| acc[j]).unwrap_or(1);
+                            let b = s.len().checked_sub(r - i).map(|j| s[j]).unwrap_or(1);
+                            if a == 1 { b } else { a }
+                        })
+                        .collect()
+                });
+            let want = where_previous(&c, &xv, &yv, &out);
+            let (tc, txv, tyv) = (Tensor::Bool(c.clone()), f32t(&xv), f32t(&yv));
+            let label = format!("Where {cs:?} {xs:?} {ys:?}");
+            let got = || {
+                run(
+                    "Where",
+                    16,
+                    vec![],
+                    &[Some(&tc), Some(&txv), Some(&tyv)],
+                    false,
+                )
+            };
+            assert_bits(&label, &got(), &want);
+            same_bits_on_any_pool(&label, got);
+        }
+        // Concat: 1-4 inputs on each axis, the axis sizes 0-4.
+        for axis in 0..shape.len() {
+            let parts: Vec<ArrayD<f32>> = (0..1 + rng.next() % 4)
+                .map(|_| {
+                    let mut s = shape.clone();
+                    s[axis] = if shape == &[1, 300, 64, 1] {
+                        1
+                    } else {
+                        (rng.next() % 5) as usize
+                    };
+                    values(&mut rng, &s)
+                })
+                .collect();
+            let views: Vec<_> = parts.iter().map(|p| p.view()).collect();
+            let want = ndarray::concatenate(ndarray::Axis(axis), &views).unwrap();
+            let ts: Vec<Tensor> = parts.iter().map(f32t).collect();
+            let inputs: Vec<Option<&Tensor>> = ts.iter().map(Some).collect();
+            let attrs = vec![attr_i("axis", axis as i64)];
+            let label = format!(
+                "Concat {:?} on {axis}",
+                parts.iter().map(|p| p.shape().to_vec()).collect::<Vec<_>>()
+            );
+            let got = || run("Concat", 13, attrs.clone(), &inputs, false);
+            assert_bits(&label, &got(), &want);
+            same_bits_on_any_pool(&label, got);
+            // The same values in column-major order: off the row path, so `concatenate` on a
+            // node alone and the arena's re-laid rows inside a session.
+            let tt: Vec<Tensor> = parts
+                .iter()
+                .map(|p| {
+                    let mut f = ArrayD::zeros(IxDyn(p.shape()).f());
+                    f.assign(p);
+                    strided_parts += usize::from(!f.is_standard_layout());
+                    Tensor::F32(f)
+                })
+                .collect();
+            let inputs_t: Vec<Option<&Tensor>> = tt.iter().map(Some).collect();
+            assert_bits(
+                &format!("{label} strided"),
+                &run("Concat", 13, attrs.clone(), &inputs_t, false),
+                &want,
+            );
+            assert_bits(
+                &format!("{label} strided, in a session"),
+                &concat_in_session(&tt, axis),
+                &want,
+            );
+        }
+    }
+    assert!(
+        strided_parts > 20,
+        "{strided_parts} column-major Concat inputs"
+    );
+    // rfdetr_nano's Where: a `[1, 576, 1]` condition, a scalar X, a `[1, 576, 256]` Y.
+    let c = ArrayD::from_shape_vec(IxDyn(&[1, 576, 1]), (0..576).map(|i| i % 3 == 0).collect())
+        .unwrap();
+    let xv = ArrayD::from_shape_vec(IxDyn(&[]), vec![f32::NEG_INFINITY]).unwrap();
+    let yv = values(&mut rng, &[1, 576, 256]);
+    let want = where_previous(&c, &xv, &yv, &[1, 576, 256]);
+    let got = run(
+        "Where",
+        16,
+        vec![],
+        &[Some(&Tensor::Bool(c)), Some(&f32t(&xv)), Some(&f32t(&yv))],
+        false,
+    );
+    assert_bits("Where [1, 576, 1]", &got, &want);
+}
+
+/// Transpose (`strided_copy`: contiguous rows, scalar tiles and NEON 16 x 16 tiles) gives
+/// ndarray's permuted copy bit for bit: every permutation of seeded shapes of rank 2-4, with
+/// sides around the 16-value tile (1, 15, 16, 17, 33) and stt_int8's `[1, 512, 600]` and
+/// `[1, 149, 16, 64]`, plus rank 1, rank 5 and zero-size dims (the empty early return and the
+/// merged-axis collapse); NaNs and signed zeros kept; on 1, 8 and 3 threads.
+#[test]
+fn transpose_tiles_bit_identical() {
+    let mut rng = Rng(91);
+    let sides = [1usize, 2, 15, 16, 17, 33, 48];
+    let mut shapes: Vec<Vec<usize>> = vec![
+        vec![1, 512, 600],
+        vec![1, 149, 16, 64],
+        vec![32, 48],
+        vec![48],
+        vec![17, 0, 33],
+        vec![2, 17, 1, 3, 16],
+        vec![2, 3, 2, 17, 4],
+        vec![3, 0, 2, 1, 17],
+    ];
+    for _ in 0..24 {
+        let rank = 2 + (rng.next() % 3) as usize;
+        shapes.push(
+            (0..rank)
+                .map(|_| sides[(rng.next() % 7) as usize])
+                .collect(),
+        );
+    }
+    for shape in &shapes {
+        let mut x = rng.tensor(shape, 3.0);
+        for (i, v) in x.iter_mut().enumerate() {
+            match i % 13 {
+                5 => *v = f32::NAN,
+                9 => *v = -0.0,
+                _ => {}
+            }
+        }
+        let tx = f32t(&x);
+        let rank = shape.len();
+        let mut perm: Vec<usize> = (0..rank).collect();
+        // Every permutation, in lexicographic order.
+        loop {
+            let want = x
+                .view()
+                .permuted_axes(IxDyn(&perm))
+                .as_standard_layout()
+                .into_owned();
+            let attrs = vec![attr_ints(
+                "perm",
+                &perm.iter().map(|&p| p as i64).collect::<Vec<_>>(),
+            )];
+            let label = format!("Transpose {shape:?} by {perm:?}");
+            let got = || run("Transpose", 13, attrs.clone(), &[Some(&tx)], false);
+            assert_bits(&label, &got(), &want);
+            if shape.iter().product::<usize>() > 4096 {
+                same_bits_on_any_pool(&label, got);
+            }
+            let Some(i) = (0..rank - 1).rev().find(|&i| perm[i] < perm[i + 1]) else {
+                break;
+            };
+            let j = (i + 1..rank).rev().find(|&j| perm[j] > perm[i]).unwrap();
+            perm.swap(i, j);
+            perm[i + 1..].reverse();
         }
     }
 }

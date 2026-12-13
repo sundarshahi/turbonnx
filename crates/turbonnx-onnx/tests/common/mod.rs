@@ -9,11 +9,37 @@ use std::path::{Path, PathBuf};
 
 use ndarray::{ArrayD, IxDyn};
 use prost::Message;
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto, load_model,
 };
-use turbonnx_onnx::{Session, Tensor, ops};
+use turbonnx_onnx::__private::ops;
+use turbonnx_onnx::{Session, Tensor};
+
+/// A graph value declared as a tensor of `elem_type` and static `dims`, so a session knows its
+/// size at load (`Session::new` stores Winograd's U only for a conv whose output size it knows).
+pub fn vi_dims(name: &str, elem_type: i32, dims: &[usize]) -> ValueInfoProto {
+    use turbonnx_onnx::__private::onnx::tensor_shape_proto::{Dimension, dimension::Value};
+    use turbonnx_onnx::__private::onnx::{TensorShapeProto, TypeProto, type_proto};
+    let dim = dims
+        .iter()
+        .map(|&d| Dimension {
+            value: Some(Value::DimValue(d as i64)),
+            ..Default::default()
+        })
+        .collect();
+    ValueInfoProto {
+        name: name.to_string(),
+        r#type: Some(TypeProto {
+            value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                elem_type,
+                shape: Some(TensorShapeProto { dim }),
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
 
 pub fn t_f32(shape: &[usize], data: Vec<f32>) -> Tensor {
     Tensor::F32(ArrayD::from_shape_vec(IxDyn(shape), data).expect("shape matches data length"))
@@ -215,10 +241,7 @@ pub fn run_node_with_inits(
         initializer,
         input: feed
             .iter()
-            .map(|(name, _)| ValueInfoProto {
-                name: name.clone(),
-                ..Default::default()
-            })
+            .map(|(name, t)| vi_dims(name, t.dtype().onnx_code(), t.shape()))
             .collect(),
         output: output_names
             .iter()
@@ -474,4 +497,142 @@ pub fn run_node_tests_in(
     }
 
     summary
+}
+
+/// How many Conv nodes of `model` have a weight Winograd may take, counted from the file: an
+/// f32 initializer of shape `[m, c, 3, 3]` with both sides at least 32 channels, one group,
+/// stride and dilation 1 (G-R13's class, `conv::winograd_fits`). It does not check output
+/// sizes, dynamic quantizes or shared weights.
+pub fn winograd_eligible_convs(model: &ModelProto) -> usize {
+    let Some(graph) = model.graph.as_ref() else {
+        return 0;
+    };
+    let ints = |n: &NodeProto, name: &str| {
+        n.attribute
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| (a.i, a.ints.clone()))
+    };
+    let eligible = |n: &&NodeProto| {
+        let Some(w) = n
+            .input
+            .get(1)
+            .and_then(|w| graph.initializer.iter().find(|t| &t.name == w))
+        else {
+            return false;
+        };
+        let ones = |name| ints(n, name).is_none_or(|(_, v)| v.iter().all(|&x| x == 1));
+        w.data_type == 1
+            && matches!(w.dims[..], [m, c, 3, 3] if m >= 32 && c >= 32)
+            && ints(n, "group").is_none_or(|(g, _)| g == 1)
+            && ones("strides")
+            && ones("dilations")
+    };
+    graph
+        .node
+        .iter()
+        .filter(|n| n.op_type == "Conv")
+        .filter(eligible)
+        .count()
+}
+
+/// The peak resident bytes of this process so far; `None` off Unix, where it is not measured.
+/// On Linux this is the process's own `VmHWM` (`/proc/self/status`), not `ru_maxrss`: a child
+/// started from a test process takes over, at exec, the peak of the memory it replaced, so a
+/// small child of a large parent would report the parent's peak. Elsewhere `ru_maxrss` (bytes on
+/// macOS, KiB on the BSDs).
+pub fn peak_rss_bytes() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        if cfg!(target_os = "linux") {
+            let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+            let kib: u64 = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+                .expect("VmHWM in /proc/self/status");
+            return Some(kib * 1024);
+        }
+        // SAFETY: `getrusage` only writes the plain-integer struct it is handed.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+            usage
+        };
+        let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+        Some(if cfg!(target_vendor = "apple") {
+            raw
+        } else {
+            raw * 1024
+        })
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// What a child process prints for its peak: `PEAK_RSS=<bytes>`, or `PEAK_RSS=unmeasured` off
+/// Unix.
+pub fn print_peak_rss() {
+    match peak_rss_bytes() {
+        Some(b) => println!("PEAK_RSS={b}"),
+        None => println!("PEAK_RSS=unmeasured"),
+    }
+}
+
+/// The peak a child printed with [`print_peak_rss`]; `None` when it was unmeasured. A child
+/// that printed neither fails the test.
+pub fn child_peak_rss(stdout: &str) -> Option<u64> {
+    let v = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("PEAK_RSS="))
+        .unwrap_or_else(|| panic!("no PEAK_RSS in {stdout}"))
+        .trim();
+    (v != "unmeasured").then(|| v.parse().unwrap_or_else(|_| panic!("PEAK_RSS={v}")))
+}
+
+/// Asserts a measured `peak` is under `limit`; an unmeasured one (off Unix) is reported as
+/// such, not passed.
+pub fn assert_peak_under(peak: Option<u64>, limit: u64, what: &str) {
+    match peak {
+        Some(p) => assert!(p < limit, "{what}: peak RSS {} MiB", p >> 20),
+        None => eprintln!("{what}: peak RSS unmeasured on this platform; bar not checked"),
+    }
+}
+
+/// Bytes the allocator has handed out and not had back: over every zone on Apple targets
+/// (`malloc_zone_statistics`), and on Linux with glibc over every arena plus its mmapped blocks
+/// (`mallinfo2`, glibc 2.33 and later: `uordblks + hblkhd`). Unlike the peak RSS it grows by what
+/// is leaked, rounded to the allocator's size class, even when the leak lands in pages the
+/// allocator already keeps resident. `None` on other allocators (G-R10). The glibc read has not
+/// run on a glibc host yet (`docs/bench/g1.md`, Linux/glibc).
+pub fn malloc_in_use_bytes() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: a null zone sums every zone into the plain-integer struct it is handed.
+        let st = unsafe {
+            let mut st: libc::malloc_statistics_t = std::mem::zeroed();
+            libc::malloc_zone_statistics(std::ptr::null_mut(), &mut st);
+            st
+        };
+        Some(st.size_in_use as u64)
+    }
+    // Looked up at run time: `mallinfo2` is glibc 2.33 and later, and a direct call would stop
+    // the test binaries linking on an older glibc. `None` there.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: a lookup by a NUL-terminated name in the loaded objects; no side effects.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallinfo2".as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: glibc's `mallinfo2` takes no arguments and returns `struct mallinfo2`, the
+        // plain-integer struct `libc::mallinfo2` mirrors.
+        let mi = unsafe {
+            let f: extern "C" fn() -> libc::mallinfo2 = std::mem::transmute(sym);
+            f()
+        };
+        Some((mi.uordblks + mi.hblkhd) as u64)
+    }
+    #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", target_env = "gnu"))))]
+    None
 }

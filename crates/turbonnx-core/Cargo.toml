@@ -1,15 +1,21 @@
 [package]
 name = "turbonnx-core"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Tensor, dtype and error types shared by the turbonnx crates"
+repository.workspace = true
+readme.workspace = true
 
 [dependencies]
 half = { workspace = true }
 memmap2 = { workspace = true }
 safetensors = { workspace = true }
 thiserror = "2.0.21"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

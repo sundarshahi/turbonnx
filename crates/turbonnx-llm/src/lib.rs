@@ -1,7 +1,11 @@
 mod config;
+mod control;
 mod decoder;
 pub mod error;
 pub mod fetch;
+#[doc(hidden)]
+pub mod fuzz;
+mod lookup;
 mod pyjinja;
 mod sampler;
 mod template;
@@ -10,8 +14,11 @@ pub mod verify;
 mod weights;
 
 pub use config::{Activation, LayerSpec, ModelSpec, spec_from_config};
-pub use decoder::{Decoder, Generation, Hook, KvCache, Stop};
+pub use control::{QWEN3_EARLY_STOP, StopStrings, ThinkBudget, first_stop};
+pub use decoder::{Control, Decoder, Generation, Hook, KvCache, Stop};
 pub use error::{Result, TurbonnxError};
+pub use fetch::ModelFingerprint;
+pub use lookup::{LookupStats, MAX_DRAFT};
 pub use sampler::{Sampler, SamplerConfig};
 pub use template::{ChatTemplate, Message};
 pub use tokenizer::Tokenizer;

@@ -1,5 +1,5 @@
-//! `Tensor`: an ndarray-backed in-memory value, converted to/from ONNX
-//! `TensorProto`. Only the M1 dtypes are supported; anything else is
+//! `Tensor`: an ndarray-backed in-memory value, converted to/from ONNX's
+//! serialized tensor. Only the M1 dtypes are supported; anything else is
 //! `TurbonnxError::Type`.
 
 use crate::error::{Result, TurbonnxError};
@@ -32,6 +32,15 @@ impl DType {
             other => Err(TurbonnxError::Type(format!(
                 "unsupported ONNX tensor data_type {other}"
             ))),
+        }
+    }
+
+    /// Bytes per element.
+    pub(crate) fn size(self) -> usize {
+        match self {
+            DType::F64 | DType::I64 => 8,
+            DType::F32 | DType::I32 => 4,
+            DType::I8 | DType::U8 | DType::Bool => 1,
         }
     }
 
@@ -102,12 +111,27 @@ impl Tensor {
         self.len() == 0
     }
 
+    /// The bytes of its elements.
+    pub(crate) fn nbytes(&self) -> usize {
+        self.len().saturating_mul(self.dtype().size())
+    }
+
     /// Decodes a `TensorProto` into a `Tensor`. Prefers `raw_data` (always
     /// little-endian) when present, otherwise falls back to the dtype's
     /// typed field (per `onnx.proto3`: FLOAT -> `float_data`, DOUBLE ->
     /// `double_data`, INT64 -> `int64_data`, everything 8-bit-or-narrower
-    /// -- INT32, INT8, UINT8, BOOL -- -> `int32_data`).
+    /// -- INT32, INT8, UINT8, BOOL -- -> `int32_data`). An INT8 or UINT8
+    /// value there outside its type's range is `Err(Model)`, and so is a
+    /// tensor still marked as external data (only the loaders read that).
+    #[doc(hidden)]
     pub fn from_proto(p: &TensorProto) -> Result<Tensor> {
+        if p.data_location() == crate::onnx::tensor_proto::DataLocation::External {
+            return Err(TurbonnxError::Model(format!(
+                "tensor '{}' is stored as external data, which was not loaded: load the \
+                 model with Session::from_path",
+                p.name
+            )));
+        }
         let dtype = DType::from_onnx(p.data_type)?;
         let shape = to_usize_dims(&p.dims)?;
         let raw: &[u8] = &p.raw_data;
@@ -151,7 +175,7 @@ impl Tensor {
             }
             DType::I8 => {
                 let data = if raw.is_empty() {
-                    p.int32_data.iter().map(|&v| v as i8).collect()
+                    narrow(&p.int32_data, "INT8")?
                 } else {
                     decode_raw(raw, i8::from_le_bytes)?
                 };
@@ -159,7 +183,7 @@ impl Tensor {
             }
             DType::U8 => {
                 let data = if raw.is_empty() {
-                    p.int32_data.iter().map(|&v| v as u8).collect()
+                    narrow(&p.int32_data, "UINT8")?
                 } else {
                     decode_raw(raw, u8::from_le_bytes)?
                 };
@@ -178,6 +202,7 @@ impl Tensor {
 
     /// Encodes this tensor as a `TensorProto` named `name`, always via
     /// `raw_data` (little-endian).
+    #[doc(hidden)]
     pub fn to_proto(&self, name: &str) -> TensorProto {
         let dims = self.shape().iter().map(|&d| d as i64).collect();
         let (data_type, raw_data) = match self {
@@ -219,18 +244,16 @@ impl Tensor {
         }
     }
 
-    /// Decodes a tensor from the raw bytes of a serialized `TensorProto`
-    /// (e.g. a `.pb` fixture file on disk), wrapping the wire-format decode
-    /// a caller outside this crate has no other way to do (downstream
-    /// crates don't depend on `prost` themselves) around `from_proto`.
+    /// Decodes a tensor from the bytes of an ONNX `TensorProto` message
+    /// (e.g. a `.pb` test data file on disk).
     pub fn from_pb_bytes(bytes: &[u8]) -> Result<Tensor> {
         let proto = TensorProto::decode(bytes)
             .map_err(|e| TurbonnxError::Model(format!("invalid TensorProto: {e}")))?;
         Tensor::from_proto(&proto)
     }
 
-    /// Encodes this tensor as a serialized `TensorProto` named `name` (see
-    /// `to_proto`), ready to write to a `.pb` file.
+    /// Encodes this tensor as an ONNX `TensorProto` message named `name`,
+    /// its values in `raw_data` (little-endian), ready to write to a `.pb` file.
     pub fn to_pb_bytes(&self, name: &str) -> Vec<u8> {
         self.to_proto(name).encode_to_vec()
     }
@@ -247,6 +270,19 @@ impl Tensor {
             ))),
         }
     }
+}
+
+/// `int32_data` as an 8-bit type, every value of which must fit it.
+fn narrow<T: TryFrom<i32>>(data: &[i32], name: &str) -> Result<Vec<T>> {
+    data.iter()
+        .map(|&v| {
+            T::try_from(v).map_err(|_| {
+                TurbonnxError::Model(format!(
+                    "{name} tensor holds {v} in int32_data, out of range"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn to_usize_dims(dims: &[i64]) -> Result<Vec<usize>> {

@@ -7,8 +7,9 @@
 use safetensors::{Dtype, SafeTensors};
 use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
-    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, gelu_erf, gelu_tanh, layer_norm,
-    layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
+    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_in_place, gelu_erf,
+    gelu_tanh, isa, layer_norm, layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
+    softmax_rows_f32,
 };
 
 const EPS: f32 = f32::EPSILON;
@@ -591,6 +592,14 @@ fn matmul_matches_naive() {
         (7, 33, 5),
         (16, 128, 96),
         (3, 1000, 2),
+        // On aarch64 the multi-row kernel (2 to 16 rows, n > 256, k > 2), including a 1-row
+        // tile and a lone last weight row; then each of its edges, which go to gemm.
+        (5, 64, 300),
+        (16, 1027, 257),
+        (3, 3, 301),
+        (17, 64, 300),
+        (2, 64, 256),
+        (3, 2, 300),
     ] {
         let a: Vec<f32> = (0..m * k).map(|_| rand()).collect();
         let b_t: Vec<f32> = (0..n * k).map(|_| rand()).collect();
@@ -861,4 +870,352 @@ fn layer_norm_welford_is_ort_row_by_row() {
         &mut m,
         &mut r
     )));
+}
+
+/// xorshift64 in [0, 1).
+fn unit_rng(mut seed: u64) -> impl FnMut() -> f32 {
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+/// `isa::override_level` is process-wide and libtest runs these tests in parallel: every test
+/// here that sets the level, or needs a given one, holds this.
+static LEVEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs `f` at each level in `levels` (all of them reachable on this CPU), holding `LEVEL`,
+/// then returns to the environment's level.
+fn at_levels(levels: &[isa::Level], f: impl Fn(isa::Level)) {
+    let _held = LEVEL.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            isa::override_level(None);
+        }
+    }
+    let _reset = Reset;
+    for &level in levels {
+        isa::override_level(Some(level));
+        f(level);
+    }
+}
+
+/// The levels with a NEON arm and the portable one below them: the two bodies every NEON
+/// kernel here has.
+fn both_bodies() -> Vec<isa::Level> {
+    if cfg!(target_arch = "aarch64") {
+        vec![isa::Level::Neon, isa::Level::Scalar]
+    } else {
+        vec![isa::Level::Scalar]
+    }
+}
+
+/// The NEON body gives `erf_f32`'s bits for every value: small and large halves mixed within a
+/// vector, the specials, the subnormals and the split boundary's neighbours, at every offset
+/// and tail length. Run at `neon` (asserted on) and at `scalar`, under `LEVEL`, so a parallel
+/// test cannot drop it to the portable loop.
+#[test]
+fn erf_neon_bits_equal_scalar() {
+    let mut rand = unit_rng(0x2545_f491_4f6c_dd1d);
+    let mut x: Vec<f32> = (0..100_000)
+        .map(|i| {
+            let u = rand();
+            match i % 5 {
+                0 => u * 2.0 - 1.0,
+                1 => (u * 2.0 - 1.0) * 5.0,
+                2 => (u * 2.0 - 1.0) * 1e4,
+                3 => 0.921875 + (u - 0.5) * 1e-3,
+                _ => (u * 2.0 - 1.0) * 1e-30,
+            }
+        })
+        .collect();
+    let b = 0.921875f32;
+    x.extend([
+        f32::NAN,
+        -f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        -0.0,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007f_ffff),
+        f32::from_bits(0x807f_ffff),
+        3.925,
+        -3.925,
+        f32::MAX,
+        f32::MIN,
+    ]);
+    for v in [b, -b] {
+        x.extend([
+            f32::from_bits(v.to_bits() - 1),
+            v,
+            f32::from_bits(v.to_bits() + 1),
+        ]);
+    }
+    let want: Vec<u32> = x.iter().map(|&v| erf_f32(v).to_bits()).collect();
+    at_levels(&both_bodies(), |level| {
+        assert_eq!(isa::caps().neon, level == isa::Level::Neon, "{level:?}");
+        let mut got = x.clone();
+        erf_in_place(&mut got);
+        assert_eq!(bits(&got), want, "{level:?} whole slice");
+        for start in 0..8 {
+            for len in [0, 1, 3, 4, 5, 7, 8, 9, 31] {
+                let end = (x.len() - 32 + start + len).min(x.len());
+                let from = x.len() - 32 + start;
+                let mut got = x[from..end].to_vec();
+                erf_in_place(&mut got);
+                assert_eq!(
+                    bits(&got),
+                    want[from..end],
+                    "{level:?} offset {start} len {len}"
+                );
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+#[path = "common/softmax_oracle.rs"]
+mod softmax_oracle;
+
+/// LogSoftmax's last step subtracts `ln(sum)`, the platform's `logf`; the oracle's is macOS's.
+/// On macOS every output is ORT's by `to_bits`. Elsewhere (glibc, musl) `logf` may differ from
+/// macOS's by an ulp, which moves `ln(sum)` by at most 8.32 eps (the largest sum is 4096 and
+/// ln 4096 < 8.32) and the rounded `x - max - ln` by one more ulp of the output: there the
+/// bound is that, and a non-finite output still matches by `to_bits`. Where the output rounds
+/// into the binade above `want`, that rounding can add half an ulp more than `ulp(want)`; it
+/// needs `ln(sum)` ≥ 8 (8 eps of difference) and an output just below 16 (`|out| ≥ ln(sum)`,
+/// so 8 cannot be crossed). Only the oracle's 4096-long rows of values within 1e-3 of their max
+/// reach `ln(sum)` ≥ 8, and all their outputs lie in -8.32..-8.31, so no case reaches the gap.
+#[cfg(target_arch = "aarch64")]
+fn log_softmax_matches(got: f32, want: f32) -> bool {
+    if cfg!(target_os = "macos") || !want.is_finite() {
+        return got.to_bits() == want.to_bits();
+    }
+    let ulp = f32::from_bits(want.abs().to_bits() + 1) - want.abs();
+    (got - want).abs() <= 8.32 * f32::EPSILON + ulp
+}
+
+/// MLAS's softmax, ported, gives ORT 1.32's bits on aarch64 for every row of the oracle file
+/// (NaN rows included) at every ISA level this CPU has, so NEON and the portable body agree.
+/// Softmax uses no libm, so it is `to_bits` on every aarch64 host; LogSoftmax is
+/// `log_softmax_matches`.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn softmax_matches_ort_1_32_bits() {
+    let cases = softmax_oracle::softmax_cases();
+    assert_eq!(cases.len(), 14);
+    at_levels(&isa::levels_available(), |level| {
+        for case in &cases {
+            assert_eq!(case.x.len(), case.rows * case.row_len);
+            for log in [false, true] {
+                let want = if log {
+                    &case.log_softmax
+                } else {
+                    &case.softmax
+                };
+                let mut got = case.x.clone();
+                softmax_rows_f32(&mut got, case.row_len, log).unwrap();
+                let same = |g: f32, w: f32| {
+                    if log {
+                        log_softmax_matches(g, w)
+                    } else {
+                        g.to_bits() == w.to_bits()
+                    }
+                };
+                let bad = got.iter().zip(want).position(|(&g, &w)| !same(g, w));
+                if let Some(k) = bad {
+                    panic!(
+                        "{level:?} row_len {} log {log}: first difference at {k}: got {:e}, ORT {:e}",
+                        case.row_len, got[k], want[k]
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A row holding a NaN (quiet or signalling, either sign, any payload) or a `+inf` comes out
+/// as `f32::NAN` in every slot, at every level: the NaN does not depend on which operand order
+/// the compiler picked. An input NaN's payload and sign are not kept (ORT keeps them; see
+/// `nan_row`).
+#[test]
+fn softmax_nan_rows_are_one_nan() {
+    let odd = [
+        f32::from_bits(0x7fc0_1234),
+        f32::from_bits(0xffc0_0042),
+        f32::from_bits(0x7f80_0777), // signalling
+        f32::from_bits(0xff80_0001), // signalling, negative
+        f32::INFINITY,
+    ];
+    let mut rows = Vec::new();
+    for len in [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 21] {
+        for (a, b) in [(0, 1), (0, 2), (2, 3), (1, 3), (4, 4), (4, 0)] {
+            for (pa, pb) in [(0, len - 1), (len / 2, 0), (len - 1, len / 3)] {
+                let mut row: Vec<f32> = (0..len).map(|k| k as f32 * 0.37 - 2.0).collect();
+                row[pa] = odd[a];
+                row[pb] = odd[b];
+                rows.push(row);
+            }
+        }
+        // A lone `+inf` among finite values: `inf - inf` makes the sum NaN.
+        for p in [0, len / 2, len - 1] {
+            let mut row: Vec<f32> = (0..len).map(|k| k as f32 * 0.37 - 2.0).collect();
+            row[p] = f32::INFINITY;
+            rows.push(row);
+        }
+    }
+    at_levels(&isa::levels_available(), |level| {
+        for log in [false, true] {
+            for row in &rows {
+                let mut y = row.clone();
+                softmax_rows_f32(&mut y, row.len(), log).unwrap();
+                assert!(
+                    bits(&y).iter().all(|&b| b == f32::NAN.to_bits()),
+                    "{level:?} log {log} {row:?} gave {:x?}",
+                    bits(&y)
+                );
+            }
+        }
+    });
+}
+
+/// Rows split across threads only whole, so 8 threads give 1 thread's bits; a bad shape is
+/// `Err`, never a panic.
+#[test]
+fn softmax_threads_do_not_change_bits() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let many = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap();
+    let mut rand = unit_rng(0x9e37_79b9_7f4a_7c15);
+    for (rows, row_len) in [(64, 1000), (300, 300), (2, 40_000), (5000, 7), (1, 17)] {
+        let x: Vec<f32> = (0..rows * row_len).map(|_| rand() * 40.0 - 20.0).collect();
+        for log in [false, true] {
+            let run = |pool: &rayon::ThreadPool| {
+                let mut y = x.clone();
+                pool.install(|| softmax_rows_f32(&mut y, row_len, log))
+                    .unwrap();
+                y
+            };
+            assert_eq!(
+                bits(&run(&one)),
+                bits(&run(&many)),
+                "{rows}x{row_len} log {log}"
+            );
+        }
+    }
+    let shape = |r: Result<(), TurbonnxError>| matches!(r, Err(TurbonnxError::Shape(_)));
+    assert!(shape(softmax_rows_f32(&mut [1.0; 6], 4, false)));
+    assert!(shape(softmax_rows_f32(&mut [1.0; 6], 0, true)));
+    assert!(softmax_rows_f32(&mut [], 0, false).is_ok());
+    assert!(softmax_rows_f32(&mut [], 5, false).is_ok());
+}
+
+/// Each row of a 2 to 16-row product has the bits a single-row product of that row gives: the
+/// multi-row kernel sums every output in the single-row order, so a verify step agrees exactly
+/// with plain decoding. At 1 and 8 threads and at `neon` and `scalar`, for `k` odd, a whole
+/// number of eights and below eight, and `n` odd and past the single-row kernel's switch (256).
+/// aarch64 only: on x86_64 every row count goes to gemm, whose multi-row order is not its
+/// single-row one.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn multi_row_products_keep_each_rows_single_row_bits() {
+    let mut rand = unit_rng(0x5851_f42d_4c95_7f2d);
+    let pools = [1, 8].map(|t| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build()
+            .unwrap()
+    });
+    for (k, n) in [(1027, 513), (64, 300), (5, 257)] {
+        let a: Vec<f32> = (0..16 * k).map(|_| rand() * 2.0 - 1.0).collect();
+        let b_t: Vec<f32> = (0..n * k).map(|_| rand() * 2.0 - 1.0).collect();
+        at_levels(&both_bodies(), |level| {
+            let want: Vec<Vec<u32>> = a
+                .chunks(k)
+                .map(|row| {
+                    let mut o = vec![f32::NAN; n];
+                    matmul_f32(row, &b_t, 1, k, n, &mut o).unwrap();
+                    bits(&o)
+                })
+                .collect();
+            for m in [2, 3, 8, 16] {
+                for pool in &pools {
+                    let mut out = vec![f32::NAN; m * n];
+                    pool.install(|| matmul_f32(&a[..m * k], &b_t, m, k, n, &mut out))
+                        .unwrap();
+                    for (r, row) in out.chunks(n).enumerate() {
+                        let first_diff = bits(row).iter().zip(&want[r]).position(|(x, y)| x != y);
+                        assert_eq!(
+                            first_diff,
+                            None,
+                            "m {m}, k {k}, n {n}, row {r}, {level:?}, {} threads: first column \
+                             whose bits differ",
+                            pool.current_num_threads()
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// `dot_gemm_order`'s documented sum, written out: eight running sums over the whole eights
+/// (multiply, round, add), folded `((0 + 1) + (2 + 3)) + ((4 + 5) + (6 + 7))`, then the rest in
+/// order.
+#[cfg(target_arch = "aarch64")]
+fn gemm_order_dot(a: &[f32], b: &[f32]) -> f32 {
+    let whole = a.len() / 8 * 8;
+    let mut s = [0f32; 8];
+    for i in 0..whole {
+        s[i % 8] += a[i] * b[i];
+    }
+    let mut acc = ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+    for i in whole..a.len() {
+        acc += a[i] * b[i];
+    }
+    acc
+}
+
+/// Which products the multi-row kernel takes, seen through its bits: there every output is
+/// `gemm_order_dot`; gemm's multi-row path sums in another order (fused, in blocks of k), so
+/// some output differs. 2 and 16 rows with 257 outputs, and `k` of 3, take the kernel; 17 rows
+/// or 256 outputs do not. A `k` of 2 also goes to gemm, but two products leave gemm's sum the
+/// same bits as this order, so that edge is not visible here (`matmul_matches_naive` checks
+/// its values).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn multi_row_kernel_takes_2_to_16_rows_past_256_outputs() {
+    let mut rand = unit_rng(0x9e37_79b9_7f4a_7c15);
+    for (m, k, n, on_kernel) in [
+        (2, 1027, 257, true),
+        (16, 1027, 257, true),
+        (2, 3, 300, true),
+        (17, 1027, 257, false),
+        (2, 1027, 256, false),
+    ] {
+        let a: Vec<f32> = (0..m * k).map(|_| rand() * 2.0 - 1.0).collect();
+        let b_t: Vec<f32> = (0..n * k).map(|_| rand() * 2.0 - 1.0).collect();
+        let mut out = vec![f32::NAN; m * n];
+        matmul_f32(&a, &b_t, m, k, n, &mut out).unwrap();
+        let in_order = out.iter().enumerate().all(|(i, o)| {
+            let (r, j) = (i / n, i % n);
+            o.to_bits() == gemm_order_dot(&a[r * k..][..k], &b_t[j * k..][..k]).to_bits()
+        });
+        assert_eq!(
+            in_order, on_kernel,
+            "m {m}, k {k}, n {n}: on the multi-row kernel"
+        );
+    }
 }

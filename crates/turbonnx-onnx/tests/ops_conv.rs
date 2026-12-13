@@ -3,8 +3,8 @@
 mod common;
 
 use common::{assert_close, run_node, run_node_tests, t_f32};
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto};
 use turbonnx_onnx::Tensor;
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
 
 /// The ops this file covers.
 const OPS: &[&str] = &["Conv", "ConvTranspose", "MaxPool", "AveragePool"];
@@ -193,6 +193,60 @@ fn conv_transpose_output_padding() {
         1e-4,
         1e-5,
     );
+}
+
+/// A 2x2 stride-2 ConvTranspose (the depth-to-space path: each output one GEMM value plus
+/// the bias) gives the bits of the same conv as 3-D with a 1-long depth, which scatter-adds
+/// through col2im and adds the bias after: batch 2, one and two groups, with and without bias,
+/// NaN, infinities and both zeros in X.
+#[test]
+fn conv_transpose_kernel_equal_stride_matches_col2im_bits() {
+    let (n, c, h, w) = (2usize, 4usize, 5usize, 7usize);
+    let mut x: Vec<f32> = (0..n * c * h * w)
+        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+        .collect();
+    x[..6].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1e-40]);
+    let bits = |t: &Tensor| match t {
+        Tensor::F32(a) => a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        _ => panic!("not f32"),
+    };
+    for group in [1usize, 2] {
+        let m_per_group = 3usize;
+        let wv: Vec<f32> = (0..c * m_per_group * 4)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) / 9.0)
+            .collect();
+        let b: Vec<f32> = (0..group * m_per_group)
+            .map(|i| i as f32 * 0.25 - 0.5)
+            .collect();
+        for with_bias in [false, true] {
+            let run = |x_shape: &[usize], w_shape: &[usize], k: Vec<i64>| {
+                let mut inputs = vec![t_f32(x_shape, x.clone()), t_f32(w_shape, wv.clone())];
+                if with_bias {
+                    inputs.push(t_f32(&[group * m_per_group], b.clone()));
+                }
+                run_node(
+                    "ConvTranspose",
+                    11,
+                    vec![
+                        attr_ints("kernel_shape", k.clone()),
+                        attr_ints("strides", k),
+                        attr_i("group", group as i64),
+                    ],
+                    inputs,
+                    1,
+                )
+                .expect("ConvTranspose")
+            };
+            let two = run(&[n, c, h, w], &[c, m_per_group, 2, 2], vec![2, 2]);
+            let three = run(&[n, c, 1, h, w], &[c, m_per_group, 1, 2, 2], vec![1, 2, 2]);
+            assert_eq!(two[0].shape(), &[n, group * m_per_group, 2 * h, 2 * w]);
+            assert_eq!(
+                bits(&two[0]),
+                bits(&three[0]),
+                "group {group}, bias {with_bias}"
+            );
+        }
+    }
 }
 
 /// [1,1,5,5], kernel 2x2, stride 2, `ceil_mode = 1` gives a 3x3 output
@@ -426,7 +480,16 @@ fn conv_huge_pad_is_err_not_panic() {
         1,
     )
     .expect_err("a too-large output buffer must be Err, not a capacity-overflow panic");
-    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+    assert!(
+        matches!(
+            err,
+            turbonnx_onnx::TurbonnxError::Budget {
+                kind: turbonnx_onnx::BudgetKind::Tensor,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 /// `x=[1,1,3]`, `w=[1,1,1]`, `strides=[2^61]`: `out_size = (in-1)*stride +
@@ -445,7 +508,16 @@ fn conv_transpose_huge_stride_is_err_not_panic() {
         1,
     )
     .expect_err("a too-large output buffer must be Err, not a capacity-overflow panic");
-    assert!(matches!(err, turbonnx_onnx::TurbonnxError::Shape(_)));
+    assert!(
+        matches!(
+            err,
+            turbonnx_onnx::TurbonnxError::Budget {
+                kind: turbonnx_onnx::BudgetKind::Tensor,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -917,9 +989,10 @@ fn maxpool_empty_second_output_name_skips_indices() {
         attribute: vec![attr_ints("kernel_shape", vec![2, 2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
-    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
-        .expect("MaxPool with an explicitly-skipped Indices output");
+    let node = turbonnx_onnx::__private::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs =
+        turbonnx_onnx::__private::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
+            .expect("MaxPool with an explicitly-skipped Indices output");
     // Only Y comes back: Indices was never requested, so `max_pool` must
     // not have computed it (a plain `output.len() > 1` check would wrongly
     // return 2 tensors here).
@@ -1445,9 +1518,10 @@ fn maxpool_nan_empty_named_second_output_takes_scan_path() {
         attribute: vec![attr_ints("kernel_shape", vec![2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
-    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
-        .expect("MaxPool with an empty-named 2nd output");
+    let node = turbonnx_onnx::__private::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs =
+        turbonnx_onnx::__private::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
+            .expect("MaxPool with an empty-named 2nd output");
     let Tensor::F32(y) = &outs[0] else {
         panic!("Y must be F32");
     };
@@ -1495,9 +1569,10 @@ fn maxpool_empty_named_second_output_drops_a_later_nan() {
         attribute: vec![attr_ints("kernel_shape", vec![2, 2])],
         ..Default::default()
     };
-    let node = turbonnx_onnx::ops::Node::new("MaxPool", 12, &node_proto);
-    let outs = turbonnx_onnx::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
-        .expect("MaxPool with an empty-named 2nd output");
+    let node = turbonnx_onnx::__private::ops::Node::new("MaxPool", 12, &node_proto);
+    let outs =
+        turbonnx_onnx::__private::ops::run_op(&node, vec![Some(std::borrow::Cow::Borrowed(&x))])
+            .expect("MaxPool with an empty-named 2nd output");
     assert_close(
         "maxpool [Y, ''] later NaN",
         &outs[0],

@@ -5,8 +5,8 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{assert_close, t_f32, t_i64};
-use turbonnx_onnx::onnx::{
+use common::{assert_close, t_bool, t_f32, t_i64};
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto,
     ValueInfoProto,
 };
@@ -668,23 +668,6 @@ fn each_activation_fuses_with_its_parameters() {
     );
 }
 
-/// Peak RSS of this process in bytes (`ru_maxrss`: bytes on macOS, KiB
-/// elsewhere).
-fn max_rss_bytes() -> u64 {
-    // SAFETY: `getrusage` only writes the plain-integer struct we pass.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
-        usage
-    };
-    let raw = u64::try_from(usage.ru_maxrss).unwrap_or(0);
-    if cfg!(target_vendor = "apple") {
-        raw
-    } else {
-        raw * 1024
-    }
-}
-
 /// A constant Tile that would make 1 GiB is skipped on its estimate, before
 /// it runs: loading never touches that memory.
 #[test]
@@ -703,12 +686,70 @@ fn const_fold_estimates_before_running() {
     );
     let s = session(&m, None).expect("session");
     assert_eq!(s.opt_stats().0["const_fold"], 0);
-    let peak = max_rss_bytes();
-    assert!(
-        peak < 512 << 20,
-        "peak RSS {} MiB: the Tile ran at load",
-        peak >> 20
+    common::assert_peak_under(common::peak_rss_bytes(), 512 << 20, "the Tile ran at load");
+}
+
+/// A constant MatMul of two 4096 x 4096 matrices (each 64 MiB, the fold limit) is about 7e10
+/// multiply-adds: it stays a node. Folding it would take minutes on one thread, so a load
+/// under 10 s shows it was not folded, with room for an unoptimised build on a shared CI runner
+/// (1.3 s there, 2.5 s on a busy laptop).
+#[test]
+fn const_fold_bounds_its_work() {
+    let shape = || t_i64(&[2], vec![4096, 4096]);
+    let m = model(
+        vec![
+            node("ConstantOfShape", &["s1"], &["a"], vec![]),
+            node("ConstantOfShape", &["s2"], &["b"], vec![]),
+            node("MatMul", &["a", "b"], &["k"], vec![]),
+            node("Add", &["x", "k"], &["y"], vec![]),
+        ],
+        vec![shape().to_proto("s1"), shape().to_proto("s2")],
+        &["x"],
+        &["y"],
     );
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("pool");
+    let start = std::time::Instant::now();
+    let s = one.install(|| session(&m, None)).expect("session");
+    let took = start.elapsed();
+    assert_eq!(
+        s.opt_stats().0["const_fold"],
+        2,
+        "the two fills fold, the MatMul does not"
+    );
+    assert!(took.as_secs_f64() < 10.0, "load took {took:?}");
+}
+
+/// Sixteen constant 512 x 512 MatMuls, each 2^27 multiply-adds (under the per-node bound),
+/// come to 2^31 together: the first eight fold (2^30, the bound for a whole load), the rest
+/// stay nodes, and the model still runs.
+#[test]
+fn const_fold_bounds_its_work_across_nodes() {
+    let mut nodes = vec![
+        node("ConstantOfShape", &["s"], &["a"], vec![]),
+        node("ConstantOfShape", &["s"], &["b"], vec![]),
+    ];
+    let names: Vec<(String, String)> = (0..16)
+        .map(|i| (format!("k{i}"), format!("y{i}")))
+        .collect();
+    for (k, _) in &names {
+        nodes.push(node("MatMul", &["a", "b"], &[k], vec![]));
+    }
+    for (k, y) in &names {
+        nodes.push(node("Add", &["x", k], &[y], vec![]));
+    }
+    let outputs: Vec<&str> = names.iter().map(|(_, y)| y.as_str()).collect();
+    let shape = t_i64(&[2], vec![512, 512]);
+    let m = model(nodes, vec![shape.to_proto("s")], &["x"], &outputs);
+    let s = session(&m, None).expect("session");
+    assert_eq!(
+        s.opt_stats().0["const_fold"],
+        2 + 8,
+        "the two fills and eight MatMuls fold, the other eight do not"
+    );
+    assert_eq!(run(&s, x_feed(&[512, 512])).len(), 16);
 }
 
 /// `(conv_activation, conv_residual_add)` counts and exact outputs against the unfused graph.
@@ -798,4 +839,381 @@ fn hardswish_fuses() {
         ),
         (0, 1),
     );
+}
+
+/// The op types a run of `s` executed, in order.
+fn ops_run(s: &Session, feed: Vec<(String, Tensor)>) -> Vec<String> {
+    let (_, t) = s.run_profiled(feed).expect("run");
+    t.into_iter().map(|t| t.op_type).collect()
+}
+
+/// `(pass, model, input shape, rewrites the pass makes)` for each new conv epilogue: PRelu
+/// with `[C, 1, 1]` and `[1, C, 1, 1]` slopes, the Swish gate, and Add then HardSwish.
+fn epilogue_models() -> Vec<(&'static str, ModelProto, Vec<usize>, usize)> {
+    let mut w = weights();
+    w.push(f32_init("s3", &[C, 1, 1], noise(C, 20)));
+    w.push(f32_init("s4", &[1, C, 1, 1], noise(C, 21)));
+    let prelu = model(
+        vec![
+            conv("x", "w1", None, "c1"),
+            node("PRelu", &["c1", "s3"], &["p1"], vec![]),
+            conv("p1", "w2", Some("b2"), "c2"),
+            node("PRelu", &["c2", "s4"], &["y"], vec![]),
+        ],
+        w,
+        &["x"],
+        &["y"],
+    );
+    let swish = model(
+        vec![
+            conv("x", "w2", Some("b2"), "c"),
+            node("Sigmoid", &["c"], &["g"], vec![]),
+            node("Mul", &["c", "g"], &["m"], vec![]),
+            conv("m", "w1", None, "c2"),
+            node("Sigmoid", &["c2"], &["g2"], vec![]),
+            node("Mul", &["g2", "c2"], &["y"], vec![]),
+        ],
+        weights(),
+        &["x"],
+        &["y"],
+    );
+    let hard_swish = model(
+        vec![
+            conv("x", "w2", Some("b2"), "c"),
+            node("Add", &["c", "x"], &["s"], vec![]),
+            node("HardSwish", &["s"], &["y"], vec![]),
+        ],
+        weights(),
+        &["x"],
+        &["y"],
+    );
+    vec![
+        ("conv_prelu", prelu, vec![2, C, 6, 6], 2),
+        ("conv_swish", swish, vec![1, C, 6, 6], 2),
+        ("conv_residual_add", hard_swish, vec![1, C, 6, 6], 1),
+    ]
+}
+
+/// Each new epilogue fuses where it should, as many times as it should, and gives the unfused
+/// graph's outputs (the pass switched off by name) at rtol 1e-5; the fused activation no
+/// longer runs as its own node.
+#[test]
+fn fused_prelu_swish_hardswish_match_unfused() {
+    for (pass, m, shape, rewrites) in epilogue_models() {
+        let fused = session(&m, None).expect(pass);
+        assert_eq!(fused.opt_stats().0[pass], rewrites, "{pass}");
+        let unfused = session(&m, Some(pass)).expect(pass);
+        assert_eq!(unfused.opt_stats().0[pass], 0, "{pass} off");
+        let want = run(&unfused, x_feed(&shape));
+        assert_same(pass, &run(&fused, x_feed(&shape)), &want);
+        let ran = ops_run(&fused, x_feed(&shape));
+        for op in ["PRelu", "Sigmoid", "Mul", "HardSwish", "Add"] {
+            assert!(
+                !ran.iter().any(|o| o == op),
+                "{pass}: {op} still ran: {ran:?}"
+            );
+        }
+        let all_off = session(&m, Some("all")).expect(pass);
+        assert_same(pass, &run(&all_off, x_feed(&shape)), &want);
+    }
+}
+
+/// Near misses for the new epilogues: a PRelu slope that is not per channel (`[1]`, the same
+/// slope everywhere, and `[C, 1]`, which broadcasts over H), a Swish whose Mul reads another
+/// value or whose Sigmoid has a second reader, and a HardSwish whose Add has a second
+/// consumer. None fuses its activation, and the outputs do not change.
+#[test]
+fn near_miss_epilogues_do_not_fuse() {
+    let mut w = weights();
+    w.push(f32_init("s1", &[1], vec![0.25]));
+    w.push(f32_init("sh", &[C, 1], noise(C, 22)));
+    let cases = [
+        (
+            "PRelu slope [1]",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("PRelu", &["c", "s1"], &["y"], vec![]),
+                ],
+                w.clone(),
+                &["x"],
+                &["y"],
+            ),
+            vec![1, C, 6, 6],
+            "PRelu",
+        ),
+        (
+            "PRelu slope [C, 1] broadcast over H",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("PRelu", &["c", "sh"], &["y"], vec![]),
+                ],
+                w.clone(),
+                &["x"],
+                &["y"],
+            ),
+            vec![1, C, C, 6],
+            "PRelu",
+        ),
+        (
+            "Swish whose Mul reads another value",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("Relu", &["c"], &["r"], vec![]),
+                    node("Sigmoid", &["c"], &["g"], vec![]),
+                    node("Mul", &["r", "g"], &["y"], vec![]),
+                ],
+                weights(),
+                &["x"],
+                &["y"],
+            ),
+            vec![1, C, 6, 6],
+            "Sigmoid",
+        ),
+        (
+            "Swish whose Sigmoid has a second reader",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("Sigmoid", &["c"], &["g"], vec![]),
+                    node("Mul", &["c", "g"], &["y"], vec![]),
+                    node("Relu", &["g"], &["r"], vec![]),
+                ],
+                weights(),
+                &["x"],
+                &["y", "r"],
+            ),
+            vec![1, C, 6, 6],
+            "Sigmoid",
+        ),
+        (
+            "HardSwish whose Add has a second consumer",
+            model(
+                vec![
+                    conv("x", "w2", Some("b2"), "c"),
+                    node("Add", &["c", "x"], &["s"], vec![]),
+                    node("HardSwish", &["s"], &["y"], vec![]),
+                    node("Relu", &["s"], &["r"], vec![]),
+                ],
+                weights(),
+                &["x"],
+                &["y", "r"],
+            ),
+            vec![1, C, 6, 6],
+            "HardSwish",
+        ),
+    ];
+    for (label, m, shape, act) in cases {
+        let fused = session(&m, None).expect(label);
+        let stats = &fused.opt_stats().0;
+        for pass in ["conv_activation", "conv_prelu", "conv_swish", "quick_gelu"] {
+            assert_eq!(stats[pass], 0, "{label}: {pass}");
+        }
+        // The Add alone may still fuse as a plain residual (ORT's rule, as in O2); the
+        // activation must not.
+        if act == "HardSwish" {
+            assert_eq!(stats["conv_residual_add"], 1, "{label}: conv_residual_add");
+        }
+        let ran = ops_run(&fused, x_feed(&shape));
+        assert!(
+            ran.iter().any(|o| o == act),
+            "{label}: {act} was fused: {ran:?}"
+        );
+        let want = run(&session(&m, Some("all")).expect(label), x_feed(&shape));
+        assert_same(label, &run(&fused, x_feed(&shape)), &want);
+    }
+}
+
+/// MatMul + bias Add (`matmul_bias_add`): a constant 2-D B and a constant finite `[n]` bias,
+/// on either side of the Add, fuse for a 2-D and a 3-D A and give the unfused pair's bytes
+/// (with B packed, the bias is added in Sgemm's epilogue); one whose output reaches a
+/// DynamicQuantizeLinear fuses, keeps the gemm crate (B unpacked) and its bytes. Near misses
+/// stay unfused, outputs unchanged: a `[1, n]` bias, a non-finite one, a second reader of the
+/// MatMul, the MatMul a graph output.
+#[test]
+fn matmul_bias_add_fuses_with_the_pairs_bytes() {
+    let (k, n) = (40, 24);
+    let mut inf = noise(n, 5);
+    inf[3] = f32::INFINITY;
+    let init = || {
+        vec![
+            f32_init("w", &[k, n], noise(k * n, 3)),
+            f32_init("b", &[n], noise(n, 4)),
+            f32_init("b2", &[1, n], noise(n, 4)),
+            f32_init("bi", &[n], inf.clone()),
+        ]
+    };
+    let mm = || node("MatMul", &["x", "w"], &["y"], vec![]);
+    let add = |l: &str, r: &str| node("Add", &[l, r], &["z"], vec![]);
+    let dql = node("DynamicQuantizeLinear", &["z"], &["q", "s", "zp"], vec![]);
+    let relu = node("Relu", &["y"], &["r"], vec![]);
+    type Case<'a> = (&'a str, Vec<NodeProto>, Vec<&'a str>, usize, Vec<usize>);
+    let cases: Vec<Case> = vec![
+        (
+            "bias second, 3-D A",
+            vec![mm(), add("y", "b")],
+            vec!["z"],
+            1,
+            vec![2, 7, k],
+        ),
+        (
+            "bias first, 3-D A",
+            vec![mm(), add("b", "y")],
+            vec!["z"],
+            1,
+            vec![3, 5, k],
+        ),
+        (
+            "bias second, 2-D A",
+            vec![mm(), add("y", "b")],
+            vec!["z"],
+            1,
+            vec![9, k],
+        ),
+        (
+            "feeds a DQL",
+            vec![mm(), add("y", "b"), dql],
+            vec!["q", "s", "zp"],
+            1,
+            vec![2, 7, k],
+        ),
+        (
+            "[1, n] bias",
+            vec![mm(), add("y", "b2")],
+            vec!["z"],
+            0,
+            vec![2, 7, k],
+        ),
+        (
+            "non-finite bias",
+            vec![mm(), add("y", "bi")],
+            vec!["z"],
+            0,
+            vec![2, 7, k],
+        ),
+        (
+            "second reader",
+            vec![mm(), add("y", "b"), relu],
+            vec!["z", "r"],
+            0,
+            vec![2, 7, k],
+        ),
+        (
+            "MatMul output",
+            vec![mm(), add("y", "b")],
+            vec!["z", "y"],
+            0,
+            vec![2, 7, k],
+        ),
+    ];
+    let bytes = |out: Vec<(String, Tensor)>| -> Vec<Vec<u8>> {
+        out.iter().map(|(n, t)| t.to_pb_bytes(n)).collect()
+    };
+    for (label, nodes, outputs, fuses, xshape) in cases {
+        let m = model(nodes, init(), &["x"], &outputs);
+        let on = session(&m, None).expect("session");
+        let off = session(&m, Some("matmul_bias_add")).expect("session");
+        assert_eq!(on.opt_stats().0["matmul_bias_add"], fuses, "{label}");
+        if label == "feeds a DQL" {
+            assert_eq!(on.gemm_crate_nodes(), 1, "{label}");
+            assert_eq!(on.prepacked_f32_weights().0, 0, "{label}");
+        } else if fuses == 1 && cfg!(target_arch = "aarch64") {
+            assert_eq!(on.prepacked_f32_weights(), (1, 0), "{label}");
+        }
+        let (got, want) = (run(&on, x_feed(&xshape)), run(&off, x_feed(&xshape)));
+        assert!(bytes(got) == bytes(want), "{label}: fused bytes differ");
+    }
+}
+
+/// ORT's `EliminateDropout`, in the `identity` pass: a Dropout whose mask no
+/// node or graph output reads goes, as an Identity does, so it never copies
+/// at run time. One whose mask is read stays, and so does one in training
+/// mode, which then fails to run rather than pass X through.
+#[test]
+fn dropout_goes_when_its_mask_is_unused() {
+    let graph = |dropout: NodeProto, init: Vec<TensorProto>, outputs: &[&str]| {
+        model(
+            vec![
+                node("Relu", &["x"], &["r"], vec![]),
+                dropout,
+                node("Sigmoid", &["d"], &["y"], vec![]),
+            ],
+            init,
+            &["x"],
+            outputs,
+        )
+    };
+    let flag = |v: bool| vec![t_bool(&[], vec![v]).to_proto("tm")];
+    let cases = [
+        (
+            "no mask",
+            graph(node("Dropout", &["r"], &["d"], vec![]), vec![], &["y"]),
+            1,
+        ),
+        (
+            "mask nothing reads",
+            graph(node("Dropout", &["r"], &["d", "m"], vec![]), vec![], &["y"]),
+            1,
+        ),
+        (
+            "training_mode a constant false",
+            graph(
+                node("Dropout", &["r", "", "tm"], &["d"], vec![]),
+                flag(false),
+                &["y"],
+            ),
+            1,
+        ),
+        (
+            // As for an Identity: Relu can't write `d` while Sigmoid reads it.
+            "Y a graph output a node reads",
+            graph(node("Dropout", &["r"], &["d"], vec![]), vec![], &["d", "y"]),
+            0,
+        ),
+        (
+            "mask a graph output",
+            graph(
+                node("Dropout", &["r"], &["d", "m"], vec![]),
+                vec![],
+                &["y", "m"],
+            ),
+            0,
+        ),
+    ];
+    let feed = || x_feed(&[1, C, 6, 6]);
+    for (label, m, removed) in cases {
+        let want = run(&session(&m, Some("all")).expect(label), feed());
+        let s = session(&m, None).expect(label);
+        assert_eq!(s.opt_stats().0.get("identity"), Some(&removed), "{label}");
+        assert_same(label, &run(&s, feed()), &want);
+    }
+
+    let training = graph(
+        node("Dropout", &["r", "", "tm"], &["d"], vec![]),
+        flag(true),
+        &["y"],
+    );
+    let s = session(&training, None).expect("training-mode session");
+    assert_eq!(s.opt_stats().0.get("identity"), Some(&0), "training mode");
+    assert!(
+        matches!(s.run(feed()), Err(TurbonnxError::Unsupported { .. })),
+        "training mode must not run as an identity"
+    );
+
+    // A constant ratio outside [0, 1) keeps the node, which then fails to
+    // run: stricter than ORT's default session, which removes the node
+    // before checking; matches ORT with optimisations off. So the optimiser
+    // on and off give one result. A ratio inside [0, 1) goes.
+    for (r, removed) in [(1.0, 0), (-0.1, 0), (0.25, 1)] {
+        let m = graph(
+            node("Dropout", &["r", "ratio"], &["d"], vec![]),
+            vec![t_f32(&[], vec![r]).to_proto("ratio")],
+            &["y"],
+        );
+        let s = session(&m, None).expect("ratio session");
+        assert_eq!(s.opt_stats().0.get("identity"), Some(&removed), "ratio {r}");
+        assert_eq!(s.run(feed()).is_ok(), removed == 1, "ratio {r}");
+    }
 }

@@ -1,15 +1,20 @@
 [package]
 name = "turbonnx-cpu"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "CPU kernels for turbonnx: GEMM, int8 GEMM, convolution, pooling and elementwise ops with run-time ISA dispatch"
+repository.workspace = true
+readme.workspace = true
+# Reference outputs for this repo's own tests, not for users of the crate.
+exclude = ["tests/data"]
 
 [dependencies]
 gemm = "0.19.0"
 libm = "0.2.16"
 rayon = "1.12.0"
-turbonnx-core = { version = "0.3.0", path = "../turbonnx-core" }
+turbonnx-core = { version = "0.4.0", path = "../turbonnx-core" }
 
 [dev-dependencies]
 safetensors = { workspace = true }

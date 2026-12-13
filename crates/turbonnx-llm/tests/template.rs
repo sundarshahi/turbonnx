@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use turbonnx_core::TurbonnxError;
-use turbonnx_llm::{ChatTemplate, Message};
+use turbonnx_llm::{ChatTemplate, Control, Message, ThinkBudget, Tokenizer};
 
 const MODELS: [&str; 5] = [
     "Qwen/Qwen3-0.6B",
@@ -73,10 +73,17 @@ fn template_matches_hf() {
                 .as_bool()
                 .unwrap_or(false)
                 .then_some(&spec["tools"]);
-            let got = template.render(
-                &messages(&conv["messages"]),
+            let (msgs, prompt) = (
+                messages(&conv["messages"]),
                 conv["add_generation_prompt"].as_bool().unwrap(),
-                tools,
+            );
+            let got = template.render(&msgs, prompt, tools);
+            // no extra variables renders exactly as `render`.
+            let with = template.render_with(&msgs, prompt, tools, &serde_json::Map::new());
+            assert_eq!(
+                format!("{with:?}"),
+                format!("{got:?}"),
+                "{repo} {name}: render_with differs from render"
             );
             match (got, want["text"].as_str()) {
                 (Ok(got), Some(want)) if got == want => {}
@@ -96,6 +103,262 @@ fn template_matches_hf() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Extra template variables (`enable_thinking`, `reasoning_effort`, `thinking_budget`, a
+/// special token's override) render as transformers 5.26's `apply_chat_template(..., **args)`.
+/// The expected text is committed: `tools/llm_oracle.py template-args` renders the cases in
+/// `tools/template_args_cases.json` from the local tokenizer files.
+#[test]
+#[ignore = "needs $TURBONNX_HOME tokenizer files"]
+fn template_args_match_hf() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sha = |p: &Path| -> String {
+        Sha256::digest(fs::read(p).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let spec: Value = serde_json::from_slice(
+        &fs::read(root.join("../../tools/template_conversations.json")).unwrap(),
+    )
+    .unwrap();
+    let oracle: Value =
+        serde_json::from_slice(&fs::read(root.join("tests/data/template_args.json")).unwrap())
+            .unwrap();
+    let stale = "rerun `tools/.venv/bin/python -I tools/llm_oracle.py template-args`";
+    assert_eq!(
+        oracle["meta"]["source_sha256"].as_str(),
+        Some(sha(&root.join("../../tools/template_args_cases.json")).as_str()),
+        "{stale}"
+    );
+    assert_eq!(
+        oracle["conversations_sha256"].as_str(),
+        Some(sha(&root.join("../../tools/template_conversations.json")).as_str()),
+        "{stale}"
+    );
+    let renders = oracle["renders"].as_array().unwrap();
+    assert!(renders.len() >= 3);
+    for case in renders {
+        let repo = case["repo"].as_str().unwrap();
+        let conv = spec["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == case["conversation"])
+            .unwrap();
+        let tools = conv["tools"]
+            .as_bool()
+            .unwrap_or(false)
+            .then_some(&spec["tools"]);
+        let got = ChatTemplate::from_dir(&home().join("models").join(repo))
+            .unwrap()
+            .with_now(fixed_now())
+            .render_with(
+                &messages(&conv["messages"]),
+                conv["add_generation_prompt"].as_bool().unwrap(),
+                tools,
+                case["args"].as_object().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            got,
+            case["text"].as_str().unwrap(),
+            "{repo} {}",
+            case["args"]
+        );
+    }
+}
+
+/// The thinking-budget table against each family's own local files: both markers are single
+/// tokens of its tokenizer, the forced text decodes back exactly, and the chat template renders
+/// a turn's reasoning between the same markers, closing it with exactly the forced text (Qwen3:
+/// with `</think>`; its forced text is Qwen's documented early stop). gpt-oss is refused.
+#[test]
+#[ignore = "needs $TURBONNX_HOME tokenizer files"]
+fn think_budget_table_matches_the_local_templates() {
+    // Qwen's recipe (Qwen3 thinking_budget.md): the early-stop sentence after a blank line, then
+    // the close its template writes after reasoning, `\n</think>\n\n`.
+    let qwen_stop = "\n\nConsidering the limited time by the user, I have to give the solution \
+                     based on the thinking directly now.\n</think>\n\n";
+    assert_eq!(turbonnx_llm::QWEN3_EARLY_STOP, qwen_stop);
+    for (repo, arch, open, splice, closed) in [
+        (
+            "Qwen/Qwen3-0.6B",
+            "Qwen3ForCausalLM",
+            "<think>",
+            qwen_stop,
+            "R\n</think>\n\n",
+        ),
+        (
+            "ibm-granite/granite-4.2-3b",
+            "GraniteForCausalLM",
+            "<think>",
+            "\n</think>\n",
+            "",
+        ),
+        (
+            "ByteDance-Seed/Seed-OSS-36B-Instruct",
+            "SeedOssForCausalLM",
+            "<seed:think>",
+            "</seed:think>",
+            "",
+        ),
+        (
+            "google/gemma-4-12B-it",
+            "Gemma4UnifiedForConditionalGeneration",
+            "<|channel>",
+            "\n<channel|>",
+            "",
+        ),
+    ] {
+        let dir = home().join("models").join(repo);
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let prompt = tok.encode(open, false).unwrap();
+        assert_eq!(prompt.len(), 1, "{repo}");
+        let mut budget = ThinkBudget::for_family(arch, &tok, 1, &prompt).unwrap();
+        let Control::Force(ids) = budget.check(&prompt) else {
+            panic!("{repo}: nothing forced");
+        };
+        assert_eq!(tok.decode(&ids, false).unwrap(), splice, "{repo}");
+
+        let mut answer = Message::new("assistant", "A");
+        answer.0.insert("reasoning_content".into(), "R".into());
+        let text = ChatTemplate::from_dir(&dir)
+            .unwrap()
+            .with_now(fixed_now())
+            .render(&[Message::new("user", "Q"), answer], false, None)
+            .unwrap();
+        let closed = if closed.is_empty() {
+            format!("R{splice}")
+        } else {
+            // the forced text closes thinking as the template closes a turn's reasoning.
+            assert!(splice.ends_with(&closed[1..]), "{repo}");
+            closed.to_string()
+        };
+        let at = text
+            .find(&closed)
+            .unwrap_or_else(|| panic!("{repo}: {text:?}"));
+        assert!(text[..at].contains(open), "{repo}: {text:?}");
+    }
+    // Generation starts inside a think segment only when the generation prompt opens one.
+    let starts_inside = |repo: &str, arch: &str, user: &str, args: Value| {
+        let dir = home().join("models").join(repo);
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let text = ChatTemplate::from_dir(&dir)
+            .unwrap()
+            .with_now(fixed_now())
+            .render_with(
+                &[Message::new("user", user)],
+                true,
+                None,
+                args.as_object().unwrap(),
+            )
+            .unwrap();
+        let prompt = tok.encode(&text, false).unwrap();
+        let mut b = ThinkBudget::for_family(arch, &tok, 1, &prompt).unwrap();
+        matches!(b.check(&prompt[prompt.len() - 1..]), Control::Force(_))
+    };
+    let (qwen, granite) = ("Qwen/Qwen3-0.6B", "ibm-granite/granite-4.2-3b");
+    // Qwen3-0.6B's prompt leaves `<think>` to the model, even after a user's literal one.
+    assert!(!starts_inside(
+        qwen,
+        "Qwen3ForCausalLM",
+        "Q <think>",
+        json!({})
+    ));
+    let off = json!({"enable_thinking": false});
+    assert!(!starts_inside(qwen, "Qwen3ForCausalLM", "Q", off.clone()));
+    // Granite 4's prompt opens `<think>\n` itself.
+    assert!(starts_inside(granite, "GraniteForCausalLM", "Q", json!({})));
+    assert!(!starts_inside(granite, "GraniteForCausalLM", "Q", off));
+    // Gemma 4's template opens `<|channel>thought\n` after a tool response when thinking is on.
+    let spec: Value = serde_json::from_slice(
+        &fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/template_conversations.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let conv = (spec["conversations"].as_array().unwrap().iter())
+        .find(|c| c["name"] == "tool_call_and_result")
+        .unwrap();
+    let gemma = |thinking: bool| {
+        let dir = home().join("models/google/gemma-4-12B-it");
+        let text = ChatTemplate::from_dir(&dir)
+            .unwrap()
+            .with_now(fixed_now())
+            .render_with(
+                &messages(&conv["messages"]),
+                true,
+                Some(&spec["tools"]),
+                json!({ "enable_thinking": thinking }).as_object().unwrap(),
+            )
+            .unwrap();
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let prompt = tok.encode(&text, false).unwrap();
+        let arch = "Gemma4UnifiedForConditionalGeneration";
+        let mut b = ThinkBudget::for_family(arch, &tok, 1, &prompt).unwrap();
+        let inside = matches!(b.check(&prompt[prompt.len() - 1..]), Control::Force(_));
+        (text, inside)
+    };
+    let (text, inside) = gemma(true);
+    assert!(
+        text.ends_with("<tool_response|><|channel>thought\n"),
+        "{text:?}"
+    );
+    assert!(inside);
+    let (text, inside) = gemma(false);
+    assert!(text.ends_with("<tool_response|>"), "{text:?}");
+    assert!(!inside);
+
+    let tok = Tokenizer::from_dir(&home().join("models/openai/gpt-oss-20b")).unwrap();
+    assert!(matches!(
+        ThinkBudget::for_family("GptOssForCausalLM", &tok, 64, &[]),
+        Err(TurbonnxError::Unsupported(_))
+    ));
+}
+
+/// An extra variable reaches the template and overrides a special token of the same name, as
+/// transformers' `{**special_tokens_map, **kwargs}` does; the names `apply_chat_template` takes
+/// for itself are refused, where transformers would never pass them to the template.
+#[test]
+fn extra_template_variables() {
+    let dir = template_dir(
+        "{{ bos_token }}{% if enable_thinking is defined and enable_thinking is false %}off{% endif %}\
+         {{ effort | default('none') }}",
+        json!({"bos_token": "<s>"}),
+    );
+    let t = ChatTemplate::from_dir(dir.path()).unwrap();
+    let extra = |v: Value| v.as_object().unwrap().clone();
+    let msgs = [Message::new("user", "hi")];
+    assert_eq!(t.render(&msgs, true, None).unwrap(), "<s>none");
+    assert_eq!(
+        t.render_with(&msgs, true, None, &serde_json::Map::new())
+            .unwrap(),
+        "<s>none"
+    );
+    let got = t
+        .render_with(
+            &msgs,
+            true,
+            None,
+            &extra(json!({"enable_thinking": false, "effort": "high", "bos_token": "<B>"})),
+        )
+        .unwrap();
+    assert_eq!(got, "<B>offhigh");
+    for name in [
+        "messages",
+        "tools",
+        "documents",
+        "add_generation_prompt",
+        "tokenize",
+    ] {
+        match t.render_with(&msgs, true, None, &extra(json!({ name: 1 }))) {
+            Err(TurbonnxError::Model(m)) => assert!(m.contains(name), "{m}"),
+            other => panic!("{name}: expected a Model error, got {other:?}"),
+        }
+    }
 }
 
 fn want_error(oracle: &Value, name: &str) -> String {

@@ -9,7 +9,10 @@ use std::ops::Range;
 
 use ndarray::{ArrayD, IxDyn};
 use rayon::prelude::*;
-use turbonnx_cpu::{Epilogue, GemmEpilogue, MatA, MatB, Sgemm, depthwise_conv2d_f32};
+use turbonnx_cpu::{
+    Epilogue, GemmEpilogue, MatA, MatB, Sgemm, WinogradWeights, depthwise_conv2d_f32_uninit,
+    winograd_3x3_f32_uninit, winograd_applies, winograd_pack, winograd_pack_owned,
+};
 
 use super::geometry::{
     check_bias_shape, check_conv_channels, conv_pads_and_output_shape, conv_prelude, parse_group,
@@ -17,9 +20,10 @@ use super::geometry::{
 };
 use super::im2col::im2col_cols;
 use crate::error::{Result, TurbonnxError};
+use crate::onnx::NodeProto;
 use crate::ops::matmul::{own_sgemm, sgemm_cols};
 use crate::ops::quant::cpu_err;
-use crate::ops::{Node, checked_product, try_filled_vec, try_reserved_vec};
+use crate::ops::{Node, checked_product, try_reserved_vec};
 use crate::tensor::Tensor;
 
 /// Bytes of im2col column matrix one conv task fills at a time. A conv's
@@ -45,9 +49,6 @@ pub(crate) const CONV_WHOLE_MAX: usize = 8 << 20;
 /// over the whole conv. A floor of 256 measured no faster (inside the
 /// noise) and held ~25 MiB more run RSS on PP-OCRv6 det.
 const MIN_TILE_COLS: usize = 130;
-/// Units run as rayon tasks only for a conv with at least this many
-/// multiply-adds (~0.5 ms on one core).
-const PAR_UNITS_MIN_MACS: usize = 1 << 24;
 
 /// The output columns `0..cols` cut into `count` tiles as even as can be:
 /// the first `cols % count` are one column wider. The cut depends on the
@@ -127,6 +128,118 @@ impl SyncPtr {
     }
 }
 
+/// Whether a Conv's or FusedConv's static attributes and input 1 fit Winograd's class (G-R13):
+/// a `[M, C, 3, 3]` F32 weight with M and C at least 32, one group, strides and dilations of 1.
+/// Whether the node's output is large enough to pay is the session's to check
+/// (`ops::winograd_stored`).
+pub(crate) fn winograd_fits(proto: &NodeProto, weight: &Tensor) -> bool {
+    let Tensor::F32(w) = weight else {
+        return false;
+    };
+    let &[m, c, 3, 3] = w.shape() else {
+        return false;
+    };
+    let attr = |name: &str| proto.attribute.iter().find(|a| a.name == name);
+    let ones = |name: &str| attr(name).is_none_or(|a| a.ints.iter().all(|&v| v == 1));
+    m >= 32
+        && c >= 32
+        && attr("group").is_none_or(|a| a.i == 1)
+        && ones("strides")
+        && ones("dilations")
+        && attr("kernel_shape").is_none_or(|a| a.ints == [3, 3])
+        && attr("pads").is_none_or(|a| a.ints.iter().all(|&p| p >= 0))
+}
+
+/// The geometry of a 2-D 3x3 stride-1 conv for Winograd at any size and pad (`window_2d`'s
+/// limits are the im2col-free kernels' own, and a node without W has no other path), or `None`
+/// for another rank or a negative pad.
+fn winograd_geom(
+    n: usize,
+    c: usize,
+    in_dims: &[usize],
+    pad_head: &[i64],
+    out_dims: &[usize],
+) -> Option<turbonnx_cpu::Conv2dGeom> {
+    let (&[h, w], &[pt, pl], &[oh, ow]) = (in_dims, pad_head, out_dims) else {
+        return None;
+    };
+    Some(turbonnx_cpu::Conv2dGeom {
+        n,
+        c,
+        h,
+        w,
+        kh: 3,
+        kw: 3,
+        sh: 1,
+        sw: 1,
+        dh: 1,
+        dw: 1,
+        pad_top: isize::try_from(pt).ok().filter(|&p| p >= 0)?,
+        pad_left: isize::try_from(pl).ok().filter(|&p| p >= 0)?,
+        oh,
+        ow,
+    })
+}
+
+/// A `[M, C, 3, 3]` F32 `weight` in Winograd's form, or `None` when `winograd_pack` refuses it
+/// (a wrong length, or no memory).
+pub(crate) fn pack_winograd(weight: &Tensor) -> Option<WinogradWeights> {
+    let Tensor::F32(w) = weight else {
+        return None;
+    };
+    let &[m, c, 3, 3] = w.shape() else {
+        return None;
+    };
+    let w = w.as_standard_layout();
+    winograd_pack(w.as_slice()?, m, c).ok()
+}
+
+/// `pack_winograd` for a weight the caller gives up: U's first nine planes take W's own buffer
+/// (`winograd_pack_owned`), so the two are never held at once. `Err` gives the weight back.
+pub(crate) fn pack_winograd_owned(
+    w: ArrayD<f32>,
+) -> std::result::Result<WinogradWeights, ArrayD<f32>> {
+    let shape = w.shape().to_vec();
+    let (&[m, c, 3, 3], true) = (&shape[..], w.is_standard_layout()) else {
+        return Err(w);
+    };
+    let (mut v, offset) = w.into_raw_vec_and_offset();
+    // Standard layout: the values are the `m c 9` from the offset on (`pack_gemm_b_owned`'s).
+    v.drain(..offset.unwrap_or(0));
+    v.truncate(m * c * 9);
+    winograd_pack_owned(v, m, c)
+        .map_err(|v| ArrayD::from_shape_vec(IxDyn(&shape), v).expect("the weight's own values"))
+}
+
+/// The `[h, w]` output of 2-D conv `proto` with a `kernel` weight over an `in_hw` input, by the
+/// op's own pad, stride and dilation rules, or `None` when its attributes do not resolve.
+pub(crate) fn conv_output_hw(
+    proto: &NodeProto,
+    in_hw: [usize; 2],
+    kernel: [usize; 2],
+) -> Option<[usize; 2]> {
+    let node = Node::new(&proto.op_type, 0, proto);
+    let ones = |name: &str| -> Option<Vec<usize>> {
+        match proto.attribute.iter().find(|a| a.name == name) {
+            None => Some(vec![1, 1]),
+            Some(a) => a.ints.iter().map(|&v| usize::try_from(v).ok()).collect(),
+        }
+    };
+    let (strides, dilations) = (ones("strides")?, ones("dilations")?);
+    if strides.len() != 2 || dilations.len() != 2 || strides.contains(&0) || dilations.contains(&0)
+    {
+        return None;
+    }
+    let (_, _, out) =
+        conv_pads_and_output_shape("Conv", &node, &in_hw, &kernel, &strides, &dilations).ok()?;
+    out.try_into().ok()
+}
+
+/// The first `len` values of `y`'s spare capacity, which `try_reserved_vec` reserved.
+fn spare(y: &mut Vec<f32>, len: usize) -> &mut [MaybeUninit<f32>] {
+    &mut y.spare_capacity_mut()[..len]
+}
+
 pub(crate) fn conv(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let (y, _) = conv_epilogue(node, inputs, None, Epilogue::None)?;
     Ok(vec![y])
@@ -176,10 +289,16 @@ fn conv_with_budget(
     budget: usize,
     whole_max: usize,
 ) -> Result<(Tensor, bool)> {
-    let p = conv_prelude("Conv", node, inputs)?;
+    // A node holding U in Winograd's form dropped W at load: it runs from U alone.
+    let held = node
+        .cache
+        .winograd
+        .as_ref()
+        .map(|_| &node.cache.weight_shape[..]);
+    let p = conv_prelude("Conv", node, inputs, held)?;
 
     let x_shape = p.xa.shape().to_vec();
-    let w_shape = p.wa.shape().to_vec();
+    let w_shape = p.w_shape.clone();
     let (n, c, m) = (x_shape[0], x_shape[1], w_shape[0]);
     let group = parse_group("Conv", node)?;
     check_conv_channels("Conv", c, w_shape[1], m, group)?;
@@ -212,16 +331,41 @@ fn conv_with_budget(
     let w_group_size = checked_product("Conv", &[m_per_group, kernel_dim])?;
 
     let y_len = checked_product("Conv", &[n, m, out_spatial])?;
-    let mut y = try_filled_vec("Conv", y_len, 0.0f32)?;
+    // Never zero-filled: every path below writes each element once, then sets the length.
+    let mut y: Vec<f32> = try_reserved_vec("Conv", y_len)?;
 
     let x_cow = p.xa.as_standard_layout();
     let x_data = x_cow.as_slice().expect("standard layout is contiguous");
-    let w_cow = p.wa.as_standard_layout();
-    let w_data = w_cow.as_slice().expect("standard layout is contiguous");
+    let w_cow = p.wa.map(|w| w.as_standard_layout());
+    let w_data = w_cow
+        .as_ref()
+        .map(|w| w.as_slice().expect("standard layout is contiguous"));
     let b_cow = p.bias.map(|b| b.as_standard_layout());
     let b_data = b_cow
         .as_ref()
         .map(|b| b.as_slice().expect("standard layout is contiguous"));
+
+    // Winograd (G-R13), from U at every output size. The session dropped W (it stores U only
+    // where every reader of W runs from U), so a shape U cannot take is an error, not im2col.
+    if let Some(u) = &node.cache.winograd {
+        let g = (group == 1 && u.c_in() == c && u.c_out() == m)
+            .then(|| winograd_geom(n, c, &p.in_dims, &pad_head, &out_dims))
+            .flatten()
+            .filter(|g| winograd_applies(g, m, group))
+            .ok_or_else(|| {
+                TurbonnxError::Shape(format!(
+                    "Conv: X {x_shape:?} does not fit the weight packed for Winograd"
+                ))
+            })?;
+        winograd_3x3_f32_uninit(x_data, u, b_data, z_data, &g, &act, spare(&mut y, y_len))
+            .map_err(cpu_err)?;
+        // SAFETY: on `Ok` the kernel has written all `y_len` values.
+        unsafe { y.set_len(y_len) };
+        crate::ops::count_winograd();
+        let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
+        return Ok((Tensor::F32(y), fused));
+    }
+    let w_data = w_data.ok_or_else(|| TurbonnxError::Model("Conv: no W".to_string()))?;
 
     // Depthwise (one filter per channel) 2-D: the direct kernel, with the
     // epilogue fused per few output rows.
@@ -242,7 +386,18 @@ fn conv_with_budget(
         })
         .flatten()
     {
-        depthwise_conv2d_f32(x_data, w_data, b_data, z_data, &g, act, &mut y).map_err(cpu_err)?;
+        depthwise_conv2d_f32_uninit(
+            x_data,
+            w_data,
+            b_data,
+            z_data,
+            &g,
+            &act,
+            spare(&mut y, y_len),
+        )
+        .map_err(cpu_err)?;
+        // SAFETY: on `Ok` the kernel has written all `y_len` values.
+        unsafe { y.set_len(y_len) };
         crate::ops::count_direct();
         let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
         return Ok((Tensor::F32(y), fused));
@@ -286,13 +441,18 @@ fn conv_with_budget(
         return Ok((Tensor::F32(y), fused));
     }
     let y_ptr = SyncPtr(y.as_mut_ptr());
+    // Each group's activation: its own channels' PRelu slopes.
+    let acts = (0..group)
+        .map(|g| act.from_channel(g * m_per_group))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(cpu_err)?;
 
     // The epilogue's operands for a pair's rows from column `start`.
     let epilogue = |pair: usize, start: usize| {
         let g = pair % group;
         let y_off = pair * y_group_len;
         (act != Epilogue::None || b_data.is_some() || z_data.is_some()).then(|| GemmEpilogue {
-            act,
+            act: acts[g].clone(),
             bias: b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
             z: z_data.map(|z| &z[y_off + start..y_off + y_group_len]),
             ldz: out_spatial,
@@ -395,14 +555,27 @@ fn conv_with_budget(
     // all before it returns. Letting each rayon split take its own buffer
     // instead measured 3-6% faster on the PP-OCR detectors (a thread blocked
     // in the gemm's `join` steals a pending unit) at 10-25 MiB more run RSS.
+    // Only the one-by-one path's buffer is a session slot (`slot`): a rayon
+    // task may or may not run on the run's own thread, where the slots are,
+    // so its buffer is a plain allocation and each run asks the slots for
+    // the same buffers. Keeping one tile per worker across convs instead
+    // (G-R6's per-worker scratch) measured 2-13 MiB more RSS at default
+    // threads on YuNet, PP-OCRv5/v6 det and AuraFace (G1 Task 4 report).
     // The buffer is
     // never zero-filled; im2col writes each unit's columns whole before its
     // gemm reads them. The tiles depend on the shape alone and each output
     // is written by one gemm call, so the schedule never changes a bit.
     let col_len = if fast_path { 0 } else { col_len };
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let run_units = |_: usize| -> Result<()> {
-        let mut col: Vec<f32> = try_reserved_vec("Conv", col_len)?;
+    let run_units = |slot: bool| -> Result<()> {
+        let mut col: Vec<f32> = if slot {
+            try_reserved_vec("Conv", col_len)?
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(col_len)
+                .map_err(|_| crate::ops::shape_overflow("Conv"))?;
+            v
+        };
         let in_use = (col_len > 0).then(|| InUse::new(col_len * 4));
         loop {
             let u = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -414,13 +587,22 @@ fn conv_with_budget(
             unit(u, &mut col.spare_capacity_mut()[..col_len])?;
         }
     };
-    let threads = rayon::current_num_threads();
-    if threads > 1 && units >= 2 && y_len.saturating_mul(kernel_dim) >= PAR_UNITS_MIN_MACS {
-        let tasks = units.min(threads);
-        (0..tasks).into_par_iter().try_for_each(run_units)?;
+    // At most one task per thread: each holds a column buffer.
+    let tasks = turbonnx_cpu::par::parts(
+        y_len.saturating_mul(kernel_dim),
+        turbonnx_cpu::par::Work::Macs,
+        units.min(rayon::current_num_threads()),
+    );
+    if tasks > 1 {
+        (0..tasks)
+            .into_par_iter()
+            .try_for_each(|_| run_units(false))?;
     } else {
-        run_units(0)?;
+        run_units(true)?;
     }
+    // SAFETY: every unit has run, each writing its block of `y` whole (see `unit`), and the
+    // blocks cover all `y_len` values.
+    unsafe { y.set_len(y_len) };
     // The epilogue, pair by pair, over the finished rows (fused into the
     // GEMM blocks on `turbonnx_cpu::Sgemm`).
     let fused_rows = if own { 0 } else { pairs };
@@ -431,13 +613,14 @@ fn conv_with_budget(
     {
         let g = pair % group;
         let y_off = pair * y_group_len;
-        act.apply_rows(
-            y_group,
-            out_spatial,
-            b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
-            z_data.map(|z| &z[y_off..y_off + y_group_len]),
-        )
-        .map_err(cpu_err)?;
+        acts[g]
+            .apply_rows(
+                y_group,
+                out_spatial,
+                b_data.map(|b| &b[g * m_per_group..(g + 1) * m_per_group]),
+                z_data.map(|z| &z[y_off..y_off + y_group_len]),
+            )
+            .map_err(cpu_err)?;
     }
 
     let y = ArrayD::from_shape_vec(IxDyn(&shape), y).expect("length matches shape");
@@ -446,10 +629,10 @@ fn conv_with_budget(
 
 #[cfg(test)]
 mod tests {
-    use ndarray::{ArrayD, IxDyn};
+    use ndarray::{ArrayD, Axis, IxDyn, Slice};
     use turbonnx_cpu::Epilogue;
 
-    use super::{ColTiles, MIN_TILE_COLS, conv_with_budget};
+    use super::{ColTiles, MIN_TILE_COLS, conv_with_budget, pack_winograd_owned};
     use crate::onnx::{AttributeProto, NodeProto};
     use crate::ops::Node;
     use crate::tensor::Tensor;
@@ -629,6 +812,25 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A standard-layout weight whose buffer holds values before or after its own (an offset,
+    /// or spare values) packs from its own values, never a panic.
+    #[test]
+    fn pack_winograd_owned_takes_a_view_with_spare_values() {
+        let c = 32;
+        let full = ArrayD::from_shape_vec(
+            IxDyn(&[3, c, 3, 3]),
+            (0..3 * c * 9).map(|v| v as f32 / 97.0).collect(),
+        )
+        .expect("shape");
+        for (from, to) in [(0, 1), (1, 2), (1, 3), (0, 3)] {
+            let mut w = full.clone();
+            w.slice_axis_inplace(Axis(0), Slice::from(from..to));
+            let u = pack_winograd_owned(w).expect("packs");
+            assert_eq!((u.c_out(), u.c_in()), (to - from, c), "{from}..{to}");
+            assert_eq!(u.bytes(), 16 * (to - from) * c * 4, "{from}..{to}");
         }
     }
 }

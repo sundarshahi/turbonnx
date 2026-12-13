@@ -84,6 +84,9 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], pos: usize, opts: &AttnOpts) -
     }
 
     let group = n_heads / n_kv_heads;
+    // q . k in `dot_gemm_order`'s eight running sums: NEON where `caps()` allows it, the same
+    // bits at every level.
+    let neon = crate::isa::caps().neon;
     let mut out = vec![0f32; q.len()];
     // One task per (query, head): each writes only its own output row, in the serial order.
     out.par_chunks_mut(head_dim).enumerate().for_each_init(
@@ -97,8 +100,7 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], pos: usize, opts: &AttnOpts) -
             scores.clear();
             for j in first..=p {
                 let kj = &k[j * kv_row + g * head_dim..][..head_dim];
-                let dot: f32 = qh.iter().zip(kj).map(|(a, b)| a * b).sum();
-                let mut s = dot * scale;
+                let mut s = crate::dot_gemm_order(qh, kj, neon) * scale;
                 if let Some(cap) = softcap {
                     s = (s / cap).tanh() * cap;
                 }

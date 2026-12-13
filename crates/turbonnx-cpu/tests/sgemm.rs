@@ -341,7 +341,7 @@ fn sgemm_threads_do_not_change_bits() {
                 });
                 let run = |parallel| {
                     let mut c = case.c.clone();
-                    case.sgemm(b, 0.75, 0.5, epi, parallel)
+                    case.sgemm(b, 0.75, 0.5, epi.clone(), parallel)
                         .run(&mut c, case.ldc)
                         .unwrap();
                     bits(&c)
@@ -489,7 +489,7 @@ fn epilogue_fused_matches_separate() {
                 1.0,
                 0.0,
                 Some(GemmEpilogue {
-                    act,
+                    act: act.clone(),
                     bias,
                     z,
                     ldz: n,

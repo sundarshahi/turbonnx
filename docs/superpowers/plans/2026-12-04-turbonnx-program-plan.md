@@ -314,8 +314,8 @@ The 10 models run through K2 on CUDA and Metal first.
 
 ### P — Product switch-over (M) · Phase 5, user's go per product
 1. A C API (cbindgen) and Python bindings (PyO3/maturin).
-2. The face helper, OCR and speech on turbonnx behind a flag, with a 2-week A/B against ORT on real cameras
-   and bills.
+2. Vision, OCR and speech workloads on turbonnx behind a flag, with a 2-week A/B against ORT on real
+   inputs.
 3. A self-hosted LLM behind the existing vendor-neutral, OpenAI-compatible AI gateway.
 
 ### R — Release (M, continuous)

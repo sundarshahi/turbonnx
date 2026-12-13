@@ -1,10 +1,10 @@
 use std::io::Write;
 
 use prost::Message;
-use turbonnx_onnx::TurbonnxError;
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     GraphProto, ModelProto, SparseTensorProto, StringStringEntryProto, TensorProto, load_model,
 };
+use turbonnx_onnx::TurbonnxError;
 
 fn external_data_entry(key: &str, value: &str) -> StringStringEntryProto {
     StringStringEntryProto {
@@ -245,7 +245,7 @@ fn rejects_a_fifo_as_external_data_without_blocking() {
 /// a range past the file's end is refused, not read.
 #[test]
 fn from_path_reads_external_data_through_the_mapping() {
-    use turbonnx_onnx::onnx::{NodeProto, OperatorSetIdProto, ValueInfoProto};
+    use turbonnx_onnx::__private::onnx::{NodeProto, OperatorSetIdProto, ValueInfoProto};
     use turbonnx_onnx::{Session, Tensor};
 
     let dir = tempfile::tempdir().unwrap();
@@ -303,4 +303,223 @@ fn from_path_reads_external_data_through_the_mapping() {
         matches!(&err, TurbonnxError::Model(m) if m.contains("out of bounds")),
         "{err}"
     );
+}
+
+/// A hard link inside the model's directory to a file outside it passes a path check, so the
+/// loader refuses an external data file with more than one link (checked on the opened file).
+#[cfg(any(unix, windows))]
+#[test]
+fn rejects_a_hard_link_as_external_data() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("secret.bin");
+    std::fs::write(&outside, [0u8; 16]).unwrap();
+    let dir = root.path().join("model");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::hard_link(&outside, dir.join("weights.bin")).unwrap();
+    let model = model_with_one_external_initializer("weights.bin");
+    let model_path = dir.join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    let err = load_model(&model_path).expect_err("a hard-linked external file");
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("hard link")
+            && m.contains("copy the file into the model directory")),
+        "{err:?}"
+    );
+}
+
+/// A symlink to a file outside the model's directory is refused before that file is opened:
+/// the outside file here cannot be opened at all, and the error is still the directory check's,
+/// not the open's.
+#[cfg(unix)]
+#[test]
+fn an_outside_symlink_is_refused_before_it_is_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("secret.bin");
+    std::fs::write(&outside, [0u8; 16]).unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&outside).is_ok() {
+        eprintln!("running with rights past file modes; skipping");
+        return;
+    }
+    let dir = root.path().join("model");
+    std::fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("weights.bin")).unwrap();
+    let model = model_with_one_external_initializer("weights.bin");
+    let model_path = dir.join("model.onnx");
+    std::fs::write(&model_path, model.encode_to_vec()).unwrap();
+    let err = load_model(&model_path).expect_err("a symlink out of the model directory");
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("outside the model directory")),
+        "{err:?}"
+    );
+}
+
+/// A Constant's value tensor stored as external data is read like an initializer's, by both
+/// loaders, from beside the model or from a nested directory (`a/b/const.bin`).
+#[test]
+fn constant_attribute_external_data_is_inlined() {
+    use turbonnx_onnx::{Session, Tensor};
+
+    for location in ["const.bin", "a/b/const.bin"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join(location), constant_bytes()).unwrap();
+        let model_path = constant_model_at(dir.path(), location);
+        let heap = Session::new(load_model(&model_path).expect("load")).expect("session");
+        let mapped = Session::from_path(&model_path).expect("mapped session");
+        for s in [heap, mapped] {
+            let out = s.run(vec![]).expect("run");
+            let Tensor::F32(y) = &out[0].1 else {
+                panic!("F32 output expected");
+            };
+            assert_eq!(
+                y.iter().copied().collect::<Vec<_>>(),
+                CONSTANT,
+                "{location}"
+            );
+        }
+    }
+}
+
+/// A tensor still marked as external data (a model built in memory, never through a loader)
+/// is an error that says so, not a length mismatch.
+#[test]
+fn an_unloaded_external_tensor_is_named_as_such() {
+    let t = TensorProto {
+        name: "w".to_string(),
+        data_type: 1,
+        dims: vec![2],
+        data_location: 1,
+        external_data: vec![external_data_entry("location", "w.bin")],
+        ..Default::default()
+    };
+    let err = turbonnx_onnx::Tensor::from_proto(&t).expect_err("no data was loaded");
+    assert!(
+        matches!(&err, TurbonnxError::Model(m) if m.contains("external data")),
+        "{err:?}"
+    );
+}
+
+/// A model whose one node is a Constant of `[3.0, -1.25]`, stored as external data at
+/// `location`, written as `dir/model.onnx`; returns that path.
+fn constant_model_at(dir: &std::path::Path, location: &str) -> std::path::PathBuf {
+    use turbonnx_onnx::__private::onnx::{
+        AttributeProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
+    };
+    let value = TensorProto {
+        data_type: 1,
+        dims: vec![2],
+        data_location: 1,
+        external_data: vec![external_data_entry("location", location)],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 8,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(GraphProto {
+            node: vec![NodeProto {
+                op_type: "Constant".to_string(),
+                output: vec!["y".to_string()],
+                attribute: vec![AttributeProto {
+                    name: "value".to_string(),
+                    t: Some(value),
+                    r#type: 4,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            output: vec![ValueInfoProto {
+                name: "y".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let path = dir.join("model.onnx");
+    std::fs::write(&path, model.encode_to_vec()).unwrap();
+    path
+}
+
+const CONSTANT: [f32; 2] = [3.0, -1.25];
+
+fn constant_bytes() -> Vec<u8> {
+    CONSTANT.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A directory on the external data path that is a symbolic link is refused by both loaders,
+/// whether it points within the model directory (the file it reaches is a plain one there) or
+/// out of it.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_directory_on_the_external_data_path_is_refused() {
+    use turbonnx_onnx::Session;
+    let root = tempfile::tempdir().unwrap();
+    let (model, out) = (root.path().join("model"), root.path().join("out"));
+    for d in [model.join("real"), out.clone()] {
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("const.bin"), constant_bytes()).unwrap();
+    }
+    std::os::unix::fs::symlink(model.join("real"), model.join("inside")).unwrap();
+    std::os::unix::fs::symlink(&out, model.join("outside")).unwrap();
+
+    for (location, says) in [
+        ("inside/const.bin", "symbolic link"),
+        ("outside/const.bin", "outside the model directory"),
+    ] {
+        let model_path = constant_model_at(&model, location);
+        let heap = load_model(&model_path).map(|_| ());
+        let mapped = Session::from_path(&model_path).map(|_| ());
+        for got in [heap, mapped] {
+            assert!(
+                matches!(&got, Err(TurbonnxError::Model(m)) if m.contains(says)),
+                "{location}: {got:?}"
+            );
+        }
+    }
+    let model_path = constant_model_at(&model, "real/const.bin");
+    Session::from_path(&model_path).expect("the same file, without the link");
+}
+
+/// A model held in memory loads with `Session::from_bytes` and runs as from a file: here the
+/// Constant model, once its external data has been read in and the model saved inline.
+#[test]
+fn from_bytes_loads_a_model_held_in_memory() {
+    use turbonnx_onnx::{Session, SessionOptions, Tensor};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("const.bin"), constant_bytes()).unwrap();
+    let inline = load_model(&constant_model_at(dir.path(), "const.bin"))
+        .expect("load")
+        .encode_to_vec();
+    let session = Session::from_bytes(&inline, SessionOptions::default()).expect("from_bytes");
+    let out = session.run(vec![]).expect("run");
+    let Tensor::F32(y) = &out[0].1 else {
+        panic!("F32 output expected");
+    };
+    assert_eq!(y.iter().copied().collect::<Vec<_>>(), CONSTANT);
+}
+
+/// A model loaded from bytes has no directory to read external data from: any tensor stored
+/// that way (an initializer, a Constant's value) is a `Model` error that says so and points
+/// at `from_path`, not a missing-file or length error.
+#[test]
+fn from_bytes_refuses_external_data() {
+    use turbonnx_onnx::{Session, SessionOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let constant = std::fs::read(constant_model_at(dir.path(), "const.bin")).unwrap();
+    let initializer = model_with_one_external_initializer("w.bin").encode_to_vec();
+    for (case, bytes) in [("constant", constant), ("initializer", initializer)] {
+        let err = Session::from_bytes(&bytes, SessionOptions::default()).expect_err(case);
+        assert!(
+            matches!(&err, TurbonnxError::Model(m)
+                if m.contains("loaded from bytes") && m.contains("Session::from_path")),
+            "{case}: {err:?}"
+        );
+    }
 }

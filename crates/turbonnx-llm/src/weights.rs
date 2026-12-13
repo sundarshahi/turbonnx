@@ -22,16 +22,12 @@ pub struct Weights {
 
 impl Weights {
     pub fn open(dir: &Path) -> Result<Weights> {
-        let index_path = dir.join("model.safetensors.index.json");
+        let index_path = dir.join(INDEX_FILE);
         let tensors = if index_path.is_file() {
             open_sharded(dir, &index_path)?
         } else {
-            let mut shard_paths = safetensors_files(dir)?;
-            if shard_paths.is_empty() {
-                return Err(no_safetensors_error(dir));
-            }
-            shard_paths.sort();
-            open_unsharded(&shard_paths)?
+            let paths: Vec<PathBuf> = weight_files(dir)?.into_iter().map(|(_, p)| p).collect();
+            open_unsharded(&paths)?
         };
         Ok(Weights { tensors })
     }
@@ -46,6 +42,45 @@ impl Weights {
     pub fn names(&self) -> Vec<&str> {
         self.tensors.keys().map(String::as_str).collect()
     }
+}
+
+const INDEX_FILE: &str = "model.safetensors.index.json";
+
+/// The files [`Weights::open`] reads from `dir`, as `(name, path)` sorted by name: each shard
+/// the index names, resolved as the loader resolves it, else every `*.safetensors` file.
+pub(crate) fn weight_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let index_path = dir.join(INDEX_FILE);
+    if index_path.is_file() {
+        let mut names: Vec<String> = (index_entries(&index_path)?.into_iter())
+            .map(|(_, shard)| shard)
+            .collect();
+        names.sort();
+        names.dedup();
+        return names
+            .into_iter()
+            .map(|name| {
+                let path = resolve_shard_path(dir, &name)?;
+                Ok((name, path))
+            })
+            .collect();
+    }
+    let mut paths = safetensors_files(dir)?;
+    if paths.is_empty() {
+        return Err(no_safetensors_error(dir));
+    }
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .map(|p| {
+            (
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                p,
+            )
+        })
+        .collect())
 }
 
 fn safetensors_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -156,7 +191,8 @@ fn tensor_from_shard(
     )
 }
 
-fn open_sharded(dir: &Path, index_path: &Path) -> Result<BTreeMap<String, Tensor>> {
+/// `(tensor, shard)` for each entry of the index's `weight_map`, sorted.
+fn index_entries(index_path: &Path) -> Result<Vec<(String, String)>> {
     let raw = std::fs::read_to_string(index_path)?;
     let index: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
         TurbonnxError::Model(format!(
@@ -184,6 +220,11 @@ fn open_sharded(dir: &Path, index_path: &Path) -> Result<BTreeMap<String, Tensor
         entries.push((tensor_name.clone(), shard_name.to_string()));
     }
     entries.sort();
+    Ok(entries)
+}
+
+fn open_sharded(dir: &Path, index_path: &Path) -> Result<BTreeMap<String, Tensor>> {
+    let entries = index_entries(index_path)?;
 
     struct Shard {
         map: Arc<Mmap>,

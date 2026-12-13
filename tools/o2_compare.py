@@ -4,7 +4,10 @@
 Usage (from anywhere; a relative --out is taken from the repo root):
 
     tools/.venv/bin/python -I tools/o2_compare.py [--models a,b]
-        [--threads 1|default|both] [--gate 1.10] [--out docs/bench/o2-compare.md]
+        [--threads both|1,2,default] [--isa dotprod] [--gate 1.10]
+        [--out docs/bench/o2-compare.md]
+    tools/.venv/bin/python -I tools/o2_compare.py --rss-variants plain,base:<binary>,head
+        [--runs-rss 10] [--threads 2,default] [--isa dotprod] [--models a,b]
 
 Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
 
@@ -12,8 +15,14 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
   non-initializer graph input, the same tensors for both runtimes.
 - turbonnx: `cargo build --release -p turbonnx-cli --message-format=json`
   first; the binary is the `executable` cargo reports for it, so cargo's own
-  fingerprint decides it is current. 1T is RAYON_NUM_THREADS=1 for turbonnx
-  and intra_op_num_threads=1 for ORT; default leaves both at their defaults.
+  fingerprint decides it is current. --threads is a comma list of thread
+  modes, `both` meaning `1,default`: a count n (nT) is RAYON_NUM_THREADS=n for
+  turbonnx and intra_op_num_threads=n for ORT; default leaves both at their
+  defaults.
+- --isa sets TURBONNX_ISA for the turbonnx processes only (ORT can't be
+  masked); without it they run at the native level. The header records
+  `turbonnx isa` as the bench processes see it. Below i8mm on aarch64, ORT
+  still runs SMMLA, so the int8 rows are flagged pessimistic (G1 spec G-R9).
 - Totals (the summary and the x ratios) never come from a profiled run: ORT's
   profiler costs it real time per node (up to 2x on small models at default
   threads), so a profiled ORT total flatters turbonnx. They are timed
@@ -43,6 +52,15 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
   figures). With --max-load, each model first waits (up to --max-wait seconds
   of sleeping, summed over the run) until the 1-minute load average is at or
   below it; a model measured above it is flagged.
+
+- --rss-variants (memory comparison only; no timing against ORT, no per-op
+  tables): a comma list of turbonnx variants, `head` (the built binary),
+  `plain` (the built binary with TURBONNX_ARENA_BYTES=0) and `base:<path>` (a
+  binary built elsewhere, e.g. the task's BASE, R-O6). Each cell, per model,
+  thread mode and variant, is the median of RSS_ROUNDS fresh processes, the
+  variants interleaved round by round: `bench --warmup 0 --iters 1` (load + 1
+  run) and `--iters <--runs-rss>` (after that many runs, whose timed samples
+  give the variant's time). ORT's net RSS (as above) goes beside it.
 
 Exit status: 1 when any model's median ratio (turbonnx / ORT) in any measured
 thread mode exceeds --gate; 0 otherwise or without --gate.
@@ -153,7 +171,73 @@ def self_check() -> None:
         assert ort_plain_options(mode).intra_op_num_threads == (1 if mode == "1" else 0)
     cmd = tnx_total_cmd(Path("tnx"), Path("m"), 2, 3)
     assert "--profile" not in cmd and cmd[cmd.index("--iters") + 1] == "3"
+    # --threads is a list of positive counts and `default`; a count n is RAYON_NUM_THREADS=n
+    # for turbonnx and intra_op_num_threads=n for ORT, the totals still unprofiled.
+    assert parse_threads("both") == ["1", "default"]
+    assert parse_threads("2") == ["2"] and parse_threads("1,2,default") == ["1", "2", "default"]
+    for bad in ("0", "-2", "two", "", "2,,default", "1,1"):
+        try:
+            parse_threads(bad)
+            raise AssertionError(f"--threads must refuse {bad!r}")
+        except argparse.ArgumentTypeError:
+            pass
+    assert tnx_env("2", None)["RAYON_NUM_THREADS"] == "2"
+    assert "RAYON_NUM_THREADS" not in tnx_env("default", None)
+    assert ort_plain_options("2").intra_op_num_threads == 2
+    assert not ort_plain_options("2").enable_profiling
+    # --isa reaches the turbonnx processes only; without it they run native, whatever the
+    # caller's environment holds.
+    saved = os.environ.get("TURBONNX_ISA")
+    os.environ["TURBONNX_ISA"] = "neon"
+    try:
+        assert tnx_env("2", "dotprod")["TURBONNX_ISA"] == "dotprod"
+        assert "TURBONNX_ISA" not in tnx_env("default", None)
+        assert "TURBONNX_ISA" not in ort_env()
+    finally:
+        if saved is None:
+            del os.environ["TURBONNX_ISA"]
+        else:
+            os.environ["TURBONNX_ISA"] = saved
+    assert label("2") == "2T" and label("default", short=True) == "def"
+    # The int8 rows are pessimistic only when ORT has SMMLA (i8mm detected) and turbonnx not.
+    m2 = "detected: i8mm (neon dotprod i8mm; unused: bf16 fp16)\n"
+    assert int8_pessimistic(m2 + "effective: dotprod\n")
+    assert not int8_pessimistic(m2 + "effective: i8mm\n")
+    assert not int8_pessimistic("detected: dotprod (neon dotprod; unused: fp16)\neffective: dotprod\n")
+    assert not int8_pessimistic("detected: scalar\neffective: scalar\n")
+    # The header names the measured code itself, so a regeneration keeps the line.
+    assert measured_code("abc1234", [], None) == "- Measured code: abc1234, clean tree"
+    assert measured_code("abc1234", ["a.rs", "b.py"], "rows 1-3 at def5678") == (
+        "- Measured code: abc1234 plus uncommitted changes to a.rs, b.py; rows 1-3 at def5678")
+    # --rss-variants: plain is the head binary with the arena off; base:<path> any binary.
+    v = parse_variants("plain,base:/tmp/b,head")
+    assert [x[0] for x in v] == ["plain", "base", "head"]
+    assert v[0][1] is None and v[0][2] == {"TURBONNX_ARENA_BYTES": "0"}
+    assert v[1][1] == Path("/tmp/b") and v[1][2] == {} and v[2] == ("head", None, {})
+    for bad in ("", "head,head", "base:", "turbo", "plain,,head"):
+        try:
+            parse_variants(bad)
+            raise AssertionError(f"--rss-variants must refuse {bad!r}")
+        except argparse.ArgumentTypeError:
+            pass
+    env = variant_env("2", None, {"TURBONNX_ARENA_BYTES": "0"})
+    assert env["RAYON_NUM_THREADS"] == "2" and env["TURBONNX_ARENA_BYTES"] == "0"
+    saved = os.environ.get("TURBONNX_ARENA_BYTES")
+    os.environ["TURBONNX_ARENA_BYTES"] = "5"
+    try:
+        assert "TURBONNX_ARENA_BYTES" not in variant_env("default", None, {})
+    finally:
+        if saved is None:
+            del os.environ["TURBONNX_ARENA_BYTES"]
+        else:
+            os.environ["TURBONNX_ARENA_BYTES"] = saved
     print("o2_compare self-check: ok")
+
+
+def measured_code(commit: str, changed: list[str], note: str | None) -> str:
+    """The header's "Measured code" line: the commit, any uncommitted paths, and `--measured-note`."""
+    tree = f" plus uncommitted changes to {', '.join(changed)}" if changed else ", clean tree"
+    return f"- Measured code: {commit}{tree}" + (f"; {note}" if note else "")
 
 # Recon order and display names.
 MODELS = {
@@ -169,10 +253,14 @@ MODELS = {
     "stt_int8": "STT int8",
 }
 BIG = {"rfdetr_nano", "rfdetr_nano_int8", "ppocr_v6_det", "stt_int8"}
+# The int8 models: below i8mm their ratio is flagged, ORT still running SMMLA.
+INT8 = {"rfdetr_nano_int8", "stt_int8"}
+INT8_NOTE = "ORT keeps SMMLA: pessimistic"
 
 ORT_OP_MAP = {
     "FusedConv": "Conv",
     "FusedMatMul": "MatMul",
+    "MatMulBias": "MatMul",
     "FusedGemm": "Gemm",
     "MatMulIntegerToFloat": "MatMulInteger",
     "DynamicQuantizeMatMul": "MatMulInteger",
@@ -201,12 +289,60 @@ def read_inputs(set_dir: Path, names: list[str]) -> dict:
     return feed
 
 
-def thread_env(mode: str) -> dict:
+def parse_threads(value: str) -> list[str]:
+    """`--threads`: a comma list of positive counts and `default`; `both` is `1,default`."""
+    if value == "both":
+        return ["1", "default"]
+    modes = value.split(",")
+    for m in modes:
+        if m != "default" and not (m.isdigit() and int(m) > 0):
+            raise argparse.ArgumentTypeError(f"--threads: {m!r} is not a positive count or default")
+    if len(set(modes)) != len(modes):
+        raise argparse.ArgumentTypeError(f"--threads: {value!r} repeats a mode")
+    return modes
+
+
+def int8_pessimistic(isa_stdout: str) -> bool:
+    """From `turbonnx isa`'s output: the CPU has i8mm (so ORT runs SMMLA) but turbonnx runs
+    below it, so the int8 ratio is pessimistic. A CPU without i8mm masks ORT too."""
+    lines = isa_stdout.strip().splitlines()
+    if len(lines) < 2:
+        return False
+    detected = lines[0].removeprefix("detected: ").split(" ")[0]
+    effective = lines[-1].removeprefix("effective: ")
+    return detected == "i8mm" and effective in ("scalar", "neon", "dotprod")
+
+
+def label(mode: str, short: bool = False) -> str:
+    if mode == "default":
+        return "def" if short else "default"
+    return f"{mode}T"
+
+
+def tnx_env(mode: str, isa: str | None) -> dict:
+    """A turbonnx process's environment: RAYON_NUM_THREADS for a count, and
+    TURBONNX_ISA only when --isa gave one."""
     env = dict(os.environ)
     env.pop("RAYON_NUM_THREADS", None)
-    if mode == "1":
-        env["RAYON_NUM_THREADS"] = "1"
+    env.pop("TURBONNX_ISA", None)
+    if mode != "default":
+        env["RAYON_NUM_THREADS"] = mode
+    if isa is not None:
+        env["TURBONNX_ISA"] = isa
     return env
+
+
+def ort_env() -> dict:
+    """An ORT child's environment: no turbonnx setting reaches it."""
+    env = dict(os.environ)
+    env.pop("RAYON_NUM_THREADS", None)
+    env.pop("TURBONNX_ISA", None)
+    return env
+
+
+def ort_threads(so: ort.SessionOptions, mode: str) -> None:
+    if mode != "default":
+        so.intra_op_num_threads = int(mode)
 
 
 # Interleaved rounds per model and thread mode for the totals.
@@ -225,12 +361,11 @@ def tnx_total_cmd(binary: Path, model_dir: Path, warmup: int, iters: int) -> lis
 def ort_plain_options(mode: str) -> ort.SessionOptions:
     """Options of the ORT session the totals come from: profiling off."""
     so = ort.SessionOptions()
-    if mode == "1":
-        so.intra_op_num_threads = 1
+    ort_threads(so, mode)
     return so
 
 
-def time_totals(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
+def time_totals(binary: Path, model_dir: Path, mode: str, big: bool, isa: str | None) -> dict:
     """Median ms of every timed run, each side, from ROUNDS interleaved rounds
     of an unprofiled turbonnx process and as many runs of an unprofiled,
     warmed ORT session."""
@@ -244,7 +379,7 @@ def time_totals(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
     tnx, ort_ms = [], []
     cmd = tnx_total_cmd(binary, model_dir, warmup, iters)
     for _ in range(ROUNDS):
-        out = subprocess.run(cmd, env=thread_env(mode), capture_output=True, text=True)
+        out = subprocess.run(cmd, env=tnx_env(mode, isa), capture_output=True, text=True)
         if out.returncode != 0:
             raise SystemExit(f"{' '.join(cmd)} failed ({out.returncode}): {out.stderr}")
         tnx += json.loads(out.stdout)["samples_ms"]
@@ -257,11 +392,11 @@ def time_totals(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
             "n": (len(tnx), len(ort_ms))}
 
 
-def run_turbonnx(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
+def run_turbonnx(binary: Path, model_dir: Path, mode: str, big: bool, isa: str | None) -> dict:
     """The profiled turbonnx run: per-op figures and the peak RSS after all
     runs, never the total."""
     warmup, iters = (1, 7) if big else (2, 7)
-    env = thread_env(mode)
+    env = tnx_env(mode, isa)
     cmd = [
         str(binary), "bench", str(model_dir / "model.onnx"),
         "--inputs", str(model_dir / "test_data_set_0"),
@@ -287,11 +422,10 @@ def run_turbonnx(binary: Path, model_dir: Path, mode: str, big: bool) -> dict:
     }
 
 
-def one_run_rss(binary: Path, model_dir: Path) -> tuple[int, int]:
+def one_run_rss(binary: Path, model_dir: Path, isa: str | None) -> tuple[int, int]:
     """Median over 3 fresh processes of (peak RSS after load, after load plus
     one run), default threads, no profiling."""
-    env = dict(os.environ)
-    env.pop("RAYON_NUM_THREADS", None)
+    env = tnx_env("default", isa)
     loads, runs = [], []
     for _ in range(3):
         cmd = [
@@ -306,6 +440,140 @@ def one_run_rss(binary: Path, model_dir: Path) -> tuple[int, int]:
         loads.append(j["load_max_rss_bytes"])
         runs.append(j["max_rss_bytes"])
     return statistics.median(loads), statistics.median(runs)
+
+
+def parse_variants(value: str) -> list[tuple[str, Path | None, dict]]:
+    """`--rss-variants`: (name, binary or None for the built one, extra env) per variant."""
+    out = []
+    for v in value.split(","):
+        if v == "head":
+            out.append(("head", None, {}))
+        elif v == "plain":
+            out.append(("plain", None, {"TURBONNX_ARENA_BYTES": "0"}))
+        elif v.startswith("base:") and len(v) > len("base:"):
+            out.append(("base", Path(v[len("base:"):]).expanduser(), {}))
+        else:
+            raise argparse.ArgumentTypeError(
+                f"--rss-variants: {v!r} is not head, plain or base:<binary>")
+    names = [n for n, _, _ in out]
+    if len(set(names)) != len(names):
+        raise argparse.ArgumentTypeError(f"--rss-variants: {value!r} repeats a variant")
+    return out
+
+
+def variant_env(mode: str, isa: str | None, extra: dict) -> dict:
+    """tnx_env, with any caller's TURBONNX_ARENA_BYTES dropped and the variant's own set."""
+    env = tnx_env(mode, isa)
+    env.pop("TURBONNX_ARENA_BYTES", None)
+    env.update(extra)
+    return env
+
+
+# Fresh processes per RSS-variant cell.
+RSS_ROUNDS = 5
+
+
+def rss_variants(variants: list, binary: Path, model_dir: Path, mode: str, isa: str | None,
+                 runs: int) -> dict:
+    """Per variant: median (load + 1 run, after `runs` runs) peak RSS bytes over RSS_ROUNDS
+    fresh processes, interleaved round by round, and the median ms of the `runs` processes'
+    samples."""
+    got = {name: {"one": [], "many": [], "ms": []} for name, _, _ in variants}
+    for _ in range(RSS_ROUNDS):
+        for name, b, extra in variants:
+            env = variant_env(mode, isa, extra)
+            for iters, key in ((1, "one"), (runs, "many")):
+                cmd = tnx_total_cmd(b or binary, model_dir, 0, iters)
+                out = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                if out.returncode != 0:
+                    raise SystemExit(f"{' '.join(cmd)} failed ({out.returncode}): {out.stderr}")
+                j = json.loads(out.stdout)
+                got[name][key].append(j["max_rss_bytes"])
+                if key == "many":
+                    got[name]["ms"] += j["samples_ms"]
+    return {name: {k: statistics.median(v) for k, v in cells.items()} for name, cells in got.items()}
+
+
+def rss_variants_report(args, variants, binary: Path, models: list[str], modes: list[str],
+                        isa_report: str, out_path: Path) -> int:
+    """`--rss-variants`: the memory table only."""
+    results = {}
+    wait_left = args.max_wait
+    for m in models:
+        d = FIXTURES / m
+        if args.max_load is not None:
+            wait_left -= wait_for_load(args.max_load, wait_left)
+        r = {"load": os.getloadavg()[0], "uptime": [uptime()], "cells": {}}
+        print(f"{m}: {r['uptime'][0]}", file=sys.stderr)
+        for mode in modes:
+            print(f"{m}: RSS variants {mode} (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
+            r["cells"][mode] = rss_variants(variants, binary, d, mode, args.isa, args.runs_rss)
+        r["load_end"] = os.getloadavg()[0]
+        r["uptime"].append(uptime())
+        print(f"{m}: ORT RSS", file=sys.stderr)
+        r["ort_net"] = (statistics.median(max_rss_child(d, True) for _ in range(3))
+                        - statistics.median(max_rss_child(d, False) for _ in range(3)))
+        results[m] = r
+    commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+    changed = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"],
+                             capture_output=True, text=True).stdout.splitlines()
+    names = [n for n, _, _ in variants]
+    desc = {"head": f"the built binary ({binary})", "plain": "the built binary, TURBONNX_ARENA_BYTES=0"}
+    for n, b, _ in variants:
+        if n == "base":
+            desc["base"] = str(b)
+    lines = [
+        "# turbonnx RSS variants (tools/o2_compare.py --rss-variants)",
+        "",
+        f"- Date: {datetime.datetime.now().isoformat(timespec='minutes')}",
+        measured_code(commit, [line[3:] for line in changed], args.measured_note),
+        f"- turbonnx isa ({'TURBONNX_ISA=' + args.isa if args.isa else 'TURBONNX_ISA unset'}): {isa_report}",
+        "- Variants: " + "; ".join(f"{n} = {desc[n]}" for n in names),
+        f"- Machine: {platform.platform()}, {os.cpu_count()} logical CPUs",
+        f"- Each cell: median of {RSS_ROUNDS} fresh processes, variants interleaved per round; "
+        f"`1` = peak RSS after load + 1 run (`bench --warmup 0 --iters 1`), `{args.runs_rss}` = after "
+        f"{args.runs_rss} runs; ms = median of the {args.runs_rss}-run processes' samples. "
+        "ORT net as in the main report (default threads).",
+    ]
+    floor = [n for n in ("plain", "base") if n in names]
+    for mode in modes:
+        lines += ["", f"## {label(mode)} (MiB; ms)", ""]
+        head = ["model"]
+        for n in names:
+            head += [f"{n} 1", f"{n} {args.runs_rss}"]
+        head += ["ORT net", "head 1 / ORT net"] if "head" in names else ["ORT net"]
+        if "head" in names and floor:
+            head += [f"head <= min({', '.join(floor)}) + 1"]
+        head += [f"{n} ms" for n in names]
+        if "head" in names and "base" in names:
+            head += ["head / base ms"]
+        head += ["load avg (start / end)"]
+        lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+        for m, r in results.items():
+            c = r["cells"][mode]
+            row = [MODELS.get(m, m)]
+            for n in names:
+                row += [f"{c[n]['one'] / 1048576:.1f}", f"{c[n]['many'] / 1048576:.1f}"]
+            row.append(f"{r['ort_net'] / 1048576:.1f}")
+            if "head" in names:
+                row.append(f"{c['head']['one'] / r['ort_net']:.2f}" if r["ort_net"] > 0 else "-")
+                if floor:
+                    ok = all(c["head"][k] <= min(c[f][k] for f in floor) + 1048576 for k in ("one", "many"))
+                    row.append("yes" if ok else "**no**")
+            row += [ms(c[n]["ms"]) for n in names]
+            if "head" in names and "base" in names:
+                row.append(f"{c['head']['ms'] / c['base']['ms']:.3f}")
+            flag = args.max_load is not None and max(r["load"], r["load_end"]) > args.max_load
+            row.append(f"{r['load']:.1f} / {r['load_end']:.1f}" + (" (over)" if flag else ""))
+            lines.append("| " + " | ".join(row) + " |")
+    lines += ["", "## Load per model (`uptime` before and after)", ""]
+    for m, r in results.items():
+        lines.append(f"- {MODELS.get(m, m)}: {r['uptime'][0]} → {r['uptime'][1]}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n")
+    print(f"wrote {out_path}", file=sys.stderr)
+    return 0
 
 
 def wait_for_load(max_load: float, budget: float) -> float:
@@ -325,8 +593,7 @@ def run_ort(model_dir: Path, mode: str, big: bool) -> dict:
         so = ort.SessionOptions()
         so.enable_profiling = True
         so.profile_file_prefix = str(Path(tmp) / "ort")
-        if mode == "1":
-            so.intra_op_num_threads = 1
+        ort_threads(so, mode)
         sess = ort.InferenceSession(
             str(model_dir / "model.onnx"), so, providers=["CPUExecutionProvider"]
         )
@@ -393,7 +660,7 @@ def max_rss_child(model_dir: Path, with_session: bool) -> int:
         str(model_dir / "model.onnx"), str(model_dir / "test_data_set_0"),
         "1" if with_session else "0",
     ]
-    out = subprocess.run(cmd, capture_output=True, text=True)
+    out = subprocess.run(cmd, env=ort_env(), capture_output=True, text=True)
     if out.returncode != 0:
         raise SystemExit(f"ORT RSS child failed: {out.stderr}")
     m = re.search(r"(\d+)\s+maximum resident set size", out.stderr)
@@ -417,10 +684,10 @@ def ms(v: float) -> str:
 
 
 def op_table(r: dict, modes: list[str]) -> list[str]:
-    label = {"1": "1T", "default": "def"}
     head = ["op", "nodes"]
     for m in modes:
-        head += [f"tnx {label[m]} ms", "%", f"ORT {label[m]} ms", f"gap {label[m]}"]
+        lb = label(m, short=True)
+        head += [f"tnx {lb} ms", "%", f"ORT {lb} ms", f"gap {lb}"]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     first = modes[0]
     ops = set()
@@ -453,13 +720,22 @@ def op_table(r: dict, modes: list[str]) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--models", default=",".join(MODELS))
-    ap.add_argument("--threads", choices=["1", "default", "both"], default="both")
+    ap.add_argument("--threads", type=parse_threads, default="both",
+                    help="comma list of thread counts and `default`; `both` is 1,default")
+    ap.add_argument("--isa", default=None,
+                    help="TURBONNX_ISA for the turbonnx processes (ORT can't be masked)")
     ap.add_argument("--gate", type=float, default=None)
     ap.add_argument("--out", default="docs/bench/o2-compare.md")
     ap.add_argument("--max-load", type=float, default=None,
                     help="wait before each model until the 1-minute load average is at most this")
+    ap.add_argument("--measured-note", default=None,
+                    help="appended to the header's Measured code line (e.g. rows measured at another commit)")
     ap.add_argument("--max-wait", type=float, default=1800.0,
                     help="seconds of --max-load waiting allowed over the whole run")
+    ap.add_argument("--rss-variants", type=parse_variants, default=None,
+                    help="memory comparison only: comma list of head, plain, base:<binary>")
+    ap.add_argument("--runs-rss", type=int, default=10,
+                    help="with --rss-variants: runs in the after-many-runs process")
     ap.add_argument("--self-check", action="store_true", help="test this script's binary, op-bucket and run-window logic, then exit")
     args = ap.parse_args()
     if args.self_check:
@@ -473,12 +749,27 @@ def main() -> int:
     for m in models:
         if not (FIXTURES / m / "model.onnx").is_file():
             raise SystemExit(f"no fixture model {FIXTURES / m / 'model.onnx'}")
-    modes = ["1", "default"] if args.threads == "both" else [args.threads]
+    modes = args.threads
     out_path = Path(args.out)
     if not out_path.is_absolute():
         out_path = REPO / out_path
 
     binary = build_turbonnx()
+    # `turbonnx isa` as every bench process will see it; a bad --isa stops here.
+    isa_out = subprocess.run([str(binary), "isa"], env=tnx_env("default", args.isa),
+                             capture_output=True, text=True)
+    if isa_out.returncode != 0:
+        raise SystemExit(f"turbonnx isa failed: {isa_out.stderr}")
+    isa_report = "; ".join(isa_out.stdout.strip().splitlines())
+    effective = isa_out.stdout.strip().splitlines()[-1].removeprefix("effective: ")
+    masked_smmla = int8_pessimistic(isa_out.stdout)
+    if args.rss_variants is not None:
+        if args.runs_rss < 1:
+            raise SystemExit("--runs-rss must be at least 1")
+        for n, b, _ in args.rss_variants:
+            if b is not None and not b.is_file():
+                raise SystemExit(f"--rss-variants: no binary {b}")
+        return rss_variants_report(args, args.rss_variants, binary, models, modes, isa_report, out_path)
 
     results = {}
     wait_left = args.max_wait
@@ -491,15 +782,15 @@ def main() -> int:
         print(f"{m}: {r['uptime'][0]}", file=sys.stderr)
         for mode in modes:
             print(f"{m}: totals {mode}, interleaved (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
-            r["total"][mode] = time_totals(binary, d, mode, big)
+            r["total"][mode] = time_totals(binary, d, mode, big, args.isa)
             print(f"{m}: turbonnx {mode} profiled (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
-            r["tnx"][mode] = run_turbonnx(binary, d, mode, big)
+            r["tnx"][mode] = run_turbonnx(binary, d, mode, big, args.isa)
             print(f"{m}: ORT {mode} profiled (load {os.getloadavg()[0]:.1f})", file=sys.stderr)
             r["ort"][mode] = run_ort(d, mode, big)
         r["load_end"] = os.getloadavg()[0]
         r["uptime"].append(uptime())
         print(f"{m}: turbonnx one-run RSS", file=sys.stderr)
-        r["rss1_load"], r["rss1_run"] = one_run_rss(binary, d)
+        r["rss1_load"], r["rss1_run"] = one_run_rss(binary, d, args.isa)
         print(f"{m}: ORT RSS", file=sys.stderr)
         # Median of 3 cold children each side, as for turbonnx: for small
         # models the net is a small difference of two large numbers.
@@ -512,15 +803,32 @@ def main() -> int:
         ["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
         capture_output=True, text=True,
     ).stdout.strip()
-    label = {"1": "1T", "default": "default"}
+    changed = subprocess.run(
+        ["git", "-C", str(REPO), "status", "--porcelain"],
+        capture_output=True, text=True,
+    ).stdout.splitlines()
+    mode_desc = {
+        m: "both runtimes' default threads" if m == "default"
+        else f"RAYON_NUM_THREADS={m} / intra_op_num_threads={m}"
+        for m in modes
+    }
+    isa_set = f"TURBONNX_ISA={args.isa}" if args.isa is not None else "TURBONNX_ISA unset"
     lines = [
         "# turbonnx vs ORT (tools/o2_compare.py)",
         "",
         f"- Date: {datetime.datetime.now().isoformat(timespec='minutes')}",
-        f"- turbonnx: HEAD {commit} (plus any uncommitted changes), release build",
+        "- turbonnx: release build",
+        measured_code(commit, [line[3:] for line in changed], args.measured_note),
+        f"- turbonnx isa ({isa_set}, turbonnx processes only): {isa_report}",
         f"- ORT: {ort.__version__}, CPUExecutionProvider",
+        "- Modes: " + "; ".join(f"{label(m)} = {mode_desc[m]}" for m in modes),
         f"- Machine: {platform.platform()}, {os.cpu_count()} logical CPUs",
         "- Inputs: each fixture's test_data_set_0; method as in tools/o2_compare.py's docstring",
+    ]
+    if masked_smmla:
+        lines.append(f"- Int8 rows ({INT8_NOTE}): ORT can't be masked, so it runs SMMLA while turbonnx "
+                     f"runs at {effective}")
+    lines += [
         "",
         "## Summary (median ms; x = turbonnx / ORT)",
         "",
@@ -529,17 +837,17 @@ def main() -> int:
     ]
     head = ["model"]
     for mode in modes:
-        head += [f"tnx {label[mode]}", f"ORT {label[mode]}", "x"]
+        head += [f"tnx {label(mode)}", f"ORT {label(mode)}", "x"]
     head += ["load avg (start / end)"]
     lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     gate_fail = []
     for m, r in results.items():
-        row = [MODELS.get(m, m)]
+        row = [MODELS.get(m, m) + (f" ({INT8_NOTE})" if masked_smmla and m in INT8 else "")]
         for mode in modes:
             t, o = r["total"][mode]["tnx"], r["total"][mode]["ort"]
             ratio = t / o if o else float("inf")
             if args.gate is not None and ratio > args.gate:
-                gate_fail.append(f"{m} {label[mode]} x{ratio:.2f}")
+                gate_fail.append(f"{m} {label(mode)} x{ratio:.2f}")
             row += [ms(t), ms(o), f"{ratio:.2f}"]
         flag = args.max_load is not None and max(r["load"], r["load_end"]) > args.max_load
         row.append(f"{r['load']:.1f} / {r['load_end']:.1f}" + (" (over)" if flag else ""))
@@ -552,10 +860,10 @@ def main() -> int:
     ]
     head = ["model"]
     for mode in modes:
-        head += [f"x {label[mode]}", f"gap {label[mode]} ms", f"<= 1.10 {label[mode]}", f"<= 1.0 {label[mode]}"]
+        head += [f"x {label(mode)}", f"gap {label(mode)} ms", f"<= 1.10 {label(mode)}", f"<= 1.0 {label(mode)}"]
     lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for m, r in results.items():
-        row = [MODELS.get(m, m)]
+        row = [MODELS.get(m, m) + (f" ({INT8_NOTE})" if masked_smmla and m in INT8 else "")]
         for mode in modes:
             t, o = r["total"][mode]["tnx"], r["total"][mode]["ort"]
             ratio = t / o if o else float("inf")
@@ -585,13 +893,13 @@ def main() -> int:
     lines.append("")
     lines.append(
         "turbonnx after load and load + 1 run: median of 3 fresh `bench --warmup 0 --iters 1` "
-        f"processes at default threads. After all runs: the {label[rss_mode]}-thread profiled "
+        f"processes at default threads. After all runs: the {label(rss_mode)}-thread profiled "
         "bench process (warm-ups plus timed runs). The model file stands in for the weight bytes."
     )
 
     lines += ["", "## Load per model (`uptime` before and after)", ""]
     for m, r in results.items():
-        n = ", ".join(f"{label[mode]} {r['total'][mode]['n'][0]}/{r['total'][mode]['n'][1]}"
+        n = ", ".join(f"{label(mode)} {r['total'][mode]['n'][0]}/{r['total'][mode]['n'][1]}"
                       for mode in modes)
         lines.append(f"- {MODELS.get(m, m)}: {r['uptime'][0]} → {r['uptime'][1]} (timed runs tnx/ORT: {n})")
 

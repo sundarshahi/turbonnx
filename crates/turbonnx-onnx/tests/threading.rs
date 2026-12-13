@@ -9,14 +9,15 @@
 //! `copied_elements`, the in-flight run count behind the hand-off) see only their own runs.
 #![cfg(unix)]
 
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Mutex;
 
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_onnx::onnx::{
+use turbonnx_onnx::__private::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
 };
-use turbonnx_onnx::ops::{copied_elements, direct_window_runs};
+use turbonnx_onnx::__private::ops::{copied_elements, direct_window_runs};
 use turbonnx_onnx::session::handed_off_runs;
 use turbonnx_onnx::{Session, Tensor};
 
@@ -27,9 +28,11 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Set by the parent test in the child it spawns: the child's own `RAYON_NUM_THREADS`.
+#[cfg(unix)]
 const CHILD_ENV: &str = "TURBONNX_THREADING_CHILD";
 
 /// CPU microseconds the child's calling thread spends in its runs.
+#[cfg(unix)]
 const CPU_TARGET_US: i64 = 50_000;
 
 fn ints(name: &str, v: &[i64]) -> AttributeProto {
@@ -171,6 +174,8 @@ fn threads_do_not_change_bits() {
 }
 
 /// Microseconds of CPU: the whole process's (every thread) and the calling thread's.
+/// Unix only (`getrusage`, `CLOCK_THREAD_CPUTIME_ID`), as are the tests that read it.
+#[cfg(unix)]
 fn cpu_us() -> (i64, i64) {
     // SAFETY: both calls only write the plain-integer C structs handed to them, and an
     // all-zero value is valid for each.
@@ -196,6 +201,7 @@ fn cpu_us() -> (i64, i64) {
 /// and prints the CPU time this thread spent in the runs, the CPU time every other thread
 /// spent meanwhile, and the CPU time every thread spent in the 200 ms after the last run
 /// returned. A no-op unless the parent set `CHILD_ENV`.
+#[cfg(unix)]
 #[test]
 #[ignore = "spawned by one_thread_means_one_thread"]
 fn thread_cpu_child() {
@@ -225,6 +231,7 @@ fn thread_cpu_child() {
 
 /// What the child reported: CPU microseconds (own, other threads during the runs, every
 /// other thread after them), and its runs and how many of them went to a pool worker.
+#[cfg(unix)]
 struct Child {
     own: i64,
     other: i64,
@@ -233,6 +240,7 @@ struct Child {
     handed: i64,
 }
 
+#[cfg(unix)]
 fn child(threads: &str) -> Child {
     let exe = std::env::current_exe().expect("test binary path");
     let out = Command::new(exe)
@@ -268,6 +276,7 @@ fn child(threads: &str) -> Child {
 /// run returns, no thread keeps working: at 4 threads, the 200 ms after the last run cost
 /// under 20 ms of CPU (rayon's own idle workers spin briefly before they sleep; nothing in
 /// turbonnx spins).
+#[cfg(unix)]
 #[test]
 fn one_thread_means_one_thread() {
     let c = child("1");
@@ -457,4 +466,266 @@ fn tiled_paths_do_not_change_bits() {
     }
     let from_thread = std::thread::scope(|s| s.spawn(run).join()).expect("thread");
     assert!(from_thread == want, "outputs differ from a fresh thread");
+}
+
+/// `w` as three factors, as even as its primes allow, largest first.
+fn three_factors(mut w: usize) -> [usize; 3] {
+    let mut primes = Vec::new();
+    let mut p = 2;
+    while p * p <= w {
+        while w.is_multiple_of(p) {
+            primes.push(p);
+            w /= p;
+        }
+        p += 1;
+    }
+    if w > 1 {
+        primes.push(w);
+    }
+    let mut bins = [1usize; 3];
+    for &p in primes.iter().rev() {
+        *bins.iter_mut().min().expect("three bins") *= p;
+    }
+    bins.sort_unstable_by(|a, b| b.cmp(a));
+    bins
+}
+
+/// Work just below, at and above `floor`, either side of the first split (`2 * floor`: 1 part
+/// below it, 2 at it) and a size that splits in 4.
+fn boundary(floor: usize) -> [usize; 6] {
+    [
+        floor - 1,
+        floor,
+        floor + 1,
+        2 * floor - 1,
+        2 * floor,
+        4 * floor + 1,
+    ]
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// `f`'s result on a 1-thread pool and on an 8-thread pool, which must be equal.
+fn same_at_1_and_8<T: PartialEq + std::fmt::Debug + Send>(what: &str, f: impl Fn() -> T + Sync) {
+    let one = pool(1).install(&f);
+    let eight = pool(8).install(&f);
+    assert!(one == eight, "{what}: 1 and 8 threads differ");
+}
+
+/// Every kernel the floor gates, at work just below, at and above its kind's floor (and at
+/// two sizes that split): the same bits at 1 and 8 threads.
+#[test]
+fn floor_boundary_bits_identical() {
+    use turbonnx_cpu::par::{Work, floor};
+    use turbonnx_cpu::{
+        BinOp, Conv2dGeom, Epilogue, MatA, MatB, QA, Sgemm, best_isa, binary_f32,
+        classify_broadcast, depthwise_conv2d_f32, dynamic_quantize_linear, layer_norm_welford,
+        matmul_f32, pack_b, qgemm,
+    };
+    let _serial = serial();
+    for w in boundary(floor(Work::Macs)) {
+        let [m, n, k] = three_factors(w);
+        let (a, b) = (values(m * k, 1), values(k * n, 2));
+        same_at_1_and_8(&format!("Sgemm {m}x{n}x{k}"), || {
+            let mut c = vec![0.0f32; m * n];
+            Sgemm {
+                m,
+                n,
+                k,
+                alpha: 1.0,
+                a: MatA {
+                    data: &a,
+                    ld: k,
+                    trans: false,
+                },
+                b: MatB::Plain {
+                    data: &b,
+                    ld: n,
+                    trans: false,
+                },
+                beta: 0.0,
+                epilogue: None,
+                parallel: true,
+            }
+            .run(&mut c, n)
+            .expect("sgemm");
+            bits(&c)
+        });
+        let qa: Vec<u8> = (0..m * k).map(|i| (i * 37 % 251) as u8).collect();
+        let qb: Vec<i8> = (0..k * n).map(|i| (i * 53 % 255) as u8 as i8).collect();
+        let packed = pack_b(QA::I8(&qb), k, n).expect("pack");
+        same_at_1_and_8(&format!("qgemm {m}x{n}x{k}"), || {
+            let mut out = vec![0i32; m * n];
+            qgemm(best_isa(), m, QA::U8(&qa), 3, &packed, &[-2], &mut out).expect("qgemm");
+            out
+        });
+        let [c, h, wd] = three_factors(w);
+        let g = Conv2dGeom {
+            n: 1,
+            c,
+            h,
+            w: wd,
+            kh: 1,
+            kw: 1,
+            sh: 1,
+            sw: 1,
+            dh: 1,
+            dw: 1,
+            pad_top: 0,
+            pad_left: 0,
+            oh: h,
+            ow: wd,
+        };
+        let (x, wt, bias) = (values(w, 3), values(c, 4), values(c, 5));
+        same_at_1_and_8(&format!("depthwise {c}x{h}x{wd}"), || {
+            let mut y = vec![0.0f32; w];
+            depthwise_conv2d_f32(&x, &wt, Some(&bias), None, &g, &Epilogue::Relu, &mut y)
+                .expect("depthwise");
+            bits(&y)
+        });
+    }
+    // The broadcast Add (a byte-bound pass): the floor in f32 elements.
+    let fb = floor(Work::Bytes) / 4;
+    for len in boundary(fb) {
+        let (a, b) = (values(len, 6), [0.25f32]);
+        let bc = classify_broadcast(&[len], &[1], &[len]).expect("broadcast");
+        same_at_1_and_8(&format!("Add of {len}"), || {
+            let mut out = vec![0.0f32; len];
+            binary_f32(BinOp::Add, &a, &b, &bc, &mut out).expect("add");
+            bits(&out)
+        });
+    }
+    // The one-row MatMul (decode): column blocks of at least 512, one per floor of n * k.
+    for w in boundary(floor(Work::Macs)) {
+        for k in [1, 64] {
+            let n = w / k;
+            let (a, b_t) = (values(k, 10), values(n * k, 11));
+            same_at_1_and_8(&format!("matmul 1x{n}x{k}"), || {
+                let mut out = vec![0.0f32; n];
+                matmul_f32(&a, &b_t, 1, k, n, &mut out).expect("matmul");
+                bits(&out)
+            });
+        }
+    }
+    // DynamicQuantizeLinear: its min/max is a reduction over thread-dependent blocks.
+    for len in boundary(fb) {
+        let x = values(len, 12);
+        same_at_1_and_8(&format!("DynamicQuantizeLinear of {len}"), || {
+            let mut y = vec![0u8; len];
+            let (scale, zero) = dynamic_quantize_linear(&x, &mut y).expect("dql");
+            (y, scale.to_bits(), zero)
+        });
+    }
+    for w in boundary(floor(Work::Elements)) {
+        let [rows, r1, r2] = three_factors(w);
+        let row_len = r1 * r2;
+        let x = values(w, 7);
+        let (scale, bias) = (values(row_len, 8), values(row_len, 9));
+        same_at_1_and_8(&format!("LayerNorm {rows}x{row_len}"), || {
+            let (mut out, mut mean, mut inv) =
+                (vec![0.0f32; w], vec![0.0f32; rows], vec![0.0f32; rows]);
+            layer_norm_welford(&x, &scale, Some(&bias), 1e-5, &mut out, &mut mean, &mut inv)
+                .expect("layer norm");
+            (bits(&out), bits(&mean), bits(&inv))
+        });
+        let session = softmax_session();
+        let feed = Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[rows, row_len]), x.clone()).unwrap());
+        same_at_1_and_8(&format!("Softmax {rows}x{row_len}"), || {
+            let out = session
+                .run(vec![("x".to_string(), feed.clone())])
+                .expect("softmax");
+            out[0].1.to_pb_bytes("y")
+        });
+    }
+}
+
+/// One Softmax over the last axis (opset 13) of `x` into `y`.
+fn softmax_session() -> Session {
+    let vi = |name: &str| ValueInfoProto {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let graph = GraphProto {
+        node: vec![node("Softmax", &["x"], &["y"], vec![])],
+        input: vec![vi("x")],
+        output: vec![vi("y")],
+        ..Default::default()
+    };
+    let model = ModelProto {
+        ir_version: 10,
+        opset_import: vec![OperatorSetIdProto {
+            domain: String::new(),
+            version: 13,
+        }],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    Session::new(model).expect("valid model")
+}
+
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{dir:?}: {e}")) {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Every split floor lives in `turbonnx_cpu::par`: no other source declares a const named
+/// like one (`*PAR_MIN*`, `*SERIAL_*`, `*TASK_MIN*`, `PAR_WORK`, or `MACS` as a word anywhere
+/// in the name, as in `SMALL_GEMM_MACS` or `GEMM_MACS_FLOOR`: a threshold counted in
+/// multiply-adds is split policy). A per-unit count named `MACS_PER_*`, such as
+/// `MACS_PER_TILE`, is not a threshold and passes, as does `MACS` inside a word (`HMACS`).
+#[test]
+fn no_split_constant_outside_par() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for dir in ["turbonnx-cpu/src", "turbonnx-onnx/src", "turbonnx-llm/src"] {
+        rust_files(&crates.join(dir), &mut files);
+    }
+    let par_rs = crates.join("turbonnx-cpu/src/par.rs");
+    assert!(par_rs.is_file(), "{par_rs:?}");
+    assert!(files.len() > 20, "scanned only {} files", files.len());
+    let mut bad = Vec::new();
+    for file in files
+        .iter()
+        .filter(|f| !f.ends_with("turbonnx-cpu/src/par.rs"))
+    {
+        let src = std::fs::read_to_string(file).expect("read source");
+        for (i, line) in src.lines().enumerate() {
+            let mut l = line.trim_start();
+            for vis in ["pub(crate) ", "pub(super) ", "pub "] {
+                l = l.strip_prefix(vis).unwrap_or(l);
+            }
+            let Some(rest) = l.strip_prefix("const ") else {
+                continue;
+            };
+            let name = rest.split(':').next().unwrap_or("").trim();
+            let words: Vec<&str> = name.split('_').collect();
+            let macs_threshold = words
+                .iter()
+                .enumerate()
+                .any(|(i, w)| *w == "MACS" && words.get(i + 1) != Some(&"PER"));
+            let floor_like = ["PAR_MIN", "SERIAL_", "TASK_MIN"]
+                .iter()
+                .any(|p| name.contains(p))
+                || macs_threshold
+                || name == "PAR_WORK";
+            if floor_like {
+                bad.push(format!("{file:?}:{}: const {name}", i + 1));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "split floors outside par.rs (move each into turbonnx_cpu::par; a const that is not \
+         split policy must not have MACS as a word unless it is MACS_PER_*, nor contain PAR_MIN, \
+         SERIAL_ or TASK_MIN):\n{}",
+        bad.join("\n")
+    );
 }

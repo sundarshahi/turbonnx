@@ -8,11 +8,11 @@
 use std::borrow::Cow;
 
 use ndarray::{ArrayD, IxDyn};
-use turbonnx_onnx::Tensor;
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
-use turbonnx_onnx::ops::{
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto};
+use turbonnx_onnx::__private::ops::{
     Node, conv_scratch_allocs, conv_scratch_peak, reset_conv_scratch_peak, run_op,
 };
+use turbonnx_onnx::Tensor;
 
 const BUDGET: usize = 1 << 20;
 

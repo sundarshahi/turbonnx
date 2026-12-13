@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use turbonnx_core::TurbonnxError;
 use turbonnx_llm::fetch::{FetchSelect, HubClient, fetch};
 
+mod common;
+
 const REPO: &str = "acme/tiny";
 
 // ---------------------------------------------------------------- fixtures
@@ -1061,6 +1063,47 @@ fn full_fetch_of_a_sharded_repo_opens_as_weights() {
     assert_eq!(weights.names().len(), 5);
 }
 
+/// A fetch records each weight file's device, inode and ctime after moving it into place, so
+/// the model fingerprint takes the recorded sha256s instead of hashing the weights again.
+#[cfg(unix)]
+#[test]
+fn a_fetch_records_the_stamps_the_model_fingerprint_trusts() {
+    use std::os::unix::fs::MetadataExt;
+    use turbonnx_llm::ModelFingerprint;
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let out = TempDir::new("full-stamps");
+    fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::All,
+        &client(&server.url),
+    )
+    .unwrap();
+    let manifest = out.path().join(".turbonnx-fetch.json");
+    let mut rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let mut weights = 0;
+    for (name, entry) in rec["files"].as_object().unwrap() {
+        if !name.ends_with(".safetensors") {
+            continue;
+        }
+        weights += 1;
+        let meta = std::fs::metadata(out.path().join(name)).unwrap();
+        assert_eq!(entry["ino"], meta.ino(), "{name}");
+        assert_eq!(entry["dev"], meta.dev(), "{name}");
+        let ctime = serde_json::json!([meta.ctime(), meta.ctime_nsec()]);
+        assert_eq!(entry["ctime"], ctime, "{name}");
+    }
+    assert!(weights >= 2, "{rec}");
+    let recorded = ModelFingerprint::of_dir(out.path()).unwrap();
+    for entry in rec["files"].as_object_mut().unwrap().values_mut() {
+        entry["sha256"] = "0".repeat(64).into();
+    }
+    std::fs::write(&manifest, rec.to_string()).unwrap();
+    assert_ne!(ModelFingerprint::of_dir(out.path()).unwrap(), recorded);
+}
+
 #[test]
 fn pickle_only_repo_is_refused() {
     let server = Server::start(hub(
@@ -1671,6 +1714,30 @@ fn partial_files_are_never_written_through_links() {
     assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
 }
 
+/// `partial_files_are_never_written_through_links` for a hard link on Windows, where the link
+/// count comes from the file's handle (symbolic links need a privilege there).
+#[cfg(windows)]
+#[test]
+fn a_hard_linked_part_is_never_written_through_on_windows() {
+    let model = safetensors_bytes(&[("model.layers.0.w", 900.0, 4)]);
+    let server = Server::start(hub(
+        vec![
+            ("config.json", qwen_like_config(1)),
+            ("model.safetensors", model.clone()),
+        ],
+        HubOpts::default(),
+    ));
+    let root = TempDir::new("part-hard-link");
+    let precious = root.path().join("precious.txt");
+    std::fs::write(&precious, "keep me").unwrap();
+    let out = root.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::hard_link(&precious, out.join("model.safetensors.part")).unwrap();
+    fetch(REPO, "main", &out, FetchSelect::All, &client(&server.url)).unwrap();
+    assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
+    assert_eq!(std::fs::read(out.join("model.safetensors")).unwrap(), model);
+}
+
 /// A slice big enough that hashing it takes a while; its layer 0 is 64 MiB.
 fn big_slice_repo() -> Vec<(&'static str, Vec<u8>)> {
     vec![
@@ -1794,6 +1861,50 @@ fn a_live_lock_blocks_and_a_dead_one_does_not() {
     )
     .unwrap();
     assert_eq!(names_in(out.path()), vec!["config.json", "tokenizer.json"]);
+}
+
+/// A process spawned while a fetch holds its lock shares the lock until it execs, so the lock
+/// can outlive the fetch by that moment; the next fetch waits it out instead of failing.
+#[cfg(unix)]
+#[test]
+fn a_lock_held_into_a_spawned_child_until_exec_does_not_fail_the_next_fetch() {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let out = TempDir::new("fork-window");
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(out.path().join(".turbonnx-fetch.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let (mut forked, mut tell) = std::io::pipe().unwrap();
+    // Another thread spawns, as a library user's would; its child holds every open file of
+    // this process, the lock included, from the fork until its exec 300 ms later.
+    let spawner = std::thread::spawn(move || {
+        let mut command = std::process::Command::new("true");
+        // SAFETY: the closure only writes to a pipe and sleeps, both async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                tell.write_all(b"f")?;
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            })
+        };
+        command.status().unwrap()
+    });
+    forked.read_exact(&mut [0]).unwrap();
+    drop(lock);
+    let fetched = fetch(
+        REPO,
+        "main",
+        out.path(),
+        FetchSelect::NoWeights,
+        &client(&server.url),
+    );
+    assert!(spawner.join().unwrap().success());
+    fetched.unwrap();
 }
 
 #[test]
@@ -2074,6 +2185,30 @@ fn sha_mismatch_is_error() {
     assert!(!out.path().join("model.safetensors.part").exists());
 }
 
+/// The free-space check reads a destination whose path is longer than Windows' MAX_PATH (260
+/// characters) instead of failing with an OS error.
+#[cfg(windows)]
+#[test]
+fn low_disk_is_checked_past_max_path_on_windows() {
+    let server = Server::start(hub(sharded_repo(), HubOpts::default()));
+    let parent = TempDir::new("long");
+    let deep = ["a", "b", "c"]
+        .iter()
+        .fold(parent.path().to_path_buf(), |p, c| p.join(c.repeat(100)));
+    std::fs::create_dir_all(&deep).unwrap();
+    let out = deep.join("new");
+    assert!(out.as_os_str().len() > 260);
+    let tight = HubClient::new(&server.url)
+        .unwrap()
+        .with_token(None)
+        .with_min_free_bytes(u64::MAX);
+    let err = fetch(REPO, "main", &out, FetchSelect::All, &tight).unwrap_err();
+    assert!(
+        matches!(&err, TurbonnxError::Io(e) if e.to_string().contains("bytes free")),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn low_disk_is_refused_before_downloading_weights() {
     let server = Server::start(hub(sharded_repo(), HubOpts::default()));
@@ -2349,7 +2484,10 @@ fn token_goes_to_base_origin_only() {
             "{}",
             r.path
         );
-        assert_eq!(r.header("user-agent"), Some("turbonnx/0.3.0"));
+        assert_eq!(
+            r.header("user-agent"),
+            Some(concat!("turbonnx/", env!("CARGO_PKG_VERSION")))
+        );
     }
     let cdn_reqs = cdn.requests();
     assert!(!cdn_reqs.is_empty());
@@ -2436,6 +2574,100 @@ fn fetch_is_refused_on_unsupported_architectures() {
 }
 
 // ------------------------------------------------------------ real hub
+
+// ------------------------------------------------------------ nested JSON
+
+/// Each JSON document a fetch parses (the listing, `config.json`, the index, a shard header and
+/// the local fetch record) refuses 100 000 levels of nesting with a clean `Err`. Each fetch runs
+/// on `common::SMALL_STACK`, so a parser that recursed once per level would abort the test
+/// binary.
+#[test]
+fn deeply_nested_json_is_refused_by_every_fetch_parse() {
+    const DEPTH: usize = 100_000;
+    let docs = [
+        format!("{{\"a\":{}{}}}", "[".repeat(DEPTH), "]".repeat(DEPTH)),
+        format!("{}1{}", "{\"a\":".repeat(DEPTH), "}".repeat(DEPTH)),
+    ];
+    for doc in docs {
+        let deep = doc.into_bytes();
+        let layer = || safetensors_bytes(&[("model.layers.0.w", 0.0, 4)]);
+        let listing = deep.clone();
+        let cases: Vec<(&str, Server, FetchSelect, Option<Vec<u8>>)> = vec![
+            (
+                "file listing",
+                Server::start(move |_: &Req| Reply::new(200, listing.clone())),
+                FetchSelect::NoWeights,
+                None,
+            ),
+            (
+                "config.json",
+                Server::start(hub(
+                    vec![
+                        ("config.json", deep.clone()),
+                        ("model.safetensors", layer()),
+                    ],
+                    HubOpts::default(),
+                )),
+                FetchSelect::Layers(0..1),
+                None,
+            ),
+            (
+                "index",
+                Server::start(hub(
+                    vec![
+                        ("config.json", qwen_like_config(3)),
+                        ("model.safetensors.index.json", deep.clone()),
+                    ],
+                    HubOpts::default(),
+                )),
+                FetchSelect::Layers(0..1),
+                None,
+            ),
+            (
+                "shard header",
+                Server::start(hub(
+                    vec![
+                        ("config.json", qwen_like_config(3)),
+                        (
+                            "model.safetensors",
+                            raw_safetensors(std::str::from_utf8(&deep).unwrap(), 0),
+                        ),
+                    ],
+                    HubOpts::default(),
+                )),
+                FetchSelect::Layers(0..1),
+                None,
+            ),
+            (
+                "fetch record",
+                Server::start(hub(
+                    vec![("config.json", qwen_like_config(3))],
+                    HubOpts::default(),
+                )),
+                FetchSelect::NoWeights,
+                Some(deep.clone()),
+            ),
+        ];
+        for (label, server, select, record) in cases {
+            let out = TempDir::new("deep-json");
+            if let Some(record) = record {
+                std::fs::write(out.path().join(".turbonnx-fetch.json"), record).unwrap();
+            }
+            let dest = out.path().to_path_buf();
+            let err = std::thread::Builder::new()
+                .stack_size(common::SMALL_STACK)
+                .spawn(move || {
+                    fetch(REPO, "main", &dest, select, &client(&server.url))
+                        .unwrap_err()
+                        .to_string()
+                })
+                .unwrap()
+                .join()
+                .unwrap_or_else(|_| panic!("{label}: fetch panicked"));
+            assert!(err.contains("recursion limit"), "{label}: {err}");
+        }
+    }
+}
 
 /// Run with `cargo test -p turbonnx-llm --test fetch -- --ignored`; fetches
 /// Qwen3-0.6B's config and tokenizer files (about 10 MB) under `$TMPDIR`

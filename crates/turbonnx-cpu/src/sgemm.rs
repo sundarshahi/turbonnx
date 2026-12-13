@@ -47,14 +47,6 @@ const STRIDE: usize = 128;
 /// `MLAS_SGEMM_PACKED_STRIDEN` and `MLAS_SGEMM_PACKED_STRIDEK`, for a B packed once.
 const PACKED_STRIDE_N: usize = 128;
 const PACKED_STRIDE_K: usize = 256;
-/// A call with fewer multiply-adds than this runs on the calling thread
-/// (`MLAS_SGEMM_THREAD_COMPLEXITY`).
-const THREAD_MACS: usize = 64 * 1024;
-/// A call with fewer multiply-adds than this runs on the calling thread whatever the pool: a
-/// departure from MLAS, whose pool hands out work for less than rayon's. Measured on Apple M2
-/// Pro at 10 threads, calls under about 0.4 M multiply-adds lost 1.3-2x to the gemm crate
-/// split up, and ran as fast as it whole (Task 8e report).
-const SERIAL_MACS: usize = 1 << 20;
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -203,13 +195,15 @@ impl PackedF32 {
 }
 
 /// What runs on each finished block of C, in place: `act(c + bias[row] + z[row, col])`, in the
-/// order of `Epilogue::apply_rows`, so a fused run gives the bits of the separate one.
-#[derive(Clone, Copy, Debug)]
+/// order of `Epilogue::apply_rows` (row `i` of C is the activation's channel `i`), so a fused
+/// run gives the bits of the separate one.
+#[derive(Clone, Debug)]
 pub struct GemmEpilogue<'a> {
     pub act: Epilogue,
     /// One value per row of C.
     pub bias: Option<&'a [f32]>,
-    /// `z[i * ldz + j]` is added to C's row `i`, column `j`.
+    /// `z[i * ldz + j]` is added to C's row `i`, column `j`; `ldz` 0 adds one row of `n` to
+    /// every row (a per-column bias).
     pub z: Option<&'a [f32]>,
     pub ldz: usize,
 }
@@ -218,7 +212,7 @@ pub struct GemmEpilogue<'a> {
 /// dimension; C is read only when `beta` is not 0. Then `epilogue`, if any, on every element.
 /// With `parallel` it may split the rows or the columns of C over rayon threads; the bits are
 /// the same either way.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Sgemm<'a> {
     pub m: usize,
     pub n: usize,
@@ -264,7 +258,8 @@ impl Sgemm<'_> {
     ///
     /// # Safety
     /// `c.add(i * ldc + j)` must be valid for reads and writes for every `i < m`, `j < n`, and
-    /// nothing else may read or write those elements during the call.
+    /// nothing else may read or write those elements during the call. C is read only when
+    /// `beta` is not 0, so with `beta` 0 it may be memory not yet written.
     pub unsafe fn run_raw(&self, c: *mut f32, ldc: usize) -> Result<()> {
         self.check(ldc)?;
         let (m, n, k) = (self.m, self.n, self.k);
@@ -345,10 +340,15 @@ impl Sgemm<'_> {
             return Err(shape_err(format!("B does not hold {k} x {n}")));
         }
         if let Some(e) = &self.epilogue {
+            e.act.check_channels(m)?;
             if e.bias.is_some_and(|b| b.len() < m) {
                 return Err(shape_err(format!("bias has fewer than {m} values")));
             }
-            if e.z.is_some_and(|z| !fits(z.len(), m, n, e.ldz)) {
+            let z_ok = |z: &[f32]| match e.ldz {
+                0 => z.len() >= n,
+                ld => fits(z.len(), m, n, ld),
+            };
+            if e.z.is_some_and(|z| !z_ok(z)) {
                 return Err(shape_err(format!(
                     "z is too small for {m} x {n} with row stride {}",
                     e.ldz
@@ -358,18 +358,17 @@ impl Sgemm<'_> {
         Ok(())
     }
 
-    /// `(row parts, column parts)`: `MlasGemmBatch`'s 1-D split. None under `SERIAL_MACS`,
-    /// else about one thread per 64 K multiply-adds, at most the pool's threads, over the columns (whole 16-column blocks)
-    /// when C is wider than tall, else over the rows (whole 4-row groups).
+    /// `(row parts, column parts)`: `MlasGemmBatch`'s 1-D split into `par::parts`, at most one
+    /// per pool thread as MLAS (each part packs its own panels of B), over the columns (whole
+    /// 16-column blocks) when C is wider than tall, else over the rows (whole 4-row groups).
     fn partition(&self) -> (usize, usize) {
         let (m, n, k) = (self.m, self.n, self.k);
         if !self.parallel {
             return (1, 1);
         }
-        let threads = rayon::current_num_threads();
         let macs = m.saturating_mul(n).saturating_mul(k);
-        let target = (macs / THREAD_MACS + 1).min(threads);
-        if target <= 1 || macs < SERIAL_MACS {
+        let target = crate::par::parts(macs, crate::par::Work::Macs, rayon::current_num_threads());
+        if target <= 1 {
             (1, 1)
         } else if n > m {
             (1, target.min(n.div_ceil(NR)))
@@ -382,7 +381,7 @@ impl Sgemm<'_> {
     fn finish(&self, seg: &mut [f32], i: usize, j: usize) {
         if let Some(e) = &self.epilogue {
             let z = e.z.map(|z| &z[i * e.ldz + j..i * e.ldz + j + seg.len()]);
-            e.act.finish(seg, e.bias.map(|b| b[i]), z);
+            e.act.finish(seg, i, e.bias.map(|b| b[i]), z);
         }
     }
 
@@ -399,6 +398,8 @@ impl Sgemm<'_> {
     ) -> Result<()> {
         let k = self.k;
         let (stride_n, stride_k) = self.strides();
+        // The ISA level, read once per block rather than per micro-tile.
+        let neon = crate::isa::caps().neon;
         // A plain, untransposed B is read in place, a whole panel at a time; only its last,
         // narrower panel is copied. Any other plain B is packed a slice at a time.
         let direct = matches!(self.b, MatB::Plain { trans: false, .. });
@@ -475,6 +476,7 @@ impl Sgemm<'_> {
                         // are this task's.
                         unsafe {
                             tile(
+                                neon,
                                 r,
                                 cw,
                                 kc,
@@ -614,15 +616,17 @@ fn finish_one(acc: f32, c: &mut f32, alpha: f32, beta: f32) {
 
 /// One kernel call: `r` (1, 2 or 4) rows of A from `a` (row stride `lda`) against 16 columns of
 /// B from `b` (row stride `ldb`: 16 for a panel), into the `r x cw` block of C at `c` (row
-/// stride `ldc`).
+/// stride `ldc`). The NEON kernel when `neon` (the caller's read of `isa::caps().neon`), else
+/// the portable one.
 ///
 /// # Safety
 /// `a.add(row * lda + kk)` for `row < r`, `kk < k`, and `b.add(kk * ldb + j)` for `kk < k`,
 /// `j < 16`, are initialised and readable; `c.add(row * ldc + j)` for `row < r`, `j < cw` is
-/// this thread's alone to read and write.
+/// this thread's alone to read and write. `neon` only when `isa::caps()` has it.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn tile(
+    neon: bool,
     r: usize,
     cw: usize,
     k: usize,
@@ -636,19 +640,18 @@ unsafe fn tile(
     beta: f32,
 ) {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: the caller's contract, which `neon::tile` shares.
-    unsafe {
-        neon::tile(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta)
+    if neon {
+        // SAFETY: the caller's contract, which `neon::tile` shares; NEON is detected.
+        return unsafe { self::neon::tile(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta) };
     }
     #[cfg(not(target_arch = "aarch64"))]
+    let _ = neon;
     // SAFETY: the caller's contract, which `tile_portable` shares.
-    unsafe {
-        tile_portable(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta)
-    }
+    unsafe { tile_portable(r, cw, k, a, lda, b, ldb, c, ldc, alpha, beta) }
 }
 
 /// `tile` in plain Rust, one fused multiply-add chain per output in the NEON kernel's order:
-/// the same bits on every target.
+/// the same bits on every target, and what aarch64 runs below the `neon` ISA level.
 ///
 /// ponytail: off aarch64 each `mul_add` here is a libm `fmaf` call on a baseline build (no FMA
 /// instruction to lower it to), orders of magnitude slower than a vector kernel. Harmless
@@ -658,7 +661,6 @@ unsafe fn tile(
 /// # Safety
 /// As `tile`.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn tile_portable(
     r: usize,
     cw: usize,
@@ -689,7 +691,12 @@ unsafe fn tile_portable(
 
 #[cfg(test)]
 mod tests {
-    use super::{NR, tile, tile_portable};
+    // The NEON kernel itself, whatever level `TURBONNX_ISA` sets for `tile`.
+    #[cfg(target_arch = "aarch64")]
+    use super::neon::tile;
+    #[cfg(not(target_arch = "aarch64"))]
+    use super::tile_portable as tile;
+    use super::{NR, tile_portable};
 
     fn values(n: usize, seed: u64) -> Vec<f32> {
         let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;

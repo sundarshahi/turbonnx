@@ -9,13 +9,17 @@
 //! at load (`pack_matmul_b_f32`, `pack_gemm_b`) and the node then runs from
 //! the packing alone.
 
+use std::mem::MaybeUninit;
+
 use ndarray::{ArrayD, ArrayViewD, Axis, CowArray, IxDyn};
 use rayon::prelude::*;
-use turbonnx_cpu::{MatA, MatB, PackedF32, Sgemm, gemv_f32};
+use turbonnx_cpu::{Epilogue, GemmEpilogue, MatA, MatB, PackedF32, Sgemm, gemv_f32};
 
 use super::elementwise::broadcast_shape;
 use super::quant::cpu_err;
-use super::{Node, checked_product, count_copy, try_filled_vec};
+use super::{
+    Node, broadcast_strides, checked_product, count_copy, try_filled_vec, try_reserved_vec,
+};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
@@ -67,9 +71,53 @@ pub(crate) fn sgemm(
     own: bool,
 ) -> Result<()> {
     assert!(
+        m.checked_mul(n).is_some_and(|mn| c.len() >= mn),
+        "sgemm: buffer too small for m={m}, n={n}, k={k}"
+    );
+    // SAFETY: `c` holds the `m x n` C (asserted), borrowed mutably for the call.
+    unsafe {
+        sgemm_raw(
+            m,
+            n,
+            k,
+            a,
+            trans_a,
+            b,
+            trans_b,
+            c.as_mut_ptr(),
+            alpha,
+            beta,
+            parallel,
+            own,
+        )
+    }
+}
+
+/// `sgemm` into the `[m, n]` C at `c`.
+///
+/// # Safety
+///
+/// `c` must be valid for reads and writes of `m * n` values, untouched by anything else for
+/// the call. C is read only when `beta` is not 0, so with `beta` 0 it may be memory not yet
+/// written: every value is then written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn sgemm_raw(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    trans_a: bool,
+    b: &[f32],
+    trans_b: bool,
+    c: *mut f32,
+    alpha: f32,
+    beta: f32,
+    parallel: bool,
+    own: bool,
+) -> Result<()> {
+    assert!(
         m.checked_mul(k).is_some_and(|mk| a.len() >= mk)
-            && k.checked_mul(n).is_some_and(|kn| b.len() >= kn)
-            && m.checked_mul(n).is_some_and(|mn| c.len() >= mn),
+            && k.checked_mul(n).is_some_and(|kn| b.len() >= kn),
         "sgemm: buffer too small for m={m}, n={n}, k={k}"
     );
 
@@ -79,32 +127,39 @@ pub(crate) fn sgemm(
     if k == 0 {
         // A . B is the empty sum (all zeros), so Y is just beta * C -- and
         // the gemm crate's own gemm() call isn't needed at all.
-        for v in c[..m * n].iter_mut() {
-            *v = if beta == 0.0 { 0.0 } else { beta * *v };
+        for i in 0..m * n {
+            // SAFETY: inside C (the caller's contract); read only when beta is not 0.
+            unsafe {
+                let v = c.add(i);
+                v.write(if beta == 0.0 { 0.0 } else { beta * v.read() });
+            }
         }
         return Ok(());
     }
     if own {
-        return Sgemm {
-            m,
-            n,
-            k,
-            alpha,
-            a: MatA {
-                data: &a[..m * k],
-                ld: if trans_a { m } else { k },
-                trans: trans_a,
-            },
-            b: MatB::Plain {
-                data: &b[..k * n],
-                ld: if trans_b { k } else { n },
-                trans: trans_b,
-            },
-            beta,
-            epilogue: None,
-            parallel,
+        // SAFETY: the caller's contract; Sgemm reads C only when beta is not 0.
+        return unsafe {
+            Sgemm {
+                m,
+                n,
+                k,
+                alpha,
+                a: MatA {
+                    data: &a[..m * k],
+                    ld: if trans_a { m } else { k },
+                    trans: trans_a,
+                },
+                b: MatB::Plain {
+                    data: &b[..k * n],
+                    ld: if trans_b { k } else { n },
+                    trans: trans_b,
+                },
+                beta,
+                epilogue: None,
+                parallel,
+            }
+            .run_raw(c, n)
         }
-        .run(&mut c[..m * n], n)
         .map_err(cpu_err);
     }
 
@@ -134,14 +189,15 @@ pub(crate) fn sgemm(
     } else {
         gemm::Parallelism::None
     };
-    // SAFETY: the assert above keeps every element the strides address
-    // inside `a`, `b` and `c`; `c` is borrowed mutably for the call.
+    // SAFETY: the assert above keeps every element the strides address inside `a` and `b`;
+    // the caller's `# Safety` contract gives `c` as `m * n` readable and writable values (read
+    // when beta is not 0).
     unsafe {
         gemm::gemm(
             m,
             n,
             k,
-            c.as_mut_ptr(),
+            c,
             dst_cs,
             dst_rs,
             read_dst,
@@ -207,8 +263,9 @@ pub(crate) unsafe fn sgemm_cols(
     );
     if k == 0 {
         for i in 0..m {
-            // SAFETY: row `i`, columns `0..n`, per the caller's contract.
-            unsafe { std::slice::from_raw_parts_mut(c.add(i * ldc), n) }.fill(0.0);
+            // SAFETY: row `i`, columns `0..n`, per the caller's contract; written, never read,
+            // so `c` may be memory not yet written. All-zero bytes are `0.0f32`.
+            unsafe { std::ptr::write_bytes(c.add(i * ldc), 0, n) };
         }
         return;
     }
@@ -268,16 +325,6 @@ fn standard<T: Clone>(v: ArrayViewD<'_, T>) -> CowArray<'_, T, IxDyn> {
     }
 }
 
-/// Row-major strides for `shape`, in units of whatever the caller treats as
-/// one element -- here, whole `[m,k]`/`[k,n]` matrices, never raw floats.
-fn row_major_strides(shape: &[usize]) -> Vec<usize> {
-    let mut strides = vec![1usize; shape.len()];
-    for i in (0..shape.len().saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1] * shape[i + 1];
-    }
-    strides
-}
-
 /// Decomposes a flat row-major index into per-axis coordinates for `shape`.
 fn unravel(mut idx: usize, shape: &[usize]) -> Vec<usize> {
     let mut coords = vec![0usize; shape.len()];
@@ -289,31 +336,11 @@ fn unravel(mut idx: usize, shape: &[usize]) -> Vec<usize> {
     coords
 }
 
-/// The per-axis stride (in matrix-count units) that maps an output batch
-/// coordinate back to one of an operand's own matrices, given the
-/// operand's own (unbroadcast) batch dims `own_batch` -- right-aligned
-/// against `batch_rank`, per numpy broadcasting. A batch dim of size 1 (or
-/// a leading dim `own_batch` doesn't reach at all) gets stride 0: every
-/// output coordinate along that axis maps back to matrix index 0, i.e. the
-/// operand's one matrix is reused for the whole axis, broadcast without
-/// ever being copied. A real dim keeps its normal row-major stride.
-fn broadcast_batch_strides(own_batch: &[usize], batch_rank: usize) -> Vec<usize> {
-    let own_strides = row_major_strides(own_batch);
-    let offset = batch_rank - own_batch.len();
-    let mut strides = vec![0usize; batch_rank];
-    for (i, &dim) in own_batch.iter().enumerate() {
-        if dim != 1 {
-            strides[offset + i] = own_strides[i];
-        }
-    }
-    strides
-}
-
 /// The shared `matmul_helper.h` machinery: 1-D promotion/removal, numpy
 /// batch broadcasting, and per-batch-entry dispatch to `kernel` -- without
 /// ever materializing a broadcast operand. Each operand is made
 /// standard-layout and contiguous exactly once, at its own (unbroadcast)
-/// size; for every output batch entry, `broadcast_batch_strides` maps the
+/// size; for every output batch entry, `broadcast_strides` maps the
 /// batch coordinate straight to that operand's one real backing matrix
 /// (reused, never copied, along any axis where it's size 1), and a plain
 /// slice of that matrix goes straight to `kernel`. Memory and copying are
@@ -325,20 +352,30 @@ fn broadcast_batch_strides(own_batch: &[usize], batch_rank: usize) -> Vec<usize>
 /// points).
 ///
 /// `batch_tasks(batch, m, n, k)` says whether the batch entries run as
-/// rayon tasks; `kernel` then gets `true` as its last argument and should
-/// not thread itself. Each entry is an independent output either way.
+/// rayon tasks, and whether each may then thread itself too; `kernel` gets
+/// `true` as its last argument when it should not. Each entry is an
+/// independent output either way, and `kernel` writes each of its values.
 pub(crate) fn matmul_core<TA, TB, TO>(
     op: &str,
     aa: &ArrayD<TA>,
     bb: &ArrayD<TB>,
-    batch_tasks: impl Fn(usize, usize, usize, usize) -> bool,
-    kernel: impl Fn(usize, usize, usize, &[TA], &[TB], (usize, usize), &mut [TO], bool) -> Result<()>
+    batch_tasks: impl Fn(usize, usize, usize, usize) -> (bool, bool),
+    kernel: impl Fn(
+        usize,
+        usize,
+        usize,
+        &[TA],
+        &[TB],
+        (usize, usize),
+        &mut [MaybeUninit<TO>],
+        bool,
+    ) -> Result<()>
     + Sync,
 ) -> Result<(Vec<TO>, Vec<usize>)>
 where
     TA: Copy + Sync,
     TB: Copy + Sync,
-    TO: Clone + Default + Send + 'static,
+    TO: Copy + Send + 'static,
 {
     if aa.ndim() == 0 || bb.ndim() == 0 {
         return Err(TurbonnxError::Shape(format!(
@@ -375,8 +412,8 @@ where
     let b_data = b_eff
         .as_slice()
         .expect("a standard-layout array is contiguous");
-    let a_strides = broadcast_batch_strides(a_batch, batch_shape.len());
-    let b_strides = broadcast_batch_strides(b_batch, batch_shape.len());
+    let a_strides = broadcast_strides(a_batch, batch_shape.len());
+    let b_strides = broadcast_strides(b_batch, batch_shape.len());
 
     // Bounded: `m * k` and `k * n` are each a factor of a real operand's
     // element count, which ndarray keeps within `isize::MAX`; every
@@ -384,25 +421,44 @@ where
     // end is at most that operand's length, and each `out` slice end is at
     // most `out_len`.
     let (a_mat_size, b_mat_size) = (m * k, k * n);
-    let mut out = try_filled_vec(op, out_len, TO::default())?;
-    let tasks = out_mat_size > 0 && batch_total > 1 && batch_tasks(batch_total, m, n, k);
-    let entry = |i: usize, out_slice: &mut [TO]| {
+    // Not filled first: every entry's kernel writes each of its values, so zeroing would only
+    // add a pass over the output.
+    let mut out = try_reserved_vec::<TO>(op, out_len)?;
+    let (tasks, inner) = if out_mat_size > 0 && batch_total > 1 {
+        batch_tasks(batch_total, m, n, k)
+    } else {
+        (false, false)
+    };
+    let entry = |i: usize, out_slice: &mut [MaybeUninit<TO>]| {
         let coords = unravel(i, &batch_shape);
         let a_idx: usize = coords.iter().zip(&a_strides).map(|(&c, &s)| c * s).sum();
         let b_idx: usize = coords.iter().zip(&b_strides).map(|(&c, &s)| c * s).sum();
         let a_slice = &a_data[a_idx * a_mat_size..(a_idx + 1) * a_mat_size];
         let b_slice = &b_data[b_idx * b_mat_size..(b_idx + 1) * b_mat_size];
-        kernel(m, n, k, a_slice, b_slice, (a_idx, b_idx), out_slice, tasks)
+        kernel(
+            m,
+            n,
+            k,
+            a_slice,
+            b_slice,
+            (a_idx, b_idx),
+            out_slice,
+            tasks && !inner,
+        )
     };
+    let dst = &mut out.spare_capacity_mut()[..out_len];
     if tasks {
-        out.par_chunks_mut(out_mat_size)
+        dst.par_chunks_mut(out_mat_size)
             .enumerate()
             .try_for_each(|(i, o)| entry(i, o))?;
-    } else {
-        for i in 0..batch_total {
-            entry(i, &mut out[i * out_mat_size..(i + 1) * out_mat_size])?;
+    } else if out_mat_size > 0 {
+        for (i, o) in dst.chunks_mut(out_mat_size).enumerate() {
+            entry(i, o)?;
         }
     }
+    // SAFETY: each batch entry's kernel wrote all `out_mat_size` values of its chunk, and the
+    // chunks cover all `out_len` (none when the matrices are empty).
+    unsafe { out.set_len(out_len) };
 
     let mut out_shape = batch_shape;
     if !a_was_1d {
@@ -414,24 +470,19 @@ where
     Ok((out, out_shape))
 }
 
-/// Fewest multiply-adds a batched F32 MatMul needs before its entries run as
-/// rayon tasks: below it the whole product is ~100 us on one core.
-const BATCH_PAR_MIN_MACS: usize = 1 << 22;
-/// A matrix product with fewer multiply-adds than this is too small for gemm
-/// to thread well (its own threshold is 48 x 48 x 256), so a batch of them
-/// runs as rayon tasks even when there are fewer entries than threads.
-const SMALL_GEMM_MACS: usize = 1 << 23;
-
-/// Whether a batched F32 MatMul runs its entries as rayon tasks: with more
-/// than one thread, when the whole product is worth threading and either
-/// every thread gets an entry or each entry is too small for gemm's own
-/// threading.
-fn batch_tasks(batch: usize, m: usize, n: usize, k: usize) -> bool {
+/// How a batched F32 MatMul's entries run: `(tasks, inner)`. As rayon tasks when `par::parts`
+/// splits the whole product over its entries; and each entry may then split its own rows or
+/// columns (`inner`) when the entries do not fill the threads evenly, so the last round of
+/// entries does not leave threads idle (rfdetr_nano's 6 and 24 attention entries, stt_int8's
+/// 16, on 10 threads: Task 8).
+fn batch_tasks(batch: usize, m: usize, n: usize, k: usize) -> (bool, bool) {
     let per = m.saturating_mul(n).saturating_mul(k);
-    let threads = rayon::current_num_threads();
-    threads > 1
-        && batch.saturating_mul(per) >= BATCH_PAR_MIN_MACS
-        && (batch >= threads || per < SMALL_GEMM_MACS)
+    let work = batch.saturating_mul(per);
+    let tasks = turbonnx_cpu::par::parts(work, turbonnx_cpu::par::Work::Macs, batch) > 1;
+    (
+        tasks,
+        tasks && !batch.is_multiple_of(rayon::current_num_threads()),
+    )
 }
 
 /// MatMul (`matmul_helper.h`): a 1-D `A` gets a 1 prepended (removed from the
@@ -449,7 +500,7 @@ pub(crate) fn matmul(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
     let a = Node::input(inputs, 0)?;
     if let Some(packed) = &node.cache.packed_f32 {
         return match a {
-            Tensor::F32(aa) => matmul_packed(aa, packed),
+            Tensor::F32(aa) => matmul_packed(aa, packed, None),
             _ => Err(TurbonnxError::Type(format!(
                 "MatMul: 'A' must be F32 against its F32 'B', got {:?}",
                 a.dtype()
@@ -467,9 +518,23 @@ pub(crate) fn matmul(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
                 batch_tasks,
                 |m, n, k, a_mat, b_mat, _, out_mat, task| {
                     let own = own_sgemm(node, m, n);
-                    sgemm(
-                        m, n, k, a_mat, false, b_mat, false, out_mat, 1.0, 0.0, !task, own,
-                    )
+                    // SAFETY: `out_mat` is this entry's `m x n` output, written whole (beta 0).
+                    unsafe {
+                        sgemm_raw(
+                            m,
+                            n,
+                            k,
+                            a_mat,
+                            false,
+                            b_mat,
+                            false,
+                            out_mat.as_mut_ptr().cast(),
+                            1.0,
+                            0.0,
+                            !task,
+                            own,
+                        )
+                    }
                 },
             )?;
             Ok(vec![Tensor::F32(
@@ -481,15 +546,15 @@ pub(crate) fn matmul(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
                 "MatMul",
                 aa,
                 bb,
-                |_, _, _, _| false,
-                |m, n, k, a_mat: &[f64], b_mat: &[f64], _, out_mat: &mut [f64], _| {
+                |_, _, _, _| (false, false),
+                |m, n, k, a_mat: &[f64], b_mat: &[f64], _, out_mat: &mut [MaybeUninit<f64>], _| {
                     for row in 0..m {
                         for col in 0..n {
                             let mut acc = 0.0f64;
                             for d in 0..k {
                                 acc += a_mat[row * k + d] * b_mat[d * n + col];
                             }
-                            out_mat[row * n + col] = acc;
+                            out_mat[row * n + col].write(acc);
                         }
                     }
                     Ok(())
@@ -510,7 +575,11 @@ pub(crate) fn matmul(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
 /// MatMul against the B the session packed at load (and may have dropped
 /// since): B is 2-D, so every row of A, whatever its batch, is one row of a
 /// single product.
-fn matmul_packed(aa: &ArrayD<f32>, packed: &PackedF32) -> Result<Vec<Tensor>> {
+fn matmul_packed(
+    aa: &ArrayD<f32>,
+    packed: &PackedF32,
+    bias: Option<&[f32]>,
+) -> Result<Vec<Tensor>> {
     let (k, n) = (packed.k(), packed.n());
     let shape = aa.shape();
     let Some((&ka, batch)) = shape.split_last() else {
@@ -526,12 +595,15 @@ fn matmul_packed(aa: &ArrayD<f32>, packed: &PackedF32) -> Result<Vec<Tensor>> {
     let rows = checked_product("MatMul", batch)?;
     let mut out_shape = batch.to_vec();
     out_shape.push(n);
-    let mut out = try_filled_vec("MatMul", checked_product("MatMul", &[rows, n])?, 0.0f32)?;
+    let len = checked_product("MatMul", &[rows, n])?;
+    // Not filled first: the product writes every value (beta 0, so C is never read), so
+    // zeroing would only add a pass over the output.
+    let mut out = try_reserved_vec::<f32>("MatMul", len)?;
     let a_std = standard(aa.view());
     let a_flat = a_std
         .as_slice()
         .expect("a standard-layout array is contiguous");
-    Sgemm {
+    let gemm = Sgemm {
         m: rows,
         n,
         k,
@@ -543,14 +615,70 @@ fn matmul_packed(aa: &ArrayD<f32>, packed: &PackedF32) -> Result<Vec<Tensor>> {
         },
         b: MatB::Packed(packed),
         beta: 0.0,
-        epilogue: None,
+        // The bias as `z` with row stride 0: one row added to every row of C.
+        epilogue: bias.map(|b| GemmEpilogue {
+            act: Epilogue::None,
+            bias: None,
+            z: Some(b),
+            ldz: 0,
+        }),
         parallel: true,
-    }
-    .run(&mut out, n)
-    .map_err(cpu_err)?;
+    };
+    // SAFETY: `out` has room for the `rows x n` C (row stride n); beta 0, so it is written
+    // whole and never read.
+    unsafe { gemm.run_raw(out.as_mut_ptr(), n) }.map_err(cpu_err)?;
+    // SAFETY: just written whole.
+    unsafe { out.set_len(len) };
     Ok(vec![Tensor::F32(
         ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"),
     )])
+}
+
+/// `MatMulBias` (the `matmul_bias_add` pass): MatMul, then the constant `[n]` bias (input 2)
+/// added to each output row. With B packed the add runs in Sgemm's epilogue after each
+/// output's whole sum, `y + b` once, so the bits are the separate Add's; otherwise MatMul runs
+/// as it would alone and the add follows.
+pub(crate) fn matmul_bias(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
+    let bias = match Node::input(inputs, 2)? {
+        Tensor::F32(b) if b.ndim() == 1 => b.as_slice().expect("a 1-D array is contiguous"),
+        b => {
+            return Err(TurbonnxError::Type(format!(
+                "MatMulBias: the bias must be 1-D F32, got {:?} {:?}",
+                b.dtype(),
+                b.shape()
+            )));
+        }
+    };
+    let n = bias.len();
+    let a = Node::input(inputs, 0)?;
+    if let (Some(packed), Tensor::F32(aa)) = (&node.cache.packed_f32, a) {
+        if packed.n() != n {
+            return Err(TurbonnxError::Shape(format!(
+                "MatMulBias: {n} bias values for {} columns",
+                packed.n()
+            )));
+        }
+        return matmul_packed(aa, packed, Some(bias));
+    }
+    let mut out = matmul(node, &inputs[..2])?;
+    let Some(Tensor::F32(y)) = out.first_mut() else {
+        return Err(TurbonnxError::Type("MatMulBias: F32 only".to_string()));
+    };
+    if y.ndim() == 0 || y.shape().last() != Some(&n) {
+        return Err(TurbonnxError::Shape(format!(
+            "MatMulBias: {n} bias values for output {:?}",
+            y.shape()
+        )));
+    }
+    let y = y
+        .as_slice_mut()
+        .expect("MatMul's output is standard layout");
+    for row in y.chunks_exact_mut(n.max(1)) {
+        for (v, &b) in row.iter_mut().zip(bias) {
+            *v += b;
+        }
+    }
+    Ok(out)
 }
 
 /// MatMul's B packed once at load for `Sgemm`: a 2-D F32 tensor in standard

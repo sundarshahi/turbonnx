@@ -4,7 +4,16 @@
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::tokenizer::read_json;
 use crate::{Result, TurbonnxError};
+
+/// top_k for a sampling generation_config.json that leaves it unset, as transformers'
+/// `GenerationConfig._get_default_generation_params` gives it.
+const TRANSFORMERS_DEFAULT_TOP_K: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplerConfig {
@@ -19,6 +28,55 @@ pub struct SamplerConfig {
     /// 1 is no penalty.
     pub repetition_penalty: f32,
     pub seed: u64,
+}
+
+impl SamplerConfig {
+    /// A plain argmax.
+    pub const GREEDY: SamplerConfig = SamplerConfig {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        seed: 0,
+    };
+
+    /// The sampling `dir/generation_config.json` asks for. With `"do_sample": true` it is that
+    /// file's `temperature`, `top_k` and `top_p`, each one it leaves out or sets to null taking
+    /// transformers' global default (`GenerationConfig._get_default_generation_params`:
+    /// temperature 1, top_k 50, top_p 1); otherwise, and with no file, `GREEDY`. The other fields
+    /// are always `GREEDY`'s.
+    pub fn from_model_dir(dir: &Path) -> Result<SamplerConfig> {
+        let Some(g) = read_json(&dir.join("generation_config.json"))? else {
+            return Ok(Self::GREEDY);
+        };
+        if g.get("do_sample").and_then(Value::as_bool) != Some(true) {
+            return Ok(Self::GREEDY);
+        }
+        let field = |key: &str| g.get(key).filter(|v| !v.is_null());
+        let bad = |key: &str, v: &Value| {
+            TurbonnxError::Model(format!(
+                "generation_config.json: {key} is {v}, not a number"
+            ))
+        };
+        let float = |key: &str, unset: f32| match field(key) {
+            None => Ok(unset),
+            Some(v) => v.as_f64().map(|x| x as f32).ok_or_else(|| bad(key, v)),
+        };
+        let top_k = match field("top_k") {
+            None => TRANSFORMERS_DEFAULT_TOP_K,
+            Some(v) => v
+                .as_u64()
+                .and_then(|k| usize::try_from(k).ok())
+                .ok_or_else(|| bad("top_k", v))?,
+        };
+        Ok(SamplerConfig {
+            temperature: float("temperature", 1.0)?,
+            top_k,
+            top_p: float("top_p", 1.0)?,
+            ..Self::GREEDY
+        })
+    }
 }
 
 pub struct Sampler {
@@ -45,6 +103,14 @@ impl Sampler {
             cfg,
             rng: ChaCha8Rng::seed_from_u64(cfg.seed),
         })
+    }
+
+    /// Whether every token is a plain argmax: [`SamplerConfig::GREEDY`] with any seed.
+    pub fn is_greedy(&self) -> bool {
+        SamplerConfig {
+            seed: SamplerConfig::GREEDY.seed,
+            ..self.cfg
+        } == SamplerConfig::GREEDY
     }
 
     /// The next token for `logits`; `history` (prompt and generated ids) feeds the repetition
@@ -76,9 +142,11 @@ impl Sampler {
             *x /= c.temperature;
         }
         if c.top_k > 0 && c.top_k < l.len() {
-            let mut sorted = l.clone();
-            sorted.sort_unstable_by(|a, b| b.total_cmp(a));
-            let kth = sorted[c.top_k - 1];
+            // The k-th largest value, where a full descending sort would put it: a partial
+            // selection finds the same value without sorting the vocabulary.
+            let mut values = l.clone();
+            let (_, kth, _) = values.select_nth_unstable_by(c.top_k - 1, |a, b| b.total_cmp(a));
+            let kth = *kth;
             for x in &mut l {
                 if *x < kth {
                     *x = f32::NEG_INFINITY;
@@ -88,6 +156,8 @@ impl Sampler {
         if c.top_p < 1.0 {
             // As TopPLogitsWarper: ascending order, drop while the cumulative probability is
             // <= 1 - top_p, always keep the most likely token.
+            // ponytail: one full stable sort of the vocabulary; a walk that sorted only the
+            // nucleus lost on flat logits (G1 Task 9e), so it waits for a real-checkpoint bench.
             let probs = softmax(&l);
             let mut order: Vec<usize> = (0..l.len()).collect();
             order.sort_by(|&a, &b| l[a].total_cmp(&l[b]));

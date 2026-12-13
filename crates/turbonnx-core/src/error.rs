@@ -1,6 +1,9 @@
 use thiserror::Error;
 
+/// What went wrong. New variants may come in any minor release, so a `match` on it needs a
+/// `_` arm.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TurbonnxError {
     #[error(transparent)]
     Io(#[from] std::io::Error),

@@ -5,14 +5,24 @@
 //! The transformer and dynamic-int8 ops only the load-time optimiser builds
 //! (`turbonnx.internal`): Gelu, QuickGelu, MatMulIntegerToFloat and
 //! DynamicQuantizeMatMul. Each gives the decomposed graph's own result, bit
-//! for bit.
+//! for bit. The two int8 ops write their F32 result straight from the GEMM
+//! (`qgemm_f32`), with no i32 tensor between.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use ndarray::ArrayD;
-use turbonnx_cpu::{BinOp, UnaryOp, unary_f32_in_place};
+use ndarray::{ArrayD, IxDyn};
+use turbonnx_cpu::{
+    BinOp, PackedA, PackedB, QA, UnaryOp, best_isa, pack_a, qgemm_f32_uninit, quantize_pack_a,
+    unary_f32_in_place,
+};
 
-use super::{Node, arena, elementwise, quant, take_input};
+use super::{
+    Node, arena, checked_product, count_copy, elementwise, quant, take_input, try_reserved_vec,
+};
 use crate::error::{Result, TurbonnxError};
 use crate::onnx::NodeProto;
 use crate::tensor::Tensor;
@@ -101,52 +111,123 @@ pub(crate) fn quick_gelu(
     Ok(vec![binary(node, BinOp::Mul, x, Cow::Owned(s))?])
 }
 
-/// The value of `t` when it is an F32 with one element and at most `rank`
-/// dims, so it broadcasts without changing an output of that rank.
-fn one_f32(t: &Tensor, rank: usize) -> Option<f32> {
-    match t {
-        Tensor::F32(a) if a.len() == 1 && a.ndim() <= rank => a.iter().next().copied(),
-        _ => None,
+/// i32 result tensors the two fused int8 ops have built: only `to_float`'s
+/// unfused steps build one.
+static I32_INTERMEDIATES: AtomicU64 = AtomicU64::new(0);
+
+/// How many i32 result tensors MatMulIntegerToFloat and DynamicQuantizeMatMul
+/// have built in this process: 0 while every node takes `qgemm_f32`.
+#[doc(hidden)]
+pub fn i32_intermediates() -> u64 {
+    I32_INTERMEDIATES.load(Ordering::Relaxed)
+}
+
+/// A scale or bias as values over the output's last axis (`n` columns): its
+/// one value, or its `n` values when every other dim is 1, and it has at
+/// most `rank` dims, so broadcasting it leaves an output of that rank as it
+/// is. `None` for anything else.
+fn row_values(t: &Tensor, rank: usize, n: usize) -> Option<&[f32]> {
+    let Tensor::F32(a) = t else {
+        return None;
+    };
+    let fits = match a.shape().split_last() {
+        None => true,
+        Some((&last, rest)) => (last == 1 || last == n) && rest.iter().all(|&d| d == 1),
+    };
+    (fits && a.ndim() <= rank).then(|| a.as_slice()).flatten()
+}
+
+/// What `qgemm_f32` needs besides A, when every operand fits it: the
+/// session's packed B, B's zero points, B's scale and the bias as row
+/// values, A's rows and the output shape.
+struct Fast<'a> {
+    packed: &'a PackedB,
+    rows: usize,
+    shape: Vec<usize>,
+    b_zero: Vec<i32>,
+    b_scale: &'a [f32],
+    bias: Option<&'a [f32]>,
+}
+
+/// `Fast` for an A of `a_shape`; `None` sends the node to `to_float`'s
+/// unfused steps, which also give any error.
+fn fast<'a>(
+    node: &'a Node,
+    a_shape: &[usize],
+    b_scale: &'a Tensor,
+    b_zp: Option<&Tensor>,
+    bias: Option<&'a Tensor>,
+) -> Option<Fast<'a>> {
+    let packed = node.cache.packed_b.as_deref()?;
+    let (k, n) = (packed.k(), packed.n());
+    let (&a_k, batch) = a_shape.split_last()?;
+    if a_k != k || n == 0 {
+        return None;
+    }
+    let rank = a_shape.len();
+    let b_scale = row_values(b_scale, rank, n)?;
+    let bias = match bias {
+        Some(b) => Some(row_values(b, rank, n).filter(|v| v.len() == n)?),
+        None => None,
+    };
+    let (b_zero, _) = if packed.is_signed() {
+        quant::matmul_zero_points::<i8>("b_zero_point", b_zp, &[k, n], 2)
+    } else {
+        quant::matmul_zero_points::<u8>("b_zero_point", b_zp, &[k, n], 2)
+    }
+    .ok()?;
+    let mut shape = batch.to_vec();
+    shape.push(n);
+    Some(Fast {
+        packed,
+        rows: batch.iter().try_fold(1usize, |r, &d| r.checked_mul(d))?,
+        shape,
+        b_zero,
+        b_scale,
+        bias,
+    })
+}
+
+impl Fast<'_> {
+    /// The checks `qgemm_rows` makes before packing A.
+    fn check(&self) -> Result<()> {
+        quant::check_packing("MatMulInteger", self.rows, self.packed.k())
+    }
+
+    /// `qgemm_f32` with the unfused graph's `a_scale * b_scale` into the F32
+    /// result, which it writes once (no zero fill first).
+    fn run(self, a: &PackedA, a_zero: i32, a_scale: &[f32]) -> Result<Vec<Tensor>> {
+        let op = "MatMulInteger";
+        let n = self.packed.n();
+        let pick = |v: &[f32], j: usize| v[if v.len() == 1 { 0 } else { j }];
+        let cols = a_scale.len().max(self.b_scale.len());
+        let scale: Vec<f32> = (0..cols)
+            .map(|j| pick(a_scale, j) * pick(self.b_scale, j))
+            .collect();
+        let len = checked_product(op, &[self.rows, n])?;
+        let mut out: Vec<f32> = try_reserved_vec(op, len)?;
+        qgemm_f32_uninit(
+            best_isa(),
+            a,
+            a_zero,
+            self.packed,
+            &self.b_zero,
+            &scale,
+            self.bias,
+            &mut out.spare_capacity_mut()[..len],
+        )
+        .map_err(quant::cpu_err)?;
+        // SAFETY: on `Ok`, `qgemm_f32_uninit` wrote all `len` values.
+        unsafe { out.set_len(len) };
+        let y = ArrayD::from_shape_vec(IxDyn(&self.shape), out).expect("length matches shape");
+        Ok(vec![Tensor::F32(y)])
     }
 }
 
-/// `bias + acc * (a_scale * b_scale)` in one pass, when both scales are one
-/// value and the bias, if any, is one row over the last axis: the f32
-/// operations of the unfused Mul, Mul and Add. `None` for any other shape.
-fn scaled(
-    acc: &ArrayD<i32>,
-    a_scale: &Tensor,
-    b_scale: &Tensor,
-    bias: Option<&Tensor>,
-) -> Option<ArrayD<f32>> {
-    let rank = acc.ndim();
-    let s = one_f32(a_scale, rank)? * one_f32(b_scale, rank)?;
-    let n = *acc.shape().last()?;
-    let acc_s = acc.as_slice()?;
-    let y: Vec<f32> = match bias {
-        None => acc_s.iter().map(|&v| v as f32 * s).collect(),
-        Some(Tensor::F32(b)) => {
-            let (&bn, rest) = b.shape().split_last()?;
-            if n == 0 || bn != n || b.ndim() > rank || rest.iter().any(|&d| d != 1) {
-                return None;
-            }
-            let b = b.as_slice()?;
-            let mut y = vec![0.0f32; acc_s.len()];
-            for (yr, row) in y.chunks_exact_mut(n).zip(acc_s.chunks_exact(n)) {
-                for ((o, &v), &bb) in yr.iter_mut().zip(row).zip(b) {
-                    *o = bb + v as f32 * s;
-                }
-            }
-            y
-        }
-        Some(_) => return None,
-    };
-    ArrayD::from_shape_vec(acc.raw_dim(), y).ok()
-}
-
 /// MatMulInteger, then the unfused graph's Cast to F32, Mul by `a_scale *
-/// b_scale` and Add of the bias. The MatMulInteger runs from the B the
-/// session packed when it holds one, and never reads `b` then.
+/// b_scale` and Add of the bias, as those ops: the path for operands
+/// `qgemm_f32` doesn't take. The MatMulInteger runs from the B the session
+/// packed when it holds one, and never reads `b` then.
 #[allow(clippy::too_many_arguments)]
 fn to_float(
     node: &Node,
@@ -172,9 +253,7 @@ fn to_float(
             node.op_type
         )));
     };
-    if let Some(y) = scaled(&acc, a_scale, b_scale, bias) {
-        return Ok(vec![Tensor::F32(y)]);
-    }
+    I32_INTERMEDIATES.fetch_add(1, Ordering::Relaxed);
     let cast = Tensor::F32(acc.mapv(|v| v as f32));
     let s = binary(
         node,
@@ -190,7 +269,8 @@ fn to_float(
 }
 
 /// MatMulIntegerToFloat: A, B, A's scale, B's scale, A's zero point, B's
-/// zero point and an optional bias, in ORT's input order.
+/// zero point and an optional bias, in ORT's input order. A is packed in
+/// B's layout and the result written by `qgemm_f32` when every operand fits.
 pub(crate) fn matmul_integer_to_float(
     node: &Node,
     inputs: &[Option<&Tensor>],
@@ -201,12 +281,119 @@ pub(crate) fn matmul_integer_to_float(
         Node::input(inputs, 2)?,
         Node::input(inputs, 3)?,
     );
-    to_float(node, a, get(1), a_scale, get(4), b_scale, get(5), get(6))
+    let (a_zp, b_zp, bias) = (get(4), get(5), get(6));
+    let qa = match a {
+        Tensor::U8(x) => x.as_slice().map(|s| (QA::U8(s), x.shape())),
+        Tensor::I8(x) => x.as_slice().map(|s| (QA::I8(s), x.shape())),
+        _ => None,
+    };
+    if let Some((qa, shape)) = qa
+        && let Some(f) = fast(node, shape, b_scale, b_zp, bias)
+        && let Some(a_scale) = row_values(a_scale, shape.len(), f.packed.n())
+        && let Some(a_zero) = per_tensor_zero_point(qa, a_zp, shape)
+    {
+        f.check()?;
+        let pa = pack_a(qa, f.rows, f.packed.k(), f.packed.layout()).map_err(quant::cpu_err)?;
+        return f.run(&pa, a_zero, a_scale);
+    }
+    to_float(node, a, get(1), a_scale, a_zp, b_scale, b_zp, bias)
+}
+
+/// A's zero point as one value, per MatMulInteger's rules for an A of
+/// `shape`; `None` when it is per row or invalid (`to_float` reports that).
+fn per_tensor_zero_point(a: QA, zp: Option<&Tensor>, shape: &[usize]) -> Option<i32> {
+    let (zps, per_row) = match a {
+        QA::U8(_) => quant::matmul_zero_points::<u8>("a_zero_point", zp, shape, 1),
+        QA::I8(_) => quant::matmul_zero_points::<i8>("a_zero_point", zp, shape, 1),
+    }
+    .ok()?;
+    match zps.as_slice() {
+        &[z] if !per_row => Some(z),
+        _ => None,
+    }
+}
+
+/// A quantised, packed A with its scale and zero point (`quantize_pack_a`).
+type QuantisedA = Rc<(PackedA, f32, u8)>;
+
+thread_local! {
+    /// The run whose nodes this thread runs: its quantised As still to be
+    /// read, by the name of the value quantised, with how many readers have
+    /// yet to take each. `None` outside a run.
+    static SHARED_A: RefCell<Option<HashMap<String, (usize, QuantisedA)>>> =
+        const { RefCell::new(None) };
+}
+
+/// Installs an empty `SHARED_A` for one run's nodes on this thread, and puts
+/// back what was there (a run nested on a pool worker) when dropped.
+pub(crate) struct SharedAScope(Option<HashMap<String, (usize, QuantisedA)>>);
+
+impl SharedAScope {
+    pub(crate) fn enter() -> SharedAScope {
+        let outer = SHARED_A
+            .try_with(|s| s.borrow_mut().replace(HashMap::new()))
+            .ok()
+            .flatten();
+        SharedAScope(outer)
+    }
+}
+
+impl Drop for SharedAScope {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        let _ = SHARED_A.try_with(|s| *s.borrow_mut() = outer);
+    }
+}
+
+/// `quantize()` of the value `name`, which `readers` DynamicQuantizeMatMuls
+/// quantise in this run: the first makes it, the others take it, and the
+/// last one's take drops it. Each checks the shape it needs, so a mismatch
+/// (which the optimiser never makes) only costs a quantisation of its own.
+fn shared_a(
+    name: &str,
+    readers: usize,
+    fits: impl Fn(&PackedA) -> bool,
+    quantize: impl FnOnce() -> Result<(PackedA, f32, u8)>,
+) -> Result<QuantisedA> {
+    if readers < 2 {
+        return Ok(Rc::new(quantize()?));
+    }
+    let taken = SHARED_A
+        .try_with(|s| {
+            let mut s = s.borrow_mut();
+            let map = s.as_mut()?;
+            let (left, a) = map.get_mut(name)?;
+            if !fits(&a.0) {
+                return None;
+            }
+            let a = Rc::clone(a);
+            *left -= 1;
+            if *left == 0 {
+                map.remove(name);
+            }
+            Some(a)
+        })
+        .ok()
+        .flatten();
+    if let Some(a) = taken {
+        return Ok(a);
+    }
+    let a = Rc::new(quantize()?);
+    // A reader the shared A doesn't fit keeps its own and leaves the entry to the others.
+    let _ = SHARED_A.try_with(|s| {
+        if let Some(map) = s.borrow_mut().as_mut() {
+            map.entry(name.to_string())
+                .or_insert_with(|| (readers - 1, Rc::clone(&a)));
+        }
+    });
+    Ok(a)
 }
 
 /// DynamicQuantizeMatMul: A (F32), B, B's scale, B's zero point and an
-/// optional bias. A is quantised by DynamicQuantizeLinear itself, so the
-/// result is the unfused graph's.
+/// optional bias. A is quantised as DynamicQuantizeLinear does, straight into
+/// B's packed layout (`quantize_pack_a`), when every operand fits
+/// `qgemm_f32`; else by DynamicQuantizeLinear itself, then `to_float`. Either
+/// way the result is the unfused graph's.
 pub(crate) fn dynamic_quantize_matmul(
     node: &Node,
     inputs: &[Option<&Tensor>],
@@ -214,6 +401,24 @@ pub(crate) fn dynamic_quantize_matmul(
     let get = |k: usize| inputs.get(k).copied().flatten();
     let x = Node::input(inputs, 0)?;
     let b_scale = Node::input(inputs, 2)?;
+    if let Tensor::F32(xa) = x
+        && let Some(f) = fast(node, xa.shape(), b_scale, get(3), get(4))
+    {
+        f.check()?;
+        let (k, layout) = (f.packed.k(), f.packed.layout());
+        let fits = |a: &PackedA| a.m() == f.rows && a.k() == k && a.layout() == layout;
+        let qa = shared_a(&node.proto.input[0], node.cache.a_readers, fits, || {
+            // A strided view is copied to row-major first.
+            if !xa.is_standard_layout() {
+                count_copy(xa.len());
+            }
+            let xa = xa.as_standard_layout();
+            let xs = xa.as_slice().expect("standard layout is contiguous");
+            quantize_pack_a(xs, f.rows, k, layout).map_err(quant::cpu_err)
+        })?;
+        let (pa, a_scale, a_zero) = &*qa;
+        return f.run(pa, i32::from(*a_zero), &[*a_scale]);
+    }
     let q = quant::dynamic_quantize_linear(node, &[Some(x)])?;
     let [a, a_scale, a_zp] = q.as_slice() else {
         return Err(TurbonnxError::Model(format!(
@@ -240,8 +445,29 @@ mod tests {
     use ndarray::{ArrayD, IxDyn};
     use turbonnx_cpu::BinOp;
 
-    use super::{Node, binary, proto};
+    use super::{Node, SharedAScope, binary, proto, shared_a};
     use crate::tensor::Tensor;
+
+    /// A reader whose packed A doesn't fit quantises its own and leaves
+    /// the shared entry to the readers it fits.
+    #[test]
+    fn shared_a_miss_keeps_the_entry() {
+        let _scope = SharedAScope::enter();
+        let pack = |v: f32| {
+            move || {
+                turbonnx_cpu::quantize_pack_a(&[v; 8], 1, 8, turbonnx_cpu::Layout::Dot4)
+                    .map_err(crate::ops::quant::cpu_err)
+            }
+        };
+        let first = shared_a("x", 3, |_| true, pack(1.0)).unwrap();
+        let miss = shared_a("x", 3, |_| false, pack(2.0)).unwrap();
+        let last = shared_a("x", 3, |_| true, pack(3.0)).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&first, &miss));
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &last),
+            "the miss replaced the shared A"
+        );
+    }
 
     /// Only Add and Mul have an unfused step; anything else is refused, not
     /// run as one of them.

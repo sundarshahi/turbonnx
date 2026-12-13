@@ -8,8 +8,9 @@ mod common;
 use common::{
     assert_close, run_node, run_node_tests, run_node_with_inits, t_f32, t_i8, t_i32, t_u8,
 };
-use turbonnx_onnx::onnx::{AttributeProto, NodeProto};
-use turbonnx_onnx::{Tensor, TurbonnxError, ops};
+use turbonnx_onnx::__private::onnx::{AttributeProto, NodeProto};
+use turbonnx_onnx::__private::ops;
+use turbonnx_onnx::{Tensor, TurbonnxError};
 
 const OPS: &[&str] = &["DynamicQuantizeLinear", "MatMulInteger", "ConvInteger"];
 
@@ -222,6 +223,33 @@ fn dynamic_quantize_inf_and_zero_scale() {
     );
     assert_dql(&[0.0, f32::from_bits(1)], &[0, 255], 0, 255);
     assert_dql(&[-3e38, 3e38], &[0, 0], INF, 0);
+}
+
+/// A strided x (a channels-last view, as RF-DETR int8 feeds one) gives its
+/// row-major copy's outputs.
+#[test]
+fn dynamic_quantize_strided_view_matches_row_major() {
+    let v = (0..2 * 24 * 3 * 5)
+        .map(|i| ((i * 37) % 101) as f32 * 0.25 - 9.0)
+        .collect();
+    let Tensor::F32(a) = t_f32(&[2, 24, 3, 5], v) else {
+        unreachable!()
+    };
+    let view = a.permuted_axes(vec![0, 2, 3, 1]);
+    assert!(!view.is_standard_layout());
+    let copy = view.as_standard_layout().into_owned();
+    let proto = NodeProto {
+        input: vec!["x".to_string()],
+        output: ["y", "s", "z"].map(String::from).to_vec(),
+        op_type: "DynamicQuantizeLinear".to_string(),
+        ..Default::default()
+    };
+    let node = ops::Node::new("DynamicQuantizeLinear", 11, &proto);
+    let run = |x: Tensor| {
+        let out = ops::run_op(&node, vec![Some(std::borrow::Cow::Owned(x))]);
+        format!("{:?}", out.expect("DynamicQuantizeLinear"))
+    };
+    assert_eq!(run(Tensor::F32(view)), run(Tensor::F32(copy)));
 }
 
 #[test]
@@ -568,7 +596,17 @@ fn matmul_integer_huge_output_is_err() {
     let big = 1usize << 31;
     let a = Tensor::U8(ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&[big, 0]), vec![]).unwrap());
     let b = Tensor::I8(ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&[0, big]), vec![]).unwrap());
-    assert_shape_err("2^62 i32 outputs", mmi(&a, &b, None, None));
+    let r = mmi(&a, &b, None, None);
+    assert!(
+        matches!(
+            r,
+            Err(TurbonnxError::Budget {
+                kind: turbonnx_onnx::BudgetKind::Tensor,
+                ..
+            })
+        ),
+        "2^62 i32 outputs: expected the per-tensor cap, got {r:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,14 +1066,19 @@ fn conv_integer_rejects_bad_inputs() {
 
 const PACKING_CHILD_ENV: &str = "TURBONNX_PACKING_CAP_CHILD";
 
-/// B's packing is the largest buffer here: one row (A packs to 8 x 8,
-/// written twice, 128 bytes) against 24 columns (B packs to 24 x 8, 192
-/// bytes), a 96-byte output. So a cap of 191 refuses only that packing, on
-/// every path: MatMulInteger with B fed and as an initializer (prepacked),
-/// and ConvInteger with W fed and as an initializer.
+/// Each case's largest buffer is one int8 packing of `bytes`, so a cap of
+/// `bytes - 1` refuses only that packing, on every path: MatMulInteger with
+/// B fed and as an initializer (prepacked), and ConvInteger with W fed and
+/// as an initializer.
+///
+/// B's cases: one row (A packs to 8 x 8, 64 bytes) against 24 columns (B
+/// packs to 24 x 8, 192 bytes), a 96-byte output. A's: 9 rows (A, or
+/// ConvInteger's column matrix, packs to 16 x 8, 128 bytes) against one
+/// column (B packs to 64), a 36-byte output. A one-row A (the per-row
+/// zero-point path) never packs larger than its B, so it has no case here.
 #[test]
-fn int8_b_packings_obey_the_tensor_cap() {
-    for cap in ["191", "192"] {
+fn int8_packings_obey_the_tensor_cap() {
+    for cap in ["127", "128", "191", "192"] {
         let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args(["--exact", "packing_cap_child", "--ignored", "--nocapture"])
             .env(PACKING_CHILD_ENV, "1")
@@ -1053,28 +1096,37 @@ fn int8_b_packings_obey_the_tensor_cap() {
 
 /// A no-op unless the parent set `PACKING_CHILD_ENV`.
 #[test]
-#[ignore = "run by int8_b_packings_obey_the_tensor_cap"]
+#[ignore = "run by int8_packings_obey_the_tensor_cap"]
 fn packing_cap_child() {
     if std::env::var_os(PACKING_CHILD_ENV).is_none() {
         return;
     }
-    let refuse = std::env::var("TURBONNX_MAX_TENSOR_BYTES").unwrap() == "191";
+    let cap: usize = std::env::var("TURBONNX_MAX_TENSOR_BYTES")
+        .unwrap()
+        .parse()
+        .unwrap();
+    // (op, A or X shape, B or W shape, largest packing's bytes, output values)
     let cases = [
-        ("MatMulInteger", vec![1, 1], vec![1, 24]),
-        ("ConvInteger", vec![1, 1, 1, 1], vec![24, 1, 1, 1]),
+        ("MatMulInteger", vec![1, 1], vec![1, 24], 192, 24),
+        ("ConvInteger", vec![1, 1, 1, 1], vec![24, 1, 1, 1], 192, 24),
+        ("MatMulInteger", vec![9, 1], vec![1, 1], 128, 9),
+        ("ConvInteger", vec![1, 1, 3, 3], vec![1, 1, 1, 1], 128, 9),
     ];
-    for (op, sa, sb) in cases {
+    for (op, sa, sb, bytes, len) in cases {
         for inits in [&[][..], &[1]] {
             let a = t_u8(&sa, vec![3; sa.iter().product()]);
             let b = t_u8(&sb, vec![5; sb.iter().product()]);
             let got = run_node_with_inits(op, 13, vec![], vec![a, b], 1, inits);
-            let what = format!("{op}, initializers {inits:?}");
-            if refuse {
+            let what = format!("{op} {sa:?} x {sb:?}, initializers {inits:?}, cap {cap}");
+            if cap < bytes {
                 let err = got.expect_err(&what).to_string();
-                assert!(err.contains("192 bytes exceeds"), "{what}: {err}");
+                assert!(
+                    err.contains(&format!("{bytes} bytes exceeds")),
+                    "{what}: {err}"
+                );
             } else {
                 let got = got.expect(&what);
-                assert_eq!(got[0].len(), 24, "{what}");
+                assert_eq!(got[0].len(), len, "{what}");
             }
         }
     }

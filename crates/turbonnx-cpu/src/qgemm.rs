@@ -1,4 +1,4 @@
-// Ported from onnxruntime v1.32.0 onnxruntime/core/mlas/lib/qgemm.cpp and onnxruntime/core/mlas/lib/qgemm.h (the work partition). Copyright (c) Microsoft Corporation. Licensed under the MIT License.
+// Ported from onnxruntime v1.32.0 onnxruntime/core/mlas/lib/qgemm.cpp and onnxruntime/core/mlas/lib/qgemm.h (the work partition and cache blocking), with the SDOT strides of onnxruntime/core/mlas/lib/qgemm_kernel_udot.cpp. Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 
 //! Packed int8 GEMM for MatMulInteger and ConvInteger:
 //! `out[i][j] = Σ_k (a[i][k] − a_zero)·(b[k][j] − b_zero[j])` in wrapping i32.
@@ -11,15 +11,24 @@
 //! tile order and every thread split.
 //!
 //! Layout: k is padded with zeros to a multiple of 8. B is packed once in panels of 8 columns,
-//! A per call in panels of 8 rows; within a panel, each 8-deep k block holds 8 bytes per column
-//! (row). That is SMMLA's operand layout (a pair of rows fills one 16-byte register). SDOT reads
-//! the same B and an A packed with each row's 8 bytes written twice.
+//! A per call in panels of 8 rows (`PackedA`; `quantize_pack_a` quantises an f32 A straight
+//! into them), both in B's `Layout`; each 8-deep k block of a panel is 64 bytes. `Mmla8` holds 8 bytes per column (row), SMMLA's operand layout: a pair of rows fills
+//! one 16-byte register. `Dot4` holds 4 bytes per column (row) for k 0-3, then for k 4-7: one
+//! register is 4 columns (rows) of a 4-deep step, MLAS's by-element SDOT layout. `pack_b` picks
+//! the layout the effective level's fastest kernel reads; any ISA reads either, through the
+//! scalar reader when its own kernel can't.
+//!
+//! Each finished tile goes to one epilogue: the corrected i32 sums (`qgemm`), or their f32
+//! `sum * scale + bias` (`qgemm_f32`), written once.
 
 #[cfg(target_arch = "aarch64")]
 mod dotprod;
 #[cfg(target_arch = "aarch64")]
 mod i8mm;
 mod scalar;
+
+use std::mem::MaybeUninit;
+use std::ops::Range;
 
 use rayon::prelude::*;
 use turbonnx_core::{Result, TurbonnxError};
@@ -32,16 +41,28 @@ const NR: usize = 8;
 const KB: usize = 8;
 const TILE: usize = MR * NR;
 
-/// Below this many multiply-adds a call runs on the calling thread only.
-const PAR_MIN_MACS: usize = 1 << 18;
-/// Multiply-adds per thread a call is split for (`MLAS_QGEMM_THREAD_COMPLEXITY`).
-const THREAD_MACS: usize = 64 * 1024;
+/// The SDOT path's cache block (MLAS `MLAS_GEMM_U8X8_KERNEL_UDOT::Strides`, 24 x 128 x 256), in
+/// row panels, column panels and k blocks, looped column block, row block, then k block (MLAS
+/// loops k block, column block, row block). Per k block, A's 24 x 256 bytes and B's 128 x 256
+/// (32 KB) are what the block's 3 x 16 tiles read, summing their part of k into i32, which is
+/// exact; B's block is reused across 24 rows, so a thread re-reads B's whole column strip from
+/// L2 once per 24 rows, where MLAS reads it once per part. MLAS's order measured 0.62-0.73x of
+/// this one on an M2 (G1 Task 2 fix round 1) with the partial sums kept in `out`.
+const DOT_PANELS_M: usize = 24 / MR;
+const DOT_PANELS_N: usize = 128 / NR;
+const DOT_BLOCKS_K: usize = 256 / KB;
+
+/// The SMMLA and scalar paths' A block: about this many bytes of row panels stay in L1 while
+/// every column panel passes. On an M2 at 1T, 16-64 KB ran the RF-DETR and STT shapes
+/// 1.006-1.02x the unblocked loop; 32 KB is a quarter of its L1D and half a Neoverse V1's.
+const A_BLOCK: usize = 32 * 1024;
+
 /// Column panels per block a thread takes (`MLAS_QGEMM_STRIDEN_THREAD_ALIGN`, 16 columns).
 const COL_ALIGN: usize = 16 / NR;
-/// Parts per pool thread at most. On Apple M2 Pro (6 performance, 4 efficiency cores) at 10
-/// threads, MLAS's one part per thread ran STT's and RF-DETR int8's shapes 1.0-1.4x slower than
-/// a split per tile; 8 parts per thread ran them 0.59-1.02x of it (Task 8e report).
-const PARTS_PER_THREAD: usize = 8;
+/// Up to this many rows, a product whose 1-D split leaves fewer than `MIN_PARTS_PER_THREAD`
+/// parts per thread is split on its other axis too.
+const SMALL_M: usize = 300;
+const MIN_PARTS_PER_THREAD: usize = 2;
 
 /// An 8-bit operand, row-major unless a function says otherwise.
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +88,36 @@ impl QA<'_> {
     }
 }
 
+/// What a packing reads: 8-bit values, or f32 values it quantises as DynamicQuantizeLinear
+/// does at this scale and zero point (NEON when `neon`, `caps()` read once by the caller).
+#[derive(Clone, Copy)]
+enum Src<'a> {
+    Q(QA<'a>),
+    Dql {
+        x: &'a [f32],
+        scale: f32,
+        zero_point: u8,
+        neon: bool,
+    },
+}
+
+impl Src<'_> {
+    fn len(self) -> usize {
+        match self {
+            Src::Q(q) => q.len(),
+            Src::Dql { x, .. } => x.len(),
+        }
+    }
+
+    /// DynamicQuantizeLinear gives u8.
+    fn shift(self) -> i32 {
+        match self {
+            Src::Q(q) => q.shift(),
+            Src::Dql { .. } => 128,
+        }
+    }
+}
+
 /// The kernel a call runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {
@@ -79,21 +130,19 @@ pub enum Isa {
 }
 
 impl Isa {
-    /// Whether this host can run it.
+    /// Whether this host can run it at the effective ISA level (`isa::caps`: detected, capped
+    /// by `TURBONNX_ISA`).
     pub fn is_supported(self) -> bool {
+        let caps = crate::isa::caps();
         match self {
             Isa::Scalar => true,
-            #[cfg(target_arch = "aarch64")]
-            Isa::Dotprod => std::arch::is_aarch64_feature_detected!("dotprod"),
-            #[cfg(target_arch = "aarch64")]
-            Isa::I8mm => std::arch::is_aarch64_feature_detected!("i8mm"),
-            #[cfg(not(target_arch = "aarch64"))]
-            _ => false,
+            Isa::Dotprod => caps.dotprod,
+            Isa::I8mm => caps.i8mm,
         }
     }
 }
 
-/// The fastest kernel this host supports: I8MM, then dotprod, then scalar.
+/// The fastest kernel the effective ISA level allows: I8MM, then dotprod, then scalar.
 pub fn best_isa() -> Isa {
     [Isa::I8mm, Isa::Dotprod]
         .into_iter()
@@ -101,13 +150,43 @@ pub fn best_isa() -> Isa {
         .unwrap_or(Isa::Scalar)
 }
 
-/// B (`[k, n]`) packed for every ISA, with its column sums.
+/// How a packed 8-deep k block lays out its 8 columns (or rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Layout {
+    /// [k/8][8 columns][8 bytes]: SMMLA's operand layout.
+    Mmla8,
+    /// [k/4][8 columns][4 bytes]: by-element SDOT (MLAS N1).
+    Dot4,
+}
+
+impl Layout {
+    /// Bytes of one column (row) side by side: a block is `KB / group` runs of `8 x group`.
+    fn group(self) -> usize {
+        match self {
+            Layout::Mmla8 => 8,
+            Layout::Dot4 => 4,
+        }
+    }
+
+    /// What the effective level's fastest kernel reads: SMMLA's with I8MM, else SDOT's.
+    fn for_caps() -> Layout {
+        if crate::isa::caps().i8mm {
+            Layout::Mmla8
+        } else {
+            Layout::Dot4
+        }
+    }
+}
+
+/// B (`[k, n]`) packed in one `Layout`, with its column sums.
 #[derive(Debug)]
 pub struct PackedB {
     k: usize,
     n: usize,
     /// 128 when B was u8, 0 when i8.
     shift: i32,
+    layout: Layout,
     data: Vec<i8>,
     colsum: Vec<i32>,
 }
@@ -125,6 +204,85 @@ impl PackedB {
     pub fn is_signed(&self) -> bool {
         self.shift == 0
     }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        self.data.len() + self.colsum.len() * 4
+    }
+}
+
+/// A (`[m, k]`) packed in one `Layout`, with its row sums: `pack_a` or `quantize_pack_a`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackedA {
+    m: usize,
+    k: usize,
+    /// 128 when A was u8, 0 when i8.
+    shift: i32,
+    layout: Layout,
+    data: Vec<i8>,
+    rowsum: Vec<i32>,
+}
+
+impl PackedA {
+    pub fn m(&self) -> usize {
+        self.m
+    }
+
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+}
+
+/// Packs A given row-major as `[m, k]` in `layout`, which must be the `PackedB`'s it runs with.
+pub fn pack_a(a: QA, m: usize, k: usize, layout: Layout) -> Result<PackedA> {
+    pack_a_from(Src::Q(a), m, k, false, layout)
+}
+
+/// DynamicQuantizeLinear's exact u8 quantisation of `x` (`[m, k]` row-major), written straight
+/// into packed panels: no `[m, k]` u8 tensor is made. Returns the packing, the scale and the
+/// zero point, each the bits `dynamic_quantize_linear` gives.
+pub fn quantize_pack_a(
+    x: &[f32],
+    m: usize,
+    k: usize,
+    layout: Layout,
+) -> Result<(PackedA, f32, u8)> {
+    let neon = crate::isa::caps().neon;
+    let (scale, zero_point) = crate::dql::params(x, neon);
+    let src = Src::Dql {
+        x,
+        scale,
+        zero_point,
+        neon,
+    };
+    Ok((pack_a_from(src, m, k, false, layout)?, scale, zero_point))
+}
+
+/// A packed from `[m, k]`, or from `[k, m]` with `a_t`.
+fn pack_a_from(src: Src, m: usize, k: usize, a_t: bool, layout: Layout) -> Result<PackedA> {
+    if src.len() != product(m, k)? {
+        return Err(shape_err(&format!(
+            "A has {} values, expected {m} x {k}",
+            src.len()
+        )));
+    }
+    let (data, rowsum) = pack_panels(src, m, k, a_t, layout)?;
+    Ok(PackedA {
+        m,
+        k,
+        shift: src.shift(),
+        layout,
+        data,
+        rowsum,
+    })
 }
 
 fn shape_err(what: &str) -> TurbonnxError {
@@ -145,28 +303,34 @@ fn zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
     Ok(v)
 }
 
-/// The bytes a packing of `rows` rows of `k` values takes, rows padded to panels of 8 and k to
-/// blocks of 8, or `None` on overflow. `a` gives A's worst case, each block written twice (as for
-/// Dotprod); B's packing never is. With k = 1 that is up to 16 bytes per input byte, so a caller
-/// that caps tensor sizes checks this first.
-pub fn packed_bytes(rows: usize, k: usize, a: bool) -> Option<usize> {
+/// The bytes a packing of `rows` rows of `k` values takes, A's or B's, in either layout: rows
+/// padded to panels of 8 and k to blocks of 8, or `None` on overflow. With k = 1 that is up to 64
+/// bytes per input byte, so a caller that caps tensor sizes checks this first.
+pub fn packed_bytes(rows: usize, k: usize) -> Option<usize> {
     rows.div_ceil(MR)
         .checked_mul(MR)?
         .checked_mul(k.div_ceil(KB))?
-        .checked_mul(if a { 2 * KB } else { KB })
+        .checked_mul(KB)
 }
 
-/// Packs B given row-major as `[k, n]`.
+/// Packs B given row-major as `[k, n]`, in the layout of the effective level (`isa::caps`).
 pub fn pack_b(b: QA, k: usize, n: usize) -> Result<PackedB> {
-    pack_b_from(b, k, n, true)
+    pack_b_from(b, k, n, true, Layout::for_caps())
 }
 
-/// Packs B given as its transpose `[n, k]` (a weight in `[out, in]` layout).
+/// Packs B given as its transpose `[n, k]` (a weight in `[out, in]` layout), in the layout of
+/// the effective level.
 pub fn pack_b_transposed(b_t: QA, k: usize, n: usize) -> Result<PackedB> {
-    pack_b_from(b_t, k, n, false)
+    pack_b_from(b_t, k, n, false, Layout::for_caps())
 }
 
-fn pack_b_from(b: QA, k: usize, n: usize, k_major: bool) -> Result<PackedB> {
+/// `pack_b` in a given layout, whatever the level: for tests.
+#[doc(hidden)]
+pub fn pack_b_with(b: QA, k: usize, n: usize, layout: Layout) -> Result<PackedB> {
+    pack_b_from(b, k, n, true, layout)
+}
+
+fn pack_b_from(b: QA, k: usize, n: usize, k_major: bool, layout: Layout) -> Result<PackedB> {
     if b.len() != product(k, n)? {
         return Err(shape_err(&format!(
             "B has {} values, expected {k} x {n}",
@@ -174,45 +338,51 @@ fn pack_b_from(b: QA, k: usize, n: usize, k_major: bool) -> Result<PackedB> {
         )));
     }
     // A column of B is a packed "row": with `k_major` its values sit `n` apart.
-    let (data, colsum) = pack_panels(b, n, k, k_major, false)?;
+    let (data, colsum) = pack_panels(Src::Q(b), n, k, k_major, layout)?;
     Ok(PackedB {
         k,
         n,
         shift: b.shift(),
+        layout,
         data,
         colsum,
     })
 }
 
 /// Packs `rows` rows of `k` values from `src`, which holds them row-major (`[rows, k]`) or,
-/// with `k_major`, as `[k, rows]`. Panels of `MR` rows; per k block, 8 bytes per row (16 with
-/// `dup`: the 8 bytes twice). Padding is 0. Also returns each row's wrapping sum.
+/// with `k_major`, as `[k, rows]` (8-bit values only). Panels of `MR` rows; per k block, 8
+/// bytes per row in `layout`. Padding is 0. Also returns each row's wrapping sum, padded with
+/// zeros to whole panels. An f32 `src`
+/// is quantised 8 values at a time straight into its row's blocks.
 ///
 /// With `k == 0` it returns two empty buffers: `rows` then bounds no data, and `gemm` never
 /// reads a k = 0 packing.
 fn pack_panels(
-    src: QA,
+    src: Src,
     rows: usize,
     k: usize,
     k_major: bool,
-    dup: bool,
+    layout: Layout,
 ) -> Result<(Vec<i8>, Vec<i32>)> {
     // XOR with `mask` maps a byte to its i8 value: u8 `x` to `x − 128`, i8 to itself.
     let (bytes, mask): (&[u8], u8) = match src {
-        QA::U8(s) => (s, 0x80),
+        Src::Q(QA::U8(s)) => (s, 0x80),
         // SAFETY: i8 and u8 have the same size and alignment, and every bit pattern is valid
         // for both.
-        QA::I8(s) => (
+        Src::Q(QA::I8(s)) => (
             unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), s.len()) },
             0,
         ),
+        // Quantised to u8 row by row below.
+        Src::Dql { .. } => (&[], 0x80),
     };
+    debug_assert!(!k_major || matches!(src, Src::Q(_)));
     if k == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let width = if dup { 2 * KB } else { KB };
+    let group = layout.group();
     let kblocks = k.div_ceil(KB);
-    let block_len = MR * width;
+    let block_len = MR * KB;
     let panel_len = product(kblocks, block_len)?;
     let panels = rows.div_ceil(MR);
     let mut data: Vec<i8> = zeroed(product(panels, panel_len)?)?;
@@ -220,13 +390,20 @@ fn pack_panels(
     {
         let pack_panel = |(p, (dst, sum)): (usize, (&mut [i8], &mut [i32]))| {
             let live = MR.min(rows - p * MR);
+            // Copied in: read through the capture, `mask` was reloaded after every store.
+            let (mask, flip) = (mask, u64::from(mask) * 0x0101_0101_0101_0101);
             // Writes row `r`'s k block `kb`; padding bytes arrive as `mask`, so they map to 0.
             let mut put = |kb: usize, r: usize, raw: [u8; KB]| {
-                let v = raw.map(|x| (x ^ mask) as i8);
-                let at = kb * block_len + r * width;
-                dst[at..at + KB].copy_from_slice(&v);
-                if dup {
-                    dst[at + KB..at + 2 * KB].copy_from_slice(&v);
+                let v = (u64::from_ne_bytes(raw) ^ flip)
+                    .to_ne_bytes()
+                    .map(|x| x as i8);
+                let at = kb * block_len + r * group;
+                match layout {
+                    Layout::Mmla8 => dst[at..at + KB].copy_from_slice(&v),
+                    Layout::Dot4 => {
+                        dst[at..at + 4].copy_from_slice(&v[..4]);
+                        dst[at + MR * 4..at + MR * 4 + 4].copy_from_slice(&v[4..]);
+                    }
                 }
             };
             if k_major {
@@ -248,8 +425,8 @@ fn pack_panels(
                     }
                 }
             } else {
-                for (r, s) in sum.iter_mut().enumerate().take(live) {
-                    let src = &bytes[(p * MR + r) * k..(p * MR + r + 1) * k];
+                // Row `r` of the panel, from its k bytes `src`.
+                let mut pack_row = |r: usize, s: &mut i32, src: &[u8]| {
                     *s = src.iter().fold(0i32, |acc, &x| {
                         acc.wrapping_add(i32::from((x ^ mask) as i8))
                     });
@@ -262,23 +439,45 @@ fn pack_panels(
                         raw[..tail.len()].copy_from_slice(tail);
                         put(k / KB, r, raw);
                     }
+                };
+                let rows = sum.iter_mut().enumerate().take(live);
+                if let Src::Dql {
+                    x,
+                    scale,
+                    zero_point,
+                    neon,
+                } = src
+                {
+                    for (r, s) in rows {
+                        let x = &x[(p * MR + r) * k..][..k];
+                        *s = crate::dql::quantize_blocks(x, scale, zero_point, neon, |kb, raw| {
+                            put(kb, r, raw)
+                        });
+                    }
+                } else {
+                    for (r, s) in rows {
+                        pack_row(r, s, &bytes[(p * MR + r) * k..][..k]);
+                    }
                 }
             }
         };
-        // Handing work to the pool costs microseconds: worth it only for a large operand.
-        if data.len() < PAR_MIN_MACS || rayon::current_num_threads() == 1 {
+        // The bytes written, or the f32s read when the packing quantises.
+        let work = data.len() * if matches!(src, Src::Dql { .. }) { 4 } else { 1 };
+        let panels = sums.len() / MR;
+        let parts = crate::par::parts(work, crate::par::Work::Bytes, panels);
+        if parts > 1 {
+            data.par_chunks_mut(panel_len)
+                .zip(sums.par_chunks_mut(MR))
+                .enumerate()
+                .with_min_len(panels.div_ceil(parts))
+                .for_each(pack_panel);
+        } else {
             data.chunks_mut(panel_len)
                 .zip(sums.chunks_mut(MR))
                 .enumerate()
                 .for_each(pack_panel);
-        } else {
-            data.par_chunks_mut(panel_len)
-                .zip(sums.par_chunks_mut(MR))
-                .enumerate()
-                .for_each(pack_panel);
         }
     }
-    sums.truncate(rows);
     Ok((data, sums))
 }
 
@@ -296,7 +495,14 @@ pub fn qgemm(
     b_zero: &[i32],
     out: &mut [i32],
 ) -> Result<()> {
-    gemm(isa, m, a, false, a_zero, b, b_zero, out, false)
+    let a = pack_a_from(Src::Q(a), m, b.k, false, b.layout)?;
+    let (n, len, dst) = (b.n, out.len(), Out(out.as_mut_ptr()));
+    let neon = crate::isa::caps().neon;
+    gemm(isa, &a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
+        // SAFETY: rows i0..i0 + rows, columns j0..j0 + cols of `[m, n]`: inside it (`gemm`
+        // checked its length), and only this tile writes them.
+        unsafe { emit_i32(t, rows, cols, dst, i0 * n + j0, n, neon) }
+    })
 }
 
 /// `qgemm` with A given as its transpose `[k, m]` and the result written as its transpose
@@ -310,50 +516,379 @@ pub fn qgemm_transposed(
     b_zero: &[i32],
     out_t: &mut [i32],
 ) -> Result<()> {
-    gemm(isa, m, a_t, true, a_zero, b, b_zero, out_t, true)
+    let a = pack_a_from(Src::Q(a_t), m, b.k, true, b.layout)?;
+    let (len, dst) = (out_t.len(), Out(out_t.as_mut_ptr()));
+    gemm(isa, &a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
+        let t: [[i32; NR]; MR] = std::array::from_fn(|r| t.row(r));
+        for c in 0..cols {
+            // SAFETY: column j0 + c, rows i0..i0 + rows of `[n, m]`: inside it (`gemm` checked
+            // its length), and only this tile writes them.
+            let col = unsafe { dst.run((j0 + c) * m + i0, rows) };
+            for (d, t) in col.iter_mut().zip(&t) {
+                *d = t[c];
+            }
+        }
+    })
+}
+
+/// `out[i][j] = (Σ(a−za)(b−zb[j]) as f32) * scale[j or 0] + bias[j]`, written once: the unfused
+/// graph's MatMulInteger, Cast, Mul and Add, bit for bit. `scale` (one value or one per
+/// column) is the already-multiplied `a_scale * b_scale` the unfused graph's Mul uses; `out` is
+/// row-major `[a.m(), b.n()]`. `a` must be packed in `b`'s layout.
+#[allow(clippy::too_many_arguments)]
+pub fn qgemm_f32(
+    isa: Isa,
+    a: &PackedA,
+    a_zero: i32,
+    b: &PackedB,
+    b_zero: &[i32],
+    scale: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> Result<()> {
+    let len = out.len();
+    // SAFETY: `MaybeUninit<f32>` has `f32`'s layout, and only initialised values are written.
+    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), len) };
+    qgemm_f32_uninit(isa, a, a_zero, b, b_zero, scale, bias, out)
+}
+
+/// `qgemm_f32` into memory not yet written, such as a `Vec`'s spare capacity: on `Ok` every
+/// element of `out` holds its value, so the caller skips zero-filling a buffer it overwrites.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn qgemm_f32_uninit(
+    isa: Isa,
+    a: &PackedA,
+    a_zero: i32,
+    b: &PackedB,
+    b_zero: &[i32],
+    scale: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [MaybeUninit<f32>],
+) -> Result<()> {
+    let n = b.n;
+    if scale.len() != 1 && scale.len() != n {
+        return Err(shape_err(&format!(
+            "{} scales for {n} columns",
+            scale.len()
+        )));
+    }
+    if let Some(bias) = bias.filter(|b| b.len() != n) {
+        return Err(shape_err(&format!(
+            "{} bias values for {n} columns",
+            bias.len()
+        )));
+    }
+    // One value per column, padded to whole tiles, so a tile reads 8-wide arrays and its
+    // loops vectorise; padding columns are never written.
+    let padded = |v: &[f32]| -> Result<Vec<f32>> {
+        let mut p = zeroed(product(n.div_ceil(NR), NR)?)?;
+        for (j, d) in p.iter_mut().take(n).enumerate() {
+            *d = v[if v.len() == 1 { 0 } else { j }];
+        }
+        Ok(p)
+    };
+    let scale = padded(scale)?;
+    let bias = bias.map(padded).transpose()?;
+    let (len, dst) = (out.len(), Out(out.as_mut_ptr()));
+    let neon = crate::isa::caps().neon;
+    gemm(isa, a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
+        let tile = |v: &[f32]| -> [f32; NR] { v[j0..j0 + NR].try_into().expect("padded") };
+        let (scale, bias) = (tile(&scale), bias.as_deref().map(tile));
+        // SAFETY: rows i0..i0 + rows, columns j0..j0 + cols of `[m, n]`: inside it (`gemm`
+        // checked its length), and only this tile writes them.
+        unsafe {
+            emit_f32(
+                t,
+                rows,
+                cols,
+                &scale,
+                bias.as_ref(),
+                dst,
+                i0 * n + j0,
+                n,
+                neon,
+            )
+        }
+    })
+}
+
+/// Writes the first `rows` rows of `t`'s exact sums to `cols` elements each, row `r` from
+/// `start + r * stride` of `dst`: as NEON rows when `neon` (`caps()` read once by the caller).
+///
+/// # Safety
+/// Those elements lie inside the output, and no other thread touches them meanwhile.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn emit_i32(
+    t: &Tile,
+    rows: usize,
+    cols: usize,
+    dst: Out<i32>,
+    start: usize,
+    stride: usize,
+    neon: bool,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if neon {
+        for r in 0..rows {
+            // SAFETY: the caller's contract.
+            let row = unsafe { dst.run(start + r * stride, cols) };
+            let [lo, hi] = t.row_neon::<true>(r);
+            // SAFETY: a whole row has NR = 8 elements, two stores of 4.
+            match <&mut [i32; NR]>::try_from(&mut *row) {
+                Ok(whole) => unsafe {
+                    use core::arch::aarch64::vst1q_s32;
+                    vst1q_s32(whole.as_mut_ptr(), lo);
+                    vst1q_s32(whole.as_mut_ptr().add(4), hi);
+                },
+                Err(_) => put_part(row, &neon::to_array([lo, hi])),
+            }
+        }
+        return;
+    }
+    let _ = neon;
+    for r in 0..rows {
+        // SAFETY: the caller's contract.
+        let row = unsafe { dst.run(start + r * stride, cols) };
+        put_row(row, &t.row(r));
+    }
+}
+
+/// `emit_i32` for `qgemm_f32`: each sum as `bias + (sum as f32) * scale`, or
+/// `(sum as f32) * scale` with no bias (adding 0 would turn a -0 into +0). `bias + y` gives
+/// the unfused Add's bits in either operand order but one: when both are NaN, IEEE keeps the
+/// first one's payload. This is the order the fast path had before Task 3; `to_float`'s Add
+/// takes `y + bias`.
+///
+/// # Safety
+/// As `emit_i32`'s.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn emit_f32(
+    t: &Tile,
+    rows: usize,
+    cols: usize,
+    scale: &[f32; NR],
+    bias: Option<&[f32; NR]>,
+    dst: Out<MaybeUninit<f32>>,
+    start: usize,
+    stride: usize,
+    neon: bool,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if neon {
+        // SAFETY: the caller's contract. One loop per case: an `Option` tested per row became
+        // a select of both sums (about 1 ns per tile at k = 384 on an M2), and B zero points
+        // that are all 0 (symmetric weights) skip their term (RF-DETR int8's shapes ran
+        // 1.01x).
+        unsafe {
+            use neon::emit_f32 as f;
+            let (z, b) = (t.zb != [0; NR], bias.unwrap_or(scale));
+            match (bias.is_some(), z) {
+                (true, true) => f::<true, true>(t, rows, cols, scale, b, dst, start, stride),
+                (true, false) => f::<true, false>(t, rows, cols, scale, b, dst, start, stride),
+                (false, true) => f::<false, true>(t, rows, cols, scale, b, dst, start, stride),
+                (false, false) => f::<false, false>(t, rows, cols, scale, b, dst, start, stride),
+            }
+        }
+        return;
+    }
+    let _ = neon;
+    for r in 0..rows {
+        let t = t.row(r);
+        let y: [f32; NR] = match bias {
+            Some(b) => std::array::from_fn(|c| b[c] + t[c] as f32 * scale[c]),
+            None => std::array::from_fn(|c| t[c] as f32 * scale[c]),
+        };
+        // SAFETY: the caller's contract.
+        let row = unsafe { dst.run(start + r * stride, cols) };
+        put_row(row, &y.map(MaybeUninit::new));
+    }
+}
+
+/// `row = v[..row.len()]`: a whole row is one fixed-size store. A run-time length calls
+/// `memcpy` per row, so the partial rows of edge tiles go through a separate cold function
+/// (inline, LLVM merged both into one `memcpy` call: about 22 ns per tile).
+fn put_row<T: Copy>(row: &mut [T], v: &[T; NR]) {
+    match <&mut [T; NR]>::try_from(&mut *row) {
+        Ok(whole) => *whole = *v,
+        Err(_) => put_part(row, v),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn put_part<T: Copy>(row: &mut [T], v: &[T; NR]) {
+    row.copy_from_slice(&v[..row.len()]);
 }
 
 /// The output, shared by the tiles that write disjoint parts of it.
-#[derive(Clone, Copy)]
-struct Out(*mut i32);
-// SAFETY: every tile writes only its own (row, column) elements, so no two threads touch one.
-unsafe impl Send for Out {}
-unsafe impl Sync for Out {}
+struct Out<T>(*mut T);
 
-impl Out {
+impl<T> Clone for Out<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Out<T> {}
+
+// SAFETY: every tile writes only its own (row, column) elements, so no two threads touch one.
+unsafe impl<T: Send> Send for Out<T> {}
+unsafe impl<T: Send> Sync for Out<T> {}
+
+impl<T> Out<T> {
     /// The `len` elements from `start`.
     ///
     /// # Safety
     /// They lie inside the output, and no other thread touches them while the slice lives.
-    unsafe fn run<'a>(self, start: usize, len: usize) -> &'a mut [i32] {
+    unsafe fn run<'a>(self, start: usize, len: usize) -> &'a mut [T] {
         // SAFETY: the caller's contract.
         unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A finished tile: the kernel's sums `Σa'b'` and the terms that correct them.
+struct Tile<'a> {
+    acc: &'a [i32; TILE],
+    rowsum: [i32; MR],
+    zb: [i32; NR],
+    colterm: [i32; NR],
+}
+
+impl Tile<'_> {
+    /// Row `r`'s exact sums, `Σa'b' − zb·Σa' + colterm`, wrapping. Rows past the tile's own
+    /// give values no one reads.
+    #[inline(always)]
+    fn row(&self, r: usize) -> [i32; NR] {
+        let (acc, s) = (&self.acc.as_chunks::<NR>().0[r], self.rowsum[r]);
+        std::array::from_fn(|c| {
+            acc[c]
+                .wrapping_sub(self.zb[c].wrapping_mul(s))
+                .wrapping_add(self.colterm[c])
+        })
+    }
+
+    /// `row(r)` as two NEON halves, columns 0-3 and 4-7: `(acc + colterm) − zb·s`, which NEON's
+    /// wrapping lanes give bit for bit (LLVM made `row`'s closures half scalar: about 0.45 ns
+    /// per output in `qgemm_f32`). `ZB` false says every `zb` is 0, and drops that term.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn row_neon<const ZB: bool>(&self, r: usize) -> [core::arch::aarch64::int32x4_t; 2] {
+        use core::arch::aarch64::*;
+        let acc = &self.acc.as_chunks::<NR>().0[r];
+        // SAFETY: each load reads 4 of an 8-value array.
+        unsafe {
+            let s = vdupq_n_s32(self.rowsum[r]);
+            let half = |h: usize| {
+                let sum = vaddq_s32(
+                    vld1q_s32(acc.as_ptr().add(4 * h)),
+                    vld1q_s32(self.colterm.as_ptr().add(4 * h)),
+                );
+                if ZB {
+                    vmlsq_s32(sum, vld1q_s32(self.zb.as_ptr().add(4 * h)), s)
+                } else {
+                    sum
+                }
+            };
+            [half(0), half(1)]
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+    use std::mem::MaybeUninit;
+
+    use super::{NR, Out, Tile, put_part};
+
+    /// `super::emit_f32`'s NEON rows, adding `bias` when `BIAS`; `ZB` as `Tile::row_neon`'s.
+    ///
+    /// # Safety
+    /// As `super::emit_f32`'s.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) unsafe fn emit_f32<const BIAS: bool, const ZB: bool>(
+        t: &Tile,
+        rows: usize,
+        cols: usize,
+        scale: &[f32; NR],
+        bias: &[f32; NR],
+        dst: Out<MaybeUninit<f32>>,
+        start: usize,
+        stride: usize,
+    ) {
+        // SAFETY: each load reads 4 of an 8-value array; each store writes 4 of a whole row.
+        unsafe {
+            let sc = [vld1q_f32(scale.as_ptr()), vld1q_f32(scale.as_ptr().add(4))];
+            let bi = [vld1q_f32(bias.as_ptr()), vld1q_f32(bias.as_ptr().add(4))];
+            for r in 0..rows {
+                let [lo, hi] = t.row_neon::<ZB>(r);
+                let mut y = [
+                    vmulq_f32(vcvtq_f32_s32(lo), sc[0]),
+                    vmulq_f32(vcvtq_f32_s32(hi), sc[1]),
+                ];
+                if BIAS {
+                    y = [vaddq_f32(bi[0], y[0]), vaddq_f32(bi[1], y[1])];
+                }
+                let row = dst.run(start + r * stride, cols);
+                match <&mut [MaybeUninit<f32>; NR]>::try_from(&mut *row) {
+                    Ok(whole) => {
+                        let p = whole.as_mut_ptr().cast::<f32>();
+                        vst1q_f32(p, y[0]);
+                        vst1q_f32(p.add(4), y[1]);
+                    }
+                    Err(_) => {
+                        let mut v = [0f32; NR];
+                        vst1q_f32(v.as_mut_ptr(), y[0]);
+                        vst1q_f32(v.as_mut_ptr().add(4), y[1]);
+                        put_part(row, &v.map(MaybeUninit::new));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two halves as one row.
+    #[inline(always)]
+    pub(super) fn to_array([lo, hi]: [int32x4_t; 2]) -> [i32; NR] {
+        let mut v = [0; NR];
+        // SAFETY: two stores of 4 into an 8-value array.
+        unsafe {
+            vst1q_s32(v.as_mut_ptr(), lo);
+            vst1q_s32(v.as_mut_ptr().add(4), hi);
+        }
+        v
+    }
+}
+
+/// `(a − a_zero)·(b − b_zero)`: each finished tile goes to `emit(i0, j0, rows, cols, tile)`
+/// once, `tile.row(r)[c]` being row i0 + r, column j0 + c, from whichever thread computed it.
+/// `out_len` is the length of the output `emit` writes, checked to be m x n.
 fn gemm(
     isa: Isa,
-    m: usize,
-    a: QA,
-    a_t: bool,
+    a: &PackedA,
     a_zero: i32,
     b: &PackedB,
     b_zero: &[i32],
-    out: &mut [i32],
-    out_t: bool,
+    out_len: usize,
+    emit: impl Fn(usize, usize, usize, usize, &Tile) + Sync,
 ) -> Result<()> {
-    let (k, n) = (b.k, b.n);
-    if a.len() != product(m, k)? {
+    let (m, k, n) = (a.m, b.k, b.n);
+    if a.k != k {
+        return Err(shape_err(&format!("A has k = {}, B has k = {k}", a.k)));
+    }
+    if a.layout != b.layout {
         return Err(shape_err(&format!(
-            "A has {} values, expected {m} x {k}",
-            a.len()
+            "A is packed {:?}, B {:?}",
+            a.layout, b.layout
         )));
     }
-    if out.len() != product(m, n)? {
+    if out_len != product(m, n)? {
         return Err(shape_err(&format!(
-            "out has {} values, expected {m} x {n}",
-            out.len()
+            "out has {out_len} values, expected {m} x {n}"
         )));
     }
     if b_zero.len() != 1 && b_zero.len() != n {
@@ -365,17 +900,42 @@ fn gemm(
     if m == 0 || n == 0 {
         return Ok(());
     }
+    let (mp, np) = (m.div_ceil(MR), n.div_ceil(NR));
+    let tile_size = |p: usize, q: usize| (MR.min(m - p * MR), NR.min(n - q * NR));
     if k == 0 {
-        out.fill(0);
+        // Every sum is empty: 0.
+        for p in 0..mp {
+            for q in 0..np {
+                let (rows, cols) = tile_size(p, q);
+                let tile = Tile {
+                    acc: &[0; TILE],
+                    rowsum: [0; MR],
+                    zb: [0; NR],
+                    colterm: [0; NR],
+                };
+                emit(p * MR, q * NR, rows, cols, &tile);
+            }
+        }
         return Ok(());
     }
-    let isa = runnable(isa, Isa::is_supported);
-    let (pa, rowsum) = pack_panels(a, m, k, a_t, isa == Isa::Dotprod)?;
+    // The ISA's own kernel when it reads B's layout, else that layout's scalar reader; decided
+    // once per call, not per tile.
+    let isa = match (runnable(isa, Isa::is_supported), b.layout) {
+        (Isa::I8mm, Layout::Mmla8) => Isa::I8mm,
+        (Isa::Dotprod, Layout::Dot4) => Isa::Dotprod,
+        _ => Isa::Scalar,
+    };
 
     // Wrapping i32 is arithmetic mod 2^32, so `k` truncated to 32 bits is exact here.
-    let za = a_zero.wrapping_sub(a.shift());
-    let zb: Vec<i32> = (0..n)
-        .map(|j| b_zero[if b_zero.len() == 1 { 0 } else { j }].wrapping_sub(b.shift))
+    let za = a_zero.wrapping_sub(a.shift);
+    // Padded to whole tiles with zeros, so a tile reads them as 8-wide arrays.
+    let zb: Vec<i32> = (0..np * NR)
+        .map(
+            |j| match b_zero.get(if b_zero.len() == 1 { 0 } else { j }) {
+                Some(&z) if j < n => z.wrapping_sub(b.shift),
+                _ => 0,
+            },
+        )
         .collect();
     let colterm: Vec<i32> = zb
         .iter()
@@ -389,76 +949,112 @@ fn gemm(
         .collect();
 
     let kblocks = k.div_ceil(KB);
-    let (mp, np) = (m.div_ceil(MR), n.div_ceil(NR));
-    let (a_panel, b_panel) = (pa.len() / mp, b.data.len() / np);
-    let dst = Out(out.as_mut_ptr());
-    // Tile t is column panel t / mp, row panel t % mp: consecutive tiles share a B panel.
-    let tile = |t: usize| {
-        let (q, p) = (t / mp, t % mp);
-        let mut acc = [0i32; TILE];
-        kernel(
-            isa,
-            kblocks,
-            &pa[p * a_panel..(p + 1) * a_panel],
-            &b.data[q * b_panel..(q + 1) * b_panel],
-            &mut acc,
-        );
+    let (a_panel, b_panel) = (a.data.len() / mp, b.data.len() / np);
+    let group = b.layout.group();
+    // Tile (p, q)'s sum over k blocks k0..k0 + kc, into `acc` when `k0` is 0, else onto it.
+    let sum = |p: usize, q: usize, k0: usize, kc: usize, acc: &mut [i32; TILE]| {
+        let span = kc.min(kblocks - k0) * MR * KB;
+        let a = &a.data[p * a_panel + k0 * MR * KB..][..span];
+        let b = &b.data[q * b_panel + k0 * NR * KB..][..span];
+        let rows = MR.min(m - p * MR);
+        kernel(isa, group, rows, span / (MR * KB), a, b, acc, k0 == 0);
+    };
+    // Tile (p, q)'s sum and its zero-point terms, emitted.
+    let store = |p: usize, q: usize, acc: &[i32; TILE]| {
         let (i0, j0) = (p * MR, q * NR);
-        let (rows, cols) = (MR.min(m - i0), NR.min(n - j0));
-        let (rowsum, zb, colterm) = (
-            &rowsum[i0..i0 + rows],
-            &zb[j0..j0 + cols],
-            &colterm[j0..j0 + cols],
-        );
-        if out_t {
-            for (c, (&z, &ct)) in zb.iter().zip(colterm).enumerate() {
-                // SAFETY: column j0 + c, rows i0..i0 + rows of `[n, m]`: inside it, and only
-                // tile t writes them.
-                let row = unsafe { dst.run((j0 + c) * m + i0, rows) };
-                for (r, (d, &s)) in row.iter_mut().zip(rowsum).enumerate() {
-                    *d = acc[r * NR + c]
-                        .wrapping_sub(z.wrapping_mul(s))
-                        .wrapping_add(ct);
+        let (rows, cols) = tile_size(p, q);
+        let tile = |v: &[i32]| -> [i32; NR] { v[j0..j0 + NR].try_into().expect("padded") };
+        let tile = Tile {
+            acc,
+            rowsum: a.rowsum[i0..i0 + MR].try_into().expect("padded"),
+            zb: tile(&zb),
+            colterm: tile(&colterm),
+        };
+        emit(i0, j0, rows, cols, &tile);
+    };
+    // Row panels `ps` by column panels `qs`. SMMLA and the scalar reader: one tile at a time
+    // over all of k, row panels in `A_BLOCK` blocks, each block across the columns.
+    // SDOT: MLAS-sized blocks of 3 x 16 tiles, each summed k block by k block, a row panel
+    // across the columns (not MLAS's loop order; see `DOT_PANELS_M`).
+    let run = |ps: Range<usize>, qs: Range<usize>| {
+        if isa != Isa::Dotprod {
+            let mut acc = [0i32; TILE];
+            let pb = (A_BLOCK / a_panel).max(1);
+            for p0 in ps.clone().step_by(pb) {
+                for q in qs.clone() {
+                    for p in p0..(p0 + pb).min(ps.end) {
+                        sum(p, q, 0, kblocks, &mut acc);
+                        store(p, q, &acc);
+                    }
                 }
             }
-        } else {
-            for (r, &s) in rowsum.iter().enumerate() {
-                // SAFETY: row i0 + r, columns j0..j0 + cols of `[m, n]`: inside it, and only
-                // tile t writes them.
-                let row = unsafe { dst.run((i0 + r) * n + j0, cols) };
-                for (((d, &a), &z), &ct) in row.iter_mut().zip(&acc[r * NR..]).zip(zb).zip(colterm)
-                {
-                    *d = a.wrapping_sub(z.wrapping_mul(s)).wrapping_add(ct);
+            return;
+        }
+        let mut acc = [[0i32; TILE]; DOT_PANELS_M * DOT_PANELS_N];
+        for q0 in qs.clone().step_by(DOT_PANELS_N) {
+            let qb = q0..(q0 + DOT_PANELS_N).min(qs.end);
+            for p0 in ps.clone().step_by(DOT_PANELS_M) {
+                let pb = p0..(p0 + DOT_PANELS_M).min(ps.end);
+                let tiles = || pb.clone().flat_map(|p| qb.clone().map(move |q| (p, q)));
+                for k0 in (0..kblocks).step_by(DOT_BLOCKS_K) {
+                    for ((p, q), acc) in tiles().zip(&mut acc) {
+                        sum(p, q, k0, DOT_BLOCKS_K, acc);
+                    }
+                }
+                for ((p, q), acc) in tiles().zip(&acc) {
+                    store(p, q, acc);
                 }
             }
         }
     };
-    let macs = m.saturating_mul(n).saturating_mul(k);
-    let threads = rayon::current_num_threads();
-    if macs < PAR_MIN_MACS || threads == 1 {
-        (0..mp * np).for_each(tile);
+    let (row_parts, col_parts) = grid(m, k, n, rayon::current_num_threads());
+    if row_parts * col_parts == 1 {
+        run(0..mp, 0..np);
     } else {
-        // `MlasGemmBatch`'s 1-D split: about one part per 64 K multiply-adds, over 16-column
-        // blocks when C is wider than tall, else over its rows. Each part runs its tiles column
-        // panel by column panel, so a B panel stays in cache across the part's rows. Up to
-        // `PARTS_PER_THREAD` parts per thread rather than MLAS's one, so rayon can even out
-        // cores of unequal speed. The split never changes a value: every output is one tile's
-        // exact integer sum.
-        let target = (macs / THREAD_MACS + 1).min(threads.saturating_mul(PARTS_PER_THREAD));
-        let (row_parts, col_parts) = if n > m {
-            (1, target.min(np.div_ceil(COL_ALIGN)))
-        } else {
-            (target.min(mp), 1)
-        };
+        // The split never changes a value: every output is one tile's exact integer sum,
+        // emitted once.
         (0..row_parts * col_parts).into_par_iter().for_each(|part| {
             let rows = crate::sgemm::part(mp, row_parts, part / col_parts);
             let blocks = crate::sgemm::part(np.div_ceil(COL_ALIGN), col_parts, part % col_parts);
-            for q in blocks.start * COL_ALIGN..(blocks.end * COL_ALIGN).min(np) {
-                rows.clone().for_each(|p| tile(q * mp + p));
-            }
+            run(
+                rows,
+                blocks.start * COL_ALIGN..(blocks.end * COL_ALIGN).min(np),
+            );
         });
     }
     Ok(())
+}
+
+/// How `gemm` splits an `[m, k] x [k, n]` product over `threads` pool threads: `(row parts,
+/// column parts)`, rows in whole row panels and columns in `COL_ALIGN`-panel blocks; `(1, 1)`
+/// runs it on the calling thread.
+///
+/// `MlasGemmBatch`'s 1-D split: `par::parts_for` parts (about one per floor of multiply-adds,
+/// up to `PARTS_PER_THREAD` per thread rather than MLAS's one, so rayon can even out cores of
+/// unequal speed), over 16-column blocks when C is wider than tall, else over its rows. Up to
+/// `SMALL_M` rows, when that split leaves fewer than `MIN_PARTS_PER_THREAD` parts per thread
+/// (a short, narrow C), the other axis is split too.
+fn grid(m: usize, k: usize, n: usize, threads: usize) -> (usize, usize) {
+    let macs = m.saturating_mul(n).saturating_mul(k);
+    let target = crate::par::parts_for(macs, crate::par::Work::Macs, usize::MAX, threads);
+    if target <= 1 {
+        return (1, 1);
+    }
+    let (mp, blocks) = (m.div_ceil(MR), n.div_ceil(NR).div_ceil(COL_ALIGN));
+    let (mut rows, mut cols) = if n > m {
+        (1, target.min(blocks))
+    } else {
+        (target.min(mp), 1)
+    };
+    let want = target.min(threads.saturating_mul(MIN_PARTS_PER_THREAD));
+    if m <= SMALL_M && rows * cols < want {
+        if cols == 1 {
+            cols = want.div_ceil(rows).min(blocks);
+        } else {
+            rows = want.div_ceil(cols).min(mp);
+        }
+    }
+    (rows, cols)
 }
 
 /// `isa` when `supported` says the host runs it, else `Isa::Scalar`.
@@ -466,21 +1062,38 @@ fn runnable(isa: Isa, supported: impl Fn(Isa) -> bool) -> Isa {
     if supported(isa) { isa } else { Isa::Scalar }
 }
 
-/// `acc[r * NR + c] = Σ a'[r]·b'[c]` over `kblocks` packed blocks of one A and one B panel.
-fn kernel(isa: Isa, kblocks: usize, a: &[i8], b: &[i8], acc: &mut [i32; TILE]) {
+/// `acc[r * NR + c] = Σ a'[r]·b'[c]` (`+=` unless `first`, which only SDOT's k blocking
+/// clears), wrapping, over `kblocks` packed blocks of one A and one B panel in the layout of
+/// `group` bytes; rows from `rows` on may be skipped.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+fn kernel(
+    isa: Isa,
+    group: usize,
+    rows: usize,
+    kblocks: usize,
+    a: &[i8],
+    b: &[i8],
+    acc: &mut [i32; TILE],
+    first: bool,
+) {
+    debug_assert!(first || isa == Isa::Dotprod);
     match isa {
-        // SAFETY: `gemm` keeps Dotprod and I8mm only after `is_supported` detected them.
+        // SAFETY: `gemm` keeps Dotprod (for a `Dot4` B) and I8mm (for `Mmla8`) only when
+        // `is_supported` says `isa::caps`, which never exceeds what was detected, has them.
         #[cfg(target_arch = "aarch64")]
-        Isa::Dotprod => unsafe { dotprod::tile(kblocks, a, b, acc) },
+        Isa::Dotprod => unsafe { dotprod::tile(rows, kblocks, a, b, acc, first) },
         #[cfg(target_arch = "aarch64")]
         Isa::I8mm => unsafe { i8mm::tile(kblocks, a, b, acc) },
-        _ => scalar::tile(kblocks, a, b, acc),
+        _ if group == 8 => scalar::tile::<8>(kblocks, a, b, acc),
+        _ => scalar::tile::<4>(kblocks, a, b, acc),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Isa, runnable};
+    use super::{COL_ALIGN, Isa, MR, NR, grid, runnable};
+    use crate::par::{PARTS_PER_THREAD, Work, floor};
 
     /// A host missing an ISA runs the scalar kernel instead of it.
     #[test]
@@ -488,6 +1101,30 @@ mod tests {
         for isa in [Isa::Scalar, Isa::Dotprod, Isa::I8mm] {
             assert_eq!(runnable(isa, |_| true), isa);
             assert_eq!(runnable(isa, |i| i == Isa::Scalar), Isa::Scalar);
+        }
+    }
+
+    /// Up to 300 rows, a product big enough to split gets at least 2 parts per thread wherever
+    /// its row panels and column blocks allow, and never more parts than either axis holds.
+    #[test]
+    fn small_m_grid_gives_each_thread_two_parts() {
+        for threads in [2, 8, 10] {
+            for m in (1..=300).step_by(13) {
+                for (k, n) in [(4096, 8), (4096, 40), (384, 40), (1024, 1024), (256, 520)] {
+                    let (rows, cols) = grid(m, k, n, threads);
+                    let (mp, blocks) = (m.div_ceil(MR), n.div_ceil(NR).div_ceil(COL_ALIGN));
+                    let label = format!("m={m} k={k} n={n} {threads} threads: {rows} x {cols}");
+                    assert!(rows <= mp && cols <= blocks, "{label}");
+                    let macs = m * k * n;
+                    if macs < 2 * floor(Work::Macs) {
+                        assert_eq!((rows, cols), (1, 1), "{label}");
+                        continue;
+                    }
+                    let target = (macs / floor(Work::Macs)).min(threads * PARTS_PER_THREAD);
+                    let want = target.min(2 * threads).min(mp * blocks);
+                    assert!(rows * cols >= want, "{label}: want {want}");
+                }
+            }
         }
     }
 }

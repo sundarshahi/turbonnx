@@ -49,10 +49,6 @@ fn axis_map(
     Ok(map)
 }
 
-/// Fewest output values per rayon task: a gather runs near memory speed,
-/// so a task is worth waking a thread.
-const PAR_MIN: usize = 256 * 1024;
-
 /// Every output value is the input value its per-axis maps select, so the
 /// planes (the last two axes) are independent: they run on rayon threads,
 /// and an output row whose source row is the previous one's is a copy of it.
@@ -119,10 +115,17 @@ pub(super) fn resize<T: Elem>(x: &[T], g: &Geometry, mode: NearestMode) -> Resul
             }
         }
     };
-    if out_len >= 2 * PAR_MIN && rayon::current_num_threads() > 1 {
+    // A gather runs near memory speed.
+    let planes = out_len / plane_len.max(1);
+    let parts = turbonnx_cpu::par::parts(
+        out_len.saturating_mul(size_of::<T>()),
+        turbonnx_cpu::par::Work::Bytes,
+        planes,
+    );
+    if parts > 1 {
         y.par_chunks_mut(plane_len)
             .enumerate()
-            .with_min_len(PAR_MIN.div_ceil(plane_len))
+            .with_min_len(planes.div_ceil(parts))
             .for_each(|(p, dst)| plane(p, dst));
     } else {
         y.chunks_mut(plane_len)

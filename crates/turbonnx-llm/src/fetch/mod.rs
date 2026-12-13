@@ -36,8 +36,8 @@ pub use hub::HubClient;
 
 use config::check_layer_range;
 use paths::{
-    Record, check_free_space, check_repo_id, claim, create_new, is_own_file, no_follow,
-    prepare_dest,
+    Record, check_free_space, check_repo_id, claim, create_new, is_own_file, is_own_open_file,
+    no_follow, prepare_dest,
 };
 
 pub const DEFAULT_HUB: &str = "https://huggingface.co";
@@ -190,7 +190,9 @@ fn download(
     }
     let part = dest.join(format!("{}.part", file.path));
     let mut have = match fs::symlink_metadata(&part) {
-        Ok(meta) if is_own_file(&meta) && meta.len() <= file.size && file.sha256.is_some() => {
+        Ok(meta)
+            if is_own_file(&part, &meta) && meta.len() <= file.size && file.sha256.is_some() =>
+        {
             meta.len()
         }
         Ok(_) => {
@@ -219,7 +221,7 @@ fn download(
             create_new(&part)?
         } else {
             let out = no_follow(OpenOptions::new().append(true)).open(&part)?;
-            if !is_own_file(&out.metadata()?) || out.metadata()?.len() != have {
+            if !is_own_open_file(&out)? || out.metadata()?.len() != have {
                 return Err(TurbonnxError::Model(format!(
                     "{} changed during the fetch",
                     part.display()
@@ -337,6 +339,80 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex(&hasher.finalize()))
+}
+
+/// Besides the weights, what a model's keys and values or its token ids depend on.
+pub const FINGERPRINT_FILES: [&str; 7] = [
+    INDEX_FILE,
+    "config.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "tiktoken.model",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+];
+
+/// A sha256 over every file a model's keys and values or its token ids depend on: each weight
+/// file the loader opens, the index, `config.json` and the tokenizer files. Changing any weight
+/// value, the config or the tokenizer changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelFingerprint(pub [u8; 32]);
+
+impl ModelFingerprint {
+    /// Hashes `dir`'s files, whole: the weight files exactly as [`crate::Weights::open`] finds
+    /// them (the shards the index names, else every `*.safetensors`), and each of
+    /// [`FINGERPRINT_FILES`] that exists. A weight file whose sha256 a fetch recorded is not read
+    /// again while it keeps the size, device, inode and ctime recorded with it: a file copied,
+    /// moved or written over it changes its inode or ctime, and ctime cannot be set back. A
+    /// recorded weight file without a stamp (an older record) is hashed, and its stamp is
+    /// added to the record when its sha256 is the recorded one. Where the platform has no
+    /// inode or ctime, every file is hashed.
+    pub fn of_dir(dir: &Path) -> Result<ModelFingerprint> {
+        // an unreadable record only means every file is hashed.
+        let recorded = paths::read_record(dir).unwrap_or_default();
+        let mut files = crate::weights::weight_files(dir)?;
+        for name in FINGERPRINT_FILES {
+            let path = dir.join(name);
+            if path.exists() && !files.iter().any(|(n, _)| n == name) {
+                files.push((name.to_string(), path));
+            }
+        }
+        files.sort();
+        let mut all = Sha256::new();
+        all.update(b"turbonnx model fingerprint 2\n");
+        let mut stamped = Vec::new();
+        for (name, path) in &files {
+            let path = path.as_path();
+            let meta = fs::metadata(path).map_err(|e| crate::path_error(path, e))?;
+            let now = paths::stamp(&meta);
+            let record = recorded
+                .get(name)
+                .filter(|e| is_root_safetensors(name) && e.size == meta.len());
+            let sha = match record {
+                Some(e) if now.is_some() && e.stamp == now => e.sha256.clone(),
+                _ => {
+                    let sha = sha256_file(path).map_err(|e| match e {
+                        TurbonnxError::Io(e) => crate::path_error(path, e),
+                        e => e,
+                    })?;
+                    // stamped only when the file did not change while it was hashed.
+                    let after = fs::metadata(path).ok();
+                    if let (Some(e), Some(st)) = (record, now)
+                        && e.sha256 == sha
+                        && after.is_some_and(|m| m.len() == e.size && paths::stamp(&m) == now)
+                    {
+                        stamped.push((name.clone(), e.size, sha.clone(), st));
+                    }
+                    sha
+                }
+            };
+            all.update(format!("{name}\0{sha}\n").as_bytes());
+        }
+        if !stamped.is_empty() {
+            paths::add_stamps(dir, &stamped);
+        }
+        Ok(ModelFingerprint(all.finalize().into()))
+    }
 }
 
 pub(super) fn sha256_bytes(bytes: &[u8]) -> String {

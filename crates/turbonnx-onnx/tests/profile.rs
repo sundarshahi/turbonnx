@@ -1,8 +1,10 @@
 mod common;
 
 use common::{assert_close, t_f32};
+use turbonnx_onnx::__private::onnx::{
+    GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto,
+};
 use turbonnx_onnx::Session;
-use turbonnx_onnx::onnx::{GraphProto, ModelProto, NodeProto, OperatorSetIdProto, ValueInfoProto};
 
 fn node(op: &str, name: &str, inputs: &[&str], output: &str) -> NodeProto {
     NodeProto {

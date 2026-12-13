@@ -108,17 +108,17 @@ fn to_usize_dims(dims: &[i64], op: &str) -> Result<Vec<usize>> {
 /// Reshapes `a` to `shape` (same total element count), copying if `a`'s
 /// current memory layout doesn't already support it as a pure relabeling
 /// (e.g. a non-contiguous array coming out of Transpose).
-fn reshape_to<T: Clone>(a: &ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+fn reshape_to<T: Copy + 'static>(a: &ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+    let err = |e| TurbonnxError::Shape(format!("cannot reshape {:?} to {shape:?}: {e}", a.shape()));
+    // The copy goes into a block from the session's slots when one fits.
     a.to_shape(IxDyn(shape))
-        .map(|c| c.into_owned())
-        .map_err(|e| {
-            TurbonnxError::Shape(format!("cannot reshape {:?} to {shape:?}: {e}", a.shape()))
-        })
+        .map_err(err)
+        .map(|c| super::arena::standard_copy(c.view()))
 }
 
 /// `a` relabeled to `shape` in place: a standard-layout buffer is moved,
 /// anything else is copied once (and counted).
-fn move_to_shape<T: Clone>(a: ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
+fn move_to_shape<T: Copy + 'static>(a: ArrayD<T>, shape: &[usize]) -> Result<ArrayD<T>> {
     if !a.is_standard_layout() {
         count_copy(a.len());
         return reshape_to(&a, shape);
@@ -365,9 +365,6 @@ pub(crate) fn transpose(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<T
     Ok(vec![out])
 }
 
-/// Output elements per rayon task in `strided_copy`: a copy runs at memory
-/// speed, so smaller tasks cost more to start than they save.
-const TRANSPOSE_TASK_MIN: usize = 256 * 1024;
 /// Rows (and columns) per cache tile when the output's last axis is strided
 /// in the input.
 const TRANSPOSE_TILE: usize = 16;
@@ -393,6 +390,23 @@ fn row_major_strides(shape: &[usize]) -> Vec<isize> {
         strides[k] = strides[k + 1] * shape[k + 1] as isize;
     }
     strides
+}
+
+/// `a`'s values in row-major order: `strided_copy` when its memory is one block in some order
+/// (a permuted view), else an element-by-element walk.
+pub(crate) fn row_major<T: Copy + Send + Sync + 'static>(a: &ArrayD<T>) -> Vec<T> {
+    if let Some(mem) = a.as_slice_memory_order()
+        && a.strides().iter().all(|&s| s >= 0)
+    {
+        let dims: Vec<(usize, isize)> = a
+            .shape()
+            .iter()
+            .copied()
+            .zip(a.strides().iter().copied())
+            .collect();
+        return strided_copy(mem, 0, &dims);
+    }
+    a.iter().copied().collect()
 }
 
 /// The row-major array with `dims` (size, stride in `x`) per axis whose
@@ -432,57 +446,122 @@ pub(crate) fn strided_copy<T: Copy + Send + Sync + 'static>(
         return vec![x[offset]];
     };
     let outer = &merged[..merged.len() - 1];
+    // Every index the description reaches lies in `x`: checked once here, so the copies below
+    // read without a check per value.
+    let (lo, hi) = merged
+        .iter()
+        .fold((offset as isize, offset as isize), |(lo, hi), &(d, s)| {
+            let span = (d as isize - 1) * s;
+            if s < 0 {
+                (lo + span, hi)
+            } else {
+                (lo, hi + span)
+            }
+        });
+    assert!(
+        lo >= 0 && (hi as usize) < x.len(),
+        "strided_copy: an index outside the input"
+    );
     // The axis before the rows, when it reads `x` at stride 1.
     let tiled = col_stride != 1 && outer.last().is_some_and(|&(_, s)| s == 1);
-    let base_of = |row: usize| {
-        let (mut r, mut base) = (row, offset as isize);
-        for &(d, s) in outer.iter().rev() {
-            base += (r % d) as isize * s;
-            r /= d;
-        }
-        base
+    // Whole 16 x 16 tiles of 4-byte values go through NEON 4 x 4 transposes.
+    #[cfg(target_arch = "aarch64")]
+    let neon = if turbonnx_cpu::isa::caps().neon {
+        size_of::<T>() == 4 && align_of::<T>() == 4
+    } else {
+        false
     };
     let fill = |first_row: usize, dst: &mut [std::mem::MaybeUninit<T>]| {
         let rows = dst.len() / row_len;
+        // An odometer over the outer axes: `pos` and the input offset of the current row, set
+        // once from `first_row` and stepped per row (no division per row).
+        let (mut pos, mut base) = (vec![0usize; outer.len()], offset as isize);
+        let mut rest = first_row;
+        for (p, &(d, s)) in pos.iter_mut().zip(outer).rev() {
+            *p = rest % d;
+            base += *p as isize * s;
+            rest /= d;
+        }
+        let step = |pos: &mut [usize], base: &mut isize| {
+            for (p, &(d, s)) in pos.iter_mut().zip(outer).rev() {
+                *p += 1;
+                *base += s;
+                if *p < d {
+                    return;
+                }
+                *p = 0;
+                *base -= d as isize * s;
+            }
+        };
+        let (src, out) = (x.as_ptr(), dst.as_mut_ptr().cast::<T>());
         let mut r = 0;
         while r < rows {
-            let base = base_of(first_row + r);
             if col_stride == 1 {
-                let src = &x[base as usize..base as usize + row_len];
-                for (d, &v) in dst[r * row_len..(r + 1) * row_len].iter_mut().zip(src) {
-                    d.write(v);
-                }
+                // SAFETY: the row's `row_len` values from `base` lie in `x` (checked above);
+                // output row `r` is in `dst`; the two never overlap.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.offset(base), out.add(r * row_len), row_len)
+                };
+                step(&mut pos, &mut base);
                 r += 1;
                 continue;
             }
-            // Rows `r..r + g` start at `base + k`: one run of the axis
-            // before the rows.
-            let g = if tiled {
-                let d_prev = outer[outer.len() - 1].0;
-                TRANSPOSE_TILE
-                    .min(d_prev - (first_row + r) % d_prev)
-                    .min(rows - r)
-            } else {
-                1
+            // Rows `r..r + g` start at `base + k`: one run of the axis before the rows, filled
+            // a tile of columns at a time so each cache line of `x` is used whole.
+            let g = match (tiled, pos.last()) {
+                (true, Some(&p)) => TRANSPOSE_TILE
+                    .min(outer[outer.len() - 1].0 - p)
+                    .min(rows - r),
+                _ => 1,
             };
             for c0 in (0..row_len).step_by(TRANSPOSE_TILE) {
                 let c1 = (c0 + TRANSPOSE_TILE).min(row_len);
+                #[cfg(target_arch = "aarch64")]
+                let whole = g.min(c1 - c0) == TRANSPOSE_TILE;
+                #[cfg(target_arch = "aarch64")]
+                if neon && whole {
+                    // SAFETY: the tile's rows `r..r + 16` and columns `c0..c0 + 16` lie in `x`
+                    // (checked above) and in `dst`; `neon` holds only for 4-byte, 4-aligned T.
+                    unsafe {
+                        neon::tile16(
+                            src.offset(base + c0 as isize * col_stride).cast(),
+                            col_stride,
+                            out.add(r * row_len + c0).cast(),
+                            row_len,
+                        )
+                    };
+                    continue;
+                }
                 for k in 0..g {
-                    let row = &mut dst[(r + k) * row_len..(r + k + 1) * row_len];
-                    for (c, d) in (c0..c1).zip(&mut row[c0..c1]) {
-                        d.write(x[(base + k as isize + c as isize * col_stride) as usize]);
+                    for c in c0..c1 {
+                        // SAFETY: row `r + k`'s value `c` is in `x` (checked above) and its
+                        // output in `dst`.
+                        unsafe {
+                            let v = src
+                                .offset(base + k as isize + c as isize * col_stride)
+                                .read();
+                            out.add((r + k) * row_len + c).write(v);
+                        }
                     }
                 }
+            }
+            for _ in 0..g {
+                step(&mut pos, &mut base);
             }
             r += g;
         }
     };
     let mut out = super::arena::alloc(total).unwrap_or_else(|| Vec::with_capacity(total));
     let dst = &mut out.spare_capacity_mut()[..total];
-    let rows_per_task = TRANSPOSE_TASK_MIN
-        .div_ceil(row_len)
-        .next_multiple_of(TRANSPOSE_TILE);
-    if total >= 2 * TRANSPOSE_TASK_MIN && rayon::current_num_threads() > 1 {
+    // A copy runs at memory speed; tasks hold whole tiles of rows.
+    let rows = total / row_len;
+    let parts = turbonnx_cpu::par::parts(
+        total.saturating_mul(size_of::<T>()),
+        turbonnx_cpu::par::Work::Bytes,
+        rows.div_ceil(TRANSPOSE_TILE),
+    );
+    let rows_per_task = rows.div_ceil(parts).next_multiple_of(TRANSPOSE_TILE);
+    if parts > 1 {
         use rayon::prelude::*;
         dst.par_chunks_mut(rows_per_task * row_len)
             .enumerate()
@@ -495,6 +574,53 @@ pub(crate) fn strided_copy<T: Copy + Send + Sync + 'static>(
     // the other axes, so every chunk holds whole rows).
     unsafe { out.set_len(total) };
     out
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    /// One 16 x 16 tile of 4-byte values, as 4 x 4 register transposes:
+    /// `out[k * ldo + c] = src[k + c * lds]` for every `k, c < 16`.
+    ///
+    /// # Safety
+    ///
+    /// Every such `src` value must be readable and every `out` value writable, the two apart.
+    pub(super) unsafe fn tile16(src: *const u32, lds: isize, out: *mut u32, ldo: usize) {
+        for kk in (0..16).step_by(4) {
+            for cc in (0..16).step_by(4) {
+                // SAFETY: inside the tile (the caller's contract).
+                unsafe {
+                    let at = |j: usize| src.offset(kk as isize + (cc + j) as isize * lds);
+                    let (v0, v1, v2, v3) = (
+                        vld1q_u32(at(0)),
+                        vld1q_u32(at(1)),
+                        vld1q_u32(at(2)),
+                        vld1q_u32(at(3)),
+                    );
+                    let (t0, t1) = (vtrn1q_u32(v0, v1), vtrn2q_u32(v0, v1));
+                    let (t2, t3) = (vtrn1q_u32(v2, v3), vtrn2q_u32(v2, v3));
+                    let w = |a: uint32x4_t, b: uint32x4_t, hi: bool| {
+                        let (a, b) = (vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b));
+                        vreinterpretq_u32_u64(if hi {
+                            vtrn2q_u64(a, b)
+                        } else {
+                            vtrn1q_u64(a, b)
+                        })
+                    };
+                    let rows = [
+                        w(t0, t2, false),
+                        w(t1, t3, false),
+                        w(t0, t2, true),
+                        w(t1, t3, true),
+                    ];
+                    for (i, v) in rows.into_iter().enumerate() {
+                        vst1q_u32(out.add((kk + i) * ldo + cc), v);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -663,18 +789,20 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
         for &t in &tensors[1..] {
             views.push(as_elem(t, "Concat")?.view());
         }
-        if super::arena::active() && out_shape[..axis].iter().all(|&d| d == 1) {
-            // Every axis before `axis` is 1: the result is the inputs one
-            // after another in memory (as `concatenate` lays it out too), so
-            // it is built in a buffer that can come from the session's arena.
-            let mut out =
-                super::try_reserved_vec("Concat", super::checked_product("Concat", &out_shape)?)?;
-            for v in &views {
-                match v.as_slice() {
-                    Some(s) => out.extend_from_slice(s),
-                    None => out.extend(v.iter().copied()),
-                }
-            }
+        let slices: Option<Vec<&[_]>> = views.iter().map(|v| v.to_slice()).collect();
+        if let Some(slices) = slices {
+            let out = concat_runs(&slices, &out_shape, axis)?;
+            ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape")
+        } else if super::arena::active() {
+            // Row-major, each index of the axes before `axis` takes each
+            // input's run for it in turn (as `concatenate` lays it out), in
+            // a buffer that can come from the session's slots.
+            let rows: Vec<_> = views.iter().map(|v| v.as_standard_layout()).collect();
+            let slices: Vec<&[_]> = rows
+                .iter()
+                .map(|r| r.as_slice().expect("standard layout is contiguous"))
+                .collect();
+            let out = concat_runs(&slices, &out_shape, axis)?;
             ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape")
         } else {
             concatenate(Axis(axis), &views)
@@ -684,9 +812,35 @@ pub(crate) fn concat(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
     Ok(vec![out])
 }
 
+/// Concat of row-major inputs along `axis`: each index of the axes before it takes each input's
+/// run for it in turn, as `concatenate` lays them out. A run under 16 values is pushed value by
+/// value (rfdetr_nano's `[1, 300, 64, 1]` pairs on their last axis copy runs of 1). A pure copy.
+fn concat_runs<T: Copy + 'static>(xs: &[&[T]], out_shape: &[usize], axis: usize) -> Result<Vec<T>> {
+    let total = super::checked_product("Concat", out_shape)?;
+    let mut out = super::try_reserved_vec("Concat", total)?;
+    let outer: usize = out_shape[..axis].iter().product();
+    if total == 0 {
+        return Ok(out);
+    }
+    let runs: Vec<usize> = xs.iter().map(|x| x.len() / outer).collect();
+    for o in 0..outer {
+        for (x, &run) in xs.iter().zip(&runs) {
+            let src = &x[o * run..][..run];
+            if run < 16 {
+                for &v in src {
+                    out.push(v);
+                }
+            } else {
+                out.extend_from_slice(src);
+            }
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
-// Split (opset 13's split-as-input, opset 18's num_outputs). Implemented as
-// repeated contiguous `Slice`s along `axis`.
+// Split (opset 13's split-as-input, opset 18's num_outputs): one copy of a
+// contiguous range of `axis` per output.
 
 pub(crate) fn split(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
     let x = Node::input(inputs, 0)?;
@@ -774,37 +928,23 @@ pub(crate) fn split(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
     let mut start = 0usize;
     for &len in &sizes {
         let end = start + len;
-        let resolved: Vec<(i64, i64, i64)> = x
-            .shape()
-            .iter()
-            .enumerate()
-            .map(|(d, &dv)| {
-                if d == axis {
-                    (start as i64, end as i64, 1)
-                } else {
-                    (0, dv as i64, 1)
-                }
-            })
-            .collect();
-        outputs.push(dispatch!(x, |a| slice_generic(a, &resolved)));
+        // A contiguous range of `axis`: one copy, into a block from the
+        // session's slots when one fits.
+        outputs.push(dispatch!(x, |a| super::arena::standard_copy(
+            a.slice_axis(Axis(axis), ndarray::Slice::from(start..end))
+        )));
         start = end;
     }
     Ok(outputs)
 }
 
 // ---------------------------------------------------------------------------
-// Slice (opset >= 10's input form only; below that is `Err(Unsupported)`
-// since M1 models use opset 11-20). Clamps per `slice_helper.h`'s
-// `PrepareForComputeHelper` and never errors on an out-of-range value.
+// Slice. Clamps per `slice_helper.h`'s `PrepareForComputeHelper` and never
+// errors on an out-of-range value.
 
+/// Before opset 10 `starts`, `ends` and `axes` are attributes and every step
+/// is 1; from 10 they are inputs. Both forms clamp the same way.
 pub(crate) fn slice(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tensor>> {
-    if node.opset < 10 {
-        return Err(TurbonnxError::Unsupported {
-            op: "Slice".to_string(),
-            domain: node.proto.domain.clone(),
-            opset: node.opset,
-        });
-    }
     let x = Node::input(inputs, 0)?;
     let rank = x.shape().len();
     if rank == 0 {
@@ -812,17 +952,33 @@ pub(crate) fn slice(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
             "Slice: cannot slice a scalar".to_string(),
         ));
     }
-    let starts = Node::input(inputs, 1)?.as_i64_vec()?;
-    let ends = Node::input(inputs, 2)?.as_i64_vec()?;
+    let (starts, ends, axes, steps) = if node.opset < 10 {
+        let required = |name: &str| {
+            node.attr_ints(name).ok_or_else(|| {
+                TurbonnxError::Model(format!("Slice: attribute '{name}' is required"))
+            })
+        };
+        let (starts, ends) = (required("starts")?, required("ends")?);
+        let n = starts.len();
+        let axes = node
+            .attr_ints("axes")
+            .unwrap_or_else(|| (0..n as i64).collect());
+        (starts, ends, axes, vec![1; n])
+    } else {
+        let starts = Node::input(inputs, 1)?.as_i64_vec()?;
+        let ends = Node::input(inputs, 2)?.as_i64_vec()?;
+        let n = starts.len();
+        let axes: Vec<i64> = match inputs.get(3).copied().flatten() {
+            Some(t) => t.as_i64_vec()?,
+            None => (0..n as i64).collect(),
+        };
+        let steps: Vec<i64> = match inputs.get(4).copied().flatten() {
+            Some(t) => t.as_i64_vec()?,
+            None => vec![1; n],
+        };
+        (starts, ends, axes, steps)
+    };
     let n = starts.len();
-    let axes: Vec<i64> = match inputs.get(3).copied().flatten() {
-        Some(t) => t.as_i64_vec()?,
-        None => (0..n as i64).collect(),
-    };
-    let steps: Vec<i64> = match inputs.get(4).copied().flatten() {
-        Some(t) => t.as_i64_vec()?,
-        None => vec![1; n],
-    };
     if ends.len() != n || axes.len() != n || steps.len() != n {
         return Err(TurbonnxError::Model(
             "Slice: 'starts'/'ends'/'axes'/'steps' must have the same length".to_string(),
@@ -980,7 +1136,7 @@ pub(crate) fn gather(node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tens
     Ok(vec![out])
 }
 
-fn gather_generic<T: Clone>(
+fn gather_generic<T: Copy + 'static>(
     a: &ArrayD<T>,
     axis: usize,
     resolved: &[usize],
@@ -990,8 +1146,23 @@ fn gather_generic<T: Clone>(
     out_shape.extend_from_slice(idx_shape);
     out_shape.extend_from_slice(&a.shape()[axis + 1..]);
     check_out(a, "Gather", &out_shape)?;
-    let selected = a.select(Axis(axis), resolved);
-    reshape_to(&selected, &out_shape)
+    // Row-major, each outer index takes the `inner`-long run of every
+    // resolved index in turn: `select`'s elements, in a block from the
+    // session's slots when one fits.
+    let a = a.as_standard_layout();
+    let src = a.as_slice().expect("standard layout is contiguous");
+    let (dim, inner) = (
+        a.shape()[axis],
+        a.shape()[axis + 1..].iter().product::<usize>(),
+    );
+    let outer: usize = a.shape()[..axis].iter().product();
+    let mut out = super::try_reserved_vec("Gather", outer * resolved.len() * inner)?;
+    for o in 0..outer {
+        for &i in resolved {
+            out.extend_from_slice(&src[(o * dim + i) * inner..][..inner]);
+        }
+    }
+    Ok(ArrayD::from_shape_vec(IxDyn(&out_shape), out).expect("length matches shape"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,21 +1281,71 @@ pub(crate) fn tile(_node: &Node, inputs: &[Option<&Tensor>]) -> Result<Vec<Tenso
     }
     let out = dispatch!(x, |a| {
         check_out(a, "Tile", &out_shape)?;
-        tile_generic(a, &out_shape)
+        match a.as_slice() {
+            Some(src) => {
+                ArrayD::from_shape_vec(IxDyn(&out_shape), tile_rows(src, a.shape(), &out_shape)?)
+                    .expect("tile_rows fills the output shape")
+            }
+            None => tile_generic(a, &out_shape),
+        }
     });
     Ok(vec![out])
 }
 
-fn tile_generic<T: Clone>(a: &ArrayD<T>, out_shape: &[usize]) -> ArrayD<T> {
+/// Tile of a row-major `x`: each output row (the last axis) is its input row, picked by the
+/// other axes' indices modulo the input's, repeated whole. A pure copy, so the bits are
+/// `tile_generic`'s.
+fn tile_rows<T: Copy + 'static>(
+    x: &[T],
+    in_shape: &[usize],
+    out_shape: &[usize],
+) -> Result<Vec<T>> {
+    let total = super::checked_product("Tile", out_shape)?;
+    let mut out = super::try_reserved_vec("Tile", total)?;
+    let (Some((&row, in_outer)), Some((&out_row, out_outer))) =
+        (in_shape.split_last(), out_shape.split_last())
+    else {
+        out.extend_from_slice(x);
+        return Ok(out);
+    };
+    if total == 0 {
+        return Ok(out);
+    }
+    // In rows: every dim is at least 1 here, as the output is not empty.
+    let mut strides = vec![1usize; in_outer.len()];
+    for d in (0..in_outer.len().saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1] * in_outer[d + 1];
+    }
+    let mut pos = vec![0usize; out_outer.len()];
+    for _ in 0..total / out_row {
+        let at: usize = pos
+            .iter()
+            .zip(in_outer)
+            .zip(&strides)
+            .map(|((&p, &d), &s)| p % d * s)
+            .sum();
+        let src = &x[at * row..][..row];
+        for _ in 0..out_row / row {
+            out.extend_from_slice(src);
+        }
+        super::odometer_step(&mut pos, out_outer);
+    }
+    Ok(out)
+}
+
+fn tile_generic<T: Copy + 'static>(a: &ArrayD<T>, out_shape: &[usize]) -> ArrayD<T> {
     let in_shape = a.shape().to_vec();
     let rank = in_shape.len();
-    ArrayD::from_shape_fn(IxDyn(out_shape), |idx| {
-        let mut src = vec![0usize; rank];
-        for d in 0..rank {
-            src[d] = idx[d] % in_shape[d].max(1);
-        }
-        a[src.as_slice()].clone()
-    })
+    let mut src = vec![0usize; rank];
+    super::arena::from_iter(
+        out_shape,
+        ndarray::indices(IxDyn(out_shape)).into_iter().map(|idx| {
+            for d in 0..rank {
+                src[d] = idx[d] % in_shape[d].max(1);
+            }
+            a[src.as_slice()]
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------

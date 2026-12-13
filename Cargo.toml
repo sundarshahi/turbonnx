@@ -7,12 +7,27 @@ resolver = "3"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/sundarshahi/turbonnx"
+readme = "README.md"
 
 [workspace.dependencies]
 half = "2.7.1"
 memmap2 = "0.9.12"
 safetensors = "0.8.0"
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 [patch.crates-io]
 minijinja = { path = "vendor/minijinja" }
+
+# Build scripts never ship; leave them unstripped. Some rustup toolchains for macOS ship a
+# `rust-objcopy` that cannot find its own libLLVM, so Cargo's default debuginfo strip of a
+# release build script fails with a warning on every build.
+[profile.release.build-override]
+strip = false
+
+# Release code generation with debug assertions and overflow checks: what CI runs in place of a
+# debug-profile `cargo test`, which catches the same panics but took 30-50 min there.
+[profile.ci-checked]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

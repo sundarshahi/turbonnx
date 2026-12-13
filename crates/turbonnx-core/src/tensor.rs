@@ -197,6 +197,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(tensor.to_f32_vec().unwrap(), vec![2.0f32, 3.0f32]);
+        // the mapping goes first: Windows refuses to delete a mapped file.
+        drop(tensor);
         std::fs::remove_file(&path).unwrap();
     }
 

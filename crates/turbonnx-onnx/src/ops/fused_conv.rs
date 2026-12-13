@@ -27,6 +27,8 @@ pub(crate) fn epilogue(node: &Node) -> Result<Epilogue> {
         ("Clip", &[min, max]) => Epilogue::Clip(min, max),
         ("HardSigmoid", &[alpha, beta]) => Epilogue::HardSigmoid(alpha, beta),
         ("LeakyRelu", &[alpha]) => Epilogue::LeakyRelu(alpha),
+        ("PRelu", slope) if !slope.is_empty() => Epilogue::PRelu(slope.into()),
+        ("Swish", []) => Epilogue::Swish,
         _ => {
             return Err(TurbonnxError::Model(format!(
                 "FusedConv: activation {act:?} with params {params:?} is not supported"
@@ -52,7 +54,7 @@ pub(crate) fn fused_conv(
         }
     };
     let refs: Vec<Option<&Tensor>> = inputs.iter().map(|t| t.as_deref()).collect();
-    let (y, applied) = conv::conv_epilogue(node, &refs, z_f32, act)?;
+    let (y, applied) = conv::conv_epilogue(node, &refs, z_f32, act.clone())?;
     drop(refs);
     arena::recycle_owned(inputs);
     let Some(z) = z else {
@@ -79,7 +81,14 @@ pub(crate) fn fused_conv(
         if !a.is_standard_layout() {
             *a = a.as_standard_layout().into_owned();
         }
-        act.apply(a.as_slice_mut().expect("standard layout is contiguous"));
+        // Rows of one output channel each, a batch item at a time.
+        let spatial: usize = a.shape().iter().skip(2).product();
+        let item = spatial * a.shape().get(1).copied().unwrap_or(0);
+        let data = a.as_slice_mut().expect("standard layout is contiguous");
+        for y in data.chunks_mut(item.max(1)) {
+            act.apply_rows(y, spatial, None, None)
+                .map_err(crate::ops::quant::cpu_err)?;
+        }
     }
     Ok(out)
 }

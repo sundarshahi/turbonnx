@@ -8,14 +8,17 @@
 //!
 //! Order, as ORT's levels: constant folding, Identity removal, Conv+BN and
 //! Conv+Add (level 1, repeated until a round changes nothing, at most 10
-//! rounds); then dynamic-int8 MatMul, Conv+activation, GELU, LayerNorm and
-//! QuickGelu (level 2); then Conv+Add+activation (level 3).
+//! rounds); then dynamic-int8 MatMul, Conv+activation, Conv+PRelu,
+//! MatMul+bias, Conv+Swish, GELU, LayerNorm and QuickGelu (level 2); then
+//! Conv+Add+activation (level 3). Conv+PRelu and Conv+Swish are turbonnx's
+//! own (ORT's CPU fusions take neither).
 
 mod conv;
 mod dq_matmul;
 mod fold;
 mod gelu;
 mod layer_norm;
+mod matmul_bias;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -28,19 +31,32 @@ use crate::tensor::Tensor;
 /// Switches passes off: a comma-separated list of pass names, or `all`.
 pub const DISABLE_OPT_ENV: &str = "TURBONNX_DISABLE_OPT";
 
-/// Every pass, in the order they run.
-const PASSES: [&str; 10] = [
+/// Every pass, in the order they run, then `winograd`, which is no graph rewrite: it lets
+/// `Session::new` pack Conv weights for Winograd (`NodeCache::winograd`), and its count is the
+/// nodes it packed.
+const PASSES: [&str; 14] = [
     "const_fold",
     "identity",
     "bn_into_conv",
     "conv_bias_add",
     "dq_matmul",
+    "matmul_bias_add",
     "conv_activation",
+    "conv_prelu",
+    "conv_swish",
     "gelu",
     "layer_norm",
     "quick_gelu",
     "conv_residual_add",
+    "winograd",
 ];
+
+/// Whether `TURBONNX_DISABLE_OPT` leaves `pass` on; `Err` on a value that names an unknown
+/// pass.
+pub(crate) fn enabled(pass: &str) -> Result<bool> {
+    let off = disabled(std::env::var(DISABLE_OPT_ENV).ok().as_deref())?;
+    Ok(!off.contains(&pass))
+}
 
 /// Rewrites made, per pass name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,12 +64,18 @@ pub struct OptStats(pub BTreeMap<&'static str, usize>);
 
 type Pass = fn(&mut Ctx) -> Result<usize>;
 
+/// Runs every pass `TURBONNX_DISABLE_OPT` leaves on; `fold` false also leaves out
+/// `const_fold`.
 pub(crate) fn optimize(
     graph: &mut GraphProto,
     init: &mut HashMap<String, Tensor>,
     opset: i64,
+    fold: bool,
 ) -> Result<OptStats> {
-    let off = disabled(std::env::var(DISABLE_OPT_ENV).ok().as_deref())?;
+    let mut off = disabled(std::env::var(DISABLE_OPT_ENV).ok().as_deref())?;
+    if !fold {
+        off.push("const_fold");
+    }
     let mut cx = Ctx::new(graph, init, opset);
     let mut stats = OptStats(PASSES.iter().map(|&p| (p, 0)).collect());
     let mut run = |cx: &mut Ctx, name: &'static str, pass: Pass| -> Result<usize> {
@@ -81,7 +103,10 @@ pub(crate) fn optimize(
         }
     }
     run(&mut cx, "dq_matmul", dq_matmul::dq_matmul)?;
+    run(&mut cx, "matmul_bias_add", matmul_bias::matmul_bias_add)?;
     run(&mut cx, "conv_activation", conv::conv_activation)?;
+    run(&mut cx, "conv_prelu", conv::conv_prelu)?;
+    run(&mut cx, "conv_swish", conv::conv_swish)?;
     run(&mut cx, "gelu", gelu::gelu)?;
     run(&mut cx, "layer_norm", layer_norm::layer_norm)?;
     run(&mut cx, "quick_gelu", gelu::quick_gelu)?;
@@ -128,6 +153,8 @@ pub(crate) struct Ctx<'a> {
     readers: HashMap<String, Vec<(usize, usize)>>,
     /// Each value's live producing node.
     producer: HashMap<String, usize>,
+    /// The multiply-adds constant folding has spent on this load, across its passes.
+    fold_muladds: usize,
 }
 
 impl<'a> Ctx<'a> {
@@ -143,6 +170,7 @@ impl<'a> Ctx<'a> {
             outputs,
             readers: HashMap::new(),
             producer: HashMap::new(),
+            fold_muladds: 0,
         };
         cx.compact();
         cx
