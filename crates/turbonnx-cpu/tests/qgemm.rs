@@ -742,12 +742,13 @@ fn small_m_split_threads_do_not_change_result() {
     }
 }
 
-/// The SMMLA tile's write-back at its edges: m 1-17 (row pairs and the 8-row tile, whole and
-/// cut), n around one and two 8-column panels, k around the 8-deep block and the 256-deep
-/// mark, at 1 and 8 threads. No shape here is big enough to split (at most 17·17·257 MACs, under
-/// twice the MAC floor, where `grid` first splits), so 8 threads run one part;
-/// `small_m_split_threads_do_not_change_result` covers splits. Where the level lacks I8MM, the same call runs the scalar reader, so the test
-/// compares scalar with scalar and bites only on a host that runs I8MM.
+/// The SMMLA tile's write-back at its edges: m 1-17 (row pairs and the 8-row tile, whole and cut),
+/// n around one and two 8-column panels, k around the 8-deep block and the 256-deep mark, at 1 and
+/// 8 threads. No shape here is big enough to split (at most 17·17·257 MACs, under twice the MAC
+/// floor, where `grid` first splits), so 8 threads run one part;
+/// `small_m_split_threads_do_not_change_result` covers splits. Where the level lacks I8MM, the same
+/// call runs the scalar reader, so the test compares scalar with scalar and bites only on a host
+/// that runs I8MM.
 #[test]
 fn i8mm_tile_edges_match_scalar() {
     let _serial = serial();
