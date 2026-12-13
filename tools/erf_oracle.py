@@ -17,9 +17,17 @@ step is f32 arithmetic, the same in numpy and Rust. The specials follow
 The total is a multiple of 4, so ORT runs every value through MLAS's
 vector body and none through its scalar tail.
 
-Layout, little-endian: b"TNXERF01", u64 seed, u32 seeded count, u32
+The tail runs then cover MLAS's scalar tail: each is its own ORT run over
+a stretch of those values whose length is 4k + 1, 4k + 2 or 4k + 3 (k is
+0 or 1), so its last one to three values take the tail. Every special is
+the last value of three runs (tails of 1, 2 and 3); the rest start at
+seeded values spread over the whole range.
+
+Layout, little-endian: b"TNXERF02", u64 seed, u32 seeded count, u32
 special count, the specials' inputs (f32), then the outputs (f32) of the
-seeded values and then of the specials.
+seeded values and then of the specials. Then u32 tail-run count, each
+run's (u32 start, u32 length) into those values, and the runs' outputs
+(f32) one run after another.
 """
 
 import argparse
@@ -73,10 +81,25 @@ def specials():
     return np.array(bits, dtype=np.uint32).view(np.float32)
 
 
+TAIL_RUNS = 6_000
+TAIL_LENGTHS = (1, 2, 3, 5, 6, 7)
+
+
+def tail_runs(n_seeded, n_special):
+    runs = []
+    for i in range(n_seeded, n_seeded + n_special):
+        for t in (1, 2, 3):
+            length = 4 + t
+            runs.append((i + 1 - length, length))
+    for j in range(TAIL_RUNS):
+        runs.append(((j * 33) % (n_seeded - 8), TAIL_LENGTHS[j % len(TAIL_LENGTHS)]))
+    return runs
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True,
-                    help="the .bin to write: 200,000 seeded outputs plus the specials (under 1 MiB)")
+                    help="the .bin to write: 200,000 seeded outputs, the specials and the tail runs (under 1 MiB)")
     args = ap.parse_args()
     assert ort.__version__ == "1.32.0", ort.__version__
     assert platform.machine() in ("arm64", "aarch64"), platform.machine()
@@ -98,14 +121,22 @@ def main():
     assert len(xs) % 4 == 0
     y = sess.run(None, {"x": xs})[0]
     assert y.shape == xs.shape and y.dtype == np.float32
-    out = bytearray(b"TNXERF01")
+    out = bytearray(b"TNXERF02")
     out += struct.pack("<QII", SEED, len(x), len(sp))
     out += np.ascontiguousarray(sp, dtype="<f4").tobytes()
     out += np.ascontiguousarray(y, dtype="<f4").tobytes()
+    runs = tail_runs(len(x), len(sp))
+    out += struct.pack("<I", len(runs))
+    for start, length in runs:
+        assert length % 4 and start + length <= len(xs)
+        out += struct.pack("<II", start, length)
+    for start, length in runs:
+        yt = sess.run(None, {"x": np.ascontiguousarray(xs[start:start + length])})[0]
+        out += np.ascontiguousarray(yt, dtype="<f4").tobytes()
     assert len(out) < 1 << 20, len(out)
     with open(args.out, "wb") as f:
         f.write(out)
-    print(f"{args.out}: {len(out)} bytes, {len(x)} seeded + {len(sp)} specials")
+    print(f"{args.out}: {len(out)} bytes, {len(x)} seeded + {len(sp)} specials, {len(runs)} tail runs")
 
 
 if __name__ == "__main__":

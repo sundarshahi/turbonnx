@@ -110,8 +110,10 @@ pub fn erf_in_place(x: &mut [f32]) {
 /// (`erf.cpp`): fused multiply-adds throughout, both halves on every lane (the other half's
 /// input masked to zero) and the sign put back last. On aarch64 every value is ORT's, bit for
 /// bit, at every ISA level. A value's bits never depend on its place in the slice: the last
-/// one to three values take the vector body too (MLAS's scalar tail is not ported). Where the
-/// target has no fused multiply-add, `fmadd`'s fallback applies (within an ulp or so of ORT).
+/// one to three values take the vector body too. MLAS's scalar tail is not ported; on aarch64
+/// ORT's tail gives the vector body's bits, checked against ORT's own outputs for 6,084 slices
+/// of length 4k + 1..3 (the oracle's tail runs). Where the target has no fused multiply-add,
+/// `fmadd`'s fallback applies (within an ulp or so of ORT).
 pub fn erf_fused_in_place(x: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     if crate::isa::caps().neon {

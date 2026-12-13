@@ -988,7 +988,7 @@ fn erf_neon_bits_equal_scalar() {
 /// are common), plus the specials and the neighbours of the split and of the range's end, at
 /// every offset 0..4 and slice length 0..=40, at `neon` and at `scalar`.
 #[test]
-fn erf_interleaved_keeps_bits() {
+fn erf_in_place_keeps_bits_on_mixed_blocks() {
     let mut rand = unit_rng(0x9e37_79b9_7f4a_7c15);
     let mut x: Vec<f32> = (0..100_003)
         .map(|i| {
@@ -1040,15 +1040,21 @@ fn erf_interleaved_keeps_bits() {
     });
 }
 
+/// One ORT run of the oracle's tail runs: `len` values from `start`, and ORT's outputs.
+struct ErfTailRun {
+    start: usize,
+    ort: Vec<f32>,
+}
+
 /// The oracle of `tools/erf_oracle.py`: the inputs (the seeded ones regenerated with the
-/// script's generator, then the specials the file holds) and ORT 1.32's Erf of each.
-fn erf_oracle() -> (Vec<f32>, Vec<f32>) {
+/// script's generator, then the specials the file holds), ORT 1.32's Erf of each, and the
+/// tail runs (lengths 4k + 1..3, whose last values take MLAS's scalar tail).
+fn erf_oracle() -> (Vec<f32>, Vec<f32>, Vec<ErfTailRun>) {
     let data: &[u8] = include_bytes!("data/erf_ort132_aarch64.bin");
-    assert_eq!(&data[..8], b"TNXERF01");
+    assert_eq!(&data[..8], b"TNXERF02");
     let seed = u64::from_le_bytes(data[8..16].try_into().unwrap());
     let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
     let (seeded, special) = (word(16), word(20));
-    assert_eq!(data.len(), 24 + 4 * (seeded + 2 * special), "file length");
     let f32s = |from: usize, n: usize| -> Vec<f32> {
         data[from..from + 4 * n]
             .as_chunks::<4>()
@@ -1074,7 +1080,20 @@ fn erf_oracle() -> (Vec<f32>, Vec<f32>) {
         })
         .collect();
     x.extend(f32s(24, special));
-    (x, f32s(24 + 4 * special, seeded + special))
+    let ort = f32s(24 + 4 * special, seeded + special);
+    let at = 24 + 4 * (seeded + 2 * special);
+    let count = word(at);
+    let mut out = at + 4 + 8 * count;
+    let runs: Vec<ErfTailRun> = (0..count)
+        .map(|r| {
+            let (start, len) = (word(at + 4 + 8 * r), word(at + 8 + 8 * r));
+            let ort = f32s(out, len);
+            out += 4 * len;
+            ErfTailRun { start, ort }
+        })
+        .collect();
+    assert_eq!(data.len(), out, "file length");
+    (x, ort, runs)
 }
 
 /// `got` is ORT's `want`: by `to_bits` on aarch64, where the port fuses as MLAS does; elsewhere
@@ -1092,11 +1111,14 @@ fn erf_ort_matches(got: f32, want: f32) -> bool {
 /// MLAS's fused Erf, ported, gives ORT 1.32's bits on aarch64 for every value of the oracle
 /// file (200,000 seeded and the specials), at every ISA level this CPU has, so the NEON and
 /// portable bodies agree; a value's bits do not depend on its place in the slice (offsets
-/// 0..4, lengths 0..=40, tails included).
+/// 0..4, lengths 0..=40, tails included). The tail runs hold ORT's own outputs for slices of
+/// length 4k + 1..3, whose last values go through MLAS's scalar tail, and those match too.
 #[test]
 fn erf_fused_matches_ort_1_32_bits() {
-    let (x, ort) = erf_oracle();
+    let (x, ort, runs) = erf_oracle();
     assert_eq!(x.len(), 200_028);
+    assert_eq!(runs.len(), 6_084);
+    assert!(runs.iter().all(|r| r.ort.len() % 4 != 0));
     let n = x.len();
     let check = |label: &str, from: usize, got: &[f32]| {
         let want = &ort[from..from + got.len()];
@@ -1128,6 +1150,24 @@ fn erf_fused_matches_ort_1_32_bits() {
                     erf_fused_in_place(&mut got);
                     check(&format!("{level:?} at {from} len {len}"), from, &got);
                 }
+            }
+        }
+        for (i, run) in runs.iter().enumerate() {
+            let mut got = x[run.start..run.start + run.ort.len()].to_vec();
+            erf_fused_in_place(&mut got);
+            if let Some(k) = got
+                .iter()
+                .zip(&run.ort)
+                .position(|(&g, &w)| !erf_ort_matches(g, w))
+            {
+                panic!(
+                    "{level:?} tail run {i} (start {}, len {}): position {k} (x {:e}): got {:#x}, ORT {:#x}",
+                    run.start,
+                    got.len(),
+                    x[run.start + k],
+                    got[k].to_bits(),
+                    run.ort[k].to_bits()
+                );
             }
         }
     });

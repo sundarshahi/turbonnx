@@ -117,6 +117,7 @@ fn reference(op: UnaryOp) -> Box<dyn Fn(f32) -> f32> {
             }
         }),
         UnaryOp::QuickGelu => Box::new(|x: f32| x * turbonnx_cpu::sigmoid_f32(x)),
+        other => panic!("no reference for {other:?}"),
     }
 }
 

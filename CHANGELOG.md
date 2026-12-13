@@ -49,11 +49,13 @@ model files, and LLM decode work. Speed and memory results: `docs/bench/g1.md`.
   string), so it is no longer `Copy`, and `Stop::as_str` takes `&self`.
 - turbonnx-llm: `Generation` has a new public field, `lookup: Option<LookupStats>`, so a struct
   literal of it needs the field.
-- `#[non_exhaustive]`: turbonnx-cpu's `Epilogue`, `isa::Level`, `isa::Caps`, `Layout` and
-  `par::Work`, and turbonnx-llm's `Stop` and `Control`. A `match` on one of the enums needs a
-  `_` arm, and a `Caps` is built from `Caps::default()` (or `isa::detected()`) with its fields
-  set one by one, not with a struct literal. Later variants and fields (X1's x86 features) are
-  then not a break.
+- turbonnx-cpu: `UnaryOp` has a new variant, `ErfFused` (MLAS's fused Erf body), and `Gelu` a new
+  field, `fused_erf`, so a `Gelu` literal needs it.
+- `#[non_exhaustive]`: turbonnx-cpu's `Epilogue`, `isa::Level`, `isa::Caps`, `Layout`, `par::Work`
+  and `UnaryOp`, and turbonnx-llm's `Stop` and `Control`. A `match` on one of the enums needs a
+  `_` arm, and a `Caps` is built from `Caps::default()` (or `isa::detected()`) with its fields set
+  one by one, not with a struct literal. Later variants and fields (X1's x86 features) are then
+  not a break.
 - CLI: `generate` and `chat` sample as the model's `generation_config.json` asks when no
   sampling flag is given (Qwen3-0.6B: temperature 0.6, top-k 20, top-p 0.95). They were greedy
   by default. `--greedy` restores a plain argmax.
