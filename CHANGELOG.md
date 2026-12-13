@@ -111,6 +111,12 @@ model files, and LLM decode work. Speed and memory results: `docs/bench/g1.md`.
   `Decoder::generate_lookup`, `Decoder::forward_rows`, `ChatTemplate::render_with`,
   `StopStrings`, `ThinkBudget`, `SamplerConfig::GREEDY`, `SamplerConfig::from_model_dir`,
   `KvCache::save` / `load`, and `ModelFingerprint`.
+- turbonnx-cpu: `softmax_rows_guarded_f32` and `softmax_row_guarded_ref`, the Softmax run where a
+  DynamicQuantizeLinear reads the output (each row's own left-to-right sum; four rows per NEON
+  vector with the same bits as the one-row reference).
+- turbonnx-cpu: `exp_cr_f32` and `exp_cr_in_place`, a correctly rounded f32 exp (checked on every
+  input in [-112, 0] and (0, 89]), so its bits are the same on every host; the guarded Softmax
+  takes its exponentials from it.
 - `turbonnx bench --profile --json` gains `node_profile` (each node's median ms);
   `tools/transpose_census.py` finds Transpose pairs that cancel.
 - Public docs (`docs/`), CONTRIBUTING, SECURITY and a code of conduct; a `cargo deny` CI job

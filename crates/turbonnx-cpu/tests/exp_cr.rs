@@ -1,6 +1,8 @@
-//! `exp_cr_f32` and `exp_cr_in_place` are correctly rounded: every f32 `x` in [−104, 0] (the range
-//! a Softmax's `x − max` takes; below it the result is +0) and in (0, 88.73] (past `ln(f32::MAX)`,
-//! so the overflow edge too) gives the f32 nearest `e^x`.
+//! `exp_cr_f32` and `exp_cr_in_place` are correctly rounded: every f32 `x` in [−112, 0] and in
+//! (0, 89], the whole range inside the kernels' clamp (below −112 and above 89 the clamp gives the
+//! same +0 and +inf), gives the f32 nearest `e^x`. That covers a Softmax's `x − max`, the underflow
+//! to +0 (from −104 down, which the test asserts) and the overflow edge (+inf from 88.73 up, also
+//! asserted).
 //!
 //! The reference is `(x as f64).exp() as f32`, which is the nearest f32 unless the f64 value lies
 //! so close to an f32 rounding midpoint that the f64's own error, or its second rounding, could put
@@ -112,8 +114,8 @@ fn reference(x: f32) -> (f32, bool, bool) {
 #[ignore = "exhaustive over about 2.24e9 inputs: the gate's --ignored pass runs it"]
 fn exp_cr_is_correctly_rounded_everywhere() {
     let ranges = [
-        (0x8000_0000u32, (-104.0f32).to_bits()), // -0 down to -104
-        (1u32, 88.73f32.to_bits()),              // the least subnormal up to 88.73
+        (0x8000_0000u32, (-112.0f32).to_bits()), // -0 down to -112, the clamp
+        (1u32, 89.0f32.to_bits()),               // the least subnormal up to 89, the clamp
     ];
     let failures = std::sync::Mutex::new(Vec::new());
     for (lo, hi) in ranges {
@@ -135,6 +137,11 @@ fn exp_cr_is_correctly_rounded_everywhere() {
             for (&x, &v) in xs.iter().zip(&lanes) {
                 let s = exp_cr_f32(x);
                 let (want, was_near, wrong) = reference(x);
+                if x <= -104.0 {
+                    assert_eq!(want.to_bits(), 0, "e^{x:e} is not +0");
+                } else if x >= 88.73 {
+                    assert_eq!(want, f32::INFINITY, "e^{x:e} is not +inf");
+                }
                 n += 1;
                 nn += was_near as u64;
                 rw += wrong as u64;

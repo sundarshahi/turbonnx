@@ -2,29 +2,44 @@
 //! `e^x` for every f32 `x`, on every host, so a kernel that uses it has the same bits everywhere
 //! (the platform `expf` is not correctly rounded, and differs between libms).
 //!
-//! In f64, after clamping `x` to [−112, 89]: `k = round(x · 64 / ln 2)` (one fused multiply-add
-//! with 1.5 · 2⁵², which leaves `k` in the low bits); `r = x − k · ln 2 / 64` (|r| ≤ ln 2 / 128),
-//! with `ln 2 / 64` in a high and a low part, each step one fused multiply-add; `t = 2^(j / 64)`
-//! (`j = k mod 64`) from a 64-entry table; `q ≈ e^r − 1` by a degree-5 polynomial (Taylor's,
-//! economised once by Chebyshev: |error| < 2.3e-18 on the interval); `t + t · q` in one fused
-//! multiply-add; `2^(k div 64)` by an exponent add; then one rounding to f32.
+//! In f64, after clamping `x` to [−112, 89]: `k = round(x · 64 / ln 2)` (adding 1.5 · 2⁵², which
+//! leaves `k` in the low bits); `r = x − k · ln 2 / 64` (|r| ≤ ln 2 / 128), with `ln 2 / 64` in a
+//! high and a low part; `t = 2^(j / 64)` (`j = k mod 64`) from a 64-entry table; `q ≈ e^r − 1` by a
+//! degree-5 polynomial (Taylor's, economised once by Chebyshev: |error| < 2.3e-18 on the
+//! interval); `t + t · q`; `2^(k div 64)` by an exponent add; then one rounding to f32.
 //!
-//! The f64 value is within about 2⁻⁵² (relative) of `e^x`, which alone would not decide the f32
-//! rounding of an `e^x` lying that close to an f32 midpoint. Correct rounding therefore rests on
-//! the exhaustive check in `tests/exp_cr.rs`: every input in [−104, 0] and (0, 88.73] (below, the
-//! result is +0; above, +inf) gives the correctly rounded f32 with exactly these operations, so
-//! any change to them must pass that check again.
+//! Two bodies, with different roundings inside:
+//! - **NEON** (two f64 lanes, `exp_cr_in_place` on aarch64): fused multiply-adds throughout (every
+//!   aarch64 has them): `k` by one FMA with the 1.5 · 2⁵², `r` by two, the polynomial and
+//!   `t + t · q` by FMAs.
+//! - **Scalar** (`exp_cr_f32`, and `exp_cr_in_place` below NEON): no fused operation at all, so an
+//!   x86_64 build without FMA runs it at full speed. `k` from a rounded product plus the 1.5 · 2⁵²;
+//!   a Cody-Waite split whose high part has 39 bits, so `k · CW_HI` and `x − k · CW_HI` are exact;
+//!   plain multiplies and adds elsewhere. Rust never contracts `a * b + c`, so these are the
+//!   same IEEE operations on every host.
 //!
-//! The NEON body runs the same operations two f64 lanes at a time; the portable body is the
-//! scalar function. Both give the same bits for every input.
+//! The f64 value is within about 2⁻⁵² (relative) of `e^x` in either body, which alone would not
+//! decide the f32 rounding of an `e^x` lying that close to an f32 midpoint. Correct rounding
+//! therefore rests on the exhaustive check in `tests/exp_cr.rs`: every input in [−112, 0] and
+//! (0, 89] (the whole clamp range; from −104 down the result is +0, from 88.73 up +inf) gives the
+//! correctly rounded f32 through both bodies with exactly these operations, so any change to them
+//! must pass that check again. A correctly rounded result is unique, so the two bodies agree bit
+//! for bit.
 
 /// `64 / ln 2`.
 const INV_L: f64 = f64::from_bits(0x4057_1547_652b_82fe);
 /// 1.5 · 2⁵²: `x · 64 / ln 2 + SHIFT` rounds to an integer `k` held in the low bits.
 const SHIFT: f64 = 6_755_399_441_055_744.0;
-/// `ln 2 / 64`, rounded, and what that leaves.
+/// `ln 2 / 64`, rounded, and what that leaves: the NEON body's split, each step one fused
+/// multiply-add.
+#[cfg(target_arch = "aarch64")]
 const L_HI: f64 = f64::from_bits(0x3f86_2e42_fefa_39ef);
+#[cfg(target_arch = "aarch64")]
 const L_LO: f64 = f64::from_bits(0x3c1a_bc9e_3b39_803f);
+/// `ln 2 / 64` to 39 bits, and what that leaves: the scalar body's Cody-Waite split. `k · CW_HI`
+/// is exact for |k| < 2¹⁴ (the clamp keeps |k| ≤ 10342), and `x − k · CW_HI` is then exact too.
+const CW_HI: f64 = f64::from_bits(0x3f86_2e42_fefa_4000);
+const CW_LO: f64 = f64::from_bits(0xbce8_432a_1b0e_2634);
 /// `e^r − 1 ≈ r + C2 r² + C3 r³ + C4 r⁴ + C5 r⁵` on |r| ≤ ln 2 / 128.
 const C2: f64 = f64::from_bits(0x3fdf_ffff_ffff_d0ba);
 const C3: f64 = f64::from_bits(0x3fc5_5555_5555_5555);
@@ -106,16 +121,15 @@ static TABLE: [f64; 64] = [
 #[inline]
 pub fn exp_cr_f32(x: f32) -> f32 {
     let x = x.clamp(LOW, HIGH) as f64;
-    let kt = x.mul_add(INV_L, SHIFT);
+    let kt = x * INV_L + SHIFT;
     let kf = kt - SHIFT;
-    let r = (-kf).mul_add(L_HI, x);
-    let r = (-kf).mul_add(L_LO, r);
+    let r = (x - kf * CW_HI) - kf * CW_LO;
     let kb = kt.to_bits();
     let t = TABLE[(kb & 63) as usize];
     let r2 = r * r;
-    let p = r2.mul_add(r.mul_add(C5, C4), r.mul_add(C3, C2));
-    let q = r2.mul_add(p, r);
-    let y = t.mul_add(q, t);
+    let p = (C4 + r * C5) * r2 + (C2 + r * C3);
+    let q = p * r2 + r;
+    let y = t * q + t;
     // `kb`'s low 18 bits are `k` (|k| < 2^17): `(k div 64) << 52` is `(kb & !63) << 46`.
     f64::from_bits(y.to_bits().wrapping_add((kb & !63) << 46)) as f32
 }

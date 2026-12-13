@@ -2247,19 +2247,24 @@ fn softmax_before(dql: bool, constant: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
 
 /// The Softmax fast-path guard (`NodeCache::reaches_quantize`, the `gemm_crate` mask): a
 /// Softmax that a DynamicQuantizeLinear reads through a MatMul runs the guarded Softmax
-/// (`turbonnx_cpu::softmax_row_guarded_ref`'s bits on each row); one no dynamic quantize reads
-/// takes MLAS's rows, ORT 1.32's bits on aarch64. The two differ on these rows, so each
-/// assertion tells the paths apart. Constant folding takes the same guard.
+/// (built here as its doc gives it: the row's maximum, `exp_cr_f32(x - max)`, the sum left to
+/// right, then a divide); one no dynamic quantize reads takes MLAS's rows, ORT 1.32's bits on
+/// aarch64. The two differ on these rows, so each assertion tells the paths apart. Constant
+/// folding takes the same guard.
 #[test]
 fn softmax_guard_keeps_guarded_bits_before_a_dql() {
     let _copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let (x, ort) = softmax_oracle_rows_of_100();
     let mut previous = x.as_standard_layout().into_owned();
-    previous
-        .as_slice_mut()
-        .unwrap()
-        .chunks_mut(100)
-        .for_each(turbonnx_cpu::softmax_row_guarded_ref);
+    for r in previous.as_slice_mut().unwrap().as_chunks_mut::<100>().0 {
+        let max = r
+            .iter()
+            .fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+        r.iter_mut()
+            .for_each(|v| *v = turbonnx_cpu::exp_cr_f32(*v - max));
+        let sum = r.iter().fold(0.0f32, |s, &v| s + v);
+        r.iter_mut().for_each(|v| *v /= sum);
+    }
     let mlas = softmax_mlas(&x, 100);
     assert!(
         previous
