@@ -28,11 +28,13 @@
 //! per-element branch along the innermost axis (the one most elements
 //! live on), by computing its single contiguous in-bounds `[lo, hi)`
 //! range once per (channel, kernel-position, outer-axes) row and walking
-//! it as a pad-fill plus a strided copy. What's left on the table is the
-//! same trick applied to the *outer* axes too -- a future direct/NCHWc
-//! MLAS-style conv port is the next step up, if profiling ever calls
-//! for it.
+//! it as a pad-fill plus a strided copy. Ranks 1 and 2 (every 1-D and 2-D
+//! conv) go further in `cols_plane`: the innermost range once per kernel
+//! column, the input row once per output row, no `window_step`. Rank 3 and
+//! up keep the N-d walk; a direct/NCHWc MLAS-style conv port is the next
+//! step up, if profiling ever calls for it.
 
+use std::any::TypeId;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
@@ -155,7 +157,7 @@ pub(super) fn inner_dim_range(n: usize, step: usize, base: i64, limit: usize) ->
 /// never trigger it; only a future caller bug could). The public
 /// `im2col` wrapper below checks this itself and returns `Err` instead.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn im2col_into<T: Copy + Send + Sync>(
+pub(super) fn im2col_into<T: Copy + Send + Sync + 'static>(
     dst: &mut Vec<T>,
     x: &[T],
     channels: usize,
@@ -216,8 +218,12 @@ pub(super) fn im2col_into<T: Copy + Send + Sync>(
 /// in-bounds middle written element by element from `x` (indexing, so a
 /// short `x` panics rather than skipping one) and a tail pad. So `dst` may
 /// be uninitialised, and is initialised on return.
+///
+/// Ranks 1 and 2 take `cols_plane`, whose bounds come once per kernel
+/// column and once per output row; higher ranks take the N-d walk
+/// `cols_nd`. Both write the same values.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn im2col_cols<T: Copy + Send + Sync>(
+pub(super) fn im2col_cols<T: Copy + Send + Sync + 'static>(
     dst: &mut [MaybeUninit<T>],
     x: &[T],
     channels: usize,
@@ -231,24 +237,222 @@ pub(super) fn im2col_cols<T: Copy + Send + Sync>(
     cols: Range<usize>,
     threaded: bool,
 ) {
-    let rank = in_dims.len();
-    let last = rank - 1;
     // Bounded: as in `im2col_into`.
     let kernel_size: usize = kernel.iter().product();
     let in_spatial: usize = in_dims.iter().product();
     let out_spatial: usize = out_dims.iter().product();
-    let width = cols.len();
     assert!(
         x.len() >= channels * in_spatial,
         "im2col_cols: x is shorter than channels * product(in_dims)"
     );
     assert!(
-        cols.end <= out_spatial && dst.len() == channels * kernel_size * width,
+        cols.end <= out_spatial && dst.len() == channels * kernel_size * cols.len(),
         "im2col_cols: dst or cols do not match the column matrix"
     );
     if dst.is_empty() {
         return;
     }
+    match Plane::new(in_dims, kernel, pad_head, strides, dilations, out_dims) {
+        Some(p) => cols_plane(dst, x, &p, pad_value, cols, threaded),
+        None => cols_nd(
+            dst, x, in_dims, kernel, pad_head, strides, dilations, out_dims, pad_value, cols,
+            threaded,
+        ),
+    }
+}
+
+/// The bounds of a rank-1 or rank-2 column build (rank 1 as height 1),
+/// with no element type in them, so any column builder can use them: per
+/// kernel column, the output columns that read inside an input row
+/// (`x_range`), and per output row and kernel row, the input row (`iy`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Plane {
+    pub(super) in_h: usize,
+    pub(super) in_w: usize,
+    pub(super) out_w: usize,
+    pub(super) kh: usize,
+    pub(super) kw: usize,
+    /// `[y, x]`.
+    stride: [usize; 2],
+    dilation: [usize; 2],
+    pad_head: [i64; 2],
+}
+
+impl Plane {
+    /// The plane of a rank-1 or rank-2 geometry; `None` for any other rank.
+    /// The slices are as `im2col_cols` takes them.
+    pub(super) fn new(
+        in_dims: &[usize],
+        kernel: &[usize],
+        pad_head: &[i64],
+        strides: &[usize],
+        dilations: &[usize],
+        out_dims: &[usize],
+    ) -> Option<Plane> {
+        let (y, x) = match in_dims.len() {
+            1 => (None, 0),
+            2 => (Some(0), 1),
+            _ => return None,
+        };
+        let at = |v: &[usize]| y.map_or(1, |d| v[d]);
+        Some(Plane {
+            in_h: at(in_dims),
+            in_w: in_dims[x],
+            out_w: out_dims[x],
+            kh: at(kernel),
+            kw: kernel[x],
+            stride: [at(strides), strides[x]],
+            dilation: [at(dilations), dilations[x]],
+            pad_head: [y.map_or(0, |d| pad_head[d]), pad_head[x]],
+        })
+    }
+
+    /// `(lo, hi, first)`: at kernel column `kx`, output columns `[lo, hi)`
+    /// read inside an input row, output column `lo + i` at input column
+    /// `first + i * stride`; the rest are padding. `first` is 0 when the
+    /// range is empty.
+    pub(super) fn x_range(&self, kx: usize) -> (usize, usize, usize) {
+        let base = axis_coord(0, 0, kx, self.dilation[1], self.pad_head[1]);
+        let (lo, hi) = inner_dim_range(self.out_w, self.stride[1], base, self.in_w);
+        // Bounded per `inner_dim_range`'s contract (`lo` is in the range).
+        let first = if lo < hi {
+            (base + (lo * self.stride[1]) as i64) as usize
+        } else {
+            0
+        };
+        (lo, hi, first)
+    }
+
+    /// The input row output row `oy` reads at kernel row `ky`; `None` when
+    /// it is padding.
+    pub(super) fn iy(&self, oy: usize, ky: usize) -> Option<usize> {
+        let y = axis_coord(oy, self.stride[0], ky, self.dilation[0], self.pad_head[0]);
+        (0..self.in_h as i64).contains(&y).then_some(y as usize)
+    }
+}
+
+/// `im2col_cols` for ranks 1 and 2. Row `(channel, ky, kx)` is, per output
+/// row of the tile, one pad fill when `iy` is padding, else a pad fill, a
+/// copy of `x_range(kx)` clipped to the tile, and a pad fill.
+fn cols_plane<T: Copy + Send + Sync + 'static>(
+    dst: &mut [MaybeUninit<T>],
+    x: &[T],
+    p: &Plane,
+    pad_value: T,
+    cols: Range<usize>,
+    threaded: bool,
+) {
+    let kernel_size = p.kh * p.kw;
+    let in_spatial = p.in_h * p.in_w;
+    let x_ranges: Vec<_> = (0..p.kw).map(|kx| p.x_range(kx)).collect();
+    let pad = MaybeUninit::new(pad_value);
+    let fill_row = |r: usize, dst: &mut [MaybeUninit<T>], _: &mut ()| {
+        let (c, k) = (r / kernel_size, r % kernel_size);
+        let (ky, kx) = (k / p.kw, k % p.kw);
+        let (lo, hi, first) = x_ranges[kx];
+        let x_c = &x[c * in_spatial..(c + 1) * in_spatial];
+        let (mut oy, mut a, mut rest) = (cols.start / p.out_w, cols.start % p.out_w, dst);
+        while !rest.is_empty() {
+            let n = (p.out_w - a).min(rest.len());
+            let (seg, tail) = std::mem::take(&mut rest).split_at_mut(n);
+            match p.iy(oy, ky) {
+                Some(iy) => {
+                    // This segment is output columns `[a, a + n)`.
+                    let (s_lo, s_hi) = (lo.clamp(a, a + n), hi.clamp(a, a + n));
+                    seg[..s_lo - a].fill(pad);
+                    seg[s_hi - a..].fill(pad);
+                    let mid = &mut seg[s_lo - a..s_hi - a];
+                    if !mid.is_empty() {
+                        let src = &x_c[iy * p.in_w + first + (s_lo - lo) * p.stride[1]..];
+                        copy_strided(mid, src, p.stride[1]);
+                    }
+                }
+                None => seg.fill(pad),
+            }
+            (oy, a, rest) = (oy + 1, 0, tail);
+        }
+    };
+    for_rows(dst, cols.len(), threaded, || (), fill_row);
+}
+
+/// `dst[i] = src[i * stride]`: a plain copy at stride 1, the vector gather
+/// at stride 2 for f32, a strided loop otherwise.
+fn copy_strided<T: Copy + 'static>(dst: &mut [MaybeUninit<T>], src: &[T], stride: usize) {
+    if stride == 1 {
+        let src = &src[..dst.len()];
+        for (d, &v) in dst.iter_mut().zip(src) {
+            d.write(v);
+        }
+    } else if stride == 2 && TypeId::of::<T>() == TypeId::of::<f32>() {
+        // SAFETY: `T` is `f32`, so each cast keeps its slice's type and length.
+        let (src, dst) = unsafe {
+            (
+                std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), src.len()),
+                std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()),
+            )
+        };
+        turbonnx_cpu::gather_stride2_f32(src, dst);
+    } else {
+        for (i, d) in dst.iter_mut().enumerate() {
+            d.write(src[i * stride]);
+        }
+    }
+}
+
+/// Fills each `width`-long row of `dst` with `fill(row index, row,
+/// scratch)`, as rayon tasks when `threaded` and the matrix is large
+/// enough (each row whole on one task, so the values never depend on it).
+fn for_rows<T: Send, S>(
+    dst: &mut [MaybeUninit<T>],
+    width: usize,
+    threaded: bool,
+    scratch: impl Fn() -> S + Sync + Send,
+    fill: impl Fn(usize, &mut [MaybeUninit<T>], &mut S) + Sync + Send,
+) {
+    // A copy: memory speed.
+    let rows = dst.len() / width.max(1);
+    let parts = if threaded {
+        turbonnx_cpu::par::parts(
+            dst.len().saturating_mul(4),
+            turbonnx_cpu::par::Work::Bytes,
+            rows,
+        )
+    } else {
+        1
+    };
+    if parts > 1 {
+        dst.par_chunks_mut(width)
+            .with_min_len(rows.div_ceil(parts))
+            .enumerate()
+            .for_each_init(scratch, |s, (r, row)| fill(r, row, s));
+    } else {
+        let mut s = scratch();
+        for (r, row) in dst.chunks_exact_mut(width).enumerate() {
+            fill(r, row, &mut s);
+        }
+    }
+}
+
+/// `im2col_cols` for any rank (`dst` not empty, sizes checked): the N-d
+/// walk, one `window_step` over the outer axes per output row.
+#[allow(clippy::too_many_arguments)]
+fn cols_nd<T: Copy + Send + Sync>(
+    dst: &mut [MaybeUninit<T>],
+    x: &[T],
+    in_dims: &[usize],
+    kernel: &[usize],
+    pad_head: &[i64],
+    strides: &[usize],
+    dilations: &[usize],
+    out_dims: &[usize],
+    pad_value: T,
+    cols: Range<usize>,
+    threaded: bool,
+) {
+    let rank = in_dims.len();
+    let last = rank - 1;
+    let kernel_size: usize = kernel.iter().product();
+    let in_spatial: usize = in_dims.iter().product();
     let out_last = out_dims[last];
 
     // Row `r` is channel `r / kernel_size` at kernel position `r %
@@ -321,28 +525,7 @@ pub(super) fn im2col_cols<T: Copy + Send + Sync>(
             }
         };
     let scratch = || (vec![0usize; rank], vec![0usize; last], vec![0usize; last]);
-    // A copy: memory speed.
-    let rows = dst.len() / width.max(1);
-    let parts = if threaded {
-        turbonnx_cpu::par::parts(
-            dst.len().saturating_mul(4),
-            turbonnx_cpu::par::Work::Bytes,
-            rows,
-        )
-    } else {
-        1
-    };
-    if parts > 1 {
-        dst.par_chunks_mut(width)
-            .with_min_len(rows.div_ceil(parts))
-            .enumerate()
-            .for_each_init(scratch, |s, (r, row)| fill_row(r, row, s));
-    } else {
-        let mut s = scratch();
-        for (r, row) in dst.chunks_exact_mut(width).enumerate() {
-            fill_row(r, row, &mut s);
-        }
-    }
+    for_rows(dst, cols.len(), threaded, scratch, fill_row);
 }
 
 /// One row's kernel position, outer output position and `window_step`
@@ -431,7 +614,12 @@ pub(super) fn col2im_into(
 
 #[cfg(test)]
 mod tests {
-    use super::{axis_coord, im2col_cols, im2col_into, inner_dim_range, window_step};
+    use std::mem::MaybeUninit;
+
+    use super::{
+        Plane, axis_coord, cols_nd, cols_plane, im2col_cols, im2col_into, inner_dim_range,
+        window_step,
+    };
     use crate::error::{Result, TurbonnxError};
     use crate::ops::odometer_step;
     use crate::ops::{checked_product, shape_overflow, try_reserved_vec};
@@ -842,5 +1030,180 @@ mod tests {
             0.0,
         );
         assert!(matches!(r, Err(TurbonnxError::Shape(_))));
+    }
+
+    /// A seeded xorshift64 draw in `0..n`.
+    fn draws(mut s: u64) -> impl FnMut(usize) -> usize {
+        move |n| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n as u64) as usize
+        }
+    }
+
+    /// One rank-1/2 geometry: channels, then per axis the input size,
+    /// kernel, head pad, stride and dilation, and the output size.
+    type Geom = (
+        usize,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<i64>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+    );
+
+    /// The rank-1/2 path (`cols_plane`, and `im2col_cols`, which takes it)
+    /// writes what the N-d walk `cols_nd` writes, element for element and
+    /// every element (the buffers start with different sentinels): 2,000
+    /// seeded geometries of rank 1 and 2 (channels 1-5, inputs 1-13,
+    /// kernels 1-7, strides 1-3, dilations 1-2, head and tail pads 0-3 and
+    /// negative head pads), whole column ranges, the first and last column
+    /// and random cuts, threaded or not, as f32 (by bits, with NaN and -0 in
+    /// the input and pad values 0, -0 and 1.5) and as u8 with a non-zero pad;
+    /// plus RTMPose's 7x7 pad-3 head on 8x6 (384 channels, so it splits over
+    /// threads) and STT's kernel-3 stride-2 1-D conv, at every range kind.
+    #[test]
+    fn im2col_rank12_matches_generic() {
+        let mut r = draws(0x9e37_79b9_7f4a_7c15);
+        let mut cases: Vec<Geom> = vec![
+            (
+                384,
+                vec![8, 6],
+                vec![7, 7],
+                vec![3, 3],
+                vec![1, 1],
+                vec![1, 1],
+                vec![8, 6],
+            ),
+            (8, vec![101], vec![3], vec![1], vec![2], vec![1], vec![51]),
+        ];
+        while cases.len() < 2002 {
+            let rank = 1 + r(2);
+            let (mut g, mut ok): (Geom, bool) = (
+                (1 + r(5), vec![], vec![], vec![], vec![], vec![], vec![]),
+                true,
+            );
+            for _ in 0..rank {
+                let (n, k, s, d) = (1 + r(13), 1 + r(7), 1 + r(3), 1 + r(2));
+                let head = if r(6) == 0 {
+                    -1 - r(2) as i64
+                } else {
+                    r(4) as i64
+                };
+                let padded = n as i64 + head + r(4) as i64;
+                let span = ((k - 1) * d + 1) as i64;
+                ok &= padded >= span;
+                g.1.push(n);
+                g.2.push(k);
+                g.3.push(head);
+                g.4.push(s);
+                g.5.push(d);
+                g.6.push(((padded - span).max(0) / s as i64 + 1) as usize);
+            }
+            if ok {
+                cases.push(g);
+            }
+        }
+        for (i, g) in cases.iter().enumerate() {
+            let cols: usize = g.6.iter().product();
+            let kinds: Vec<usize> = if i < 2 { vec![0, 1, 2, 3] } else { vec![r(4)] };
+            for kind in kinds {
+                let range = match kind {
+                    0 => 0..cols,
+                    1 => 0..1,
+                    2 => cols - 1..cols,
+                    _ => {
+                        let a = r(cols);
+                        a..a + 1 + r(cols - a)
+                    }
+                };
+                let threaded = r(2) == 0;
+                let n = g.0 * g.1.iter().product::<usize>();
+                if i < 2 || i % 2 == 0 {
+                    let x: Vec<f32> = (0..n)
+                        .map(|j| match j % 7 {
+                            0 => f32::from_bits(0x7fc0_0000 + j as u32),
+                            3 => -0.0,
+                            _ => r(1000) as f32 * 0.25 - 125.0,
+                        })
+                        .collect();
+                    let pad = [0.0, -0.0, 1.5][r(3)];
+                    let s = [f32::from_bits(0x7f80_0001), f32::from_bits(0xffff_fffe)];
+                    rank12_case(g, &x, pad, s, range.clone(), threaded, f32::to_bits);
+                }
+                if i < 2 || i % 2 == 1 {
+                    let x: Vec<u8> = (0..n).map(|_| r(256) as u8).collect();
+                    let pad = 1 + r(255) as u8;
+                    rank12_case(g, &x, pad, [0xa5, 0x5a], range, threaded, u32::from);
+                }
+            }
+        }
+    }
+
+    /// One case of `im2col_rank12_matches_generic`: `cols_nd` into a buffer
+    /// of `sentinel[0]`, `cols_plane` and `im2col_cols` into buffers of
+    /// `sentinel[1]`, compared by `key`.
+    #[allow(clippy::too_many_arguments)]
+    fn rank12_case<T: Copy + Send + Sync + 'static>(
+        g: &Geom,
+        x: &[T],
+        pad: T,
+        sentinel: [T; 2],
+        cols: std::ops::Range<usize>,
+        threaded: bool,
+        key: fn(T) -> u32,
+    ) {
+        let (ch, in_dims, kernel, pad_head, strides, dils, out_dims) = g;
+        let len = ch * kernel.iter().product::<usize>() * cols.len();
+        let buf = |s| vec![MaybeUninit::new(s); len];
+        let mut want = buf(sentinel[0]);
+        cols_nd(
+            &mut want,
+            x,
+            in_dims,
+            kernel,
+            pad_head,
+            strides,
+            dils,
+            out_dims,
+            pad,
+            cols.clone(),
+            threaded,
+        );
+        let p = Plane::new(in_dims, kernel, pad_head, strides, dils, out_dims).unwrap();
+        let mut got = buf(sentinel[1]);
+        cols_plane(&mut got, x, &p, pad, cols.clone(), threaded);
+        let mut via = buf(sentinel[1]);
+        im2col_cols(
+            &mut via,
+            x,
+            *ch,
+            in_dims,
+            kernel,
+            pad_head,
+            strides,
+            dils,
+            out_dims,
+            pad,
+            cols.clone(),
+            threaded,
+        );
+        for (i, ((w, g2), v)) in want.iter().zip(&got).zip(&via).enumerate() {
+            // SAFETY: every buffer starts initialised with a sentinel.
+            let (w, g2, v) = unsafe {
+                (
+                    key(w.assume_init()),
+                    key(g2.assume_init()),
+                    key(v.assume_init()),
+                )
+            };
+            assert!(
+                w == g2 && w == v,
+                "element {i}: generic {w:#x}, plane {g2:#x}, im2col_cols {v:#x}; {g:?} cols \
+                 {cols:?} threaded {threaded}"
+            );
+        }
     }
 }

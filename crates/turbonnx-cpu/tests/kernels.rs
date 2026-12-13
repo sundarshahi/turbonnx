@@ -4,12 +4,15 @@
 //! Tolerances are f32-against-f32: a few units of f32 rounding (eps = 2^-23 ≈ 1.19e-7) scaled
 //! by the size of the quantity, never a model-level bar.
 
+use std::mem::MaybeUninit;
+
 use safetensors::{Dtype, SafeTensors};
 use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
-    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_in_place, gelu_erf,
-    gelu_tanh, isa, layer_norm, layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
-    softmax_row_guarded_ref, softmax_rows_f32, softmax_rows_guarded_f32,
+    AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_in_place,
+    gather_stride2_f32, gelu_erf, gelu_tanh, isa, layer_norm, layer_norm_welford, matmul_f32,
+    rms_norm, rope_apply, silu, softmax_row_guarded_ref, softmax_rows_f32,
+    softmax_rows_guarded_f32,
 };
 
 const EPS: f32 = f32::EPSILON;
@@ -1287,4 +1290,36 @@ fn multi_row_kernel_takes_2_to_16_rows_past_256_outputs() {
             "m {m}, k {k}, n {n}: on the multi-row kernel"
         );
     }
+}
+
+/// `gather_stride2_f32` moves `src[2 i]` into `dst[i]`, bit for bit (NaN payloads, signed zeros),
+/// writing every element, at every level this CPU has: lengths 0 to 33 and 4097, with `src` at its
+/// shortest (`2 n - 1`) and one longer, so the vector body's last chunk and the tail both run.
+#[test]
+fn gather_stride2_matches_scalar() {
+    at_levels(&isa::levels_available(), |level| {
+        for n in (0..=33usize).chain([4097]) {
+            for extra in [0, 1] {
+                let len = (2 * n).saturating_sub(1) + extra;
+                let src: Vec<f32> = (0..len)
+                    .map(|i| match i % 7 {
+                        0 => f32::from_bits(0x7fc0_1234 + i as u32),
+                        3 => -0.0,
+                        _ => (i * 2_654_435_761 % 1000) as f32 * 0.004 - 2.0,
+                    })
+                    .collect();
+                let mut dst = vec![MaybeUninit::new(f32::from_bits(0xdead_beef)); n];
+                gather_stride2_f32(&src, &mut dst);
+                for (i, d) in dst.iter().enumerate() {
+                    // SAFETY: initialised with the sentinel above.
+                    let got = unsafe { d.assume_init() };
+                    assert_eq!(
+                        got.to_bits(),
+                        src[2 * i].to_bits(),
+                        "{level:?}: n {n}, src {len}, index {i}"
+                    );
+                }
+            }
+        }
+    });
 }
