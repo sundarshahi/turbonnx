@@ -415,6 +415,11 @@ mod neon {
         }
         let small = vfmaq_f32(abs, small, abs);
         let large = vcgtq_f32(abs, vdupq_n_f32(ERF_SPLIT_BOUNDARY));
+        if vmaxvq_u32(large) == 0 {
+            // No lane takes the large half: there `a` is +0, so `1 - y * pow2` is +0 on every
+            // lane and the OR below leaves `small | sign`, the same bits without the work.
+            return vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(small), sign));
+        }
         let small = vbicq_u32(vreinterpretq_u32_f32(small), large);
         let a = vreinterpretq_f32_u32(vandq_u32(large, vreinterpretq_u32_f32(abs)));
 

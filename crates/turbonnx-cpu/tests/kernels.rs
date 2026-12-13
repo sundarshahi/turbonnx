@@ -1112,7 +1112,8 @@ fn erf_ort_matches(got: f32, want: f32) -> bool {
 /// file (200,000 seeded and the specials), at every ISA level this CPU has, so the NEON and
 /// portable bodies agree; a value's bits do not depend on its place in the slice (offsets
 /// 0..4, lengths 0..=40, tails included). The tail runs hold ORT's own outputs for slices of
-/// length 4k + 1..3, whose last values go through MLAS's scalar tail, and those match too.
+/// length 4k + 1..3, whose last values go through MLAS's scalar tail, and those match too, as
+/// do the values inside the split run side by side (vectors with no lane past it).
 #[test]
 fn erf_fused_matches_ort_1_32_bits() {
     let (x, ort, runs) = erf_oracle();
@@ -1151,6 +1152,19 @@ fn erf_fused_matches_ort_1_32_bits() {
                     check(&format!("{level:?} at {from} len {len}"), from, &got);
                 }
             }
+        }
+        // The values inside the split side by side: whole vectors with no lane past it.
+        let inside: Vec<usize> = (0..n).filter(|&i| x[i].abs() <= 0.921875).collect();
+        let mut got: Vec<f32> = inside.iter().map(|&i| x[i]).collect();
+        erf_fused_in_place(&mut got);
+        for (&g, &i) in got.iter().zip(&inside) {
+            assert!(
+                erf_ort_matches(g, ort[i]),
+                "{level:?} inside the split, value {i} (x {:e}): got {:#x}, ORT {:#x}",
+                x[i],
+                g.to_bits(),
+                ort[i].to_bits()
+            );
         }
         for (i, run) in runs.iter().enumerate() {
             let mut got = x[run.start..run.start + run.ort.len()].to_vec();
