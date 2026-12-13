@@ -225,3 +225,86 @@ An own pool (approach 2) would need to:
 - hand out fixed per-thread partitions without stealing;
 - spin a bounded time and then park;
 - be measured on the same nodes above.
+
+## Task 2, P5: re-land attempt under a no-harm bar, missed on contention, stays reverted
+
+**Why a second bar.** The first bar (above) was a goal bar. A later ruling set a no-harm bar for a partial
+win. It was written before any new figure.
+
+**The bar.** Fresh BASE = the commit that added this file; HEAD = BASE + the same warm-worker change
+(identical binaries to the first attempt: BASE `a1ffcf77…`, HEAD `0b6033f9…`, no-op `41d9e7e0…`). R-O6,
+10 kept rounds per row, load ≤ 2.5 at each round's start and end.
+
+- (a) At default threads, every one of the 10 models has HEAD/BASE ≤ 1.02 (or within its own no-op/HEAD
+  swing if larger).
+- (b) A median gain of ≥ 5% on at least 3 of the 6 models from the first A/B, at default threads.
+- (c) The N1-2T and 1T rows have HEAD/BASE ≤ 1.02.
+- (d) Contended: MiniFASNet and RTMPose at default threads beside a 4-thread busy background load
+  (4 × `yes >/dev/null`), HEAD/BASE ≤ 1.05.
+- (e) 0 differing bits, and the gate green.
+
+**Result: (a), (b), (c) and (e) held; (d) missed. The change stays reverted.**
+
+| line | result |
+|---|---|
+| (a) | default HEAD/BASE ≤ 0.982 on all 10 models |
+| (b) | ≥ 5% median gain on 5 of 6 (MiniFASNet, PP-OCRv5 det, PP-OCRv5 rec, RF-DETR int8, STT int8) |
+| (c) | max 1.015 at N1-2T (PP-OCRv6 det), max 1.002 at 1T |
+| (d) | **MiniFASNet 1.80, RTMPose 1.22**: slower in every one of the 20 contended rounds |
+| (e) | identical binaries to the first attempt, whose 37-output compare showed 0 differing files |
+
+### Calm rows (ms; ratios of the medians; load is the kept rounds' range)
+
+| model | threads | kept | BASE | HEAD | no-op | HEAD/BASE | no-op/BASE | no-op/HEAD | load |
+|---|---|---|---|---|---|---|---|---|---|
+| minifasnet | default | 10 | 2.157 | 1.664 | 1.667 | 0.772 | 0.773 | 1.002 | 2.21-2.46 |
+| rtmpose | default | 10 | 9.061 | 8.755 | 8.919 | 0.966 | 0.984 | 1.019 | 2.36-2.47 |
+| ppocr_v5_det | default | 10 | 37.590 | 35.187 | 37.064 | 0.936 | 0.986 | 1.053 | 2.29-2.46 |
+| ppocr_v5_rec_deva | default | 10 | 11.716 | 10.092 | 10.003 | 0.861 | 0.854 | 0.991 | 2.14-2.49 |
+| rfdetr_nano_int8 | default | 10 | 71.148 | 63.450 | 65.142 | 0.892 | 0.916 | 1.027 | 2.14-2.36 |
+| stt_int8 | default | 10 | 167.327 | 154.140 | 150.625 | 0.921 | 0.900 | 0.977 | 1.95-2.43 |
+| yunet | default | 10 | 7.214 | 6.683 | 6.426 | 0.926 | 0.891 | 0.962 | 2.28-2.46 |
+| auraface | default | 10 | 84.969 | 83.420 | 84.837 | 0.982 | 0.998 | 1.017 | 1.99-2.46 |
+| rfdetr_nano | default | 10 | 114.203 | 109.891 | 108.781 | 0.962 | 0.953 | 0.990 | 2.15-2.47 |
+| ppocr_v6_det | default | 10 | 231.976 | 221.963 | 222.326 | 0.957 | 0.958 | 1.002 | 2.16-2.50 |
+| minifasnet | 2@dotprod | 10 | 1.440 | 1.333 | 1.337 | 0.926 | 0.928 | 1.002 | 2.16-2.36 |
+| rtmpose | 2@dotprod | 10 | 10.348 | 10.033 | 10.181 | 0.970 | 0.984 | 1.015 | 2.36-2.43 |
+| ppocr_v5_det | 2@dotprod | 10 | 61.814 | 61.194 | 61.549 | 0.990 | 0.996 | 1.006 | 2.27-2.43 |
+| ppocr_v5_rec_deva | 2@dotprod | 10 | 13.597 | 13.482 | 13.439 | 0.992 | 0.988 | 0.997 | 2.14-2.29 |
+| rfdetr_nano_int8 | 2@dotprod | 10 | 141.388 | 140.206 | 139.968 | 0.992 | 0.990 | 0.998 | 2.08-2.40 |
+| stt_int8 | 2@dotprod | 10 | 422.726 | 423.176 | 423.610 | 1.001 | 1.002 | 1.001 | 1.99-2.49 |
+| yunet | 2@dotprod | 10 | 10.177 | 10.121 | 10.100 | 0.995 | 0.992 | 0.998 | 2.29-2.37 |
+| auraface | 2@dotprod | 10 | 168.343 | 167.842 | 168.648 | 0.997 | 1.002 | 1.005 | 1.93-2.30 |
+| rfdetr_nano | 2@dotprod | 10 | 265.699 | 265.068 | 264.851 | 0.998 | 0.997 | 0.999 | 1.93-2.10 |
+| ppocr_v6_det | 2@dotprod | 10 | 583.068 | 591.875 | 585.245 | 1.015 | 1.004 | 0.989 | 2.23-2.44 |
+| minifasnet | 1 | 10 | 2.096 | 2.097 | 2.096 | 1.000 | 1.000 | 0.999 | 2.14-2.25 |
+| rtmpose | 1 | 10 | 18.508 | 18.535 | 18.565 | 1.001 | 1.003 | 1.002 | 1.72-2.14 |
+| ppocr_v5_det | 1 | 10 | 115.046 | 115.228 | 115.156 | 1.002 | 1.001 | 0.999 | 1.35-1.72 |
+| ppocr_v5_rec_deva | 1 | 10 | 24.973 | 24.960 | 24.962 | 0.999 | 1.000 | 1.000 | 1.56-1.78 |
+| rfdetr_nano_int8 | 1 | 10 | 258.493 | 258.206 | 258.241 | 0.999 | 0.999 | 1.000 | 1.61-1.80 |
+| stt_int8 | 1 | 10 | 800.854 | 800.015 | 799.873 | 0.999 | 0.999 | 1.000 | 1.29-2.28 |
+| yunet | 1 | 10 | 19.002 | 19.018 | 18.966 | 1.001 | 0.998 | 0.997 | 1.22-1.37 |
+| auraface | 1 | 10 | 324.984 | 324.528 | 324.671 | 0.999 | 0.999 | 1.000 | 1.28-1.61 |
+| rfdetr_nano | 1 | 10 | 510.113 | 509.656 | 509.484 | 0.999 | 0.999 | 1.000 | 1.55-1.82 |
+| ppocr_v6_det | 1 | 10 | 1132.099 | 1132.251 | 1130.865 | 1.000 | 0.999 | 0.999 | 1.42-1.73 |
+
+### Contended rows (4 × `yes` started for this row; the load cap lifted for it only)
+
+| model | threads | kept | BASE | HEAD | no-op | HEAD/BASE | no-op/BASE | no-op/HEAD | load |
+|---|---|---|---|---|---|---|---|---|---|
+| minifasnet | default | 10 | 2.203 | 3.968 | 3.990 | 1.801 | 1.812 | 1.006 | 2.05-5.64 |
+| rtmpose | default | 10 | 11.378 | 13.875 | 14.095 | 1.219 | 1.239 | 1.016 | 5.64-8.53 |
+
+**What the contended row shows.** The machine has 6 performance and 4 efficiency cores. With 4 cores
+taken by busy processes, BASE barely moves (MiniFASNet 2.16 → 2.20 ms), while the warm build doubles
+(1.66 → 3.97 ms). A spinning worker that the OS has descheduled holds rayon work it cannot run. Each
+`yield_now` loop also competes with the busy processes for the cores the run needs. The no-op build
+collapses the same way, so this is the change, not code layout.
+
+**For the fallback (an own spinning pool).** It must:
+
+- detect contention and stop spinning: spin only while a core is idle, or park after a much shorter
+  budget once a spin round finds no work;
+- be checked against the same contended row before anything else;
+- land the calm-load default-thread gains above (−3% to −23% on all 10 models) without the contended
+  collapse.
