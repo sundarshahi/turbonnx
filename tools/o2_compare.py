@@ -48,6 +48,11 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
   each conv's weight shape, kernel, stride and group come from the model's
   initializers and attributes. Nodes on one side only (ORT's fused or renamed
   ones, turbonnx's) are summed per side, the N largest named.
+- --node NAME (repeatable): the named node gets a row in its model's per-node
+  table after the top N, whatever its gap's sign (— for a side that lacks
+  it), so a bar line can name its nodes before the run. A name that is no
+  node of any measured model stops the run before any timing. Turns the
+  per-node tables on by itself (top N 0 when --nodes is not given).
 - RSS: turbonnx's peak RSS after load and after all runs comes from the bench
   JSON (default threads). The bar's figure, load plus one run, is the median
   of 3 separate `bench --warmup 0 --iters 1` processes (default threads).
@@ -199,6 +204,22 @@ def self_check() -> None:
     assert not any("conv_d" in line for line in table), "a negative gap is not listed"
     assert "- Unmatched ORT nodes (fused or renamed): 1, 0.500 ms; largest: conv_b 0.500" in table
     assert "- Unmatched turbonnx nodes: 1, 0.625 ms; largest: conv_c 0.625" in table
+    # --node: named nodes are listed after the top N whatever their gap (negative, one side
+    # only), once each, and a top-N node is not repeated.
+    table = node_table(tnx_nodes, {}, ort_nodes, {}, 1, ["conv_d", "conv_a", "conv_c", "conv_b", "conv_d"])
+    rows = [line for line in table if line.startswith("| ") and "conv_" in line]
+    assert rows == ["| +1.750 | conv_a |  | 4.000 | 2.250 |  |", "| -0.500 | conv_d |  | 0.400 | 0.900 |  |",
+                    "| — | conv_c |  | 0.625 | — |  |", "| — | conv_b |  | — | 0.500 |  |"], rows
+    rows0 = [line for line in node_table(tnx_nodes, {}, ort_nodes, {}, 0, ["conv_d"]) if "conv_" in line]
+    assert rows0[0] == "| -0.500 | conv_d |  | 0.400 | 0.900 |  |" and len(rows0) == 1, rows0
+    graphs = {"m1": {"conv_a", "conv_b"}, "m2": {"conv_c"}}
+    assert named_nodes(["conv_c", "conv_a", "conv_c"], graphs) == {"m1": ["conv_a"], "m2": ["conv_c"]}
+    try:
+        named_nodes(["conv_a", "nope"], graphs)
+    except SystemExit as e:
+        assert str(e) == "--node: no node named 'nope' in m1, m2", e
+    else:
+        raise AssertionError("an unknown --node name must stop the run")
     # Conv descriptions come from the initializers and attributes; absent ones take ONNX's defaults.
     w = onnx.helper.make_tensor("w", onnx.TensorProto.FLOAT, [8, 4, 3, 3], [0.0] * 288)
     graph = onnx.helper.make_graph(
@@ -726,13 +747,21 @@ def node_join(tnx: dict[str, float], ort_ms: dict[str, float]) -> tuple[dict, di
 
 
 def node_table(tnx: dict[str, float], tnx_ops: dict[str, str], ort_ms: dict[str, float],
-               desc: dict[str, str], top: int) -> list[str]:
-    """`--nodes`: the `top` largest positive gaps, then each side's unmatched nodes summed."""
+               desc: dict[str, str], top: int, named: list[str] = ()) -> list[str]:
+    """`--nodes`: the `top` largest positive gaps, then `--node`'s `named` nodes not already
+    listed (any gap, — for a missing side), then each side's unmatched nodes summed."""
     gaps, only_ort, only_tnx = node_join(tnx, ort_ms)
     lines = ["| gap ms | node | op | tnx ms | ORT ms | weight shape, kernel, stride, group |",
              "|---|---|---|---|---|---|"]
-    for n in sorted((n for n in gaps if gaps[n] > 0), key=lambda n: -gaps[n])[:top]:
-        lines.append(f"| {gaps[n]:+.3f} | {n} | {tnx_ops.get(n, '')} | {tnx[n]:.3f} | {ort_ms[n]:.3f}"
+    rows = sorted((n for n in gaps if gaps[n] > 0), key=lambda n: -gaps[n])[:top]
+    rows += [n for n in dict.fromkeys(named) if n not in rows]
+
+    def ms(side: dict[str, float], n: str) -> str:
+        return f"{side[n]:.3f}" if n in side else "—"
+
+    for n in rows:
+        gap = f"{gaps[n]:+.3f}" if n in gaps else "—"
+        lines.append(f"| {gap} | {n} | {tnx_ops.get(n, '')} | {ms(tnx, n)} | {ms(ort_ms, n)}"
                      f" | {desc.get(n, '')} |")
     lines.append("")
     for side, only in (("ORT nodes (fused or renamed)", only_ort), ("turbonnx nodes", only_tnx)):
@@ -740,6 +769,16 @@ def node_table(tnx: dict[str, float], tnx_ops: dict[str, str], ort_ms: dict[str,
         largest = "; largest: " + ", ".join(f"{n} {only[n]:.3f}" for n in big) if big else ""
         lines.append(f"- Unmatched {side}: {len(only)}, {sum(only.values()):.3f} ms{largest}")
     return lines
+
+
+def named_nodes(named: list[str], graph_nodes: dict[str, set[str]]) -> dict[str, list[str]]:
+    """`--node`: per model, the named nodes its graph has; SystemExit naming any name that is
+    no node of any model in `graph_nodes` (model -> its node names)."""
+    missing = [n for n in dict.fromkeys(named) if not any(n in g for g in graph_nodes.values())]
+    if missing:
+        raise SystemExit(f"--node: no node named {', '.join(map(repr, missing))} in "
+                         f"{', '.join(graph_nodes)}")
+    return {m: [n for n in dict.fromkeys(named) if n in g] for m, g in graph_nodes.items()}
 
 
 def conv_desc(model: onnx.ModelProto) -> dict[str, str]:
@@ -866,6 +905,9 @@ def main() -> int:
                     help="with --rss-variants: runs in the after-many-runs process")
     ap.add_argument("--nodes", type=int, default=0,
                     help="per-node table of the N largest gaps per model and thread mode (0: off)")
+    ap.add_argument("--node", action="append", default=[], metavar="NAME",
+                    help="repeatable: always list this node in its model's per-node table, "
+                         "whatever its gap")
     ap.add_argument("--self-check", action="store_true", help="test this script's binary, op-bucket, run-window and per-node logic, then exit")
     args = ap.parse_args()
     if args.self_check:
@@ -881,6 +923,10 @@ def main() -> int:
             raise SystemExit(f"no fixture model {FIXTURES / m / 'model.onnx'}")
     if args.nodes < 0:
         raise SystemExit("--nodes must be at least 0")
+    named = named_nodes(args.node, {
+        m: {n.name for n in onnx.load(str(FIXTURES / m / "model.onnx"),
+                                      load_external_data=False).graph.node}
+        for m in models}) if args.node else {}
     modes = args.threads
     out_path = Path(args.out)
     if not out_path.is_absolute():
@@ -1039,12 +1085,12 @@ def main() -> int:
     for m, r in results.items():
         lines += ["", f"### Per op type: {MODELS.get(m, m)}", ""]
         lines += op_table(r, modes)
-        if args.nodes:
+        if args.nodes or args.node:
             desc = conv_desc(onnx.load(str(FIXTURES / m / "model.onnx")))
             for mode in modes:
                 lines += ["", f"#### Per node: {MODELS.get(m, m)}, {label(mode)}", ""]
                 lines += node_table(r["tnx"][mode]["node_ms"], r["tnx"][mode]["node_ops"],
-                                    r["ort"][mode]["node_ms"], desc, args.nodes)
+                                    r["ort"][mode]["node_ms"], desc, args.nodes, named.get(m, []))
 
     if args.gate is not None:
         lines += ["", f"Gate x <= {args.gate}: " + ("FAIL: " + ", ".join(gate_fail) if gate_fail else "pass")]
