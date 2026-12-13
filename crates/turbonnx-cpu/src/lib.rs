@@ -38,7 +38,7 @@ pub use qgemm::{
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};
 pub use sgemm::{GemmEpilogue, MatA, MatB, PackedF32, Sgemm, sgemm_calls};
-pub use softmax::softmax_rows_f32;
+pub use softmax::{softmax_row_guarded_ref, softmax_rows_f32, softmax_rows_guarded_f32};
 use turbonnx_core::{Result, TurbonnxError};
 pub use winograd::{
     WinogradWeights, winograd_3x3_f32, winograd_3x3_f32_uninit, winograd_applies, winograd_pack,

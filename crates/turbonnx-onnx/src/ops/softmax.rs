@@ -12,36 +12,14 @@ use super::{Node, arena, norm_axis, take_input};
 use crate::error::{Result, TurbonnxError};
 use crate::tensor::Tensor;
 
-/// `softmax_lane_f32` on one contiguous row, value for value: the maximum in
-/// four lanes (a maximum is exact in any order, and both forms skip NaN; a
-/// zero's sign may differ, which no `x - max` can tell apart), `exp(x - max)`,
-/// their sum left to right, then the divides, which vectorise here.
-fn softmax_row_f32(row: &mut [f32]) {
-    let max_of = |a: f32, b: f32| if b > a { b } else { a };
-    let (body, tail) = row.as_chunks::<4>();
-    let mut lanes = [f32::NEG_INFINITY; 4];
-    for chunk in body {
-        for (m, &v) in lanes.iter_mut().zip(chunk) {
-            *m = max_of(*m, v);
-        }
-    }
-    let max = tail.iter().fold(
-        lanes.into_iter().fold(f32::NEG_INFINITY, max_of),
-        |a, &b| max_of(a, b),
-    );
-    row.iter_mut().for_each(|v| *v = (*v - max).exp());
-    let sum = row.iter().fold(0.0f32, |s, &v| s + v);
-    row.iter_mut().for_each(|v| *v /= sum);
-}
-
-/// `softmax_row_f32` over contiguous rows of `row_len`, in place, rows on
-/// rayon threads, each whole on one, so the split never changes a value.
+/// `turbonnx_cpu::softmax_rows_guarded_f32` (`softmax_lane_f32` on each
+/// contiguous row of `row_len`, value for value), in place, rows split over
+/// rayon threads only whole, so the split never changes a value.
 ///
 /// Only a Softmax a dynamic quantize reads runs this (`NodeCache::reaches_quantize`):
 /// with MLAS's arithmetic, the optimiser off moved stt_int8 below its argmax bar.
-fn softmax_rows_libm(x: &mut [f32], row_len: usize) {
-    // ~3 ns a value: libm's `expf`.
-    turbonnx_cpu::par::rows(x, row_len, softmax_row_f32);
+fn softmax_rows_libm(x: &mut [f32], row_len: usize) -> Result<()> {
+    turbonnx_cpu::softmax_rows_guarded_f32(x, row_len).map_err(super::quant::cpu_err)
 }
 
 /// F32 Softmax whose rows are contiguous -- every opset < 13 axis, and the
@@ -77,7 +55,7 @@ pub(crate) fn softmax(
             };
             let rows = y.as_slice_mut().expect("standard layout");
             if node.cache.reaches_quantize {
-                softmax_rows_libm(rows, row_len);
+                softmax_rows_libm(rows, row_len)?;
             } else {
                 turbonnx_cpu::softmax_rows_f32(rows, row_len, false)
                     .map_err(super::quant::cpu_err)?;

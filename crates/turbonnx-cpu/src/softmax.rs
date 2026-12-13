@@ -9,6 +9,9 @@
 //! The NEON body runs at the `neon` ISA level and above; the portable body below it does the
 //! same operations lane by lane (`fmax` is NEON's `FMAX`, NaN and the sign of zero included), so
 //! every level gives the same bits. Rows split across threads only whole.
+//!
+//! `softmax_rows_guarded_f32` is turbonnx's own (not ported): the libm Softmax a Softmax runs
+//! where a dynamic quantize reads its output, four rows per NEON vector.
 
 // The constants are MLAS's own literals, digit for digit.
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
@@ -48,6 +51,58 @@ pub fn softmax_rows_f32(x: &mut [f32], row_len: usize, log: bool) -> Result<()> 
     }
     par::rows(x, row_len, |r| row_f32(r, log));
     Ok(())
+}
+
+/// The guarded Softmax: `softmax_row_guarded_ref` on each contiguous row of `row_len` in `x`,
+/// in place, with the same bits. On NEON it runs four whole rows at a time, row `i` in lane
+/// `i`, so the maximum, the subtracts, the left-to-right sum and the divides are vector
+/// operations that keep every row's own order; the `expf` calls stay libm's, one per value.
+/// Rows left over from the fours run the reference. Groups (and rows) split over threads only
+/// whole. `Err(Shape)` when `x` is not whole rows.
+pub fn softmax_rows_guarded_f32(x: &mut [f32], row_len: usize) -> Result<()> {
+    if x.is_empty() {
+        return Ok(());
+    }
+    if row_len == 0 || !x.len().is_multiple_of(row_len) {
+        return Err(TurbonnxError::Shape(format!(
+            "softmax: {} values are not rows of {row_len}",
+            x.len()
+        )));
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::isa::caps().neon {
+        let (fours, rest) = x.split_at_mut(x.len() / row_len / 4 * 4 * row_len);
+        if !fours.is_empty() {
+            // SAFETY: the CPU has NEON (`caps`).
+            par::rows(fours, 4 * row_len, |g| unsafe { neon::rows4(g, row_len) });
+        }
+        rest.chunks_mut(row_len).for_each(softmax_row_guarded_ref);
+        return Ok(());
+    }
+    par::rows(x, row_len, softmax_row_guarded_ref);
+    Ok(())
+}
+
+/// One row of the guarded Softmax, the reference whose bits `softmax_rows_guarded_f32` keeps:
+/// the maximum in four lanes (a maximum is exact in any order, and NaN is skipped; a zero's
+/// sign may differ from a serial maximum's, which no `x - max` can tell apart), `exp(x - max)`
+/// through libm, their sum left to right, then the divides.
+pub fn softmax_row_guarded_ref(row: &mut [f32]) {
+    let max_of = |a: f32, b: f32| if b > a { b } else { a };
+    let (body, tail) = row.as_chunks::<4>();
+    let mut lanes = [f32::NEG_INFINITY; 4];
+    for chunk in body {
+        for (m, &v) in lanes.iter_mut().zip(chunk) {
+            *m = max_of(*m, v);
+        }
+    }
+    let max = tail.iter().fold(
+        lanes.into_iter().fold(f32::NEG_INFINITY, max_of),
+        |a, &b| max_of(a, b),
+    );
+    row.iter_mut().for_each(|v| *v = (*v - max).exp());
+    let sum = row.iter().fold(0.0f32, |s, &v| s + v);
+    row.iter_mut().for_each(|v| *v /= sum);
 }
 
 /// One row, on NEON where the level allows it.
@@ -331,6 +386,113 @@ mod neon {
                 i += 4;
             }
             x[i..].iter_mut().for_each(|v| *v *= scale);
+        }
+    }
+
+    /// A 4x4 transpose (its own inverse): lane `i` of vector `k` out is lane `k` of `a[i]`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn transpose([a0, a1, a2, a3]: [float32x4_t; 4]) -> [float32x4_t; 4] {
+        let t0 = vreinterpretq_f64_f32(vtrn1q_f32(a0, a1));
+        let t1 = vreinterpretq_f64_f32(vtrn2q_f32(a0, a1));
+        let t2 = vreinterpretq_f64_f32(vtrn1q_f32(a2, a3));
+        let t3 = vreinterpretq_f64_f32(vtrn2q_f32(a2, a3));
+        [
+            vreinterpretq_f32_f64(vtrn1q_f64(t0, t2)),
+            vreinterpretq_f32_f64(vtrn1q_f64(t1, t3)),
+            vreinterpretq_f32_f64(vtrn2q_f64(t0, t2)),
+            vreinterpretq_f32_f64(vtrn2q_f64(t1, t3)),
+        ]
+    }
+
+    /// Columns `j..j + 4` of the four rows of `n` in `x`, lane `i` row `i`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load_cols(x: &[f32], n: usize, j: usize) -> [float32x4_t; 4] {
+        transpose(std::array::from_fn(|i| load(x, i * n + j)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn store_cols(x: &mut [f32], n: usize, j: usize, c: [float32x4_t; 4]) {
+        for (i, r) in transpose(c).into_iter().enumerate() {
+            store(x, i * n + j, r);
+        }
+    }
+
+    /// Column `j` of the four rows, lane `i` row `i`.
+    #[inline(always)]
+    fn load_col(x: &[f32], n: usize, j: usize) -> float32x4_t {
+        load(&std::array::from_fn::<f32, 4, _>(|i| x[i * n + j]), 0)
+    }
+
+    #[inline(always)]
+    fn store_col(x: &mut [f32], n: usize, j: usize, v: float32x4_t) {
+        let mut c = [0.0f32; 4];
+        store(&mut c, 0, v);
+        for (i, v) in c.into_iter().enumerate() {
+            x[i * n + j] = v;
+        }
+    }
+
+    /// `softmax_row_guarded_ref`'s `if b > a { b } else { a }`, lane by lane.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn max_of(a: float32x4_t, b: float32x4_t) -> float32x4_t {
+        vbslq_f32(vcgtq_f32(b, a), b, a)
+    }
+
+    /// libm's `expf` on each lane.
+    #[inline(always)]
+    fn exp(v: float32x4_t) -> float32x4_t {
+        let mut c = [0.0f32; 4];
+        store(&mut c, 0, v);
+        load(&c.map(f32::exp), 0)
+    }
+
+    /// `softmax_row_guarded_ref` on each of the four rows of `n` in `x` (`x.len() == 4 * n`),
+    /// row `i` in lane `i`: each step is the reference's, in the reference's order per row.
+    #[target_feature(enable = "neon")]
+    pub(super) fn rows4(x: &mut [f32], n: usize) {
+        let body = n / 4 * 4;
+        // The four column maxima of whole fours, folded, then the tail column by column.
+        let mut lanes = [vdupq_n_f32(f32::NEG_INFINITY); 4];
+        for j in (0..body).step_by(4) {
+            for (m, c) in lanes.iter_mut().zip(load_cols(x, n, j)) {
+                *m = max_of(*m, c);
+            }
+        }
+        let mut max = vdupq_n_f32(f32::NEG_INFINITY);
+        for m in lanes {
+            max = max_of(max, m);
+        }
+        for j in body..n {
+            max = max_of(max, load_col(x, n, j));
+        }
+        // exp(x - max), added left to right.
+        let mut sum = vdupq_n_f32(0.0);
+        for j in (0..body).step_by(4) {
+            let mut c = load_cols(x, n, j);
+            for c in &mut c {
+                *c = exp(vsubq_f32(*c, max));
+                sum = vaddq_f32(sum, *c);
+            }
+            store_cols(x, n, j, c);
+        }
+        for j in body..n {
+            let e = exp(vsubq_f32(load_col(x, n, j), max));
+            sum = vaddq_f32(sum, e);
+            store_col(x, n, j, e);
+        }
+        for j in (0..body).step_by(4) {
+            let mut c = load_cols(x, n, j);
+            for c in &mut c {
+                *c = vdivq_f32(*c, sum);
+            }
+            store_cols(x, n, j, c);
+        }
+        for j in body..n {
+            store_col(x, n, j, vdivq_f32(load_col(x, n, j), sum));
         }
     }
 }

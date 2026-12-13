@@ -9,7 +9,7 @@ use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
     AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_in_place, gelu_erf,
     gelu_tanh, isa, layer_norm, layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
-    softmax_rows_f32,
+    softmax_row_guarded_ref, softmax_rows_f32, softmax_rows_guarded_f32,
 };
 
 const EPS: f32 = f32::EPSILON;
@@ -1120,6 +1120,65 @@ fn softmax_threads_do_not_change_bits() {
     assert!(shape(softmax_rows_f32(&mut [1.0; 6], 0, true)));
     assert!(softmax_rows_f32(&mut [], 0, false).is_ok());
     assert!(softmax_rows_f32(&mut [], 5, false).is_ok());
+}
+
+/// The guarded Softmax runs four rows in four lanes, each row's maximum, exponentials,
+/// left-to-right sum and divides its own, so every row has the bits `softmax_row_guarded_ref`
+/// gives it alone: every row count 1..=9 (whole fours and leftovers), every tail length, the
+/// special rows in every lane, at 1 and 4 threads and every level this CPU has.
+#[test]
+fn guarded_softmax_rows_in_lanes_keep_bits() {
+    let pools = [1, 4].map(|n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+    });
+    let mut rand = unit_rng(0x5851_f42d_4c95_7f2d);
+    let mut cases = Vec::new();
+    for len in [1, 2, 3, 4, 5, 7, 8, 31, 300, 580, 1500, 4097] {
+        for rows in 1..=9 {
+            let mut x = Vec::new();
+            for r in 0..rows {
+                let mut row: Vec<f32> = (0..len).map(|_| rand() * 40.0 - 20.0).collect();
+                let p = (r * 7 + rows) % len;
+                match (r + rows) % 7 {
+                    0 => row.fill(f32::NEG_INFINITY),
+                    1 => row[p] = f32::NAN,
+                    2 => row[p] = f32::INFINITY,
+                    3 => row.iter_mut().for_each(|v| *v = -1e30 * (1.0 + v.abs())),
+                    4 => {
+                        row[p] = -0.0;
+                        row[(p + 1) % len] = 0.0;
+                    }
+                    _ => {}
+                }
+                x.extend(row);
+            }
+            let mut want = x.clone();
+            want.chunks_mut(len).for_each(softmax_row_guarded_ref);
+            cases.push((len, rows, x, bits(&want)));
+        }
+    }
+    at_levels(&isa::levels_available(), |level| {
+        for pool in &pools {
+            for (len, rows, x, want) in &cases {
+                let mut got = x.clone();
+                pool.install(|| softmax_rows_guarded_f32(&mut got, *len))
+                    .unwrap();
+                assert_eq!(
+                    &bits(&got),
+                    want,
+                    "{level:?} {} threads, {rows} rows of {len}",
+                    pool.current_num_threads()
+                );
+            }
+        }
+    });
+    let shape = |r: Result<(), TurbonnxError>| matches!(r, Err(TurbonnxError::Shape(_)));
+    assert!(shape(softmax_rows_guarded_f32(&mut [1.0; 6], 4)));
+    assert!(shape(softmax_rows_guarded_f32(&mut [1.0; 6], 0)));
+    assert!(softmax_rows_guarded_f32(&mut [], 0).is_ok());
 }
 
 /// Each row of a 2 to 16-row product has the bits a single-row product of that row gives: the
