@@ -203,6 +203,36 @@ fn aarch64_scan_reads_comparisons_in_a_gate() {
     assert_eq!(aarch64_only_ungated(src), (1, vec![]));
 }
 
+/// A gate compared to `false` with `==`, or to `true` with `!=`, is negated too.
+#[test]
+fn aarch64_scan_rejects_a_gate_compared_to_false() {
+    let got = scan_gates(&["caps().neon == false", "caps().neon != true"]);
+    assert_eq!(got, vec![(1, vec![2]); 2]);
+}
+
+/// A macro's `!` (`cfg!`, `matches!`) negates nothing: such a gate still gates.
+#[test]
+fn aarch64_scan_accepts_a_macro_in_a_gate() {
+    let got = scan_gates(&[
+        "cfg!(target_feature = \"neon\") && caps().neon",
+        "matches!(k, 1 | 2) && caps().neon",
+    ]);
+    assert_eq!(got, vec![(1, vec![]); 2]);
+}
+
+/// `aarch64_only_ungated` of an aarch64-only `if <gate> { unsafe { .. } }`, per gate.
+fn scan_gates(gates: &[&str]) -> Vec<(usize, Vec<usize>)> {
+    gates
+        .iter()
+        .map(|gate| {
+            aarch64_only_ungated(&format!(
+                "fn f() {{\n    #[cfg(target_arch = \"aarch64\")]\n    if {gate} {{\n        \
+                 unsafe {{ vld1q_f32(p) }};\n    }}\n}}\n"
+            ))
+        })
+        .collect()
+}
+
 /// A negated gate runs its body where NEON is off, so it gates nothing.
 #[test]
 fn aarch64_scan_rejects_a_negated_gate() {
@@ -280,20 +310,25 @@ fn aarch64_only_ungated(src: &str) -> (usize, Vec<usize>) {
         let body = &rest[..end];
         // `if neon { .. }` (or `let v = if neon ..`) or an `Isa::..` match arm: the
         // statement is the gate itself. Only a leading `let .. =` binding is cut off, so a
-        // comparison stays in the condition; a `!` (not `!=` or a macro's) negates the gate.
+        // comparison stays in the condition; a `!` (not `!=` or a macro's), or a comparison
+        // with `false` by `==` or with `true` by `!=`, negates the gate.
         let head = &body[..body.find('{').unwrap_or(body.len())];
         let cond = match head.strip_prefix("let ") {
             Some(binding) => binding.split_once(" = ").map_or(binding, |(_, c)| c),
             None => head,
         }
         .trim_start();
-        let negated = cond.char_indices().any(|(i, c)| {
-            let after_name = cond[..i]
-                .chars()
-                .next_back()
-                .is_some_and(|p| p.is_alphanumeric() || p == '_');
-            c == '!' && !cond[i + 1..].starts_with('=') && !after_name
-        });
+        let squashed = squash(cond);
+        let negated = ["==false", "false==", "!=true", "true!="]
+            .iter()
+            .any(|t| squashed.contains(t))
+            || cond.char_indices().any(|(i, c)| {
+                let after_name = cond[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| p.is_alphanumeric() || p == '_');
+                c == '!' && !cond[i + 1..].starts_with('=') && !after_name
+            });
         let gated = (cond.starts_with("if ")
             && !negated
             && (cond.contains("neon") || cond.contains("caps")))
