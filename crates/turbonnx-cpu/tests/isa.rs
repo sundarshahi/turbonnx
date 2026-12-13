@@ -206,8 +206,13 @@ fn aarch64_scan_reads_comparisons_in_a_gate() {
 /// A gate compared to `false` with `==`, or to `true` with `!=`, is negated too.
 #[test]
 fn aarch64_scan_rejects_a_gate_compared_to_false() {
-    let got = scan_gates(&["caps().neon == false", "caps().neon != true"]);
-    assert_eq!(got, vec![(1, vec![2]); 2]);
+    let got = scan_gates(&[
+        "caps().neon == false",
+        "caps().neon != true",
+        "false == caps().neon",
+        "true != caps().neon",
+    ]);
+    assert_eq!(got, vec![(1, vec![2]); 4]);
 }
 
 /// A macro's `!` (`cfg!`, `matches!`) negates nothing: such a gate still gates.
@@ -329,8 +334,9 @@ fn aarch64_only_ungated(src: &str) -> (usize, Vec<usize>) {
             None => head,
         }
         .trim_start();
-        // `true`/`false` only as a whole word: no name character on its open side.
-        let squashed = squash(cond);
+        // `true`/`false` only as a whole word: no name character on its open side. The `if`
+        // is cut off first, or squashing would glue it to a leading `false`.
+        let squashed = squash(cond.strip_prefix("if ").unwrap_or(cond));
         let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
         let negated = ["==false", "!=true"].iter().any(|t| {
             squashed
