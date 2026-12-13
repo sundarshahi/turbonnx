@@ -165,7 +165,7 @@ bit change is ledgered.
 
 ---
 
-### Task 0: Harness and guards: per-node table, strict STT on aarch64, bits ledger, BASE binary
+### Task 0: Harness and guards: per-node table, STT bar on ORT-stable frames, bits ledger, BASE binary
 
 **bits: same** (no product code).
 
@@ -173,6 +173,7 @@ bit change is ledgered.
 - Modify: `tools/o2_compare.py` (`run_turbonnx`, `run_ort`, the report writer, `self_check`)
 - Modify: `crates/turbonnx-onnx/tests/real_models.rs` (`check_ctc`, new test)
 - Create: `docs/bench/g2-bits.md`
+- Create: `tools/stt_ort_stability.py` (ORT's own thread-unstable STT frames)
 
 **Interfaces:**
 - Produces: `o2_compare.py --nodes N` (default 0 = off); `ops_per_run`'s sibling
@@ -185,20 +186,22 @@ bit change is ledgered.
     `conv_b` only in ORT and `conv_c` only in turbonnx's `node_profile`. Assert
     `nodes_per_run(events, 1) == [{"conv_a": …, "conv_b": …}, …]` and that the join lists `conv_b` under
     "unmatched ORT" and `conv_c` under "unmatched turbonnx" with their ms, and gap = tnx − ORT on `conv_a`.
-  - In `real_models.rs`, a non-ignored test `ctc_is_strict_on_aarch64`: build `got`/`want` `[1, 4, 3]`
-    logits where frame 2 is a near-tie (ORT margin 0.2 over our token) and the rest agree. Assert
-    `check_ctc(...)` is `Err` on `target_arch = "aarch64"` and `Ok` elsewhere.
+  - In `real_models.rs`, a non-ignored test `ctc_excuses_only_ort_unstable_near_ties_on_aarch64`: `[1, 100, 3]`
+    logits (one flip of 100 frames keeps the generic 0.99 floor) where frame 2 is a near-tie (ORT margin 0.2
+    over our token) and the rest agree. Assert the flip is an `Err` when frame 2 is not listed (through
+    `check_ctc` only on aarch64), `Ok` when it is listed, and that a flip by margin 2.0 is an `Err` either way.
 - [ ] **Step 2: Run them, expect failures.** `$PY $T/o2_compare.py --self-check` fails on the missing
-  function; `cargo test $M --release -p turbonnx-onnx --test real_models ctc_is_strict_on_aarch64` fails on
-  aarch64.
+  function; `cargo test $M --release -p turbonnx-onnx --test real_models ctc_` fails on aarch64.
 - [ ] **Step 3: Implement.**
   - `--nodes N`: the profiled turbonnx run already returns `node_profile`; `run_ort` keeps per-node medians
     beside the per-op ones (event name minus `_kernel_time`). The report adds, per model and mode,
     "#### Per node: <model>" with the N largest positive gaps: `| gap ms | node | op | tnx ms | ORT ms | weight
     shape, kernel, stride, group |` (shapes from the model's initializers and attributes, via `onnx`), plus
     two lines summing the unmatched nodes on each side.
-  - `check_ctc`: on aarch64 (`cfg!(target_arch = "aarch64")`), any exempted frame or an agreement below 1.0 is
-    an `Err` naming the frames; the report line is unchanged.
+  - `check_ctc`: on aarch64 (`cfg!(target_arch = "aarch64")`), a frame may differ from ORT only if it is in
+    the data set's `STT_ORT_THREAD_UNSTABLE_FRAMES` (from `tools/stt_ort_stability.py`) and a near-tie; any
+    other differing frame is an `Err` naming it, with no 0.99 floor. The report line names each excused
+    frame. Other arches keep G1's rule (G2-R13, restated).
 - [ ] **Step 4: Run them, expect PASS**, then the gate (STT must pass the restated G2-R13 bar: today it reads
   0.9933 on the Mac, frame 58 being one of ORT's own thread-unstable frames).
 - [ ] **Step 5: The ledger.** Create `docs/bench/g2-bits.md`: a one-paragraph method (spec "Bit-change
@@ -208,7 +211,7 @@ bit change is ledgered.
 - [ ] **Step 6: The BASE binary.** Build HEAD (1fbf3b0 + this task's non-product changes), copy
   `target/release/turbonnx` to `<repo>/target/g2/base-1fbf3b0/turbonnx`, record its md5. This is every
   later task's G1 reference and the acceptance `base:` variant.
-- [ ] **Step 7: Commit** `test: per-node ORT table, strict STT bar on aarch64, G2 bits ledger`.
+- [ ] **Step 7: Commit** `test: per-node ORT table, STT bar on ORT-stable frames, G2 bits ledger`.
 
 ---
 

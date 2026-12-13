@@ -266,9 +266,11 @@ fn ctc_collapse(frames: &[usize], blank: usize) -> Vec<usize> {
 const CTC_NEAR_TIE: f32 = 0.5;
 /// The share of all frames that must still take ORT's token.
 const CTC_MIN_AGREEMENT: f64 = 0.99;
-/// Per stt_int8 data set, the frames whose argmax ORT 1.32 itself changes between
-/// intra_op_num_threads 1, 2, 4 and its default on aarch64: the only frames the aarch64 bar
-/// excuses. Regenerate with `tools/.venv/bin/python -I tools/stt_ort_stability.py`.
+/// Per stt_int8 data set, the frames whose argmax ORT itself changes between
+/// intra_op_num_threads 1, 2, 4 and its default: the only frames the aarch64 bar excuses.
+/// Measured with ORT 1.32 on an Apple M2 Pro; ORT's thread split (and so this list) can differ on
+/// another host, which should regenerate it with
+/// `tools/.venv/bin/python -I tools/stt_ort_stability.py`.
 const STT_ORT_THREAD_UNSTABLE_FRAMES: &[&[usize]] = &[
     &[47, 58], // test_data_set_0
 ];

@@ -3,13 +3,13 @@
 **Method** (G2 spec, "Bit-change tracking"). Every G2 task that may change bits says so in its header and,
 before its commit, compares BASE and HEAD byte for byte on all 37 fixture outputs (10 models, 12 data sets,
 `turbonnx run` with `TURBONNX_DISABLE_OPT=all` and again with the optimiser on, at `RAYON_NUM_THREADS=1` and
-at default threads; R-O6). Zero differing files: the commit body says "bits unchanged" and no row is
-written. Any difference: one row below, in the same commit. The margin column names the tightest bar the
-change touched: STT argmax (on aarch64, exact on every frame but ORT's own thread-unstable ones; G2-R13), RF-DETR int8 IoU against
-its floor, and the worst f32 rtol/atol ratio from `real_models_match_ort`. A change whose design says "same
-bits" also proves it with a kernel-level `to_bits()` test over a seeded sweep that includes every tail
-length. Acceptance repeats the byte compare from the G1 release (1fbf3b0) to HEAD, and this ledger must
-explain every differing file.
+at default threads; R-O6). Zero differing files: the commit body says "bits unchanged" and no row is written.
+Any difference: one row below, in the same commit. The margin column names the tightest bar the change
+touched: STT argmax (on aarch64, exact on every frame but ORT's own thread-unstable ones, which are excused
+only as near-ties; G2-R13), RF-DETR int8 IoU against its floor, and the worst f32 rtol/atol ratio from
+`real_models_match_ort`. A change whose design says "same bits" also proves it with a kernel-level `to_bits()`
+test over a seeded sweep that includes every tail length. Acceptance repeats the byte compare from the G1
+release (1fbf3b0) to HEAD, and this ledger must explain every differing file.
 
 | # | change | task, commit | fixture outputs moved (optimiser off / on) | correctness margin after |
 |---|---|---|---|---|

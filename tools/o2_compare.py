@@ -208,6 +208,20 @@ def self_check() -> None:
         "g", [], [], [w])
     assert conv_desc(onnx.helper.make_model(graph)) == {
         "c1": "W[8, 4, 3, 3] k3x3 s2x2 g2", "c2": "W[8, 4, 3, 3] k3x3 s1x1 g1"}
+    # QDQ and int8: the weight one DequantizeLinear (or Cast) hop from its initializer, and
+    # ConvInteger's weight (input 1).
+    wq = onnx.helper.make_tensor("wq", onnx.TensorProto.INT8, [6, 2, 5], [0] * 60)
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("DequantizeLinear", ["wq", "s"], ["wd"]),
+         onnx.helper.make_node("Conv", ["x", "wd"], ["y"], name="qdq", strides=[3]),
+         onnx.helper.make_node("Cast", ["wq"], ["wc"], to=onnx.TensorProto.FLOAT),
+         onnx.helper.make_node("Conv", ["x", "wc"], ["z"], name="cast"),
+         onnx.helper.make_node("ConvInteger", ["xq", "wq"], ["i"], name="int"),
+         onnx.helper.make_node("Conv", ["x", "act"], ["u"], name="dyn", kernel_shape=[5])],
+        "g", [], [], [wq])
+    assert conv_desc(onnx.helper.make_model(graph)) == {
+        "qdq": "W[6, 2, 5] k5 s3 g1", "cast": "W[6, 2, 5] k5 s1 g1", "int": "W[6, 2, 5] k5 s1 g1",
+        "dyn": "W? k5 s1 g1"}
     # Totals come only from unprofiled runs on both sides.
     for mode in ("1", "default"):
         assert not ort_plain_options(mode).enable_profiling
@@ -729,8 +743,12 @@ def node_table(tnx: dict[str, float], tnx_ops: dict[str, str], ort_ms: dict[str,
 
 
 def conv_desc(model: onnx.ModelProto) -> dict[str, str]:
-    """Per Conv/ConvInteger node: weight shape, kernel, stride and group."""
+    """Per Conv/ConvInteger node: weight shape, kernel, stride and group. A weight that a
+    DequantizeLinear, Cast or Identity makes from an initializer (QDQ models) takes its shape."""
     inits = {t.name: list(t.dims) for t in model.graph.initializer}
+    for n in model.graph.node:
+        if n.op_type in ("DequantizeLinear", "Cast", "Identity") and n.input and n.input[0] in inits:
+            inits.setdefault(n.output[0], inits[n.input[0]])
 
     def dims(v):
         return "x".join(map(str, v)) if v else "?"
