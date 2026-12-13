@@ -22,7 +22,7 @@ pub fn gather_stride2_f32(src: &[f32], dst: &mut [MaybeUninit<f32>]) {
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "aarch64")]
-    if n > 3 && crate::isa::caps().neon {
+    if crate::isa::caps().neon {
         // SAFETY: the CPU has NEON (`caps`).
         done = unsafe { neon::gather2(src, dst) };
     }
