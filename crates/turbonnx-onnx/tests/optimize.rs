@@ -1238,7 +1238,8 @@ fn bodies_tell_apart(guarded: &[u32], fused: &[u32]) {
 /// G2-R4's Erf split (`NodeCache::reaches_quantize`): an Erf a DynamicQuantizeLinear reads,
 /// alone or beside another reader, keeps `erf_f32`'s bits; an Erf none reads takes MLAS's
 /// fused body (`erf_fused_in_place`). Where `fmadd` fuses, the two differ on these values, so
-/// each assertion tells the bodies apart (`bodies_tell_apart`). Run with the optimiser on and off, and folded as a constant at load.
+/// each assertion tells the bodies apart (`bodies_tell_apart`). Run with the optimiser on and
+/// off, and folded as a constant at load.
 #[test]
 fn erf_on_a_dql_path_keeps_the_guarded_body() {
     let x: Vec<f32> = noise(4096, 41).iter().map(|v| v * 5.0).collect();
