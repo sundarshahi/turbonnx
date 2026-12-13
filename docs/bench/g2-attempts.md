@@ -1,0 +1,227 @@
+# G2 attempts measured and reverted
+
+Each section is one measured attempt that missed its keep bar and was reverted. It lists the bar written
+before the A/B, every figure with its 1-minute load, and the per-node numbers that the follow-up task starts from.
+
+## Task 2: warm pool workers for the length of a lone run (G2-R3, approach 3), reverted
+
+**What was tried.** On a lone `Session::run` at 2 or more threads (the run already handed to a pool worker),
+the run posted a `rayon::spawn_broadcast` warm job. On each of the other workers that job looped
+`rayon::yield_now()` with a `spin_loop` back-off, so a kernel's parallel region found the workers awake
+and did not pay a wake-up. The run's own worker got the job too and returned from it at once.
+
+- **Bounded.** A warm job returned once nothing had run for 50 µs. Before each node, the run re-armed the
+  jobs when fewer than threads − 1 were live (an atomic count, and no broadcast when all were live).
+- **The run's end.** It set a done flag and waited, running its own pending jobs, for the live count to
+  reach 0.
+- **Bits.** Unchanged: no split moved.
+
+**Why the brief's unbounded job was replaced.** A job that spins until the run's done flag is set can
+deadlock. In rayon-core 1.13, `wait_until_cold` → `take_local_job` pops the worker's broadcast queue. A
+worker waiting inside a join (the run's own worker, or one in a nested split) can therefore pick up its own
+warm job and hold the join's continuation under it forever. A watchdog test on the unbounded form hung
+(10 s watchdog fired on the first 4-thread child).
+
+**Keep bar (written before the A/B).** Every line had to hold:
+
+1. MiniFASNet M2 default ≤ 1.00× ORT.
+2. RTMPose M2 default ≥ 15% faster than BASE beyond the no-op swing.
+3. E8 (default ≤ 1.05× the 6-thread time) on MiniFASNet, RTMPose, PP-OCRv5 det and PP-OCRv5 rec.
+4. No model > 2% slower at 1T, N1-2T or default.
+
+The swing term was first written as `|1 − NOOP/BASE|`. Because the no-op is HEAD's source plus a cold
+function, the swing is in fact the layout swing `|1 − NOOP/HEAD|`. The verdict is the same either way.
+
+**Result: missed lines 1, 2 and 3. Reverted.**
+
+### R-O6 A/B (8 kept rounds each, order rotated; ratios of the medians; loads are the kept rounds' range)
+
+Binaries: BASE `a1ffcf77…` (ee9d546), HEAD `0b6033f9…`, no-op `41d9e7e0…` (HEAD plus one cold function only
+an unset environment variable reaches). `bench --inputs test_data_set_0`, unprofiled.
+
+| model | threads | BASE ms | HEAD ms | no-op ms | HEAD/BASE | no-op/BASE | no-op/HEAD | load |
+|---|---|---|---|---|---|---|---|---|
+| MiniFASNet v2 | 2 (dotprod) | 1.442 | 1.335 | 1.333 | 0.926 | 0.925 | 0.999 | 2.67–2.73 |
+| RTMPose-t | 2 (dotprod) | 10.288 | 9.934 | 10.318 | 0.966 | 1.003 | 1.039 | 2.47–2.67 |
+| PP-OCRv5 det | 2 (dotprod) | 61.334 | 60.966 | 60.888 | 0.994 | 0.993 | 0.999 | 2.43–2.80 |
+| PP-OCRv5 rec deva | 2 (dotprod) | 13.603 | 13.421 | 13.410 | 0.987 | 0.986 | 0.999 | 2.62–2.80 |
+| RF-DETR nano int8 | 2 (dotprod) | 141.200 | 139.835 | 139.669 | 0.990 | 0.989 | 0.999 | 2.59–2.71 |
+| STT int8 | 2 (dotprod) | 425.038 | 421.123 | 422.659 | 0.991 | 0.994 | 1.004 | 1.93–2.71 |
+| MiniFASNet v2 | default | 2.183 | 1.685 | 1.663 | **0.772** | 0.762 | 0.987 | 1.94–2.82 |
+| RTMPose-t | default | 8.662 | 7.862 | 9.378 | 0.908 | 1.083 | **1.193** | 2.72–2.98 |
+| PP-OCRv5 det | default | 38.071 | 34.919 | 37.044 | 0.917 | 0.973 | 1.061 | 2.64–3.00 |
+| PP-OCRv5 rec deva | default | 11.931 | 10.272 | 9.988 | 0.861 | 0.837 | 0.972 | 2.67–3.00 |
+| RF-DETR nano int8 | default | 70.215 | 64.014 | 63.787 | 0.912 | 0.908 | 0.996 | 2.63–2.92 |
+| STT int8 | default | 166.010 | 167.601 | 168.283 | 1.010 | 1.014 | 1.004 | 2.50–2.86 |
+
+The warm builds are bimodal at default threads where BASE is not. RTMPose HEAD rounds sit at either about
+7.0 or about 9.2 ms, against BASE's 8.57–8.72. PP-OCRv5 rec runs at about 10 or 15 ms in the budget
+exploration. RTMPose's 9.2% gain is inside its own 19% HEAD/no-op swing.
+
+### E8 and M2 with HEAD (`o2_compare.py`, 7 rounds; tool prints one decimal)
+
+| model | default ms | 6T ms | default / 6T | ×ORT default | load |
+|---|---|---|---|---|---|
+| MiniFASNet v2 | 1.8 | 1.5 | 1.20 (miss) | 1.79 | 2.6 / 2.6 |
+| RTMPose-t | 8.2 | 5.9 | 1.39 (miss) | 1.61 | 2.6 / 2.6 |
+| PP-OCRv5 det | 34.0 | 34.8 | 0.98 | 0.83 | 2.5 / 2.8 |
+| PP-OCRv5 rec deva | 10.3 | 9.1 | 1.13 (miss) | 0.97 | 2.8 / 3.0 |
+
+Full M2 column with HEAD (×ORT; BASE's column from Task 1 in brackets):
+
+| model | 1T | default | load |
+|---|---|---|---|
+| YuNet | 1.03 (1.03) | 0.65 (0.68) | 3.0 / 2.8 |
+| AuraFace | 0.83 (0.83) | 0.69 (0.73) | 2.8 / 3.4 (over) |
+| MiniFASNet v2 | 0.95 (0.95) | **1.72** (2.20) | 3.0 / 3.0 |
+| RTMPose-t | 1.13 (1.12) | 1.48 (1.74) | 3.0 / 3.2 (over) |
+| RF-DETR nano fp32 | 0.97 (0.97) | 0.90 (0.93) | 2.6 / 2.5 |
+| RF-DETR nano int8 | 1.07 (1.07) | 1.06 (1.11) | 2.5 / 2.9 |
+| PP-OCRv6 det | 0.86 (0.86) | 0.69 (0.65) | 2.9 / 3.4 (over) |
+| PP-OCRv5 det | 0.93 (0.93) | 0.86 (0.89) | 2.8 / 3.1 (over) |
+| PP-OCRv5 rec deva | 0.78 (0.78) | 0.95 (1.11) | 2.6 / 2.5 |
+| STT int8 | 1.03 (1.03) | 0.82 (0.93) | 2.3 / 2.4 |
+
+The 1T column is unchanged, as expected: there is no warm path at 1 thread. PP-OCRv6 det default (+6%
+×ORT) was measured over load 3 and was not re-measured, since lines 1–3 had already failed.
+
+### Idle budget (exploration before the A/B, scratch build, budget from an env var; 4 kept rounds, load 2.5–3.0)
+
+| budget | MiniFASNet default | RTMPose default | PP-OCRv5 det default | PP-OCRv5 rec default | MiniFASNet 2T | RTMPose 2T |
+|---|---|---|---|---|---|---|
+| 20 µs | 0.835 | 0.994 | | | 0.937 | 1.005 |
+| 35 µs | 0.808 | 1.023 | | | 0.935 | 1.014 |
+| 50 µs | 0.821 / 0.784 | 1.069 / 1.029 | 0.944 | 0.959 | 0.926 | 0.994 |
+| 100 µs | 0.707 / 0.727 | 1.025 / 1.083 | 0.985 | 0.850 | 0.919 | 1.012 |
+| 200 µs | 0.727 | 1.112 | 0.905 | 0.923 | | |
+| 400 µs | 0.697 | 1.205 | | | 0.919 | 1.000 |
+
+The figures are ×BASE, and the two values in a cell come from two separate runs. Longer budgets help
+MiniFASNet and hurt RTMPose. 50 µs, the top of the ruling's range, was taken. No budget reaches
+MiniFASNet ≤ 1.0× ORT (its best, 0.70× BASE, is about 1.5× ORT) or a 15% RTMPose gain.
+
+### Correctness of the attempt (before the revert)
+
+- **Bits.** 37-output byte compare, BASE vs HEAD, optimiser off and on, 1 and default threads: 0 differing
+  files.
+- **Tests and clippy.** `cargo test --workspace --release` and host clippy were green.
+- **Warm-worker guards** (all green on the bounded form):
+  - no warm job is live after `run` returns, on success, on `Err` and on panic;
+  - none for overlapping runs, runs from inside a pool worker, or 1 thread;
+  - the bits are the 1-thread bits, at 4 threads and at the default pool size;
+  - CPU in the 200 ms after the last run is ≈ 0;
+  - 300 runs in each of a 4-thread and a default-pool child pass under a 10 s watchdog.
+
+### Per node at default threads, BASE (for the fallback, approach 2: an own spinning pool)
+
+`o2_compare.py --threads default --nodes 15` on ee9d546. Summary: MiniFASNet 2.3 ms against ORT 1.0
+(2.33×, load 3.0 / 3.0), RTMPose 9.0 against 5.3 (1.71×, 2.2 / 2.2), PP-OCRv5 det 37.1 against 42.7
+(0.87×, 2.9 / 3.0), PP-OCRv5 rec 12.2 against 10.7 (1.14×, 3.0 / 3.0).
+
+#### Per node: MiniFASNet v2, default
+
+| gap ms | node | op | tnx ms | ORT ms | weight shape, kernel, stride, group |
+|---|---|---|---|---|---|
+| +0.112 | node_Conv_735 | FusedConv | 0.141 | 0.029 | W[32, 3, 3, 3] k3x3 s2x2 g1 |
+| +0.068 | node_Conv_815 | Conv | 0.094 | 0.026 | W[128, 308, 1, 1] k1x1 s1x1 g1 |
+| +0.061 | node_Conv_779 | FusedConv | 0.114 | 0.053 | W[128, 231, 1, 1] k1x1 s1x1 g1 |
+| +0.056 | node_Conv_773 | Conv | 0.112 | 0.056 | W[128, 231, 1, 1] k1x1 s1x1 g1 |
+| +0.047 | node_Conv_831 | Conv | 0.066 | 0.019 | W[512, 1, 5, 5] k5x5 s1x1 g512 |
+| +0.046 | node_Conv_813 | FusedConv | 0.076 | 0.030 | W[308, 1, 3, 3] k3x3 s2x2 g308 |
+| +0.040 | node_Conv_777 | FusedConv | 0.059 | 0.019 | W[231, 1, 3, 3] k3x3 s1x1 g231 |
+| +0.036 | node_Conv_743 | Conv | 0.074 | 0.038 | W[64, 103, 1, 1] k1x1 s1x1 g1 |
+| +0.026 | node_Conv_809 | FusedConv | 0.044 | 0.018 | W[128, 26, 1, 1] k1x1 s1x1 g1 |
+| +0.021 | node_Conv_797 | FusedConv | 0.046 | 0.025 | W[128, 77, 1, 1] k1x1 s1x1 g1 |
+| +0.021 | node_Conv_755 | FusedConv | 0.045 | 0.024 | W[64, 13, 1, 1] k1x1 s1x1 g1 |
+| +0.021 | node_Conv_761 | FusedConv | 0.045 | 0.024 | W[64, 13, 1, 1] k1x1 s1x1 g1 |
+| +0.019 | node_Conv_769 | FusedConv | 0.079 | 0.060 | W[231, 64, 1, 1] k1x1 s1x1 g1 |
+| +0.018 | node_Conv_757 | FusedConv | 0.033 | 0.015 | W[13, 64, 1, 1] k1x1 s1x1 g1 |
+| +0.018 | node_Conv_771 | FusedConv | 0.064 | 0.046 | W[231, 1, 3, 3] k3x3 s2x2 g231 |
+
+- Unmatched ORT nodes (fused or renamed): 33, 0.345 ms; largest: node_prelu_2 0.018, node_prelu_1 0.018, node_prelu 0.018, node_prelu_12 0.017, node_prelu_26 0.017, node_prelu_3 0.016, node_prelu_32 0.014, node_prelu_15 0.014, node_prelu_13 0.013, node_prelu_14 0.013, node_prelu_27 0.011, node_prelu_17 0.009, node_prelu_5 0.009, node_prelu_21 0.009, node_prelu_7 0.009
+
+#### Per node: RTMPose-t, default
+
+| gap ms | node | op | tnx ms | ORT ms | weight shape, kernel, stride, group |
+|---|---|---|---|---|---|
+| +0.874 | Conv_126 | Conv | 1.454 | 0.580 | W[17, 384, 7, 7] k7x7 s1x1 g1 |
+| +0.310 | Conv_9 | FusedConv | 0.646 | 0.336 | W[48, 24, 3, 3] k3x3 s2x2 g1 |
+| +0.300 | Conv_18 | FusedConv | 0.476 | 0.176 | W[24, 24, 3, 3] k3x3 s1x1 g1 |
+| +0.269 | Conv_6 | FusedConv | 0.597 | 0.328 | W[24, 12, 3, 3] k3x3 s1x1 g1 |
+| +0.251 | Conv_3 | FusedConv | 0.471 | 0.220 | W[12, 12, 3, 3] k3x3 s1x1 g1 |
+| +0.214 | Conv_63 | FusedConv | 0.482 | 0.269 | W[192, 96, 3, 3] k3x3 s2x2 g1 |
+| +0.204 | Conv_36 | FusedConv | 0.488 | 0.284 | W[96, 48, 3, 3] k3x3 s2x2 g1 |
+| +0.170 | Conv_0 | FusedConv | 0.266 | 0.096 | W[12, 3, 3, 3] k3x3 s2x2 g1 |
+| +0.130 | Conv_90 | FusedConv | 0.472 | 0.343 | W[384, 192, 3, 3] k3x3 s2x2 g1 |
+| +0.099 | Conv_109 | FusedConv | 0.315 | 0.215 | W[192, 192, 3, 3] k3x3 s1x1 g1 |
+| +0.067 | Conv_12 | FusedConv | 0.114 | 0.047 | W[24, 48, 1, 1] k1x1 s1x1 g1 |
+| +0.055 | Conv_72 | FusedConv | 0.208 | 0.153 | W[96, 96, 3, 3] k3x3 s1x1 g1 |
+| +0.053 | Conv_115 | FusedConv | 0.083 | 0.030 | W[192, 192, 1, 1] k1x1 s1x1 g1 |
+| +0.051 | MatMul_169 | MatMul | 0.078 | 0.027 |  |
+| +0.051 | Conv_78 | FusedConv | 0.080 | 0.029 | W[96, 96, 1, 1] k1x1 s1x1 g1 |
+
+- Unmatched ORT nodes (fused or renamed): 35, 0.692 ms; largest: Mul_8/QuickGeluFusion/ 0.056, Mul_11/QuickGeluFusion/ 0.035, Mul_5/QuickGeluFusion/ 0.035, Mul_35/QuickGeluFusion/ 0.034, Mul_2/QuickGeluFusion/ 0.034, Mul_26/QuickGeluFusion/ 0.025, Mul_38/QuickGeluFusion/ 0.023, Mul_20/QuickGeluFusion/ 0.023, Mul_62/QuickGeluFusion/ 0.022, Mul_23/QuickGeluFusion/ 0.022, Mul_14/QuickGeluFusion/ 0.022, Mul_89/QuickGeluFusion/ 0.022, Mul_17/QuickGeluFusion/ 0.022, Mul_117/QuickGeluFusion/ 0.019, Mul_53/QuickGeluFusion/ 0.019
+- Unmatched turbonnx nodes: 4, 0.048 ms; largest: Sigmoid_152 0.039, MatMul_162 0.006, Transpose_161 0.003, Div_164 0.001
+
+#### Per node: PP-OCRv5 det, default
+
+| gap ms | node | op | tnx ms | ORT ms | weight shape, kernel, stride, group |
+|---|---|---|---|---|---|
+| +1.042 | ConvTranspose.0 | ConvTranspose | 2.157 | 1.115 |  |
+| +0.428 | Conv.0 | Conv | 1.302 | 0.873 | W[16, 3, 3, 3] k3x3 s2x2 g1 |
+| +0.350 | Conv.52 | Conv | 0.676 | 0.327 | W[24, 96, 3, 3] k3x3 s1x1 g1 |
+| +0.259 | Mul.114 | Mul | 0.386 | 0.127 |  |
+| +0.213 | ConvTranspose.2 | ConvTranspose | 0.509 | 0.296 |  |
+| +0.198 | Resize.2 | Resize | 0.394 | 0.196 |  |
+| +0.175 | Concat.0 | Concat | 0.318 | 0.143 |  |
+| +0.168 | Conv.61 | FusedConv | 5.461 | 5.293 | W[24, 96, 3, 3] k3x3 s1x1 g1 |
+| +0.155 | Conv.55 | Conv | 1.528 | 1.373 | W[24, 96, 3, 3] k3x3 s1x1 g1 |
+| +0.119 | Mul.122 | Mul | 0.160 | 0.040 |  |
+| +0.114 | Conv.49 | Conv | 0.229 | 0.115 | W[24, 96, 3, 3] k3x3 s1x1 g1 |
+| +0.107 | Conv.46 | Conv | 0.323 | 0.216 | W[96, 12, 1, 1] k1x1 s1x1 g1 |
+| +0.080 | Conv.32 | Conv | 0.445 | 0.365 | W[384, 384, 1, 1] k1x1 s1x1 g1 |
+| +0.079 | Conv.36 | Conv | 0.424 | 0.345 | W[360, 384, 1, 1] k1x1 s1x1 g1 |
+| +0.070 | Mul.86 | Mul | 0.089 | 0.019 |  |
+
+- Unmatched ORT nodes (fused or renamed): 48, 1.873 ms; largest: Mul_505 0.208, HardSigmoid_504 0.116, Mul_503 0.096, Mul_507 0.085, Mul_509 0.081, Mul_511 0.079, HardSigmoid_502 0.066, HardSigmoid_510 0.057, HardSigmoid_506 0.057, HardSigmoid_508 0.054, Mul_513 0.043, Mul_515 0.042, Mul_517 0.038, HardSigmoid_512 0.035, Mul_519 0.033
+- Unmatched turbonnx nodes: 24, 1.371 ms; largest: HardSwish.1 0.192, HardSwish.0 0.100, HardSwish.2 0.086, HardSwish.4 0.084, HardSwish.3 0.081, HardSwish.5 0.074, HardSwish.6 0.063, HardSwish.7 0.062, HardSwish.15 0.055, HardSwish.8 0.050, HardSwish.23 0.050, HardSwish.14 0.050, HardSwish.16 0.048, HardSwish.13 0.042, HardSwish.11 0.042
+
+#### Per node: PP-OCRv5 rec deva, default
+
+| gap ms | node | op | tnx ms | ORT ms | weight shape, kernel, stride, group |
+|---|---|---|---|---|---|
+| +0.105 | Mul.84 | Mul | 0.121 | 0.016 |  |
+| +0.085 | Mul.94 | Mul | 0.105 | 0.020 |  |
+| +0.069 | Conv.0 | Conv | 0.112 | 0.043 | W[16, 3, 3, 3] k3x3 s2x2 g1 |
+| +0.065 | AveragePool.0 | AveragePool | 0.082 | 0.017 |  |
+| +0.062 | Conv.36 | FusedConv | 0.275 | 0.213 | W[60, 960, 1, 3] k1x3 s1x1 g1 |
+| +0.059 | Conv.33 | FusedConv | 0.171 | 0.112 | W[60, 480, 1, 3] k1x3 s1x1 g1 |
+| +0.055 | Mul.72 | Mul | 0.076 | 0.021 |  |
+| +0.049 | Conv.20 | Conv | 0.453 | 0.404 | W[240, 240, 1, 1] k1x1 s1x1 g1 |
+| +0.045 | Mul.60 | Mul | 0.068 | 0.023 |  |
+| +0.043 | MatMul.10 | MatMulBias | 0.061 | 0.018 |  |
+| +0.041 | Conv.35 | FusedConv | 0.074 | 0.034 | W[480, 120, 1, 1] k1x1 s1x1 g1 |
+| +0.039 | Mul.104 | Mul | 0.058 | 0.019 |  |
+| +0.039 | Mul.36 | Mul | 0.063 | 0.024 |  |
+| +0.037 | Mul.62 | Mul | 0.054 | 0.017 |  |
+| +0.035 | Add.98 | Add | 0.060 | 0.025 |  |
+
+- Unmatched ORT nodes (fused or renamed): 88, 1.474 ms; largest: MatMul.12/MatmulTransposeFusion/ 0.032, Mul_567 0.026, Mul_571 0.026, Mul_603 0.026, Mul_599 0.025, Mul_579 0.025, Mul_587 0.025, Mul_569 0.025, Mul_595 0.024, Mul_583 0.024, Mul_585 0.024, Mul_605 0.024, Mul_607 0.024, Mul_575 0.024, Mul_577 0.024
+- Unmatched turbonnx nodes: 58, 1.221 ms; largest: HardSwish.16 0.060, MatMul.7 0.059, MatMul.1 0.047, MatMul.12 0.046, HardSwish.3 0.040, HardSwish.22 0.039, HardSwish.12 0.038, HardSwish.18 0.036, HardSwish.10 0.036, HardSwish.21 0.035, HardSwish.23 0.034, HardSwish.13 0.034, HardSwish.11 0.033, HardSwish.15 0.033, HardSwish.9 0.032
+
+**What the numbers say for the fallback.** Warm rayon workers recover part of the default-thread loss on
+small nodes: MiniFASNet goes from 2.18 to 1.69 ms, and five of six models at default threads improve
+8–23%. That is not enough, and on rayon it is erratic.
+
+- **MiniFASNet.** Its small 1×1 and stride-2 convs are still 2–5× ORT's per-node time. A warm thief still
+  pays rayon's steal and join per region.
+- **RTMPose.** Its 3×3 convs and the 7×7 head (Conv_126, 1.45 ms against 0.58) lose on scaling, not on
+  wake-ups.
+- **The bimodal runs.** The warm builds' bimodal times suggest busy-waiting on rayon competes badly with
+  other load on a shared machine.
+
+An own pool (approach 2) would need to:
+
+- hand out fixed per-thread partitions without stealing;
+- spin a bounded time and then park;
+- be measured on the same nodes above.
