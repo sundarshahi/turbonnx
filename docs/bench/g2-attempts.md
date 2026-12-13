@@ -430,7 +430,8 @@ this de-interleave: after the last SMMLA, BASE runs 8 `mov.d` lane inserts (what
 was never scalar, so there was nothing to remove.
 
 **For a follow-up: the hand-scheduled `asm!` inner loop.** BASE's loop body per 8-deep block is already 4
-`ldp q` (2 for A, 2 for B, post-indexed) and 16 `smmla`, then `subs` / `b.ne`. All 16 accumulators and the
+`ldp q` (2 for A, 2 for B; per operand one at offset −32 and one post-indexed by 64) and 16 `smmla`, then
+`subs` / `b.ne`. All 16 accumulators and the
 8 operands stay in registers. An `asm!` version would unroll k by 2 and load block k + 1 while block k's
 SMMLAs issue. Its bar should be set on the same per-node sums (≥ 5% at M2 1T on both models), and its
 headroom is only what the M2's out-of-order core does not already hide. These numbers are its BASE.
