@@ -266,6 +266,12 @@ fn ctc_collapse(frames: &[usize], blank: usize) -> Vec<usize> {
 const CTC_NEAR_TIE: f32 = 0.5;
 /// The share of all frames that must still take ORT's token.
 const CTC_MIN_AGREEMENT: f64 = 0.99;
+/// Per stt_int8 data set, the frames whose argmax ORT 1.32 itself changes between
+/// intra_op_num_threads 1, 2, 4 and its default on aarch64: the only frames the aarch64 bar
+/// excuses. Regenerate with `tools/.venv/bin/python -I tools/stt_ort_stability.py`.
+const STT_ORT_THREAD_UNSTABLE_FRAMES: &[&[usize]] = &[
+    &[47, 58], // test_data_set_0
+];
 
 /// stt_int8's check against ORT's logits. In int8 STT a frame where ORT scores our token
 /// nearly as high as its own is a rounding coin flip: a last-bit difference before a
@@ -277,7 +283,30 @@ const CTC_MIN_AGREEMENT: f64 = 0.99;
 /// are named with ORT's margin over our token. (c) Per row, the decoded CTC sequence may differ
 /// from ORT's by at most one token edit (Levenshtein over token IDs) per exempted frame of that
 /// row: an exempted frame can change a token, nothing else may.
-fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String> {
+///
+/// On aarch64 (G2) only the data set's `STT_ORT_THREAD_UNSTABLE_FRAMES` (`unstable`) may be
+/// exempt, still as near-ties, and (b) is dropped: every other frame takes ORT's token.
+fn check_ctc(
+    got: &Tensor,
+    want: &Tensor,
+    blank: usize,
+    unstable: &[usize],
+) -> Result<String, String> {
+    ctc_bar(
+        got,
+        want,
+        blank,
+        cfg!(target_arch = "aarch64").then_some(unstable),
+    )
+}
+
+/// `check_ctc`'s bar: with `only`, a near-tie is exempt only on those frames.
+fn ctc_bar(
+    got: &Tensor,
+    want: &Tensor,
+    blank: usize,
+    only: Option<&[usize]>,
+) -> Result<String, String> {
     if got.shape() != want.shape() {
         return Err(format!(
             "CTC logits shape {:?}, ORT has {:?}",
@@ -307,10 +336,10 @@ fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String
                 let line = format!(
                     "row {row} frame {f}: got {ga}, ORT {wa} (ORT margin over our token {margin:.3})"
                 );
-                if margin >= CTC_NEAR_TIE {
-                    missed.push(line);
-                } else {
+                if margin < CTC_NEAR_TIE && only.is_none_or(|o| o.contains(&f)) {
                     exempt.push(line);
+                } else {
+                    missed.push(line);
                 }
             }
         }
@@ -334,13 +363,16 @@ fn check_ctc(got: &Tensor, want: &Tensor, blank: usize) -> Result<String, String
         "argmax agreement {agreement:.4}, near-ties exempted: {exempt}, CTC edit distance {edits}"
     );
     if !missed.is_empty() {
+        let rule = match only {
+            Some(o) => format!("outside ORT's thread-unstable frames {o:?}"),
+            None => format!("where ORT's margin over our token >= {CTC_NEAR_TIE}"),
+        };
         return Err(format!(
-            "frames where ORT's margin over our token >= {CTC_NEAR_TIE} took another token: \
-             {}; {report}",
+            "frames {rule} took another token: {}; {report}",
             missed.join("; ")
         ));
     }
-    if agreement < CTC_MIN_AGREEMENT {
+    if only.is_none() && agreement < CTC_MIN_AGREEMENT {
         return Err(format!(
             "per-frame argmax agreement {agreement:.4} is below {CTC_MIN_AGREEMENT}; {report}"
         ));
@@ -496,7 +528,11 @@ fn check_set(
         "\"semantic\"" => match meta_raw(meta, "metric")? {
             "\"ctc\"" => {
                 let blank = meta_number(meta, "blank")? as usize;
-                check_ctc(&got[0].1, &want[0], blank)
+                let unstable = STT_ORT_THREAD_UNSTABLE_FRAMES.get(k).ok_or(
+                    "no STT_ORT_THREAD_UNSTABLE_FRAMES entry for this set: run \
+                     tools/stt_ort_stability.py",
+                )?;
+                check_ctc(&got[0].1, &want[0], blank, unstable)
             }
             "\"detection\"" => {
                 if got.len() < 2 {
@@ -1003,7 +1039,7 @@ fn ctc_bar_exempts_only_near_ties() {
 
     let mut tie = ort.clone();
     tie[100] = [0.0, 0.9, 1.0];
-    let ok = check_ctc(&logits(&tie), &want, 0).expect("a near-tie flip is exempt");
+    let ok = ctc_bar(&logits(&tie), &want, 0, None).expect("a near-tie flip is exempt");
     assert!(
         ok.contains("frame 100: got 2, ORT 1 (ORT margin over our token 0.100)"),
         "{ok}"
@@ -1017,7 +1053,7 @@ fn ctc_bar_exempts_only_near_ties() {
     merge.extend([[0.0, 2.0, 0.0], [0.0, 0.9, 1.0], [0.0, 2.0, 0.0]]);
     let mut merged = merge.clone();
     merged[101] = [0.0, 1.0, 0.9];
-    let err = check_ctc(&logits(&merged), &logits(&merge), 0)
+    let err = ctc_bar(&logits(&merged), &logits(&merge), 0, None)
         .expect_err("2 token edits for 1 near-tie frame fail");
     assert!(
         err.contains("2 token edits from ORT's, over the 1"),
@@ -1026,7 +1062,7 @@ fn ctc_bar_exempts_only_near_ties() {
 
     let mut sure = ort.clone();
     sure[3] = [0.0, 0.0, 2.0];
-    let err = check_ctc(&logits(&sure), &want, 0).expect_err("a flip by margin 2.0 fails");
+    let err = ctc_bar(&logits(&sure), &want, 0, None).expect_err("a flip by margin 2.0 fails");
     assert!(
         err.contains("frame 3: got 2, ORT 1 (ORT margin over our token 2.000)"),
         "{err}"
@@ -1038,7 +1074,7 @@ fn ctc_bar_exempts_only_near_ties() {
     close[50] = [-2.0, 1.0, 0.9];
     let mut third = close.clone();
     third[50] = [1.0, 0.0, 0.0];
-    let err = check_ctc(&logits(&third), &logits(&close), 0)
+    let err = ctc_bar(&logits(&third), &logits(&close), 0, None)
         .expect_err("a token ORT ranks 3.0 below its best fails");
     assert!(
         err.contains("frame 50: got 0, ORT 1 (ORT margin over our token 3.000)"),
@@ -1048,8 +1084,62 @@ fn ctc_bar_exempts_only_near_ties() {
     // Two near-tie flips of 3 frames: agreement 1/3, under the floor.
     let short = logits(&[[0.0, 1.0, 0.9], [0.0, 1.0, 0.9], [0.0, 2.0, 0.0]]);
     let flipped = logits(&[[0.0, 0.9, 1.0], [0.0, 0.9, 1.0], [0.0, 2.0, 0.0]]);
-    let err = check_ctc(&flipped, &short, 0).expect_err("agreement 0.33 fails");
+    let err = ctc_bar(&flipped, &short, 0, None).expect_err("agreement 0.33 fails");
     assert!(err.contains("below 0.99"), "{err}");
+}
+
+/// G2's aarch64 STT bar: a near-tie flip fails off ORT's thread-unstable frames and passes on
+/// one (named in the report); a flip by a wide margin fails on any frame.
+#[test]
+fn ctc_excuses_only_ort_unstable_near_ties_on_aarch64() {
+    let logits = |frames: &[[f32; 3]]| {
+        let v: Vec<f32> = frames.iter().flatten().copied().collect();
+        Tensor::F32(ArrayD::from_shape_vec(IxDyn(&[1, frames.len(), 3]), v).unwrap())
+    };
+    // 100 frames, so the one flip leaves agreement at the generic bar's 0.99 floor. Frame 1 is a
+    // blank; on frame 2 ORT takes token 1 by 0.2 over token 2, which we take.
+    let mut ort = vec![[0.0, 2.0, 0.0]; 100];
+    ort[1] = [2.0, 0.0, 0.0];
+    ort[2] = [0.0, 1.0, 0.8];
+    let mut ours = ort.clone();
+    ours[2] = [0.0, 0.8, 1.0];
+    let (ours, want) = (logits(&ours), logits(&ort));
+    let flip = "row 0 frame 2: got 2, ORT 1 (ORT margin over our token 0.200)";
+
+    // Unlisted: an error, the generic bar's exemption notwithstanding.
+    let err = ctc_bar(&ours, &want, 0, Some(&[47])).expect_err("an unlisted near-tie fails");
+    assert!(
+        err.contains("outside ORT's thread-unstable frames [47]"),
+        "{err}"
+    );
+    assert!(err.contains(flip), "{err}");
+    let r = check_ctc(&ours, &want, 0, &[]);
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(r, Err(ctc_bar(&ours, &want, 0, Some(&[])).unwrap_err()));
+    } else {
+        r.expect("other arches keep G1's near-tie exemption");
+    }
+
+    // Listed: passes, and the report names the frame.
+    let ok = ctc_bar(&ours, &want, 0, Some(&[2])).expect("a listed near-tie passes");
+    assert!(ok.contains(&format!("near-ties exempted: {flip}")), "{ok}");
+    check_ctc(&ours, &want, 0, &[2]).expect("a listed near-tie passes on every arch");
+
+    // A flip by ORT's margin 2.0 fails, listed or not, on every arch.
+    let mut sure = ort.clone();
+    sure[2] = [0.0, 0.0, 2.0];
+    let wide = logits(&sure);
+    let mut wide_ort = ort.clone();
+    wide_ort[2] = [0.0, 2.0, 0.0];
+    let wide_want = logits(&wide_ort);
+    for only in [Some(&[2][..]), Some(&[][..]), None] {
+        let err = ctc_bar(&wide, &wide_want, 0, only).expect_err("a wide-margin flip fails");
+        assert!(
+            err.contains("frame 2: got 2, ORT 1 (ORT margin over our token 2.000)"),
+            "{err}"
+        );
+    }
+    check_ctc(&wide, &wide_want, 0, &[2]).expect_err("a wide-margin flip fails on every arch");
 }
 
 #[test]

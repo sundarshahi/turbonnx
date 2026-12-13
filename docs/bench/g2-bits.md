@@ -1,0 +1,30 @@
+# G2 bits ledger
+
+**Method** (G2 spec, "Bit-change tracking"). Every G2 task that may change bits says so in its header and,
+before its commit, compares BASE and HEAD byte for byte on all 37 fixture outputs (10 models, 12 data sets,
+`turbonnx run` with `TURBONNX_DISABLE_OPT=all` and again with the optimiser on, at `RAYON_NUM_THREADS=1` and
+at default threads; R-O6). Zero differing files: the commit body says "bits unchanged" and no row is
+written. Any difference: one row below, in the same commit. The margin column names the tightest bar the
+change touched: STT argmax (on aarch64, exact on every frame but ORT's own thread-unstable ones; G2-R13), RF-DETR int8 IoU against
+its floor, and the worst f32 rtol/atol ratio from `real_models_match_ort`. A change whose design says "same
+bits" also proves it with a kernel-level `to_bits()` test over a seeded sweep that includes every tail
+length. Acceptance repeats the byte compare from the G1 release (1fbf3b0) to HEAD, and this ledger must
+explain every differing file.
+
+| # | change | task, commit | fixture outputs moved (optimiser off / on) | correctness margin after |
+|---|---|---|---|---|
+| G1-1 | MLAS softmax (bit-equal to ORT 1.32) on Softmax nodes that do not feed a DynamicQuantizeLinear | Task 6, d623073 | optimiser off: RF-DETR fp32, PP-OCRv5 rec | not recorded per change |
+| G1-2 | HardSwish multiplies by 1/6, as ORT's HardSigmoid does | Task 7, a2bfb3e | optimiser off: PP-OCRv5 det and rec | not recorded per change |
+| G1-3 | Winograd F(2×2, 3×3) for the kept 3×3 convs (an optimiser pass) | Tasks 7, 7b, 2c852eb … c935d76 | optimiser on only: AuraFace, PP-OCRv6 det, RTMPose | not recorded per change |
+| G1-4 | The PRelu, Swish and Add-HardSwish conv epilogues, and MatMul + bias into the SGEMM epilogue (optimiser passes) | Tasks 7, 8, 2c852eb, 3f2917f | optimiser on only | not recorded per change |
+| G1-5 | The 8 DQL-feeding f32 convs run on turbonnx's own SGEMM, so their bits no longer follow the host's cache sizes | Task 9c, 54f444b | STT int8 | not recorded per change |
+| G1-6 | LLM products of 2 to 16 rows on aarch64 (one weight read per row, each row's single-row bits kept) | Task 9i, 8a082de | none (no LLM fixture) | not recorded per change |
+
+G1's rows are copied from `docs/bench/g1.md` "Bits". G1 recorded no margin per change: at its release
+(1fbf3b0, 0.4.0) 5 of 37 outputs differ from v0.3.0 with the optimiser off and 10 of 37 with it on, and
+`real_models_match_ort` passes with the optimiser on and off.
+
+## G2
+
+| # | change | task, commit | fixture outputs moved (optimiser off / on) | correctness margin after |
+|---|---|---|---|---|

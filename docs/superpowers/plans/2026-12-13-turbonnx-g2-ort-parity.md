@@ -45,7 +45,7 @@ bit change is ledgered.
   | node tests | rtol 1e-3, atol 1e-5 |
   | f32 real models | rtol 1e-3, atol 1e-4 |
   | `rfdetr_nano_int8`, `stt_int8` | rtol 1e-2, atol 1e-2; every `int_nodes` output exact; RF-DETR int8 IoU floor as in `real_models.rs` |
-  | `stt_int8` on aarch64 | per-frame argmax **1.0000**, no near-tie exemption, optimiser on and off (Task 0 makes it a gate assertion) |
+  | `stt_int8` on aarch64 | every frame takes ORT's argmax except ORT's own thread-unstable frames (`STT_ORT_THREAD_UNSTABLE_FRAMES`: 47, 58), those only as near-ties; optimiser on and off (G2-R13 restated; Task 0 makes it a gate assertion) |
   | `stt_int8` elsewhere | G1's amended rule (≥ 0.99 overall, near-ties < 0.5 exempt, CTC edits ≤ exempt frames) |
   | integer and bool outputs | exact |
 
@@ -145,7 +145,7 @@ bit change is ledgered.
 | file | change | task |
 |---|---|---|
 | `tools/o2_compare.py` | `--nodes N` per-node gap table | 0 |
-| `crates/turbonnx-onnx/tests/real_models.rs` | STT strict on aarch64 | 0 |
+| `crates/turbonnx-onnx/tests/real_models.rs` | STT bar on ORT-stable frames on aarch64 | 0 |
 | `docs/bench/g2-bits.md` | new: the bits ledger | 0 (rows: any task) |
 | `crates/turbonnx-cpu/src/softmax.rs` | rows-in-lanes guarded softmax; then the CR exp inside it | 1, 5 |
 | `crates/turbonnx-onnx/src/ops/softmax.rs` | calls the new guarded kernel | 1 |
@@ -199,8 +199,8 @@ bit change is ledgered.
     two lines summing the unmatched nodes on each side.
   - `check_ctc`: on aarch64 (`cfg!(target_arch = "aarch64")`), any exempted frame or an agreement below 1.0 is
     an `Err` naming the frames; the report line is unchanged.
-- [ ] **Step 4: Run them, expect PASS**, then the gate (STT must still pass: today it reads 1.0000 on the
-  Mac).
+- [ ] **Step 4: Run them, expect PASS**, then the gate (STT must pass the restated G2-R13 bar: today it reads
+  0.9933 on the Mac, frame 58 being one of ORT's own thread-unstable frames).
 - [ ] **Step 5: The ledger.** Create `docs/bench/g2-bits.md`: a one-paragraph method (spec "Bit-change
   tracking"), then the table `| # | change | task, commit | fixture outputs moved (optimiser off / on) |
   correctness margin after |` with G1's six changes as rows G1-1 … G1-6, copied from `docs/bench/g1.md`
@@ -244,7 +244,7 @@ bit change is ledgered.
   - Leftover rows (row count not a multiple of 4) run the reference row function.
   - NEON arm under `isa::caps()`, the portable arm is the reference loop.
 - [ ] **Step 4: Run the test, the task gate and the 37-output byte compare against `$BASE`** (expect 0
-  differing files; STT 1.0000 strict).
+  differing files; the STT bar, G2-R13).
 - [ ] **Step 5: Keep bar (written in the report before measuring):** guarded Softmax node time at least 25%
   lower on RF-DETR int8 and STT at M2 1T (per-node table, against `$BASE`), and no model slower in the M2
   column. Recon §5 predicts about −45%.
@@ -390,7 +390,7 @@ generic walk and the 37-output compare).
   - `neon::erf_in_place`: four `float32x4_t` groups per iteration, each group's operations exactly today's;
     the large half computed for the 16 values only if any lane passes the split; tail groups as today.
   - Erf dispatch: `node.cache.reaches_quantize` → `erf_in_place`, else `erf_fused_in_place`.
-- [ ] **Step 4: Run tests and the gate, expect PASS.** STT must read 1.0000 (strict on aarch64, Task 0).
+- [ ] **Step 4: Run tests and the gate, expect PASS.** STT must pass its aarch64 bar (G2-R13, Task 0).
 - [ ] **Step 5: Keep bar (before the A/B):** the guarded Erf nodes ≥ 10% faster (RF-DETR int8, STT, M2 1T,
   per-node table) or that part reverts; the fused Erf on RF-DETR fp32 ≤ 1.05× ORT's Erf time at M2 1T.
 - [ ] **Step 6: Measure.** `$PY $T/o2_compare.py --models rfdetr_nano,rfdetr_nano_int8,ppocr_v6_det,stt_int8
@@ -436,7 +436,7 @@ correctly rounded, recon §5). Ledger row if kept.
     path is the scalar function.
   - The guarded Softmax calls `exp_cr_in_place` on each group where it called libm `expf`.
 - [ ] **Step 4: Keep bar (written before measuring):**
-  - STT 1.0000 strict and RF-DETR int8 IoU at or above its floor, each with the optimiser on and off;
+  - the STT bar (G2-R13) and RF-DETR int8 IoU at or above its floor, each with the optimiser on and off;
   - every other `real_models_match_ort` check passes;
   - guarded Softmax nodes at least 1.5× faster than after Task 1 (M2 1T, per-node table).
 - [ ] **Step 5: Gate, 37-output compare, measure** as in Task 1 Step 6. Kept: a ledger row (the outputs
@@ -632,7 +632,7 @@ bias epilogue.
 (`## Unreleased`: G2's changes and known gaps), `README.md` "Speed and memory" (numbers from g2.md only).
 
 - [ ] **Step 1: Invariance.** The gate; `TURBONNX_ISA=<l> cargo test $M --workspace --release --no-fail-fast`
-  for `l` in `scalar`, `neon`, `dotprod`. Expect green, STT 1.0000 strict.
+  for `l` in `scalar`, `neon`, `dotprod`. Expect green, the STT bar (G2-R13) included.
 - [ ] **Step 2: Speed, two passes each** (detached, status files, load ≤ 3):
   - M2: `$PY $T/o2_compare.py --threads 1,default --gate 1.0 --nodes 10 --max-load 3 --max-wait 1800`;
   - N1-2T: `$PY $T/o2_compare.py --isa dotprod --threads 2 --gate 1.0 --nodes 10 --max-load 3 --max-wait

@@ -4,7 +4,7 @@
 Usage (from anywhere; a relative --out is taken from the repo root):
 
     tools/.venv/bin/python -I tools/o2_compare.py [--models a,b]
-        [--threads both|1,2,default] [--isa dotprod] [--gate 1.10]
+        [--threads both|1,2,default] [--isa dotprod] [--gate 1.10] [--nodes N]
         [--out docs/bench/o2-compare.md]
     tools/.venv/bin/python -I tools/o2_compare.py --rss-variants plain,base:<binary>,head
         [--runs-rss 10] [--threads 2,default] [--isa dotprod] [--models a,b]
@@ -41,6 +41,13 @@ Method (the O2 recon's, docs/superpowers/specs/2026-12-07-o2-recon.md):
 - ORT's fused ops, and turbonnx's (FusedConv), are counted under the
   original op they stand in for (ORT_OP_MAP below). A turbonnx op that ORT fused away has an ORT time of 0.
   gap = turbonnx ms - ORT ms.
+- --nodes N (0, the default, is off): from the same profiled runs, per model
+  and thread mode, the N largest positive per-node gaps. turbonnx's
+  node_profile medians are joined by node name with ORT's kernel events (event
+  name minus `_kernel_time`, the median over timed runs of each run's sum);
+  each conv's weight shape, kernel, stride and group come from the model's
+  initializers and attributes. Nodes on one side only (ORT's fused or renamed
+  ones, turbonnx's) are summed per side, the N largest named.
 - RSS: turbonnx's peak RSS after load and after all runs comes from the bench
   JSON (default threads). The bar's figure, load plus one run, is the median
   of 3 separate `bench --warmup 0 --iters 1` processes (default threads).
@@ -165,6 +172,42 @@ def self_check() -> None:
         kernel(350, 9000, "Relu"),  # between runs: no window
     ]
     assert ops_per_run(events, 1) == [{"Conv": 1.5, "Relu": 2.0}, {"Conv": 3.0}]
+    # --nodes: ORT's kernel events by node name per timed run, joined by name with turbonnx's
+    # node_profile; the table keeps the largest positive gaps, the rest of each side is summed.
+    def nk(ts, dur, node):
+        return {"cat": "Node", "name": f"{node}_kernel_time", "ts": ts, "dur": dur,
+                "args": {"op_name": "Conv"}}
+
+    events = [
+        run(0, 100), run(200, 100), run(400, 100),
+        nk(10, 7000, "conv_a"),  # in the warm-up: dropped
+        nk(210, 1000, "conv_a"), nk(230, 500, "conv_a"), nk(250, 250, "conv_b"), nk(260, 900, "conv_d"),
+        nk(410, 3000, "conv_a"), nk(420, 750, "conv_b"), nk(430, 900, "conv_d"),
+    ]
+    per_node = nodes_per_run(events, 1)
+    assert per_node == [{"conv_a": 1.5, "conv_b": 0.25, "conv_d": 0.9},
+                        {"conv_a": 3.0, "conv_b": 0.75, "conv_d": 0.9}]
+    ort_nodes = run_medians(per_node)
+    assert ort_nodes == {"conv_a": 2.25, "conv_b": 0.5, "conv_d": 0.9}
+    tnx_nodes = {"conv_a": 4.0, "conv_c": 0.625, "conv_d": 0.4}
+    gaps, only_ort, only_tnx = node_join(tnx_nodes, ort_nodes)
+    assert gaps == {"conv_a": 1.75, "conv_d": -0.5}
+    assert only_ort == {"conv_b": 0.5} and only_tnx == {"conv_c": 0.625}
+    table = node_table(tnx_nodes, {"conv_a": "FusedConv"}, ort_nodes,
+                       {"conv_a": "W[8, 4, 3, 3] k3x3 s2x2 g1"}, 5)
+    assert "| +1.750 | conv_a | FusedConv | 4.000 | 2.250 | W[8, 4, 3, 3] k3x3 s2x2 g1 |" in table
+    assert not any("conv_d" in line for line in table), "a negative gap is not listed"
+    assert "- Unmatched ORT nodes (fused or renamed): 1, 0.500 ms; largest: conv_b 0.500" in table
+    assert "- Unmatched turbonnx nodes: 1, 0.625 ms; largest: conv_c 0.625" in table
+    # Conv descriptions come from the initializers and attributes; absent ones take ONNX's defaults.
+    w = onnx.helper.make_tensor("w", onnx.TensorProto.FLOAT, [8, 4, 3, 3], [0.0] * 288)
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("Conv", ["x", "w"], ["y"], name="c1", strides=[2, 2], group=2),
+         onnx.helper.make_node("Conv", ["y", "w"], ["z"], name="c2", kernel_shape=[3, 3]),
+         onnx.helper.make_node("Relu", ["z"], ["r"], name="relu")],
+        "g", [], [], [w])
+    assert conv_desc(onnx.helper.make_model(graph)) == {
+        "c1": "W[8, 4, 3, 3] k3x3 s2x2 g2", "c2": "W[8, 4, 3, 3] k3x3 s1x1 g1"}
     # Totals come only from unprofiled runs on both sides.
     for mode in ("1", "default"):
         assert not ort_plain_options(mode).enable_profiling
@@ -413,10 +456,18 @@ def run_turbonnx(binary: Path, model_dir: Path, mode: str, big: bool, isa: str |
         op = ort_bucket(r["op_type"])
         ops[op] = ops.get(op, 0.0) + r["median_ms"]
         nodes[op] = nodes.get(op, 0) + r["nodes"]
+    # ponytail: nodes sharing a name (or all unnamed ones, "") are summed under it, as ORT's
+    # events are; a model with duplicate names gets a merged row.
+    node_ms, node_ops = {}, {}
+    for n in j["node_profile"]:
+        node_ms[n["name"]] = node_ms.get(n["name"], 0.0) + n["median_ms"]
+        node_ops.setdefault(n["name"], n["op_type"])
     return {
         "profiled_total": j["median_ms"],
         "ops": ops,
         "nodes": nodes,
+        "node_ms": node_ms,
+        "node_ops": node_ops,
         "rss_load": j["load_max_rss_bytes"],
         "rss_run": j["max_rss_bytes"],
     }
@@ -609,17 +660,32 @@ def run_ort(model_dir: Path, mode: str, big: bool) -> dict:
         events = json.loads(Path(sess.end_profiling()).read_text())
         del sess
 
-    per_run = ops_per_run(events, warmup)
-    ops = {op for run in per_run for op in run}
     return {
         "profiled_total": statistics.median(walls),
-        "ops": {op: statistics.median(run.get(op, 0.0) for run in per_run) for op in ops},
+        "ops": run_medians(ops_per_run(events, warmup)),
+        "node_ms": run_medians(nodes_per_run(events, warmup)),
     }
 
 
-def ops_per_run(events: list[dict], warmup: int) -> list[dict]:
-    """Per timed `model_run` window (the first `warmup` dropped), the ms each
-    op bucket's `*_kernel_time` events spent inside it."""
+def run_medians(per_run: list[dict[str, float]]) -> dict[str, float]:
+    """Each key's median over the runs, a run without it counting 0."""
+    keys = {k for run in per_run for k in run}
+    return {k: statistics.median(run.get(k, 0.0) for run in per_run) for k in keys}
+
+
+def ops_per_run(events: list[dict], warmup: int) -> list[dict[str, float]]:
+    """Per timed run, the ms each op bucket's kernel events spent in it."""
+    return kernels_per_run(events, warmup, lambda e: ort_bucket(e["args"]["op_name"]))
+
+
+def nodes_per_run(events: list[dict], warmup: int) -> list[dict[str, float]]:
+    """Per timed run, the ms each node's kernel events spent in it, by node name."""
+    return kernels_per_run(events, warmup, lambda e: e["name"].removesuffix("_kernel_time"))
+
+
+def kernels_per_run(events: list[dict], warmup: int, key) -> list[dict[str, float]]:
+    """Per timed `model_run` window (the first `warmup` dropped), the ms the
+    `*_kernel_time` events inside it spent, summed by `key(event)`."""
     runs = sorted(
         (e["ts"], e["ts"] + e["dur"])
         for e in events
@@ -631,10 +697,54 @@ def ops_per_run(events: list[dict], warmup: int) -> list[dict]:
             continue
         for r, (lo, hi) in enumerate(runs):
             if lo <= e["ts"] <= hi:
-                op = ort_bucket(e["args"]["op_name"])
-                per_run[r][op] = per_run[r].get(op, 0.0) + e["dur"] / 1000.0
+                k = key(e)
+                per_run[r][k] = per_run[r].get(k, 0.0) + e["dur"] / 1000.0
                 break
     return per_run
+
+
+def node_join(tnx: dict[str, float], ort_ms: dict[str, float]) -> tuple[dict, dict, dict]:
+    """(gap = turbonnx ms - ORT ms per node both sides have, ORT-only nodes' ms,
+    turbonnx-only nodes' ms)."""
+    gaps = {n: tnx[n] - ort_ms[n] for n in tnx if n in ort_ms}
+    return (gaps, {n: v for n, v in ort_ms.items() if n not in tnx},
+            {n: v for n, v in tnx.items() if n not in ort_ms})
+
+
+def node_table(tnx: dict[str, float], tnx_ops: dict[str, str], ort_ms: dict[str, float],
+               desc: dict[str, str], top: int) -> list[str]:
+    """`--nodes`: the `top` largest positive gaps, then each side's unmatched nodes summed."""
+    gaps, only_ort, only_tnx = node_join(tnx, ort_ms)
+    lines = ["| gap ms | node | op | tnx ms | ORT ms | weight shape, kernel, stride, group |",
+             "|---|---|---|---|---|---|"]
+    for n in sorted((n for n in gaps if gaps[n] > 0), key=lambda n: -gaps[n])[:top]:
+        lines.append(f"| {gaps[n]:+.3f} | {n} | {tnx_ops.get(n, '')} | {tnx[n]:.3f} | {ort_ms[n]:.3f}"
+                     f" | {desc.get(n, '')} |")
+    lines.append("")
+    for side, only in (("ORT nodes (fused or renamed)", only_ort), ("turbonnx nodes", only_tnx)):
+        big = sorted(only, key=lambda n: -only[n])[:top]
+        largest = "; largest: " + ", ".join(f"{n} {only[n]:.3f}" for n in big) if big else ""
+        lines.append(f"- Unmatched {side}: {len(only)}, {sum(only.values()):.3f} ms{largest}")
+    return lines
+
+
+def conv_desc(model: onnx.ModelProto) -> dict[str, str]:
+    """Per Conv/ConvInteger node: weight shape, kernel, stride and group."""
+    inits = {t.name: list(t.dims) for t in model.graph.initializer}
+
+    def dims(v):
+        return "x".join(map(str, v)) if v else "?"
+
+    out = {}
+    for n in model.graph.node:
+        if n.op_type not in ("Conv", "ConvInteger"):
+            continue
+        a = {x.name: onnx.helper.get_attribute_value(x) for x in n.attribute}
+        w = inits.get(n.input[1])
+        k = a.get("kernel_shape") or (w[2:] if w else None)
+        s = a.get("strides") or ([1] * len(k) if k else None)
+        out[n.name] = f"W{w or '?'} k{dims(k)} s{dims(s)} g{a.get('group', 1)}"
+    return out
 
 
 # The ORT RSS children: the baseline does the imports and reads the input;
@@ -736,7 +846,9 @@ def main() -> int:
                     help="memory comparison only: comma list of head, plain, base:<binary>")
     ap.add_argument("--runs-rss", type=int, default=10,
                     help="with --rss-variants: runs in the after-many-runs process")
-    ap.add_argument("--self-check", action="store_true", help="test this script's binary, op-bucket and run-window logic, then exit")
+    ap.add_argument("--nodes", type=int, default=0,
+                    help="per-node table of the N largest gaps per model and thread mode (0: off)")
+    ap.add_argument("--self-check", action="store_true", help="test this script's binary, op-bucket, run-window and per-node logic, then exit")
     args = ap.parse_args()
     if args.self_check:
         self_check()
@@ -749,6 +861,8 @@ def main() -> int:
     for m in models:
         if not (FIXTURES / m / "model.onnx").is_file():
             raise SystemExit(f"no fixture model {FIXTURES / m / 'model.onnx'}")
+    if args.nodes < 0:
+        raise SystemExit("--nodes must be at least 0")
     modes = args.threads
     out_path = Path(args.out)
     if not out_path.is_absolute():
@@ -907,6 +1021,12 @@ def main() -> int:
     for m, r in results.items():
         lines += ["", f"### Per op type: {MODELS.get(m, m)}", ""]
         lines += op_table(r, modes)
+        if args.nodes:
+            desc = conv_desc(onnx.load(str(FIXTURES / m / "model.onnx")))
+            for mode in modes:
+                lines += ["", f"#### Per node: {MODELS.get(m, m)}, {label(mode)}", ""]
+                lines += node_table(r["tnx"][mode]["node_ms"], r["tnx"][mode]["node_ops"],
+                                    r["ort"][mode]["node_ms"], desc, args.nodes)
 
     if args.gate is not None:
         lines += ["", f"Gate x <= {args.gate}: " + ("FAIL: " + ", ".join(gate_fail) if gate_fail else "pass")]

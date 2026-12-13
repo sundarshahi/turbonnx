@@ -39,9 +39,9 @@ The bars are G1's, unchanged (G1 spec "Goals (bars)", `docs/bench/g1.md` lines 3
   - `real_models_match_ort` passes with the optimiser on and off, with G1's tolerances (node tests rtol 1e-3 /
     atol 1e-5; f32 models rtol 1e-3 / atol 1e-4; int8 models rtol 1e-2 / atol 1e-2 with `int_nodes` exact;
     integer and bool outputs exact);
-  - **STT on aarch64: per-frame argmax agreement 1.0000 against ORT, with no near-tie exemption used**, with
-    the optimiser on and off. (The gate's generic `check_ctc` floor is 0.99 with exemptions; on aarch64 G2
-    holds the measured 1.000, and Task 0 makes that a gate assertion.)
+  - **STT on aarch64: every frame takes ORT's argmax except ORT's own thread-unstable frames (G2-R13)**, with
+    the optimiser on and off. (The gate's generic `check_ctc` floor is 0.99 with exemptions; Task 0 makes the
+    aarch64 bar a gate assertion.)
   - `real_models_thread_invariant` and `real_models_isa_invariant` (`i8mm`, `dotprod`, `neon`, `scalar`)
     pass: outputs bit-identical across thread counts and forced ISA levels;
   - int8 is exact wrapping i32 arithmetic.
@@ -112,12 +112,15 @@ effective decision") applied: every design question below is decided here, none 
   their summed time. No extra runs. — Why: the per-op table cannot say which of RTMPose's 38 convs or STT's
   8 lose; the recon needed this join for §3–§6 and every conv task needs it again. — Cost if wrong: ~80
   lines of Python and a `--self-check` case.
-- **G2-R13. Ruling:** the STT aarch64 bar is a gate assertion, not a reading: on aarch64 `check_ctc` fails
-  unless agreement is exactly 1.0000 with no near-tie exemption (optimiser on and off); other arches keep
-  the 0.99 + exemption rule. — Why: G1 held 1.000 on the Mac by reading the report; G2 changes f32 arithmetic
-  upstream of DQLs (G2-R4, G2-R5), and a silent drop to 0.995 would still pass the generic check. —
-  Cost if wrong: a G2 lever that costs one STT near-tie frame is rejected even if it is a coin flip; that is
-  the user's bar.
+- **G2-R13. Ruling (restated after Task 0):** the STT aarch64 bar is a gate assertion on ORT's stable
+  frames: on aarch64 `check_ctc` fails unless every frame takes ORT's token, except the frames ORT 1.32
+  itself flips between intra_op_num_threads 1, 2, 4 and its default (`STT_ORT_THREAD_UNSTABLE_FRAMES`, from
+  `tools/stt_ort_stability.py`; today frames 47 and 58 of set 0), which may differ only as near-ties and are
+  named in the report. No 0.99 floor. Optimiser on and off. Other arches keep the 0.99 + exemption rule. —
+  Why: a literal 1.0000 is not a property ORT holds: frame 58 flips inside ORT between 1 and 2 threads, and
+  G1's 1.000 on the Mac came from the gemm crate's host-dependent bits (54f444b's parent; 0.9799 on a glibc
+  VM). Every other frame is held exactly. — Cost if wrong: a bit-exact port of ORT's STT f32 path (both
+  graphs) becomes its own task.
 
 ### Threads
 
@@ -176,7 +179,7 @@ effective decision") applied: every design question below is decided here, none 
      place (§5). A port of CORE-MATH's `cr_expf` (MIT) evaluated in f64 on two NEON lanes replaces it on
      the guarded rows only. Its bits differ from today's on exactly those 0.106% of exponentials, one ulp
      each, and they become the same on every host (closing the Softmax part of the host dependence G1 left open).
-     Keep bar: STT argmax 1.0000 with no exemption and RF-DETR int8's IoU at or above its floor, each with
+     Keep bar: the STT bar (G2-R13) and RF-DETR int8's IoU at or above its floor, each with
      the optimiser on and off; all other `real_models_match_ort` checks pass; ≥ 1.5× on the guarded
      Softmax nodes over step 1. Otherwise reverted, with the margins recorded.
   - Approaches rejected: MLAS's softmax on the guarded nodes (G1 measured it below both int8 bars);
@@ -406,7 +409,7 @@ Unchanged from G1 (`docs/bench/g1.md` "Machine and conditions"), with three addi
 - **The ledger** is a table in `docs/bench/g2-bits.md`, created in Task 0 with G1's six rows as its
   history, then one row per G2 change that moves any bit:
   `| # | change | task, commit | fixture outputs moved (optimiser off / on) | correctness margin after |`.
-  The margin column names the tightest bar it touched: STT argmax (must read 1.0000, no exemption),
+  The margin column names the tightest bar it touched: STT argmax (the G2-R13 bar),
   RF-DETR int8 IoU against its floor, and the worst f32 rtol/atol ratio from `real_models_match_ort`.
 - **Who writes a row.** Every task that may change bits (each one says so in its header) runs, before its
   commit: the R-O6 byte compare of all 37 fixture outputs (10 models, 12 data sets, `turbonnx run` with
