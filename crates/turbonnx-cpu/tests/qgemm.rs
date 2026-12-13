@@ -741,3 +741,47 @@ fn small_m_split_threads_do_not_change_result() {
         }
     }
 }
+
+/// The SMMLA tile's write-back at its edges: m 1-17 (row pairs and the 8-row tile, whole and
+/// cut), n around one and two 8-column panels, k around the 8-deep block and the 256-deep
+/// mark, at 1 and 8 threads. Where the level lacks I8MM, the same call runs the scalar reader.
+#[test]
+fn i8mm_tile_edges_match_scalar() {
+    let _serial = serial();
+    if !Isa::I8mm.is_supported() {
+        println!("I8mm is above the effective ISA level: its calls run the scalar reader");
+    }
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    };
+    let (one, eight) = (pool(1), pool(8));
+    let mut rng = Rng(0x1811_7e57_0000_0006);
+    for k in [8, 9, 255, 256, 257] {
+        for n in [7, 8, 9, 15, 16, 17] {
+            for (a_signed, b_signed) in SIGN_PAIRS {
+                let b = Data::random(b_signed, k * n, &mut rng);
+                let packed = pack_b_with(b.qa(), k, n, Layout::Mmla8).unwrap();
+                let bz: Vec<i32> = (0..n).map(|j| b.extremes()[j % 3]).collect();
+                for m in 1..=17 {
+                    let a = Data::random(a_signed, m * k, &mut rng);
+                    let az = a.extremes()[m % 3];
+                    let want = reference(m, k, n, &a, az, &b, &bz);
+                    for (threads, pool) in [(1, &one), (8, &eight)] {
+                        let mut got = vec![i32::MIN; m * n];
+                        pool.install(|| qgemm(Isa::I8mm, m, a.qa(), az, &packed, &bz, &mut got))
+                            .unwrap();
+                        assert!(
+                            got == want,
+                            "m={m} k={k} n={n} a_signed={a_signed} b_signed={b_signed} \
+                             {threads} threads: first mismatch {:?}",
+                            first_mismatch(&got, &want)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
