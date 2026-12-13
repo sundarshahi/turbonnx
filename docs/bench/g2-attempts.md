@@ -34,7 +34,8 @@ Erratum (corrected after the A/B; verdict unaffected): line 2's swing term was f
 `|1 − NOOP/BASE|`. Because the no-op is HEAD's source plus a cold function, the swing is in fact the
 layout swing `|1 − NOOP/HEAD|`. The verdict is the same either way.
 
-**Result: missed lines 1, 2 and 3. Reverted.**
+**Result: missed lines 1, 2 and 3. Reverted.** Line 5: bits held; the full gate was not run on HEAD (only
+workspace tests and host clippy), which is moot after the misses.
 
 ### R-O6 A/B (8 kept rounds each, order rotated; ratios of the medians; loads are the kept rounds' range)
 
@@ -99,8 +100,8 @@ The 1T column is unchanged, as expected: there is no warm path at 1 thread. PP-O
 | 400 µs | 0.697 | 1.205 | | | 0.919 | 1.000 |
 
 The figures are ×BASE, and the two values in a cell come from two separate runs. Longer budgets help
-MiniFASNet and hurt RTMPose. 50 µs, the top of the 20–50 µs range set for the attempt, was taken. No budget reaches
-MiniFASNet ≤ 1.0× ORT (its best, 0.70× BASE, is about 1.5× ORT) or a 15% RTMPose gain.
+MiniFASNet and hurt RTMPose. 50 µs, the top of the 20–50 µs range set for the attempt, was taken. No
+budget reaches MiniFASNet ≤ 1.0× ORT (its best, 0.70× BASE, is about 1.5× ORT) or a 15% RTMPose gain.
 
 ### Correctness of the attempt (before the revert)
 
@@ -219,11 +220,10 @@ its 19% swing. That is not enough, and on rayon it is erratic.
 - **MiniFASNet.** At BASE (the per-node table above, measured without warm workers), its small 1×1 and
   stride-2 convs are 2–5× ORT's per-node time. Hypothesis, not measured: a warm thief still pays
   rayon's steal and join per region.
-- **RTMPose.** Its 3×3 convs and the 7×7 head (Conv_126, 1.45 ms against 0.58) lose on scaling, not on
-  wake-ups. That reading rests on whole-model ratios, and the per-node data since then supports it: the
-  rank-1/2 im2col rebuild (G2 Task 3) cut RTMPose's Conv total from 17.8 to 14.8 ms at 1T and from 7.3 to
-  5.7 ms at default threads. RTMPose is still 1.15–1.28× ORT at default
-  threads after it.
+- **RTMPose.** Its 3×3 convs and the 7×7 head (Conv_126, 1.45 ms against 0.58) are the gap. The per-node
+  data shows that gap is largely conv kernel cost, not wake-ups: the rank-1/2 im2col rebuild (commit
+  bbf4a0b) cut RTMPose's Conv total from 17.8 to 14.8 ms at 1T and from 7.3 to 5.7 ms at default
+  threads. RTMPose is still 1.15–1.28× ORT at default threads after it.
 - **The bimodal runs.** The warm builds' bimodal times suggest busy-waiting on rayon competes badly with
   other load on a shared machine.
 
