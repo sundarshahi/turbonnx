@@ -195,6 +195,22 @@ fn aarch64_scan_looks_past_further_attributes() {
     assert_eq!(aarch64_only_ungated(src), (1, vec![2]));
 }
 
+/// A comparison in the gate (`>=`, `<=`, `==`, `!=`) is part of the condition, not a binding.
+#[test]
+fn aarch64_scan_reads_comparisons_in_a_gate() {
+    let src = "fn f() {\n    #[cfg(target_arch = \"aarch64\")]\n    if n >= 4 && k != 0 && \
+               caps().neon {\n        unsafe { vld1q_f32(p) };\n    }\n}\n";
+    assert_eq!(aarch64_only_ungated(src), (1, vec![]));
+}
+
+/// A negated gate runs its body where NEON is off, so it gates nothing.
+#[test]
+fn aarch64_scan_rejects_a_negated_gate() {
+    let src = "fn f() {\n    #[cfg(target_arch = \"aarch64\")]\n    if !caps().neon {\n        \
+               unsafe { vld1q_f32(p) };\n    }\n}\n";
+    assert_eq!(aarch64_only_ungated(src), (1, vec![2]));
+}
+
 /// In `src`: how many aarch64-only blocks or statements there are, and the lines of those that
 /// reach NEON ungated.
 fn aarch64_only_ungated(src: &str) -> (usize, Vec<usize>) {
@@ -263,10 +279,24 @@ fn aarch64_only_ungated(src: &str) -> (usize, Vec<usize>) {
         blocks += 1;
         let body = &rest[..end];
         // `if neon { .. }` (or `let v = if neon ..`) or an `Isa::..` match arm: the
-        // statement is the gate itself.
+        // statement is the gate itself. Only a leading `let .. =` binding is cut off, so a
+        // comparison stays in the condition; a `!` (not `!=` or a macro's) negates the gate.
         let head = &body[..body.find('{').unwrap_or(body.len())];
-        let cond = head.split_once('=').map_or(head, |(_, c)| c).trim_start();
-        let gated = (cond.starts_with("if ") && (cond.contains("neon") || cond.contains("caps")))
+        let cond = match head.strip_prefix("let ") {
+            Some(binding) => binding.split_once(" = ").map_or(binding, |(_, c)| c),
+            None => head,
+        }
+        .trim_start();
+        let negated = cond.char_indices().any(|(i, c)| {
+            let after_name = cond[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|p| p.is_alphanumeric() || p == '_');
+            c == '!' && !cond[i + 1..].starts_with('=') && !after_name
+        });
+        let gated = (cond.starts_with("if ")
+            && !negated
+            && (cond.contains("neon") || cond.contains("caps")))
             || head.starts_with("Isa::");
         if !gated
             && ["arch::aarch64", "neon", "unsafe"]
