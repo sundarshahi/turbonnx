@@ -10,8 +10,9 @@
 //! same operations lane by lane (`fmax` is NEON's `FMAX`, NaN and the sign of zero included), so
 //! every level gives the same bits. Rows split across threads only whole.
 //!
-//! `softmax_rows_guarded_f32` is turbonnx's own (not ported): the libm Softmax a Softmax runs
-//! where a dynamic quantize reads its output, four rows per NEON vector.
+//! `softmax_rows_guarded_f32` is turbonnx's own (not ported): the Softmax a Softmax runs where a
+//! dynamic quantize reads its output, with turbonnx's correctly rounded exp (`exp_cr_f32`), four
+//! rows per NEON vector.
 
 // The constants are MLAS's own literals, digit for digit.
 #![allow(clippy::excessive_precision, clippy::approx_constant)]
@@ -56,7 +57,8 @@ pub fn softmax_rows_f32(x: &mut [f32], row_len: usize, log: bool) -> Result<()> 
 /// The guarded Softmax: `softmax_row_guarded_ref` on each contiguous row of `row_len` in `x`,
 /// in place, with the same bits. On NEON it runs four whole rows at a time, row `i` in lane
 /// `i`, so the maximum, the subtracts, the left-to-right sum and the divides are vector
-/// operations that keep every row's own order; the `expf` calls stay libm's, one per value.
+/// operations that keep every row's own order, and the exponentials are `exp_cr_f32`'s, two f64
+/// lanes at a time.
 /// Rows left over from the fours run the reference. Groups (and rows) split over threads only
 /// whole. `Err(Shape)` when `x` is not whole rows.
 pub fn softmax_rows_guarded_f32(x: &mut [f32], row_len: usize) -> Result<()> {
@@ -86,7 +88,8 @@ pub fn softmax_rows_guarded_f32(x: &mut [f32], row_len: usize) -> Result<()> {
 /// One row of the guarded Softmax, the reference whose bits `softmax_rows_guarded_f32` keeps:
 /// the maximum in four lanes (a maximum is exact in any order, and NaN is skipped; a zero's
 /// sign may differ from a serial maximum's, which no `x - max` can tell apart), `exp(x - max)`
-/// through libm, their sum left to right, then the divides.
+/// (`exp_cr_f32`, correctly rounded, so the same on every host), their sum left to right, then
+/// the divides.
 pub fn softmax_row_guarded_ref(row: &mut [f32]) {
     let max_of = |a: f32, b: f32| if b > a { b } else { a };
     let (body, tail) = row.as_chunks::<4>();
@@ -100,7 +103,8 @@ pub fn softmax_row_guarded_ref(row: &mut [f32]) {
         lanes.into_iter().fold(f32::NEG_INFINITY, max_of),
         |a, &b| max_of(a, b),
     );
-    row.iter_mut().for_each(|v| *v = (*v - max).exp());
+    row.iter_mut()
+        .for_each(|v| *v = crate::exp_cr_f32(*v - max));
     let sum = row.iter().fold(0.0f32, |s, &v| s + v);
     row.iter_mut().for_each(|v| *v /= sum);
 }
@@ -257,6 +261,7 @@ mod neon {
     use core::arch::aarch64::*;
 
     use super::*;
+    use crate::exp_cr::neon::exp4;
 
     /// `MlasComputeSumExpVector`.
     #[inline]
@@ -442,14 +447,6 @@ mod neon {
         vbslq_f32(vcgtq_f32(b, a), b, a)
     }
 
-    /// libm's `expf` on each lane.
-    #[inline(always)]
-    fn exp(v: float32x4_t) -> float32x4_t {
-        let mut c = [0.0f32; 4];
-        store(&mut c, 0, v);
-        load(&c.map(f32::exp), 0)
-    }
-
     /// `softmax_row_guarded_ref` on each of the four rows of `n` in `x` (`x.len() == 4 * n`),
     /// row `i` in lane `i`: each step is the reference's, in the reference's order per row.
     #[target_feature(enable = "neon")]
@@ -474,13 +471,13 @@ mod neon {
         for j in (0..body).step_by(4) {
             let mut c = load_cols(x, n, j);
             for c in &mut c {
-                *c = exp(vsubq_f32(*c, max));
+                *c = exp4(vsubq_f32(*c, max));
                 sum = vaddq_f32(sum, *c);
             }
             store_cols(x, n, j, c);
         }
         for j in body..n {
-            let e = exp(vsubq_f32(load_col(x, n, j), max));
+            let e = exp4(vsubq_f32(load_col(x, n, j), max));
             sum = vaddq_f32(sum, e);
             store_col(x, n, j, e);
         }

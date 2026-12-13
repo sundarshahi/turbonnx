@@ -17,8 +17,9 @@ use crate::tensor::Tensor;
 /// rayon threads only whole, so the split never changes a value.
 ///
 /// Only a Softmax a dynamic quantize reads runs this (`NodeCache::reaches_quantize`):
-/// with MLAS's arithmetic, the optimiser off moved stt_int8 below its argmax bar.
-fn softmax_rows_libm(x: &mut [f32], row_len: usize) -> Result<()> {
+/// with MLAS's arithmetic, the optimiser off moved stt_int8 below its argmax bar. Its
+/// exponentials are `turbonnx_cpu::exp_cr_f32`'s, correctly rounded, so the same on every host.
+fn softmax_rows_guarded(x: &mut [f32], row_len: usize) -> Result<()> {
     turbonnx_cpu::softmax_rows_guarded_f32(x, row_len).map_err(super::quant::cpu_err)
 }
 
@@ -26,7 +27,7 @@ fn softmax_rows_libm(x: &mut [f32], row_len: usize) -> Result<()> {
 /// last axis from 13 -- runs in place in an owned input (a lent input is
 /// copied into the output first): MLAS's softmax
 /// (`turbonnx_cpu::softmax_rows_f32`, ORT 1.32's bits on aarch64), or
-/// `softmax_rows_libm` where a dynamic quantize reads the output. Anything
+/// `softmax_rows_guarded` where a dynamic quantize reads the output. Anything
 /// else is the general path.
 pub(crate) fn softmax(
     node: &Node,
@@ -55,7 +56,7 @@ pub(crate) fn softmax(
             };
             let rows = y.as_slice_mut().expect("standard layout");
             if node.cache.reaches_quantize {
-                softmax_rows_libm(rows, row_len)?;
+                softmax_rows_guarded(rows, row_len)?;
             } else {
                 turbonnx_cpu::softmax_rows_f32(rows, row_len, false)
                     .map_err(super::quant::cpu_err)?;

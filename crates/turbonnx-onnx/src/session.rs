@@ -1453,7 +1453,7 @@ fn prepare_nodes(
 /// optimiser's `DynamicQuantizeMatMul` built from one) reads what it
 /// computes, directly or through other nodes: with a constant weight, such
 /// a MatMul, Gemm or ConvTranspose is `NodeCache::gemm_crate`, such a Conv
-/// takes no Winograd, a Softmax keeps its libm arithmetic and an Erf MLAS's
+/// takes no Winograd, a Softmax runs the guarded Softmax and an Erf MLAS's
 /// scalar-loop arithmetic (`NodeCache::reaches_quantize`), at load and when
 /// constant folding runs it.
 ///

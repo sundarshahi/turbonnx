@@ -10,9 +10,9 @@ use safetensors::{Dtype, SafeTensors};
 use turbonnx_core::TurbonnxError;
 use turbonnx_cpu::{
     AttnOpts, RopeKind, RopeLayout, RopeTable, attention, erf_f32, erf_fused_in_place,
-    erf_in_place, gather_stride2_f32, gelu_erf, gelu_tanh, isa, layer_norm, layer_norm_welford,
-    matmul_f32, rms_norm, rope_apply, silu, softmax_row_guarded_ref, softmax_rows_f32,
-    softmax_rows_guarded_f32,
+    erf_in_place, exp_cr_f32, exp_cr_in_place, gather_stride2_f32, gelu_erf, gelu_tanh, isa,
+    layer_norm, layer_norm_welford, matmul_f32, rms_norm, rope_apply, silu,
+    softmax_row_guarded_ref, softmax_rows_f32, softmax_rows_guarded_f32,
 };
 
 const EPS: f32 = f32::EPSILON;
@@ -1396,6 +1396,86 @@ fn guarded_softmax_rows_in_lanes_keep_bits() {
     assert!(shape(softmax_rows_guarded_f32(&mut [1.0; 6], 4)));
     assert!(shape(softmax_rows_guarded_f32(&mut [1.0; 6], 0)));
     assert!(softmax_rows_guarded_f32(&mut [], 0).is_ok());
+}
+
+/// `exp_cr_in_place` gives `exp_cr_f32`'s bits on every value, at both bodies: 10⁶ seeded values
+/// over the whole range (and a Softmax's [−20, 0]), at every slice length 0..=9 and offset 0..4
+/// (so every tail), and the specials: −inf gives +0, NaN a NaN, x < −103.97 +0 or the subnormal
+/// the correctly rounded result is, ±0 give 1, and past the overflow edge +inf.
+#[test]
+fn exp_cr_lanes_equal_scalar() {
+    let mut rand = unit_rng(0x9e37_79b9_7f4a_7c15);
+    let mut x: Vec<f32> = (0..1_000_000)
+        .map(|i| match i % 4 {
+            0 => rand() * 200.0 - 110.0,
+            1 => -20.0 * rand(),
+            2 => (rand() - 0.5) * 1e-3,
+            _ => -103.97 - rand() * 0.04,
+        })
+        .collect();
+    let specials = [
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        -0.0,
+        0.0,
+        -103.97,
+        -103.972_08,
+        -103.972_09,
+        -104.0,
+        -150.0,
+        -87.336_55,
+        88.722_83,
+        88.722_84,
+        f32::MIN_POSITIVE,
+        -f32::from_bits(1),
+        f32::MAX,
+        f32::MIN,
+    ];
+    x.extend(specials);
+    let scalar: Vec<f32> = x.iter().map(|&v| exp_cr_f32(v)).collect();
+    for (&v, &e) in x.iter().zip(&scalar).rev().take(specials.len()) {
+        if v.is_nan() {
+            assert!(e.is_nan(), "exp({v}) = {e}");
+        } else if v == 0.0 {
+            assert_eq!(e.to_bits(), 1.0f32.to_bits(), "exp({v})");
+        } else if v <= -104.0 {
+            assert_eq!(e.to_bits(), 0, "exp({v})");
+        } else if v < -103.97 {
+            assert!(e.to_bits() <= 1, "exp({v}) = {e:e}");
+        } else if v > 88.722_84 {
+            assert_eq!(e, f32::INFINITY, "exp({v})");
+        } else {
+            assert_eq!(e.to_bits(), ((v as f64).exp() as f32).to_bits(), "exp({v})");
+        }
+    }
+    let want = bits(&scalar);
+    at_levels(&both_bodies(), |level| {
+        let mut got = x.clone();
+        exp_cr_in_place(&mut got);
+        assert_eq!(bits(&got), want, "{level:?} whole slice");
+        for off in 0..4 {
+            for len in 0..=9 {
+                let mut got = x[off..off + len].to_vec();
+                exp_cr_in_place(&mut got);
+                assert_eq!(
+                    bits(&got),
+                    want[off..off + len],
+                    "{level:?} offset {off} len {len}"
+                );
+            }
+        }
+        for (i, s) in specials.iter().enumerate() {
+            let mut got = [*s];
+            exp_cr_in_place(&mut got);
+            assert_eq!(
+                got[0].to_bits(),
+                want[x.len() - specials.len() + i],
+                "{level:?} {s}"
+            );
+        }
+    });
 }
 
 /// Each row of a 2 to 16-row product has the bits a single-row product of that row gives: the

@@ -11,6 +11,7 @@ mod conv2d;
 mod dql;
 mod elementwise;
 mod epilogue;
+mod exp_cr;
 mod gather;
 pub mod isa;
 mod mlas_math;
@@ -30,6 +31,7 @@ pub use elementwise::{
     unary_f32_in_place,
 };
 pub use epilogue::Epilogue;
+pub use exp_cr::{exp_cr_f32, exp_cr_in_place};
 pub use gather::gather_stride2_f32;
 pub use mlas_math::{erf_f32, erf_fused_in_place, erf_in_place, exp_f32, sigmoid_f32, tanh_f32};
 pub use pool2d::{avg_pool2d_f32, in_place_max_pools, max_pool_window_kernels, max_pool2d_f32};

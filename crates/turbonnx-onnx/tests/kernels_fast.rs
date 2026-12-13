@@ -15,7 +15,7 @@ use turbonnx_onnx::__private::ops::{self, Node, run_op};
 use turbonnx_onnx::{Session, Tensor};
 
 /// Held by the tests that copy whole inputs (`strided_binary_matches_previous`,
-/// `softmax_guard_keeps_libm_bits_before_a_dql`) or read the process-wide copy counter
+/// `softmax_guard_keeps_guarded_bits_before_a_dql`) or read the process-wide copy counter
 /// (`gemm_m1_has_no_operand_copy`), so neither sees the other.
 static COPIES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -804,7 +804,7 @@ fn match_previous() {
     // Softmax with contiguous rows, outside a session (no dynamic quantize reads it): MLAS's
     // rows (`turbonnx_cpu::softmax_rows_f32`). Last axis (opset 13), the coerced 2-D form
     // (opset 11), rows of 1, 2, 3 and 300, owned and borrowed. The path a dynamic quantize
-    // reads keeps `softmax_previous`'s bits: `softmax_guard_keeps_libm_bits_before_a_dql`.
+    // reads keeps the guarded Softmax's bits: `softmax_guard_keeps_guarded_bits_before_a_dql`.
     // A non-last axis takes the unchanged general path.
     for (shape, opset, axis) in [
         (vec![4, 6, 40, 300], 13, -1i64),
@@ -2246,22 +2246,27 @@ fn softmax_before(dql: bool, constant: bool, x: &ArrayD<f32>) -> ArrayD<f32> {
 }
 
 /// The Softmax fast-path guard (`NodeCache::reaches_quantize`, the `gemm_crate` mask): a
-/// Softmax that a DynamicQuantizeLinear reads through a MatMul keeps the libm bits it had
-/// before (`softmax_previous`); one no dynamic quantize reads takes MLAS's rows, ORT 1.32's
-/// bits on aarch64. The two differ on these rows, so each assertion tells the paths apart.
-/// Constant folding takes the same guard.
+/// Softmax that a DynamicQuantizeLinear reads through a MatMul runs the guarded Softmax
+/// (`turbonnx_cpu::softmax_row_guarded_ref`'s bits on each row); one no dynamic quantize reads
+/// takes MLAS's rows, ORT 1.32's bits on aarch64. The two differ on these rows, so each
+/// assertion tells the paths apart. Constant folding takes the same guard.
 #[test]
-fn softmax_guard_keeps_libm_bits_before_a_dql() {
+fn softmax_guard_keeps_guarded_bits_before_a_dql() {
     let _copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let (x, ort) = softmax_oracle_rows_of_100();
-    let previous = softmax_previous(&x);
+    let mut previous = x.as_standard_layout().into_owned();
+    previous
+        .as_slice_mut()
+        .unwrap()
+        .chunks_mut(100)
+        .for_each(turbonnx_cpu::softmax_row_guarded_ref);
     let mlas = softmax_mlas(&x, 100);
     assert!(
         previous
             .iter()
             .zip(&mlas)
             .any(|(a, b)| a.to_bits() != b.to_bits()),
-        "the oracle rows do not tell libm from MLAS"
+        "the oracle rows do not tell the guarded Softmax from MLAS"
     );
     // Run at load, or folded as a constant by the optimiser: the same guard either way.
     for constant in [false, true] {
