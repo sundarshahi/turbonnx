@@ -11,7 +11,7 @@ readme.workspace = true
 [dependencies]
 aho-corasick = "1.1.5"
 base64 = "0.23.1"
-fancy-regex = "0.17.0"
+fancy-regex = "0.21.0"
 half = { workspace = true }
 jiff = "1.1.0"
 memmap2 = { workspace = true }
