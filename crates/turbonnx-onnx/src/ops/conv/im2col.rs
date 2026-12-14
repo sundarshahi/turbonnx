@@ -359,8 +359,13 @@ fn cols_plane<T: Copy + Send + Sync + 'static>(
                 Some(iy) => {
                     // This segment is output columns `[a, a + n)`.
                     let (s_lo, s_hi) = (lo.clamp(a, a + n), hi.clamp(a, a + n));
-                    seg[..s_lo - a].fill(pad);
-                    seg[s_hi - a..].fill(pad);
+                    // Most segments have no padding: no empty fill calls.
+                    if s_lo > a {
+                        seg[..s_lo - a].fill(pad);
+                    }
+                    if s_hi < a + n {
+                        seg[s_hi - a..].fill(pad);
+                    }
                     let mid = &mut seg[s_lo - a..s_hi - a];
                     if !mid.is_empty() {
                         let src = &x_c[iy * p.in_w + first + (s_lo - lo) * p.stride[1]..];

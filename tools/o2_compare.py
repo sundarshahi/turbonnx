@@ -342,6 +342,7 @@ ORT_OP_MAP = {
     "FusedGemm": "Gemm",
     "MatMulIntegerToFloat": "MatMulInteger",
     "DynamicQuantizeMatMul": "MatMulInteger",
+    "ConvIntegerToFloat": "ConvInteger",
     "Gelu": "Erf",
     "BiasGelu": "Erf",
     "FastGelu": "Erf",

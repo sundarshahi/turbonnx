@@ -6,8 +6,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use turbonnx_cpu::isa::{self, Level};
 use turbonnx_cpu::{
-    Isa, Layout, PackedB, QA, best_isa, dynamic_quantize_linear, pack_a, pack_b, pack_b_transposed,
-    pack_b_with, qgemm, qgemm_f32, qgemm_transposed, quantize_pack_a,
+    Isa, Layout, PackedB, QA, best_isa, dynamic_quantize_linear, pack_a, pack_a_t_tiles, pack_b,
+    pack_b_transposed, pack_b_with, qgemm, qgemm_f32, qgemm_f32_transposed, qgemm_transposed,
+    quantize_pack_a,
 };
 
 const ISAS: [Isa; 3] = [Isa::Scalar, Isa::Dotprod, Isa::I8mm];
@@ -783,6 +784,119 @@ fn i8mm_tile_edges_match_scalar() {
                              {threads} threads: first mismatch {:?}",
                             first_mismatch(&got, &want)
                         );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `pack_a_t_tiles` packs what `pack_a` packs from the matrix its tiles hold, U8 and I8, in both
+/// layouts, NEON and scalar: rows and k not multiples of 8, k = 0, and an A over one tile's 1 MiB,
+/// at 1 and 8 threads.
+#[test]
+fn pack_a_t_tiles_matches_pack_a() {
+    let _serial = serial();
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    };
+    let (one, eight) = (pool(1), pool(8));
+    let mut rng = Rng(0x7a11_0000_0000_0007);
+    let cases = [
+        (1, 1),
+        (13, 9),
+        (77, 1000),
+        (300, 17),
+        (5, 0),
+        (2000, 3),
+        (2100, 1000),
+    ];
+    for ((m, k), forced) in cases
+        .into_iter()
+        .flat_map(|c| [None, Some(Level::Scalar)].map(|l| (c, l)))
+    {
+        let _forced = forced.map(Forced::new);
+        for signed in [false, true] {
+            let a = Data::random(signed, m * k, &mut rng);
+            // `[k, m]`, as bytes.
+            let a_t: Vec<u8> = match a.transposed(m, k) {
+                Data::U8(v) => v,
+                Data::I8(v) => v.into_iter().map(|x| x as u8).collect(),
+            };
+            for layout in LAYOUTS {
+                let want = pack_a(a.qa(), m, k, layout).unwrap();
+                for (threads, pool) in [(1, &one), (8, &eight)] {
+                    let got = pool
+                        .install(|| {
+                            pack_a_t_tiles(signed, m, k, layout, |rows, t| {
+                                let len = rows.len();
+                                for (kk, dst) in t.chunks_exact_mut(len).enumerate() {
+                                    dst.copy_from_slice(&a_t[kk * m + rows.start..][..len]);
+                                }
+                            })
+                        })
+                        .unwrap();
+                    assert!(
+                        got == want,
+                        "m={m} k={k} signed={signed} {layout:?} {forced:?} {threads} threads: \
+                         packing differs"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `qgemm_f32_transposed` writes `qgemm_f32`'s values as `[n, m]`, bit for bit: one scale or one
+/// per column, with and without a bias, k = 0 included, on every ISA and layout and under the
+/// scalar level; a wrong output length is an error.
+#[test]
+fn qgemm_f32_transposed_is_qgemm_f32_transposed() {
+    let _serial = serial();
+    for forced in [None, Some(Level::Scalar)] {
+        let _forced = forced.map(Forced::new);
+        let mut rng = Rng(0xf32e_0000_0000_0008);
+        for (m, k, n) in [(1, 1, 1), (7, 17, 9), (25, 257, 129), (3, 0, 5)] {
+            for (a_signed, b_signed) in SIGN_PAIRS {
+                let a = Data::random(a_signed, m * k, &mut rng);
+                let b = Data::random(b_signed, k * n, &mut rng);
+                let az = a.extremes()[2] + 3;
+                let bz: Vec<i32> = (0..n).map(|j| b.extremes()[j % 3]).collect();
+                let per_col: Vec<f32> = (0..n).map(|j| 0.0123 * (j as f32 - 3.5)).collect();
+                let bias: Vec<f32> = (0..n).map(|j| (j as f32 - 4.0) * 0.37).collect();
+                for (isa, layout) in arms() {
+                    let packed = pack_b_with(b.qa(), k, n, layout).unwrap();
+                    let pa = pack_a(a.qa(), m, k, layout).unwrap();
+                    for scale in [vec![0.0123f32 * 0.0371], per_col.clone()] {
+                        for bias in [None, Some(&bias[..])] {
+                            let run = |out: &mut [f32], transposed: bool| {
+                                let f = if transposed {
+                                    qgemm_f32_transposed
+                                } else {
+                                    qgemm_f32
+                                };
+                                f(isa, &pa, az, &packed, &bz, &scale, bias, out)
+                            };
+                            let mut want = vec![f32::NAN; m * n];
+                            run(&mut want, false).unwrap();
+                            let mut got = vec![f32::NAN; m * n];
+                            run(&mut got, true).unwrap();
+                            let diff = (0..m * n).find(|&idx| {
+                                let (i, j) = (idx / n, idx % n);
+                                got[j * m + i].to_bits() != want[idx].to_bits()
+                            });
+                            assert!(
+                                diff.is_none(),
+                                "{isa:?} {layout:?} m={m} k={k} n={n} scales={} bias={}: first \
+                                 differing index {diff:?}",
+                                scale.len(),
+                                bias.is_some()
+                            );
+                            assert!(run(&mut got[1..], true).is_err(), "a short output");
+                        }
                     }
                 }
             }

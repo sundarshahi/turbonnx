@@ -1131,3 +1131,229 @@ fn packing_cap_child() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// ConvIntegerToFloat (the optimiser's ConvInteger -> Cast -> Mul [-> Add])
+
+/// Deterministic bytes.
+fn bytes(n: usize, seed: u32) -> Vec<u8> {
+    let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 24) as u8
+        })
+        .collect()
+}
+
+fn q(signed: bool, shape: &[usize], seed: u32) -> Tensor {
+    let v = bytes(shape.iter().product(), seed);
+    if signed {
+        t_i8(shape, v.into_iter().map(|b| b as i8).collect())
+    } else {
+        t_u8(shape, v)
+    }
+}
+
+fn zp(signed: bool, v: u8) -> Tensor {
+    if signed { i8s(v as i8) } else { u8s(v) }
+}
+
+/// ConvIntegerToFloat over the column-build edges (padding wider than the kernel's reach, an
+/// asymmetric pad, a negative head pad, stride 2 over an odd width, dilation 2, tiles that
+/// start and end inside an output row, rank 1, batch 2, a 1x1 kernel), U8 and I8 X and W, a
+/// non-zero X zero point (the pad value), W zero points per tensor and per channel, scale per
+/// tensor and per channel, with and without a bias: each value is the unfused graph's,
+/// `ConvInteger` as `f32` times the channel's scale, plus its bias, bit for bit.
+#[test]
+fn conv_integer_to_float_matches_unfused_bits() {
+    let geoms: Vec<Geom> = vec![
+        (
+            "3x3 pad 1",
+            vec![1, 3, 7, 7],
+            vec![3, 3],
+            pads(vec![1, 1, 1, 1]),
+        ),
+        (
+            "pads past the kernel's reach",
+            vec![1, 3, 4, 5],
+            vec![2, 2],
+            pads(vec![3, 3, 3, 3]),
+        ),
+        (
+            "stride 2, odd width, asymmetric pad",
+            vec![1, 3, 6, 9],
+            vec![3, 3],
+            vec![
+                attr_ints("strides", vec![2, 2]),
+                attr_ints("pads", vec![1, 0, 0, 1]),
+            ],
+        ),
+        (
+            "negative head pad (SAME_UPPER, stride 4 > kernel 1)",
+            vec![1, 3, 7, 7],
+            vec![1, 1],
+            vec![
+                attr_s("auto_pad", "SAME_UPPER"),
+                attr_ints("strides", vec![4, 4]),
+            ],
+        ),
+        (
+            "dilation 2",
+            vec![1, 3, 9, 11],
+            vec![3, 3],
+            vec![
+                attr_ints("dilations", vec![2, 2]),
+                attr_ints("pads", vec![2, 2, 2, 2]),
+            ],
+        ),
+        ("1x1, batch 2", vec![2, 3, 3, 6], vec![1, 1], vec![]),
+        (
+            "rank 1, stride 2",
+            vec![1, 3, 13],
+            vec![3],
+            vec![attr_ints("strides", vec![2]), attr_ints("pads", vec![1, 1])],
+        ),
+        (
+            "3x3 pad 1, several packing tiles on a pool",
+            vec![1, 16, 30, 30],
+            vec![3, 3],
+            pads(vec![1, 1, 1, 1]),
+        ),
+    ];
+    for threads in [1, 8] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("pool");
+        pool.install(|| conv_integer_to_float_cases(&geoms));
+    }
+}
+
+/// A ConvInteger case: label, X shape, W spatial, attributes.
+type Geom = (&'static str, Vec<usize>, Vec<usize>, Vec<AttributeProto>);
+
+fn conv_integer_to_float_cases(geoms: &[Geom]) {
+    const M: usize = 5;
+    for (geom, xs, ks, attrs) in geoms {
+        let c = xs[1];
+        let mut ws = vec![M, c];
+        ws.extend(ks);
+        let ones = vec![1; ks.len()];
+        let channel_shape = |v: usize| [&[v][..], &ones].concat();
+        for (xi, wi) in [(false, true), (false, false), (true, true), (true, false)] {
+            let x = q(xi, xs, 1);
+            let w = q(wi, &ws, 2);
+            let x_zp = zp(xi, 131);
+            let w_zps = [
+                zp(wi, 7),
+                if wi {
+                    t_i8(&[M], vec![1, -2, 0, 5, -128])
+                } else {
+                    t_u8(&[M], vec![1, 200, 0, 128, 255])
+                },
+            ];
+            let acc = conv_int(&x, &w, Some(&x_zp), Some(&w_zps[1]), attrs.clone());
+            let acc0 = conv_int(&x, &w, Some(&x_zp), Some(&w_zps[0]), attrs.clone());
+            let scales = [
+                t_f32(&[], vec![0.0123]),
+                t_f32(&channel_shape(M), vec![0.5, -0.031, 1e-3, 7.25, 0.0]),
+            ];
+            let biases = [
+                None,
+                Some(t_f32(&channel_shape(M), vec![0.25, -3.5, 0.0, -0.0, 9.0])),
+            ];
+            for (zi, acc) in [(1, &acc), (0, &acc0)] {
+                let acc = acc.as_ref().expect("ConvInteger runs");
+                let Tensor::I32(acc) = acc else {
+                    panic!("I32 ConvInteger output")
+                };
+                for scale in &scales {
+                    for bias in &biases {
+                        let label = format!(
+                            "{geom} on {} threads: X signed {xi}, W signed {wi}, w_zp #{zi}, scale {:?}, bias {}",
+                            rayon::current_num_threads(),
+                            scale.shape(),
+                            bias.is_some()
+                        );
+                        let Tensor::F32(sv) = scale else {
+                            unreachable!()
+                        };
+                        let sv: Vec<f32> = sv.iter().copied().collect();
+                        let pick = |v: &[f32], ch: usize| v[if v.len() == 1 { 0 } else { ch }];
+                        let per_ch: usize = acc.shape()[2..].iter().product();
+                        let want: Vec<u32> = acc
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &a)| {
+                                let ch = i / per_ch % M;
+                                let y = a as f32 * pick(&sv, ch);
+                                match bias {
+                                    Some(Tensor::F32(b)) => {
+                                        let b: Vec<f32> = b.iter().copied().collect();
+                                        (y + b[ch]).to_bits()
+                                    }
+                                    _ => y.to_bits(),
+                                }
+                            })
+                            .collect();
+                        let got = conv_integer_to_float(
+                            &x,
+                            &w,
+                            &x_zp,
+                            &w_zps[zi],
+                            scale,
+                            bias.as_ref(),
+                            attrs.clone(),
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                        let Tensor::F32(got) = got else {
+                            panic!("{label}: F32 output expected")
+                        };
+                        assert_eq!(got.shape(), acc.shape(), "{label}: shape");
+                        let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                        if let Some(k) = got.iter().zip(&want).position(|(g, w)| g != w) {
+                            panic!(
+                                "{label}: differs at {k}: got {}, want {}",
+                                f32::from_bits(got[k]),
+                                f32::from_bits(want[k])
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The internal op, run alone (W packed per call): X, W, X's and W's zero points, the scale
+/// and an optional bias.
+fn conv_integer_to_float(
+    x: &Tensor,
+    w: &Tensor,
+    x_zp: &Tensor,
+    w_zp: &Tensor,
+    scale: &Tensor,
+    bias: Option<&Tensor>,
+    attrs: Vec<AttributeProto>,
+) -> turbonnx_onnx::Result<Tensor> {
+    let inputs = [Some(x), Some(w), Some(x_zp), Some(w_zp), Some(scale), bias];
+    let n = if bias.is_some() { 6 } else { 5 };
+    let proto = NodeProto {
+        input: (0..n).map(|i| format!("in{i}")).collect(),
+        output: vec!["out0".to_string()],
+        op_type: "ConvIntegerToFloat".to_string(),
+        domain: ops::INTERNAL_DOMAIN.to_string(),
+        attribute: attrs,
+        ..Default::default()
+    };
+    let node = ops::Node::new("ConvIntegerToFloat", 1, &proto);
+    let out = ops::run_op(
+        &node,
+        inputs[..n]
+            .iter()
+            .map(|t| t.map(std::borrow::Cow::Borrowed))
+            .collect(),
+    )?;
+    Ok(out.into_iter().next().expect("one output"))
+}

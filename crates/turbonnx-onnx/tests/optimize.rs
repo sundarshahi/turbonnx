@@ -1381,3 +1381,126 @@ fn gelu_on_a_dql_path_keeps_the_guarded_erf() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// ConvInteger -> Cast -> Mul(scale) [-> Add(bias)]
+
+const CI: usize = 128;
+const CI_HW: usize = 10;
+
+/// x `[1, CI, 10, 10]` (F32) -> DynamicQuantizeLinear -> ConvInteger (W `[CI, CI / group, k,
+/// k]`, U8 or I8 with a non-zero zero point, pads k / 2) -> Cast -> Mul by `qs * ws` [-> Add
+/// `[1, CI, 1, 1]`] -> y, as ORT's dynamic quantiser writes a Conv.
+fn ci_model(k: usize, signed: bool, bias: bool, group: usize, ws: Tensor) -> ModelProto {
+    let p = (k / 2) as i64;
+    let mut conv = node(
+        "ConvInteger",
+        &["q", "w", "qz", "wz"],
+        &["acc"],
+        vec![ints("pads", &[p, p, p, p])],
+    );
+    if group > 1 {
+        conv.attribute.push(int("group", group as i64));
+    }
+    let mul_out = if bias { "m" } else { "y" };
+    let mut nodes = vec![
+        node("DynamicQuantizeLinear", &["x"], &["q", "qs", "qz"], vec![]),
+        conv,
+        node("Cast", &["acc"], &["f"], vec![int("to", 1)]),
+        node("Mul", &["qs", "ws"], &["s"], vec![]),
+        node("Mul", &["f", "s"], &[mul_out], vec![]),
+    ];
+    if bias {
+        nodes.push(node("Add", &["m", "bias"], &["y"], vec![]));
+    }
+    let wn = CI * (CI / group) * k * k;
+    let w = noise(wn, 21);
+    let (w, wz) = if signed {
+        let w = w.iter().map(|v| (v * 127.0) as i8).collect();
+        (
+            common::t_i8(&[CI, CI / group, k, k], w),
+            common::t_i8(&[], vec![3]),
+        )
+    } else {
+        let w = w.iter().map(|v| (v * 127.0 + 128.0) as u8).collect();
+        (
+            common::t_u8(&[CI, CI / group, k, k], w),
+            common::t_u8(&[], vec![131]),
+        )
+    };
+    let init = vec![
+        w.to_proto("w"),
+        wz.to_proto("wz"),
+        ws.to_proto("ws"),
+        f32_init("bias", &[1, CI, 1, 1], noise(CI, 22)),
+    ];
+    model(nodes, init, &["x"], &["y"])
+}
+
+fn ci_feed() -> Vec<(String, Tensor)> {
+    let n = CI * CI_HW * CI_HW;
+    let x = noise(n, 23).iter().map(|v| v * 3.0).collect();
+    vec![("x".to_string(), t_f32(&[1, CI, CI_HW, CI_HW], x))]
+}
+
+fn assert_bits(label: &str, got: &[(String, Tensor)], want: &[(String, Tensor)]) {
+    assert_eq!(got.len(), want.len(), "{label}: output count");
+    for ((gn, g), (wn, w)) in got.iter().zip(want) {
+        assert_eq!(gn, wn, "{label}: output order");
+        let (Tensor::F32(g), Tensor::F32(w)) = (g, w) else {
+            panic!("{label}: F32 outputs expected");
+        };
+        assert_eq!(g.shape(), w.shape(), "{label} {gn}: shape");
+        let diff = g
+            .iter()
+            .zip(w.iter())
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(diff, 0, "{label} {gn}: {diff} elements differ");
+    }
+}
+
+/// ConvInteger -> Cast -> Mul(scale) [-> Add(bias)] becomes one ConvIntegerToFloat (counted
+/// in `dq_matmul`) for a 128 -> 128 3x3 and 1x1 conv, U8 x I8 and U8 x U8, with and without a
+/// bias, a per-tensor and a per-channel weight scale, and gives the unfused graph's bits. Near
+/// misses do not fuse and keep their bits: a Cast with a second reader, a Mul by a scale that
+/// is neither one value nor one per channel, and group > 1.
+#[test]
+fn conv_integer_to_float_fuses_and_keeps_bits() {
+    let scalar = || t_f32(&[], vec![0.0123]);
+    let per_channel = || {
+        let v = noise(CI, 24)
+            .iter()
+            .map(|v| 0.01 + v.abs() / 50.0)
+            .collect();
+        t_f32(&[CI, 1, 1], v)
+    };
+    let check = |label: &str, m: &ModelProto, fires: usize| {
+        let off = session(m, Some("dq_matmul")).expect("unfused session");
+        let on = session(m, None).expect("fused session");
+        let fused = on.opt_stats().0.get("dq_matmul").copied().unwrap_or(0);
+        assert_eq!(fused, fires, "{label}: ConvInteger fusions");
+        assert_bits(label, &run(&on, ci_feed()), &run(&off, ci_feed()));
+    };
+    for k in [3, 1] {
+        for signed in [true, false] {
+            for bias in [false, true] {
+                for (scale, ws) in [("scalar", scalar()), ("per-channel", per_channel())] {
+                    let label = format!("{k}x{k} signed {signed} bias {bias} {scale} scale");
+                    check(&label, &ci_model(k, signed, bias, 1, ws), 1);
+                }
+            }
+        }
+    }
+
+    let mut second_reader = ci_model(3, true, true, 1, scalar());
+    second_reader.graph.as_mut().unwrap().output.push(vi("f"));
+    check("Cast with a second reader", &second_reader, 0);
+    let per_column = t_f32(&[1, 1, 1, CI_HW], noise(CI_HW, 25));
+    check(
+        "Mul by a per-column scale",
+        &ci_model(3, true, false, 1, per_column),
+        0,
+    );
+    check("group 2", &ci_model(3, true, true, 2, scalar()), 0);
+}

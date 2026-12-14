@@ -21,6 +21,6 @@ mod pool;
 pub(crate) use conv::{
     conv, conv_epilogue, conv_output_hw, pack_winograd, pack_winograd_owned, winograd_fits,
 };
-pub(crate) use conv_integer::{conv_integer, pack_conv_w};
+pub(crate) use conv_integer::{conv_integer, conv_integer_to_float, pack_conv_w, per_channel};
 pub(crate) use conv_transpose::{conv_transpose, pack_conv_transpose_w};
 pub(crate) use pool::{average_pool, max_pool};

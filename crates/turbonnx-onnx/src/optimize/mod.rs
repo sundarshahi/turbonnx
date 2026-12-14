@@ -8,10 +8,11 @@
 //!
 //! Order, as ORT's levels: constant folding, Identity removal, Conv+BN and
 //! Conv+Add (level 1, repeated until a round changes nothing, at most 10
-//! rounds); then dynamic-int8 MatMul, Conv+activation, Conv+PRelu,
-//! MatMul+bias, Conv+Swish, GELU, LayerNorm and QuickGelu (level 2); then
-//! Conv+Add+activation (level 3). Conv+PRelu and Conv+Swish are turbonnx's
-//! own (ORT's CPU fusions take neither).
+//! rounds); then dynamic-int8 MatMul and ConvInteger, Conv+activation,
+//! Conv+PRelu, MatMul+bias, Conv+Swish, GELU, LayerNorm and QuickGelu (level
+//! 2); then Conv+Add+activation (level 3). The ConvInteger epilogue,
+//! Conv+PRelu and Conv+Swish are turbonnx's own (ORT's CPU fusions take
+//! none of them).
 
 mod conv;
 mod dq_matmul;

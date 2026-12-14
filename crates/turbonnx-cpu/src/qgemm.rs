@@ -57,6 +57,11 @@ const DOT_BLOCKS_K: usize = 256 / KB;
 /// 1.006-1.02x the unblocked loop; 32 KB is a quarter of its L1D and half a Neoverse V1's.
 const A_BLOCK: usize = 32 * 1024;
 
+/// The most bytes of A's columns `pack_a_t_tiles` holds per tile. On an M2 at 1T, RF-DETR int8's
+/// convs ran fastest with the whole image in one tile (up to about 900 KB there): smaller tiles
+/// repeat im2col's per-row work (32 KB tiles cost 8% of the convs' time).
+const T_BLOCK: usize = 1024 * 1024;
+
 /// Column panels per block a thread takes (`MLAS_QGEMM_STRIDEN_THREAD_ALIGN`, 16 columns).
 const COL_ALIGN: usize = 16 / NR;
 /// Up to this many rows, a product whose 1-D split leaves fewer than `MIN_PARTS_PER_THREAD`
@@ -264,6 +269,134 @@ pub fn quantize_pack_a(
         neon,
     };
     Ok((pack_a_from(src, m, k, false, layout)?, scale, zero_point))
+}
+
+/// Packs A (`[m, k]`, u8, or i8 bits when `signed`) given as its transpose a tile of rows at a
+/// time: `fill(rows, t)` writes all of `t`, `t[kk * rows.len() + i]` being A's value at row
+/// `rows.start + i`, column `kk`. ConvInteger builds its im2col columns this way, straight into
+/// the panels: no `[k, m]` column matrix outlives a tile. A tile is one thread's part of A, at
+/// most about `T_BLOCK` bytes, so a fill's cost per column is paid once per part and the scratch
+/// stays bounded whatever A's size. The result is `pack_a`'s for the same A.
+pub fn pack_a_t_tiles(
+    signed: bool,
+    m: usize,
+    k: usize,
+    layout: Layout,
+    fill: impl Fn(Range<usize>, &mut [u8]) + Sync,
+) -> Result<PackedA> {
+    let (shift, mask) = if signed { (0, 0u8) } else { (128, 0x80u8) };
+    let flip = u64::from(mask) * 0x0101_0101_0101_0101;
+    let panels = m.div_ceil(MR);
+    let (mut data, mut rowsum) = (Vec::new(), Vec::new());
+    if k > 0 {
+        let kblocks = k.div_ceil(KB);
+        let panel_len = product(kblocks, MR * KB)?;
+        data = zeroed(product(panels, panel_len)?)?;
+        rowsum = zeroed(product(panels, MR)?)?;
+        // Panels per tile: one tile per part (`par::parts`), at most about `T_BLOCK` bytes of
+        // columns.
+        let parts = crate::par::parts(data.len(), crate::par::Work::Bytes, panels);
+        let tile = panels
+            .div_ceil(parts)
+            .min((T_BLOCK / product(k, MR)?).max(1));
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+        let neon = crate::isa::caps().neon;
+        // Tile `ti`'s panels and row sums, from `t`, the tile's `[k, rows]` values.
+        let pack_tile =
+            |t: &mut Vec<u8>, (ti, (dst, sums)): (usize, (&mut [i8], &mut [i32]))| -> Result<()> {
+                let rows = ti * tile * MR..m.min((ti + 1) * tile * MR);
+                let len = rows.len();
+                t.clear();
+                t.try_reserve_exact(k * len)
+                    .map_err(|_| shape_err(&format!("cannot allocate {} values", k * len)))?;
+                t.resize(k * len, 0);
+                fill(rows, t);
+                for kb in 0..kblocks {
+                    let (cols, src) = (KB.min(k - kb * KB), &t[kb * KB * len..]);
+                    for q in 0..len.div_ceil(MR) {
+                        let (r0, live) = (q * MR, MR.min(len - q * MR));
+                        let block = &mut dst[q * panel_len + kb * MR * KB..][..MR * KB];
+                        let sum = &mut sums[q * MR..][..MR];
+                        #[cfg(target_arch = "aarch64")]
+                        if neon && live == MR {
+                            let col = &src[r0..(cols - 1) * len + r0 + MR];
+                            // SAFETY: `caps().neon` says the host has NEON.
+                            unsafe { neon::pack_block(col, len, cols, mask, layout, block, sum) };
+                            continue;
+                        }
+                        // The block's columns of 8 rows as i8 bytes; padding is 0.
+                        let mut v = [0u64; KB];
+                        for (c, v) in v.iter_mut().enumerate().take(cols) {
+                            let at = c * len + r0;
+                            let raw: [u8; MR] = if live == MR {
+                                src[at..at + MR].try_into().expect("8 values")
+                            } else {
+                                let mut raw = [mask; MR];
+                                raw[..live].copy_from_slice(&src[at..at + live]);
+                                raw
+                            };
+                            *v = u64::from_le_bytes(raw) ^ flip;
+                            for (s, b) in sum.iter_mut().zip(v.to_le_bytes()) {
+                                *s = s.wrapping_add(i32::from(b as i8));
+                            }
+                        }
+                        for (r, row) in transpose8(v).into_iter().enumerate() {
+                            let row = row.to_le_bytes().map(|b| b as i8);
+                            match layout {
+                                Layout::Mmla8 => block[r * KB..][..KB].copy_from_slice(&row),
+                                Layout::Dot4 => {
+                                    block[r * 4..][..4].copy_from_slice(&row[..4]);
+                                    block[MR * 4 + r * 4..][..4].copy_from_slice(&row[4..]);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+        let (tile_data, tile_sums) = (product(tile, panel_len)?, tile * MR);
+        let tiles = panels.div_ceil(tile);
+        if parts > 1 {
+            data.par_chunks_mut(tile_data)
+                .zip(rowsum.par_chunks_mut(tile_sums))
+                .enumerate()
+                .with_min_len(tiles.div_ceil(parts))
+                .try_for_each_init(Vec::new, pack_tile)?;
+        } else {
+            let mut t = Vec::new();
+            let items = data.chunks_mut(tile_data).zip(rowsum.chunks_mut(tile_sums));
+            for item in items.enumerate() {
+                pack_tile(&mut t, item)?;
+            }
+        }
+    }
+    Ok(PackedA {
+        m,
+        k,
+        shift,
+        layout,
+        data,
+        rowsum,
+    })
+}
+
+/// The 8 x 8 bytes `v[c]` (byte `r` of each) as rows: byte `c` of row `r` is byte `r` of `v[c]`.
+#[inline(always)]
+fn transpose8(mut v: [u64; 8]) -> [u64; 8] {
+    // Swap the off-diagonal 4 x 4 blocks, then the 2 x 2 ones in each, then the bytes.
+    for (step, keep) in [
+        (4usize, 0x0000_0000_ffff_ffff_u64),
+        (2, 0x0000_ffff_0000_ffff),
+        (1, 0x00ff_00ff_00ff_00ff),
+    ] {
+        let bits = 8 * step as u32;
+        for c in (0..8).filter(|c| c & step == 0) {
+            let (a, b) = (v[c], v[c + step]);
+            v[c] = (a & keep) | ((b << bits) & !keep);
+            v[c + step] = ((a >> bits) & keep) | (b & !keep);
+        }
+    }
+    v
 }
 
 /// A packed from `[m, k]`, or from `[k, m]` with `a_t`.
@@ -567,29 +700,7 @@ pub fn qgemm_f32_uninit(
     out: &mut [MaybeUninit<f32>],
 ) -> Result<()> {
     let n = b.n;
-    if scale.len() != 1 && scale.len() != n {
-        return Err(shape_err(&format!(
-            "{} scales for {n} columns",
-            scale.len()
-        )));
-    }
-    if let Some(bias) = bias.filter(|b| b.len() != n) {
-        return Err(shape_err(&format!(
-            "{} bias values for {n} columns",
-            bias.len()
-        )));
-    }
-    // One value per column, padded to whole tiles, so a tile reads 8-wide arrays and its
-    // loops vectorise; padding columns are never written.
-    let padded = |v: &[f32]| -> Result<Vec<f32>> {
-        let mut p = zeroed(product(n.div_ceil(NR), NR)?)?;
-        for (j, d) in p.iter_mut().take(n).enumerate() {
-            *d = v[if v.len() == 1 { 0 } else { j }];
-        }
-        Ok(p)
-    };
-    let scale = padded(scale)?;
-    let bias = bias.map(padded).transpose()?;
+    let (scale, bias) = epilogue_values(n, scale, bias)?;
     let (len, dst) = (out.len(), Out(out.as_mut_ptr()));
     let neon = crate::isa::caps().neon;
     gemm(isa, a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
@@ -611,6 +722,71 @@ pub fn qgemm_f32_uninit(
             )
         }
     })
+}
+
+/// `qgemm_f32` with the result written as its transpose `[b.n(), a.m()]`: ConvInteger's
+/// `[channels, positions]`, each value `qgemm_f32`'s bits.
+#[allow(clippy::too_many_arguments)]
+pub fn qgemm_f32_transposed(
+    isa: Isa,
+    a: &PackedA,
+    a_zero: i32,
+    b: &PackedB,
+    b_zero: &[i32],
+    scale: &[f32],
+    bias: Option<&[f32]>,
+    out_t: &mut [f32],
+) -> Result<()> {
+    let (scale, bias) = epilogue_values(b.n, scale, bias)?;
+    let (m, len, dst) = (a.m, out_t.len(), Out(out_t.as_mut_ptr()));
+    let neon = crate::isa::caps().neon;
+    gemm(isa, a, a_zero, b, b_zero, len, |i0, j0, rows, cols, t| {
+        let tile = |v: &[f32]| -> [f32; NR] { v[j0..j0 + NR].try_into().expect("padded") };
+        let (scale, bias) = (tile(&scale), bias.as_deref().map(tile));
+        let mut y = [MaybeUninit::<f32>::uninit(); TILE];
+        let at = Out(y.as_mut_ptr());
+        // SAFETY: `y` is one whole tile at row stride NR, and only this call touches it.
+        unsafe { emit_f32(t, rows, cols, &scale, bias.as_ref(), at, 0, NR, neon) };
+        for c in 0..cols {
+            // SAFETY: column j0 + c, rows i0..i0 + rows of `[n, m]`: inside it (`gemm` checked
+            // its length), and only this tile writes them.
+            let col = unsafe { dst.run((j0 + c) * m + i0, rows) };
+            for (r, d) in col.iter_mut().enumerate() {
+                // SAFETY: `emit_f32` wrote the tile's `rows` x `cols` values.
+                *d = unsafe { y[r * NR + c].assume_init() };
+            }
+        }
+    })
+}
+
+/// `scale` and `bias` as one value per column, padded to whole tiles, so a tile reads 8-wide
+/// arrays and its loops vectorise (padding columns are never written); `Err` unless `scale`
+/// holds 1 or `n` values and `bias` `n`.
+fn epilogue_values(
+    n: usize,
+    scale: &[f32],
+    bias: Option<&[f32]>,
+) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+    if scale.len() != 1 && scale.len() != n {
+        return Err(shape_err(&format!(
+            "{} scales for {n} columns",
+            scale.len()
+        )));
+    }
+    if let Some(bias) = bias.filter(|b| b.len() != n) {
+        return Err(shape_err(&format!(
+            "{} bias values for {n} columns",
+            bias.len()
+        )));
+    }
+    let padded = |v: &[f32]| -> Result<Vec<f32>> {
+        let mut p = zeroed(product(n.div_ceil(NR), NR)?)?;
+        for (j, d) in p.iter_mut().take(n).enumerate() {
+            *d = v[if v.len() == 1 { 0 } else { j }];
+        }
+        Ok(p)
+    };
+    Ok((padded(scale)?, bias.map(padded).transpose()?))
 }
 
 /// Writes the first `rows` rows of `t`'s exact sums to `cols` elements each, row `r` from
@@ -847,6 +1023,90 @@ mod neon {
                         put_part(row, &v.map(MaybeUninit::new));
                     }
                 }
+            }
+        }
+    }
+
+    /// `pack_a_t_tiles`'s block: columns `c < cols` of 8 rows at `col[c * stride..][..8]` (the
+    /// rest padding, 0), each byte XOR `mask` as i8, written as 8 rows of 8 k values in `layout`
+    /// to `block`, each row's sum added to `sum`: `transpose8`'s and the scalar loop's bytes.
+    ///
+    /// # Safety
+    /// The host has NEON (`caps().neon`).
+    #[inline(always)]
+    pub(super) unsafe fn pack_block(
+        col: &[u8],
+        stride: usize,
+        cols: usize,
+        mask: u8,
+        layout: super::Layout,
+        block: &mut [i8],
+        sum: &mut [i32],
+    ) {
+        assert!(
+            cols >= 1
+                && col.len() >= (cols - 1) * stride + NR
+                && block.len() == 64
+                && sum.len() == NR
+        );
+        // SAFETY: column `c < cols` reads `col[c * stride..][..8]`, inside `col` (asserted);
+        // the stores write `block`'s 64 bytes and `sum`'s 8 values.
+        unsafe {
+            let m = vdup_n_u8(mask);
+            let r: [uint8x8_t; 8] = std::array::from_fn(|c| {
+                if c < cols {
+                    veor_u8(vld1_u8(col.as_ptr().add(c * stride)), m)
+                } else {
+                    vdup_n_u8(0)
+                }
+            });
+            let mut s16 = vdupq_n_s16(0);
+            for v in r {
+                s16 = vaddw_s8(s16, vreinterpret_s8_u8(v));
+            }
+            let sp = sum.as_mut_ptr();
+            vst1q_s32(sp, vaddw_s16(vld1q_s32(sp), vget_low_s16(s16)));
+            vst1q_s32(sp.add(4), vaddw_high_s16(vld1q_s32(sp.add(4)), s16));
+            // Bytes, then 16-bit pairs, then 32-bit halves: row `i` is `rows[i]`.
+            let b = [
+                vtrn_u8(r[0], r[1]),
+                vtrn_u8(r[2], r[3]),
+                vtrn_u8(r[4], r[5]),
+                vtrn_u8(r[6], r[7]),
+            ];
+            let h = vreinterpret_u16_u8;
+            let c = [
+                vtrn_u16(h(b[0].0), h(b[1].0)),
+                vtrn_u16(h(b[0].1), h(b[1].1)),
+                vtrn_u16(h(b[2].0), h(b[3].0)),
+                vtrn_u16(h(b[2].1), h(b[3].1)),
+            ];
+            let w = vreinterpret_u32_u16;
+            let d = [
+                vtrn_u32(w(c[0].0), w(c[2].0)),
+                vtrn_u32(w(c[1].0), w(c[3].0)),
+                vtrn_u32(w(c[0].1), w(c[2].1)),
+                vtrn_u32(w(c[1].1), w(c[3].1)),
+            ];
+            let pair = |a: uint32x2_t, b: uint32x2_t| vcombine_u32(a, b);
+            let q = [
+                pair(d[0].0, d[1].0),
+                pair(d[2].0, d[3].0),
+                pair(d[0].1, d[1].1),
+                pair(d[2].1, d[3].1),
+            ];
+            let out = match layout {
+                super::Layout::Mmla8 => q,
+                super::Layout::Dot4 => [
+                    vuzp1q_u32(q[0], q[1]),
+                    vuzp1q_u32(q[2], q[3]),
+                    vuzp2q_u32(q[0], q[1]),
+                    vuzp2q_u32(q[2], q[3]),
+                ],
+            };
+            let p = block.as_mut_ptr().cast::<u8>();
+            for (i, v) in out.into_iter().enumerate() {
+                vst1q_u8(p.add(16 * i), vreinterpretq_u8_u32(v));
             }
         }
     }

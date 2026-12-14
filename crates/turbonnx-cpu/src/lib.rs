@@ -36,8 +36,9 @@ pub use gather::gather_stride2_f32;
 pub use mlas_math::{erf_f32, erf_fused_in_place, erf_in_place, exp_f32, sigmoid_f32, tanh_f32};
 pub use pool2d::{avg_pool2d_f32, in_place_max_pools, max_pool_window_kernels, max_pool2d_f32};
 pub use qgemm::{
-    Isa, Layout, PackedA, PackedB, QA, best_isa, pack_a, pack_b, pack_b_transposed, pack_b_with,
-    packed_bytes, qgemm, qgemm_f32, qgemm_f32_uninit, qgemm_transposed, quantize_pack_a,
+    Isa, Layout, PackedA, PackedB, QA, best_isa, pack_a, pack_a_t_tiles, pack_b, pack_b_transposed,
+    pack_b_with, packed_bytes, qgemm, qgemm_f32, qgemm_f32_transposed, qgemm_f32_uninit,
+    qgemm_transposed, quantize_pack_a,
 };
 use rayon::prelude::*;
 pub use rope::{RopeKind, RopeLayout, RopeTable, rope_apply};

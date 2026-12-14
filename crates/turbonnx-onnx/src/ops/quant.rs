@@ -10,6 +10,8 @@
 //! DynamicQuantizeLinear, MatMulInteger, and the integer GEMM and
 //! zero-point helpers MatMulInteger and ConvInteger share.
 
+use std::mem::MaybeUninit;
+
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{PackedB, QA, best_isa, pack_b, packed_bytes, qgemm};
 
@@ -22,12 +24,24 @@ use crate::tensor::{DType, Tensor};
 /// `int8_t`), with the `Tensor` variant each one lives in.
 pub(crate) trait QuantElem: Copy + Default + Into<i32> + Send + Sync + 'static {
     const DTYPE: DType;
+    /// i8, not u8.
+    const SIGNED: bool;
     fn array(t: &Tensor) -> Option<&ArrayD<Self>>;
     fn qa(s: &[Self]) -> QA<'_>;
+    /// `t`'s bytes as values of this type to write.
+    ///
+    /// # Safety
+    /// Only initialised values are written through the result.
+    unsafe fn uninit_bytes(t: &mut [u8]) -> &mut [MaybeUninit<Self>] {
+        // SAFETY: `Self` is u8 or i8 (the two impls below): u8's size and alignment, every bit
+        // pattern valid; the caller writes only initialised values.
+        unsafe { std::slice::from_raw_parts_mut(t.as_mut_ptr().cast(), t.len()) }
+    }
 }
 
 impl QuantElem for u8 {
     const DTYPE: DType = DType::U8;
+    const SIGNED: bool = false;
     fn array(t: &Tensor) -> Option<&ArrayD<u8>> {
         match t {
             Tensor::U8(a) => Some(a),
@@ -41,6 +55,7 @@ impl QuantElem for u8 {
 
 impl QuantElem for i8 {
     const DTYPE: DType = DType::I8;
+    const SIGNED: bool = true;
     fn array(t: &Tensor) -> Option<&ArrayD<i8>> {
         match t {
             Tensor::I8(a) => Some(a),

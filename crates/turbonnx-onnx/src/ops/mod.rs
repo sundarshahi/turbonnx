@@ -35,6 +35,7 @@ pub use arena::{ARENA_BYTES_ENV, ArenaStats, DEFAULT_ARENA_CAP};
 #[doc(hidden)]
 pub use arena::{arena_calls, set_arena_poison};
 pub use budget::MAX_SESSION_BYTES_ENV;
+pub(crate) use conv::per_channel;
 pub(crate) use fused::SharedAScope;
 #[doc(hidden)]
 pub use fused::i32_intermediates;
@@ -251,6 +252,9 @@ pub(crate) fn node_cache<'t>(
                 quant::pack_matmul_b(weight)
             })
         }
+        "ConvIntegerToFloat" if internal => shared(&mut packings.int8, (name, Some(1)), || {
+            conv::pack_conv_w(weight, 1)
+        }),
         _ if !onnx => None,
         "MatMulInteger" => shared(&mut packings.int8, (name, None), || {
             quant::pack_matmul_b(weight)
@@ -454,6 +458,7 @@ const PACKED_WEIGHT_OPS: &[(&str, &str)] = &[
     (INTERNAL_DOMAIN, "MatMulBias"),
     (INTERNAL_DOMAIN, "MatMulIntegerToFloat"),
     (INTERNAL_DOMAIN, "DynamicQuantizeMatMul"),
+    (INTERNAL_DOMAIN, "ConvIntegerToFloat"),
 ];
 
 /// Whether `proto` runs from its packed input 1 alone once it holds one.
@@ -1042,12 +1047,12 @@ pub fn run_op(node: &Node, mut inputs: Vec<Option<Cow<'_, Tensor>>>) -> Result<V
             }
             "Gelu" => fused::gelu(node, inputs),
             "QuickGelu" => fused::quick_gelu(node, inputs),
-            "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" => {
+            "MatMulIntegerToFloat" | "DynamicQuantizeMatMul" | "ConvIntegerToFloat" => {
                 let refs = lend(&inputs);
-                let out = if node.op_type == "DynamicQuantizeMatMul" {
-                    fused::dynamic_quantize_matmul(node, &refs)
-                } else {
-                    fused::matmul_integer_to_float(node, &refs)
+                let out = match node.op_type {
+                    "DynamicQuantizeMatMul" => fused::dynamic_quantize_matmul(node, &refs),
+                    "ConvIntegerToFloat" => conv::conv_integer_to_float(node, &refs),
+                    _ => fused::matmul_integer_to_float(node, &refs),
                 };
                 drop(refs);
                 arena::recycle_owned(inputs);

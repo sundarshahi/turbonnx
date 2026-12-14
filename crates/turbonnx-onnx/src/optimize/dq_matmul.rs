@@ -4,11 +4,14 @@
 //! The dynamic-int8 MatMul: MatMulInteger -> Cast -> Mul(scale) [-> Add(bias)]
 //! becomes `MatMulIntegerToFloat`, and that becomes `DynamicQuantizeMatMul`
 //! when a DynamicQuantizeLinear feeds it, as ORT's two rewrites do (ORT only
-//! for a DynamicQuantizeLinear with one reader).
+//! for a DynamicQuantizeLinear with one reader). The same chain after a
+//! ConvInteger becomes turbonnx's own `ConvIntegerToFloat` (ORT has no such
+//! rewrite).
 
 use super::Ctx;
 use crate::error::Result;
 use crate::ops::INTERNAL_DOMAIN;
+use crate::ops::per_channel;
 use crate::tensor::Tensor;
 
 /// The node that alone reads node `i`'s one output, and its slot.
@@ -96,6 +99,80 @@ fn match_to_float(cx: &Ctx, mul: usize) -> Option<ToFloat> {
     })
 }
 
+/// From the Mul `mul`: ConvInteger -> Cast to F32 -> Mul by a scale [-> Add of a
+/// constant bias], each value read by the next node alone, into one
+/// `ConvIntegerToFloat` that keeps the ConvInteger's attributes. Only a
+/// group-1 conv of a constant U8/I8 W (packed once at load), and only a
+/// scale and bias the fused op takes whatever the run: each one value or one
+/// per output channel (`per_channel`), the scale a constant, a
+/// DynamicQuantizeLinear's scale, or the product of two of those.
+fn match_conv_to_float(cx: &Ctx, mul: usize) -> Option<ToFloat> {
+    if !cx.is_op(mul, "Mul", 7) || !cx.arity(mul, 2, 2) {
+        return None;
+    }
+    let ins = &cx.node(mul).input;
+    let (cast, cs) = (0..2).find_map(|cs| {
+        let c = cx.producer(&ins[cs])?;
+        cx.is_op(c, "Cast", 6).then_some((c, cs))
+    })?;
+    let cast_ok = cx.arity(cast, 1, 1)
+        && cx.attr(cast, "to").is_some_and(|a| a.i == 1)
+        && next(cx, cast) == Some((mul, cs));
+    if !cast_ok {
+        return None;
+    }
+    let ci = cx.producer(&cx.node(cast).input[0])?;
+    let ci_ok = cx.is_op(ci, "ConvInteger", 10)
+        && cx.arity(ci, 2, 4)
+        && next(cx, ci) == Some((cast, 0))
+        && cx.attr(ci, "group").is_none_or(|a| a.i == 1);
+    if !ci_ok {
+        return None;
+    }
+    let c = &cx.node(ci).input;
+    let w = cx.constant(&c[1])?;
+    let (m, rank) = (*w.shape().first()?, w.shape().len());
+    if c[0].is_empty() || !matches!(w, Tensor::U8(_) | Tensor::I8(_)) || rank < 3 {
+        return None;
+    }
+    let fits = |name: &str| {
+        cx.f32_constant(name)
+            .is_some_and(|t| per_channel(t.shape(), m, rank))
+    };
+    let dql_scale = |name: &str| {
+        cx.producer(name).is_some_and(|d| {
+            cx.is_op(d, "DynamicQuantizeLinear", 11)
+                && cx.node(d).output.get(1).is_some_and(|o| o == name)
+        })
+    };
+    let leaf = |name: &str| fits(name) || dql_scale(name);
+    let scale = &ins[1 - cs];
+    let product = cx.producer(scale).is_some_and(|p| {
+        cx.is_op(p, "Mul", 7) && cx.arity(p, 2, 2) && cx.node(p).input.iter().all(|i| leaf(i))
+    });
+    if !(leaf(scale) || product) {
+        return None;
+    }
+    let zp = |k: usize| c.get(k).cloned().unwrap_or_default();
+    let mut inputs = vec![c[0].clone(), c[1].clone(), zp(2), zp(3), scale.clone()];
+    let mut absorbed = vec![cast, mul];
+    let mut last = mul;
+    if let Some((add, s)) = next(cx, mul) {
+        let bias = cx.node(add).input.get(1 - s.min(1));
+        if cx.is_op(add, "Add", 7) && cx.arity(add, 2, 2) && bias.is_some_and(|b| fits(b)) {
+            inputs.extend(bias.cloned());
+            absorbed.push(add);
+            last = add;
+        }
+    }
+    Some(ToFloat {
+        mmi: ci,
+        inputs,
+        absorbed,
+        out: cx.sole_output(last)?.to_string(),
+    })
+}
+
 /// The `MatMulIntegerToFloat`s reading DynamicQuantizeLinear `d`'s three outputs as their A,
 /// A scale and A zero point, when they are those outputs' only readers: ORT's
 /// `DynamicQuantizeMatMulFusion` asks for one; here several may share `d`, each becoming a
@@ -129,18 +206,22 @@ fn match_dynamic(cx: &Ctx, d: usize) -> Option<Vec<usize>> {
     (!readers.is_empty() && only && readers.iter().all(|&m| fits(m))).then_some(readers)
 }
 
-/// Counts each MatMulInteger fused, as either op.
+/// Counts each MatMulInteger fused, as either op, and each ConvInteger.
 pub(super) fn dq_matmul(cx: &mut Ctx) -> Result<usize> {
     let mut fused = 0;
     for mul in 0..cx.graph.node.len() {
-        let Some(f) = match_to_float(cx, mul) else {
+        let (f, op, attribute) = if let Some(f) = match_to_float(cx, mul) {
+            (f, "MatMulIntegerToFloat", vec![])
+        } else if let Some(f) = match_conv_to_float(cx, mul) {
+            let attribute = cx.node(f.mmi).attribute.clone();
+            (f, "ConvIntegerToFloat", attribute)
+        } else {
             continue;
         };
         for i in f.absorbed {
             cx.remove(i);
         }
-        let op = (INTERNAL_DOMAIN, "MatMulIntegerToFloat");
-        cx.rewrite(f.mmi, op, f.inputs, vec![], &f.out);
+        cx.rewrite(f.mmi, (INTERNAL_DOMAIN, op), f.inputs, attribute, &f.out);
         fused += 1;
     }
     for d in 0..cx.graph.node.len() {
