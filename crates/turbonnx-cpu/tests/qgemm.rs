@@ -2,6 +2,7 @@
 //! packed-B layout, every thread count and both operand orders must give the same integers,
 //! compared with `==`.
 
+use std::mem::MaybeUninit;
 use std::sync::{Mutex, MutexGuard};
 
 use turbonnx_cpu::isa::{self, Level};
@@ -792,8 +793,8 @@ fn i8mm_tile_edges_match_scalar() {
 }
 
 /// `pack_a_t_tiles` packs what `pack_a` packs from the matrix its tiles hold, U8 and I8, in both
-/// layouts, NEON and scalar: rows and k not multiples of 8, k = 0, and an A over one tile's 1 MiB,
-/// at 1 and 8 threads.
+/// layouts, NEON and scalar: rows and k not multiples of 8, k = 0, m = 0, and an A over one tile's
+/// 1 MiB, at 1 and 8 threads.
 #[test]
 fn pack_a_t_tiles_matches_pack_a() {
     let _serial = serial();
@@ -811,6 +812,9 @@ fn pack_a_t_tiles_matches_pack_a() {
         (77, 1000),
         (300, 17),
         (5, 0),
+        (0, 9),
+        (0, 1000),
+        (0, 0),
         (2000, 3),
         (2100, 1000),
     ];
@@ -831,12 +835,18 @@ fn pack_a_t_tiles_matches_pack_a() {
                 for (threads, pool) in [(1, &one), (8, &eight)] {
                     let got = pool
                         .install(|| {
-                            pack_a_t_tiles(signed, m, k, layout, |rows, t| {
-                                let len = rows.len();
-                                for (kk, dst) in t.chunks_exact_mut(len).enumerate() {
-                                    dst.copy_from_slice(&a_t[kk * m + rows.start..][..len]);
-                                }
-                            })
+                            // SAFETY: the fill writes all `k` runs of `rows.len()` values.
+                            unsafe {
+                                pack_a_t_tiles(signed, m, k, layout, |rows, t| {
+                                    let len = rows.len();
+                                    for (kk, dst) in t.chunks_exact_mut(len).enumerate() {
+                                        let src = &a_t[kk * m + rows.start..][..len];
+                                        for (d, &v) in dst.iter_mut().zip(src) {
+                                            d.write(v);
+                                        }
+                                    }
+                                })
+                            }
                         })
                         .unwrap();
                     assert!(
@@ -851,15 +861,24 @@ fn pack_a_t_tiles_matches_pack_a() {
 }
 
 /// `qgemm_f32_transposed` writes `qgemm_f32`'s values as `[n, m]`, bit for bit: one scale or one
-/// per column, with and without a bias, k = 0 included, on every ISA and layout and under the
-/// scalar level; a wrong output length is an error.
+/// per column, with and without a bias, k = 0, m = 0 and n = 0 included, on every ISA and layout
+/// and under the scalar level; a wrong output length is an error.
 #[test]
 fn qgemm_f32_transposed_is_qgemm_f32_transposed() {
     let _serial = serial();
     for forced in [None, Some(Level::Scalar)] {
         let _forced = forced.map(Forced::new);
         let mut rng = Rng(0xf32e_0000_0000_0008);
-        for (m, k, n) in [(1, 1, 1), (7, 17, 9), (25, 257, 129), (3, 0, 5)] {
+        let dims = [
+            (1, 1, 1),
+            (7, 17, 9),
+            (25, 257, 129),
+            (3, 0, 5),
+            (0, 5, 3),
+            (4, 3, 0),
+            (0, 0, 0),
+        ];
+        for (m, k, n) in dims {
             for (a_signed, b_signed) in SIGN_PAIRS {
                 let a = Data::random(a_signed, m * k, &mut rng);
                 let b = Data::random(b_signed, k * n, &mut rng);
@@ -872,18 +891,16 @@ fn qgemm_f32_transposed_is_qgemm_f32_transposed() {
                     let pa = pack_a(a.qa(), m, k, layout).unwrap();
                     for scale in [vec![0.0123f32 * 0.0371], per_col.clone()] {
                         for bias in [None, Some(&bias[..])] {
-                            let run = |out: &mut [f32], transposed: bool| {
-                                let f = if transposed {
-                                    qgemm_f32_transposed
-                                } else {
-                                    qgemm_f32
-                                };
-                                f(isa, &pa, az, &packed, &bz, &scale, bias, out)
+                            let run = |out: &mut [MaybeUninit<f32>]| {
+                                qgemm_f32_transposed(isa, &pa, az, &packed, &bz, &scale, bias, out)
                             };
                             let mut want = vec![f32::NAN; m * n];
-                            run(&mut want, false).unwrap();
-                            let mut got = vec![f32::NAN; m * n];
-                            run(&mut got, true).unwrap();
+                            qgemm_f32(isa, &pa, az, &packed, &bz, &scale, bias, &mut want).unwrap();
+                            let mut got = vec![MaybeUninit::new(f32::NAN); m * n + 1];
+                            run(&mut got[..m * n]).unwrap();
+                            // SAFETY: initialised above (and written on `Ok`).
+                            let got: Vec<f32> =
+                                got.iter().map(|v| unsafe { v.assume_init() }).collect();
                             let diff = (0..m * n).find(|&idx| {
                                 let (i, j) = (idx / n, idx % n);
                                 got[j * m + i].to_bits() != want[idx].to_bits()
@@ -895,7 +912,11 @@ fn qgemm_f32_transposed_is_qgemm_f32_transposed() {
                                 scale.len(),
                                 bias.is_some()
                             );
-                            assert!(run(&mut got[1..], true).is_err(), "a short output");
+                            let mut wrong = vec![MaybeUninit::new(0f32); m * n + 1];
+                            assert!(run(&mut wrong).is_err(), "a long output");
+                            if m * n > 0 {
+                                assert!(run(&mut wrong[2..]).is_err(), "a short output");
+                            }
                         }
                     }
                 }

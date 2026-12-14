@@ -1447,8 +1447,13 @@ fn assert_bits(label: &str, got: &[(String, Tensor)], want: &[(String, Tensor)])
     assert_eq!(got.len(), want.len(), "{label}: output count");
     for ((gn, g), (wn, w)) in got.iter().zip(want) {
         assert_eq!(gn, wn, "{label}: output order");
-        let (Tensor::F32(g), Tensor::F32(w)) = (g, w) else {
-            panic!("{label}: F32 outputs expected");
+        let (g, w) = match (g, w) {
+            (Tensor::F32(g), Tensor::F32(w)) => (g, w),
+            (Tensor::I32(g), Tensor::I32(w)) => {
+                assert_eq!(g, w, "{label} {gn}: I32 values");
+                continue;
+            }
+            _ => panic!("{label}: F32 or I32 outputs expected"),
         };
         assert_eq!(g.shape(), w.shape(), "{label} {gn}: shape");
         let diff = g
@@ -1463,8 +1468,10 @@ fn assert_bits(label: &str, got: &[(String, Tensor)], want: &[(String, Tensor)])
 /// ConvInteger -> Cast -> Mul(scale) [-> Add(bias)] becomes one ConvIntegerToFloat (counted
 /// in `dq_matmul`) for a 128 -> 128 3x3 and 1x1 conv, U8 x I8 and U8 x U8, with and without a
 /// bias, a per-tensor and a per-channel weight scale, and gives the unfused graph's bits. Near
-/// misses do not fuse and keep their bits: a Cast with a second reader, a Mul by a scale that
-/// is neither one value nor one per channel, and group > 1.
+/// misses do not fuse and keep their bits: a Cast whose output a graph output or a second node
+/// also reads, a ConvInteger whose output is a graph output, a Mul by a scale that is neither
+/// one value nor one per channel, and group > 1. A Mul whose output is a graph output fuses
+/// with the conv but leaves its Add alone.
 #[test]
 fn conv_integer_to_float_fuses_and_keeps_bits() {
     let scalar = || t_f32(&[], vec![0.0123]);
@@ -1475,12 +1482,15 @@ fn conv_integer_to_float_fuses_and_keeps_bits() {
             .collect();
         t_f32(&[CI, 1, 1], v)
     };
-    let check = |label: &str, m: &ModelProto, fires: usize| {
+    // The fused session's op types, in run order.
+    let check = |label: &str, m: &ModelProto, fires: usize| -> Vec<String> {
         let off = session(m, Some("dq_matmul")).expect("unfused session");
         let on = session(m, None).expect("fused session");
         let fused = on.opt_stats().0.get("dq_matmul").copied().unwrap_or(0);
         assert_eq!(fused, fires, "{label}: ConvInteger fusions");
-        assert_bits(label, &run(&on, ci_feed()), &run(&off, ci_feed()));
+        let (got, timings) = on.run_profiled(ci_feed()).expect("run");
+        assert_bits(label, &got, &run(&off, ci_feed()));
+        timings.into_iter().map(|t| t.op_type).collect()
     };
     for k in [3, 1] {
         for signed in [true, false] {
@@ -1493,9 +1503,26 @@ fn conv_integer_to_float_fuses_and_keeps_bits() {
         }
     }
 
-    let mut second_reader = ci_model(3, true, true, 1, scalar());
-    second_reader.graph.as_mut().unwrap().output.push(vi("f"));
-    check("Cast with a second reader", &second_reader, 0);
+    let mut graph_output = ci_model(3, true, true, 1, scalar());
+    graph_output.graph.as_mut().unwrap().output.push(vi("f"));
+    check("Cast output also a graph output", &graph_output, 0);
+    let mut second_node = ci_model(3, true, true, 1, scalar());
+    let g = second_node.graph.as_mut().unwrap();
+    g.node.push(node("Relu", &["f"], &["nf"], vec![]));
+    g.output.push(vi("nf"));
+    check("Cast output read by a second node", &second_node, 0);
+    let mut acc_output = ci_model(3, true, true, 1, scalar());
+    acc_output.graph.as_mut().unwrap().output.push(vi("acc"));
+    check("ConvInteger output a graph output", &acc_output, 0);
+    let mut mul_output = ci_model(3, true, true, 1, scalar());
+    mul_output.graph.as_mut().unwrap().output.push(vi("m"));
+    let ops = check("Mul output a graph output", &mul_output, 1);
+    let count = |op: &str| ops.iter().filter(|o| *o == op).count();
+    assert_eq!(
+        (count("ConvIntegerToFloat"), count("Add"), count("Cast")),
+        (1, 1, 0),
+        "Mul output a graph output: the conv, Cast and Mul fuse, the Add stays: {ops:?}"
+    );
     let per_column = t_f32(&[1, 1, 1, CI_HW], noise(CI_HW, 25));
     check(
         "Mul by a per-column scale",

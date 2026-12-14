@@ -4,6 +4,16 @@
 //! ConvInteger: grouped im2col + the packed int8 GEMM MatMulInteger also
 //! uses, N-d, U8/I8 in any pairing, I32 out. And ConvIntegerToFloat, the
 //! optimiser's ConvInteger -> Cast -> Mul [-> Add]: the same GEMM writing F32.
+//!
+//! ConvIntegerToFloat's memory beside its output, per image (A is rebuilt for
+//! each image of the batch and freed after its GEMM): the packed A,
+//! `ceil8(positions) * ceil8(C * kernel)` bytes plus 4 bytes of row sum per
+//! row (RF-DETR int8's largest, 576 x 1536, is about 0.9 MB), and one
+//! `[kernel, rows]` scratch tile per thread part while A is packed, each at
+//! most `max(1 MiB, 8 * C * kernel)` bytes (`pack_a_t_tiles`).
+
+use std::mem::MaybeUninit;
+use std::ops::Range;
 
 use ndarray::{ArrayD, IxDyn};
 use turbonnx_cpu::{
@@ -407,55 +417,57 @@ fn to_float<X: QuantElem, W: QuantElem>(
         },
         None => None,
     };
-    let mut y = try_filled_vec(op, g.len, 0f32)?;
+    let mut y: Vec<f32> = try_reserved_vec(op, g.len)?;
     if g.len > 0 {
         check_packing(op, g.out_spatial, g.kernel_dim)?;
         let x_cow = xa.as_standard_layout();
         let x_data = x_cow.as_slice().expect("standard layout is contiguous");
         let (isa, no_im2col) = (best_isa(), g.no_im2col());
         // Bounded: `y` holds `n` images of `m * out_spatial`, `x` `n` of `c * in_spatial`.
-        for (ni, y) in y.chunks_exact_mut(m * g.out_spatial).enumerate() {
+        let slots = &mut y.spare_capacity_mut()[..g.len];
+        for (ni, y) in slots.chunks_exact_mut(m * g.out_spatial).enumerate() {
             let x = &x_data[ni * c * g.in_spatial..][..c * g.in_spatial];
-            let a = pack_a_t_tiles(
-                X::SIGNED,
-                g.out_spatial,
-                g.kernel_dim,
-                packed.layout(),
-                |rows, t| {
-                    // SAFETY: only X's values are written.
-                    let t = unsafe { X::uninit_bytes(t) };
-                    if no_im2col {
-                        let len = rows.len();
-                        for (kk, t) in t.chunks_exact_mut(len).enumerate() {
-                            let x = &x[kk * g.out_spatial + rows.start..][..len];
-                            for (t, &v) in t.iter_mut().zip(x) {
-                                t.write(v);
-                            }
+            // Writes all of `t`: `k` runs of `rows.len()` values, copied (no im2col) or built
+            // by `im2col_cols`, which writes every slot of its tile.
+            let fill = |rows: Range<usize>, t: &mut [MaybeUninit<u8>]| {
+                let t = X::uninit_bytes(t);
+                if no_im2col {
+                    let len = rows.len();
+                    for (kk, t) in t.chunks_exact_mut(len).enumerate() {
+                        let x = &x[kk * g.out_spatial + rows.start..][..len];
+                        for (t, &v) in t.iter_mut().zip(x) {
+                            t.write(v);
                         }
-                        return;
                     }
-                    im2col_cols(
-                        t,
-                        x,
-                        c,
-                        &g.d.in_dims,
-                        &g.d.kernel_shape,
-                        &g.pad_head,
-                        &g.d.strides,
-                        &g.d.dilations,
-                        &g.out_dims,
-                        g.x_zp,
-                        rows,
-                        false,
-                    );
-                },
-            )
-            .map_err(cpu_err)?;
+                    return;
+                }
+                im2col_cols(
+                    t,
+                    x,
+                    c,
+                    &g.d.in_dims,
+                    &g.d.kernel_shape,
+                    &g.pad_head,
+                    &g.d.strides,
+                    &g.d.dilations,
+                    &g.out_dims,
+                    g.x_zp,
+                    rows,
+                    false,
+                );
+            };
+            let (signed, layout) = (X::SIGNED, packed.layout());
+            // SAFETY: `fill` writes every element of its slice (above).
+            let a = unsafe { pack_a_t_tiles(signed, g.out_spatial, g.kernel_dim, layout, fill) }
+                .map_err(cpu_err)?;
             let x_zp = g.x_zp.into();
             qgemm_f32_transposed(isa, &a, x_zp, packed, &g.w_zps, &scale, bias.as_deref(), y)
                 .map_err(cpu_err)?;
         }
     }
+    // SAFETY: each image's `m * out_spatial` slots were written by `qgemm_f32_transposed`,
+    // which writes all of them on `Ok` (an `Err` returned above).
+    unsafe { y.set_len(g.len) };
     let y = ArrayD::from_shape_vec(IxDyn(&g.shape), y).expect("length matches shape");
     Ok(vec![Tensor::F32(y)])
 }

@@ -28,13 +28,11 @@ pub(crate) trait QuantElem: Copy + Default + Into<i32> + Send + Sync + 'static {
     const SIGNED: bool;
     fn array(t: &Tensor) -> Option<&ArrayD<Self>>;
     fn qa(s: &[Self]) -> QA<'_>;
-    /// `t`'s bytes as values of this type to write.
-    ///
-    /// # Safety
-    /// Only initialised values are written through the result.
-    unsafe fn uninit_bytes(t: &mut [u8]) -> &mut [MaybeUninit<Self>] {
-        // SAFETY: `Self` is u8 or i8 (the two impls below): u8's size and alignment, every bit
-        // pattern valid; the caller writes only initialised values.
+    /// `t`'s bytes as slots for values of this type.
+    fn uninit_bytes(t: &mut [MaybeUninit<u8>]) -> &mut [MaybeUninit<Self>] {
+        const { assert!(size_of::<Self>() == 1 && align_of::<Self>() == 1) };
+        // SAFETY: `Self` has u8's size and alignment (asserted), and a `MaybeUninit` holds any
+        // bytes, initialised or not.
         unsafe { std::slice::from_raw_parts_mut(t.as_mut_ptr().cast(), t.len()) }
     }
 }
