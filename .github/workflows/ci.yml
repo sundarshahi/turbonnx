@@ -195,7 +195,7 @@ jobs:
         with:
           workspaces: fuzz
           save-if: ${{ github.event_name == 'push' }}
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-fuzz@0.13.2
       - name: cargo fuzz run, 60 s per target
@@ -238,7 +238,7 @@ jobs:
         with:
           toolchain: stable
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-llvm-cov
       # A failing test still leaves its coverage: the exit codes go in the artifact, and the job
